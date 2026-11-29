@@ -62,7 +62,9 @@ import traceback
 from Autodesk.Revit import DB
 from Autodesk.Revit import UI
 from Autodesk.Revit.Exceptions import OperationCanceledException
-from Autodesk.Revit.UI.Selection import ObjectSnapTypes
+from Autodesk.Revit.UI.Selection import (
+    ISelectionFilter, ObjectSnapTypes, ObjectType
+)
 from pyrevit import forms, revit, script
 
 import clr
@@ -371,6 +373,38 @@ def loaded_links(doc):
             pass
     links.sort(key=lambda item: link_name(item).lower())
     return links
+
+
+class LinkFilter(ISelectionFilter):
+    """Only loaded Revit link instances can be picked."""
+
+    def AllowElement(self, element):
+        try:
+            return (isinstance(element, DB.RevitLinkInstance)
+                    and element.GetLinkDocument() is not None)
+        except Exception:
+            return False
+
+    def AllowReference(self, reference, point):
+        return False
+
+
+def selected_link(doc, uidoc):
+    """A loaded link already selected in Revit when the tool starts."""
+    try:
+        for element_id in uidoc.Selection.GetElementIds():
+            element = doc.GetElement(element_id)
+            if (isinstance(element, DB.RevitLinkInstance)
+                    and element.GetLinkDocument() is not None):
+                return element
+    except Exception:
+        pass
+    return None
+
+
+def link_label(link):
+    """Link name plus its id, so two copies of one link are told apart."""
+    return u"{}  (#{})".format(link_name(link), element_id_value(link.Id))
 
 
 def surface_pattern(link_doc, material_id):
@@ -807,7 +841,7 @@ class Options(object):
         self.rotate = True
         self.z_offset = 0.0
         self.scope = "view"         # view / selection / model
-        self.link_index = 0         # 0 = all loaded links
+        self.link_id = None         # None = all loaded links
 
 
 def assign_regions(items, regions, vertical):
@@ -961,8 +995,12 @@ def plan_targets(items, options):
 
 def build_plan(doc, uidoc, options, picks):
     links = loaded_links(doc)
-    if options.link_index > 0 and options.link_index <= len(links):
-        links = [links[options.link_index - 1]]
+    if options.link_id is not None:
+        links = [link for link in links
+                 if element_id_value(link.Id) == options.link_id]
+        if not links:
+            raise Exception("The chosen Revit link is no longer loaded - "
+                            "select the link again.")
     regions, notes = read_regions(doc, links)
     items = collect_fixtures(doc, uidoc, options.scope)
     assign_regions(items, regions, options.vertical)
@@ -1614,7 +1652,18 @@ FORM_XAML = """
                          Style="{StaticResource CardTitle}"/>
               <TextBlock Text="Linked model with the ceilings"
                          Style="{StaticResource Hint}"/>
-              <ComboBox x:Name="cbLink" Margin="0,3,0,8"/>
+              <Grid Margin="0,3,0,8">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <ComboBox x:Name="cbLink"/>
+                <Button x:Name="btnPickLink" Grid.Column="1"
+                        Content="Select link..." Height="26"
+                        Margin="6,0,0,0" Style="{StaticResource Btn}"
+                        ToolTip="Click the architectural link in the Revit view"
+                        Click="on_pick_link"/>
+              </Grid>
               <TextBlock Text="Fixtures of this model to check"
                          Style="{StaticResource Hint}"/>
               <ComboBox x:Name="cbScope" Margin="0,3,0,0">
@@ -1834,8 +1883,10 @@ FORM_XAML = """
 
 
 class AlignWindow(forms.WPFWindow):
-    def __init__(self, links, settings, config):
+    def __init__(self, links, settings, config, start_link=None):
         forms.WPFWindow.__init__(self, FORM_XAML, literal_string=True)
+        self.link_ids = []
+        self.link_names = {}
         self.config = config
         self.bridge = ApiBridge()
         self.bridge.window = self
@@ -1854,7 +1905,11 @@ class AlignWindow(forms.WPFWindow):
         self.preview = Preview3D(self.viewport, self.viewHost,
                                  self.on_preview_pick)
 
-        self.fill_links(links, settings.get("link_name", ""))
+        self.remember_links(links)
+        self.fill_links(
+            links, settings.get("link_name", ""),
+            element_id_value(start_link.Id) if start_link is not None
+            else None)
         self.select_tag(self.cbScope, settings["scope"])
         self.select_tag(self.cbOrigin, settings["origin"])
         self.tbRadius.Text = settings["radius"]
@@ -1883,16 +1938,23 @@ class AlignWindow(forms.WPFWindow):
         item = combo.SelectedItem
         return str(item.Tag) if item is not None else ""
 
-    def fill_links(self, links, remembered):
-        current = self.cbLink.SelectedItem
-        current = str(current) if current is not None else remembered
+    def fill_links(self, links, remembered, chosen_id=None):
+        """Fill the link list. chosen_id (a link element id) wins, then the
+        link selected now, then the remembered link name."""
+        if chosen_id is None and self.cbLink.SelectedIndex > 0:
+            chosen_id = self.link_ids[self.cbLink.SelectedIndex - 1]
+        self.link_ids = []
         self.cbLink.Items.Clear()
         self.cbLink.Items.Add("All loaded links")
         selected = 0
         for index, link in enumerate(links):
-            name = link_name(link)
-            self.cbLink.Items.Add(name)
-            if name == current:
+            self.cbLink.Items.Add(link_label(link))
+            link_id = element_id_value(link.Id)
+            self.link_ids.append(link_id)
+            if chosen_id is not None:
+                if link_id == chosen_id:
+                    selected = index + 1
+            elif remembered and link_name(link) == remembered and not selected:
                 selected = index + 1
         self.cbLink.SelectedIndex = selected
 
@@ -1908,9 +1970,12 @@ class AlignWindow(forms.WPFWindow):
         options.plain = bool(self.cbPlain.IsChecked)
         options.rotate = bool(self.cbRotate.IsChecked)
         options.scope = self.selected_tag(self.cbScope) or "view"
-        options.link_index = max(self.cbLink.SelectedIndex, 0)
-        link_label = (str(self.cbLink.SelectedItem)
-                      if options.link_index > 0 else "")
+        index = self.cbLink.SelectedIndex
+        options.link_id = (self.link_ids[index - 1]
+                           if 0 < index <= len(self.link_ids) else None)
+        remembered_link = u""
+        if options.link_id is not None:
+            remembered_link = self.link_names.get(options.link_id, u"")
         save_settings(self.config, {
             "radius": "{:g}".format(to_mm(options.radius)),
             "vertical": "{:g}".format(to_mm(options.vertical)),
@@ -1921,7 +1986,7 @@ class AlignWindow(forms.WPFWindow):
             "plain": "1" if options.plain else "0",
             "rotate": "1" if options.rotate else "0",
             "scope": options.scope,
-            "link_name": link_label,
+            "link_name": remembered_link,
         })
         return options
 
@@ -1930,7 +1995,8 @@ class AlignWindow(forms.WPFWindow):
 
     def set_busy(self, busy):
         self.busy = busy
-        for button in (self.btnScan, self.btnApply, self.btnPick):
+        for button in (self.btnScan, self.btnApply, self.btnPick,
+                       self.btnPickLink):
             button.IsEnabled = not busy
 
     def run(self, action, message):
@@ -2076,7 +2142,11 @@ class AlignWindow(forms.WPFWindow):
                 self.picks = []
                 self.update_picks_text()
                 self.doc_key = key
-                self.fill_links(loaded_links(doc), "")
+                links = loaded_links(doc)
+                self.remember_links(links)
+                self.fill_links(links, "")
+                if options.link_id not in self.link_ids:
+                    options.link_id = None      # other model: all links
             regions, items, notes = build_plan(doc, uidoc, options,
                                                self.picks)
             self.show_results(regions, items, notes, keep_ticks)
@@ -2144,6 +2214,30 @@ class AlignWindow(forms.WPFWindow):
             self.scan_action(self.ticked_ids() or None,
                              u"Grid point picked - preview updated.")(uiapp)
         self.run(action, "Pick a grid intersection in the ceiling plan...")
+
+    def on_pick_link(self, sender, args):
+        def action(uiapp):
+            uidoc = uiapp.ActiveUIDocument
+            doc = uidoc.Document
+            try:
+                reference = uidoc.Selection.PickObject(
+                    ObjectType.Element, LinkFilter(),
+                    "Select the architectural Revit link (Esc to cancel)")
+            except OperationCanceledException:
+                self.set_status("Link selection cancelled.")
+                return
+            link = doc.GetElement(reference.ElementId)
+            links = loaded_links(doc)
+            self.remember_links(links)
+            self.doc_key = self.document_key(doc)
+            self.fill_links(links, u"", element_id_value(link.Id))
+            self.scan_action(None, u"Link selected: {} - preview "
+                             u"updated.".format(link_label(link)))(uiapp)
+        self.run(action, "Click the architectural link in the Revit view...")
+
+    def remember_links(self, links):
+        self.link_names = dict((element_id_value(link.Id), link_name(link))
+                               for link in links)
 
     def on_clear_picks(self, sender, args):
         self.picks = []
@@ -2257,6 +2351,7 @@ if not start_links:
     raise SystemExit
 
 user_settings, user_config = load_settings()
-window = AlignWindow(start_links, user_settings, user_config)
+window = AlignWindow(start_links, user_settings, user_config,
+                     selected_link(doc, revit.uidoc))
 window.Show()       # modeless - Revit stays usable
 window.on_scan(None, None)
