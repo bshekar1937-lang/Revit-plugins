@@ -124,7 +124,7 @@ SOURCE_PICK = "picked point"
 SOURCE_PICK_TYPE = "same type as picked / dimensioned"
 SOURCE_USERDIM = "dimension in model"
 SOURCE_FIT = "best fit to fixtures"
-SOURCE_LINK = "link origin (unverified)"
+SOURCE_CENTRE = "centred in ceiling / room"
 USER_SOURCES = (SOURCE_PICK, SOURCE_USERDIM)
 
 
@@ -335,6 +335,7 @@ class CeilingRegion(object):
         self.origin_source = ""
         self.verified = False       # grid position really read / picked
         self.user_set = False       # from a pick or a user dimension
+        self.assumed = False        # grid centred in the ceiling (rule)
         self.fixtures = []
 
     @property
@@ -1410,33 +1411,79 @@ def same_grid_layout(first, second):
     return True
 
 
+def pick_region(regions, pick):
+    """The grid ceiling a picked point belongs to: it must contain the point
+    in plan; with several (other floors) the nearest one at or above the
+    picked level wins."""
+    px, py = pick[0], pick[1]
+    pz = pick[2] if len(pick) > 2 else None
+    hits = [r for r in regions if r.is_grid and r.contains(px, py)]
+    if not hits:
+        return None
+    if pz is None:
+        return hits[0]
+    above = [r for r in hits if r.z >= pz - mm(50.0)]
+    return min(above or hits, key=lambda r: abs(r.z - pz))
+
+
+def centred_phase(region, grid, mode):
+    """Grid set out from the middle of the ceiling (= the room), as a
+    ceiling grid is normally laid out:
+       'tile'     -> a TILE is centred in the room
+       'line'     -> a GRID LINE runs through the middle of the room
+       'balanced' -> whichever leaves the bigger border tiles (no slivers)
+    Returns the phase (position of a grid line, mod spacing)."""
+    values = [grid.n[0] * x + grid.n[1] * y
+              for loop in region.loops for x, y in loop]
+    low, high = min(values), max(values)
+    centre = (low + high) / 2.0
+    half = (high - low) / 2.0
+    line_phase = wrap(centre, grid.s)
+    tile_phase = wrap(centre - grid.s / 2.0, grid.s)
+    if mode == "line":
+        return line_phase
+    if mode == "tile":
+        return tile_phase
+
+    def border(width):
+        width = wrap(width, grid.s)
+        return grid.s if width < mm(1.0) else width
+    if border(half) > border(half - grid.s / 2.0) + mm(1.0):
+        return line_phase
+    return tile_phase
+
+
 def resolve_origins(doc, uidoc, regions, options, picks):
     """Set grid.phase of every grid region that has fixtures. Sources, in
     order: picked point -> dimensions on the linked grid -> grid lines read
     from a ceiling plan -> rolled-back dimension probe -> same type as a
-    picked / dimensioned ceiling -> (best fit, only when chosen) -> link
-    origin, which is marked unverified so those fixtures are not ticked."""
-    used = [r for r in regions if r.is_grid and r.fixtures]
+    picked / dimensioned ceiling -> (best fit, only when chosen) -> grid
+    centred in the ceiling / room (the usual set-out rule)."""
+    grid_regions = [r for r in regions if r.is_grid]
+    used = [r for r in grid_regions if r.fixtures]
     notes = []
     sources = []
 
+    # Picks and dimensions count on ANY ceiling (also rooms without
+    # selected fixtures) - they can then set same-type ceilings.
     pick_map = {}
-    for region in used:
-        for px, py in picks:
-            if region.contains(px, py):
-                pick_map[region.key] = dict(
-                    (i, wrap(g.n[0] * px + g.n[1] * py, g.s))
-                    for i, g in enumerate(region.grids))
+    for pick in picks:
+        region = pick_region(grid_regions, pick)
+        if region is not None:
+            px, py = pick[0], pick[1]
+            pick_map[region.key] = dict(
+                (i, wrap(g.n[0] * px + g.n[1] * py, g.s))
+                for i, g in enumerate(region.grids))
     sources.append((SOURCE_PICK, pick_map))
 
     try:
-        dim_map = dimension_phases(doc, used)
+        dim_map = dimension_phases(doc, grid_regions)
     except Exception as error:
         dim_map = {}
         notes.append(u"reading dimensions failed: {}".format(error))
     sources.append((SOURCE_USERDIM, dim_map))
     if dim_map:
-        notes.append(u"{} ceiling face(s) read from dimensions on the "
+        notes.append(u"{} ceiling face(s) have dimensions on their "
                      u"grid.".format(len(dim_map)))
 
     def complete(region):
@@ -1469,8 +1516,8 @@ def resolve_origins(doc, uidoc, regions, options, picks):
     sources.append((SOURCE_DIM, probe_map))
 
     unresolved = []
-    for region in used:
-        region.verified = region.user_set = False
+    for region in grid_regions:
+        region.verified = region.user_set = region.assumed = False
         phases = {}
         labels = []
         for label, mapping in sources:
@@ -1486,13 +1533,13 @@ def resolve_origins(doc, uidoc, regions, options, picks):
             region.origin_source = u" + ".join(labels)
             region.verified = True
             region.user_set = all(l in USER_SOURCES for l in labels)
-        else:
+        elif region.fixtures:
             unresolved.append(region)
 
     for region in unresolved:
         if options.pick_same_type:
             twin = None
-            for other in used:
+            for other in grid_regions:
                 if (other.user_set and other.name == region.name
                         and same_grid_layout(other, region)):
                     twin = other
@@ -1519,9 +1566,16 @@ def resolve_origins(doc, uidoc, regions, options, picks):
                     grid.phase = phase
                 region.origin_source = SOURCE_FIT
                 continue
+        # Ceiling grid set out from the middle of the room / ceiling.
+        mode = options.origin if options.origin in ("tile", "line") \
+            else "balanced"
         for grid in region.grids:
-            grid.phase = grid.base_phase
-        region.origin_source = SOURCE_LINK
+            grid.phase = centred_phase(region, grid, mode)
+        region.origin_source = SOURCE_CENTRE + (
+            u" (tile at centre)" if mode == "tile" else
+            u" (line at centre)" if mode == "line" else u"")
+        region.verified = True
+        region.assumed = True
     return notes
 
 
@@ -1580,12 +1634,14 @@ def plan_targets(items, options):
         elif (item.move_xy < mm(ALIGNED_MM) and abs(item.dz) < mm(ALIGNED_MM)
               and item.rotation == 0.0):
             item.status = ST_ALIGNED
-            if region.is_grid and not region.verified:
-                item.note = (u"only aligned to a GUESSED grid - the real "
-                             u"grid was not read")
+            if region.is_grid and region.assumed:
+                item.note = u"aligned to the room-centred grid"
         elif region.is_grid:
             if region.verified:
                 item.status = ST_MOVE
+                if region.assumed:
+                    item.note = (u"grid centred in the room (real grid not "
+                                 u"read) - check the preview")
             else:
                 item.status = ST_UNVERIFIED
                 item.note = (u"grid position not read - check the preview "
@@ -1706,6 +1762,7 @@ BRUSHES = {
     "plain": rgb(203, 213, 225, 60),
     "grid": rgb(71, 85, 105),
     "guess": rgb(245, 158, 11),
+    "assumed": rgb(56, 189, 248),
     "edge": rgb(30, 41, 59),
     "current": rgb(249, 115, 22),
     "target": rgb(34, 197, 94),
@@ -2037,7 +2094,8 @@ class Preview3D(object):
                                  grid.n[1] * t + grid.d[1] * u0)
                             b = (grid.n[0] * t + grid.d[0] * u1,
                                  grid.n[1] * t + grid.d[1] * u1)
-                            batch("grid" if region.verified
+                            batch("assumed" if region.assumed
+                                  else "grid" if region.verified
                                   or not region.fixtures
                                   else "guess").add_segment(
                                 self.to_scene(a[0], a[1], z),
@@ -2373,12 +2431,18 @@ FORM_XAML = """
 
           <Border Style="{StaticResource Card}">
             <StackPanel>
-              <TextBlock Text="3  Grid origin"
+              <TextBlock Text="3  Ceiling grid position"
                          Style="{StaticResource CardTitle}"/>
+              <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,4"
+                         Text="The real grid is always read first (picked points, dimensions on the grid, the ceiling plan). If it cannot be read, use:"/>
               <ComboBox x:Name="cbOrigin">
-                <ComboBoxItem Content="Auto - read grid from the ceiling plan"
+                <ComboBoxItem Content="Centred in each room - balanced borders"
                               Tag="auto"/>
-                <ComboBoxItem Content="Best fit (only if most fixtures are on grid)"
+                <ComboBoxItem Content="Centred in each room - tile at centre"
+                              Tag="tile"/>
+                <ComboBoxItem Content="Centred in each room - grid line at centre"
+                              Tag="line"/>
+                <ComboBoxItem Content="Best fit to fixtures (most already on grid)"
                               Tag="fit"/>
               </ComboBox>
               <CheckBox x:Name="cbPickType" IsChecked="True"
@@ -2583,7 +2647,7 @@ class AlignWindow(forms.WPFWindow):
             element_id_value(start_link.Id) if start_link is not None
             else None)
         self.select_tag(self.cbScope, settings["scope"])
-        self.select_tag(self.cbOrigin, settings["origin"])  # 'link' -> auto
+        self.select_tag(self.cbOrigin, settings["origin"])  # old -> auto
         self.tbRadius.Text = settings["radius"]
         self.tbVertical.Text = settings["vertical"]
         self.tbZOffset.Text = settings["z_offset"]
@@ -2824,17 +2888,17 @@ class AlignWindow(forms.WPFWindow):
                            moves_only=bool(self.cbMovesOnly.IsChecked))
         guessed = [r for r in self.regions
                    if r.is_grid and r.fixtures
-                   and not r.verified]
+                   and (not r.verified or r.assumed)]
         self.bdGuess.Visibility = (Visibility.Visible if guessed
                                    else Visibility.Collapsed)
         if guessed:
             self.txtGuess.Text = (
-                u"Amber grid = GUESSED on {} ceiling(s): the real grid was not "
-                u"read, so these fixtures are not ticked. Fix it once per "
-                u"ceiling type: click 'Pick grid point now' and click one "
-                u"grid intersection in the ceiling plan - or place a "
-                u"dimension on two grid lines (like your 600 dims) and "
-                u"press Scan.".format(len(guessed)))
+                u"Blue grid on {} ceiling(s) = set out from the MIDDLE of the "
+                u"room (the real grid could not be read). Compare the preview "
+                u"with Revit before Align. If a room's grid differs, click "
+                u"'Pick grid point now' and click one grid intersection in "
+                u"that room, or change 'If the grid cannot be read' to tile "
+                u"/ line at centre.".format(len(guessed)))
         if fit:
             self.preview.fit()
         self.on_row_selected(None, None)
@@ -2937,31 +3001,58 @@ class AlignWindow(forms.WPFWindow):
                      | ObjectSnapTypes.Endpoints)
             prompt = (u"Click a ceiling GRID INTERSECTION (zoom in so it "
                       u"snaps) - one per ceiling type / room. Esc when done.")
-            added = 0
+            added = []
             work_plane_set = False
+            on_element = False      # fallback: click on the linked ceiling
             while True:
                 try:
-                    point = uidoc.Selection.PickPoint(snaps, prompt)
+                    if on_element:
+                        reference = uidoc.Selection.PickObject(
+                            ObjectType.LinkedElement,
+                            u"Click ON a grid intersection of the linked "
+                            u"ceiling (zoom in close). Esc when done.")
+                        point = reference.GlobalPoint
+                    else:
+                        point = uidoc.Selection.PickPoint(snaps, prompt)
                 except OperationCanceledException:
                     break
                 except Exception:
-                    # A ceiling plan without a work plane cannot be picked
-                    # in: give it one at its level, then try again.
-                    if work_plane_set or not ensure_work_plane(
-                            uidoc.Document, view):
+                    # No work plane in this ceiling plan: give it one, or
+                    # pick on the linked ceiling element instead.
+                    if not work_plane_set:
+                        work_plane_set = True
+                        if ensure_work_plane(uidoc.Document, view):
+                            continue
+                    if on_element:
                         raise
-                    work_plane_set = True
+                    on_element = True
                     continue
-                self.picks.append((point.X, point.Y))
-                added += 1
+                if point is None:
+                    continue
+                self.picks.append((point.X, point.Y, point.Z))
+                added.append((point.X, point.Y, point.Z))
             if not added:
                 self.set_status("Pick cancelled - no grid point added.")
                 return
             self.doc_key = self.document_key(uidoc.Document)
             self.update_picks_text()
-            self.scan_action(self.ticked_ids() or None,
-                             u"{} grid point(s) picked - preview "
-                             u"updated.".format(added))(uiapp)
+            self.scan_action(self.ticked_ids() or None, None)(uiapp)
+            # Say where every click landed.
+            lines = []
+            for pick in added:
+                hit = pick_region(self.regions, pick)
+                if hit is not None:
+                    lines.append(u"- on {}".format(hit.label()))
+                else:
+                    lines.append(u"- NOT on a grid ceiling of the chosen "
+                                 u"link (ignored)")
+            self.set_status(u"{} grid point(s) picked: {}".format(
+                len(added), u"; ".join(lines)))
+            if any(u"NOT on" in line for line in lines):
+                forms.alert(u"Picked grid points:\n" + u"\n".join(lines)
+                            + u"\n\nClick inside a ceiling that has a grid "
+                            u"pattern, in a ceiling plan of this model.",
+                            title=TITLE)
         self.run(action, "Pick a grid intersection in the ceiling plan...")
 
     def on_pick_link(self, sender, args):
