@@ -407,6 +407,29 @@ def link_label(link):
     return u"{}  (#{})".format(link_name(link), element_id_value(link.Id))
 
 
+def pattern_is_solid(pattern):
+    """FillPattern.IsSolidFill (the Revit API name - there is no IsSolid)."""
+    try:
+        return bool(pattern.IsSolidFill)
+    except AttributeError:
+        return False
+
+
+def pattern_grids(pattern):
+    """All FillGrids of a pattern, on every Revit version."""
+    try:
+        return list(pattern.GetFillGrids())
+    except Exception:
+        pass
+    grids = []
+    try:
+        for index in range(pattern.GridCount):
+            grids.append(pattern.GetFillGrid(index))
+    except Exception:
+        pass
+    return grids
+
+
 def surface_pattern(link_doc, material_id):
     """(FillPattern, name) of a material's MODEL surface pattern, else None."""
     if material_id is None or material_id == DB.ElementId.InvalidElementId:
@@ -426,11 +449,11 @@ def surface_pattern(link_doc, material_id):
         if not isinstance(element, DB.FillPatternElement):
             continue
         pattern = element.GetFillPattern()
-        if pattern is None or pattern.IsSolid:
+        if pattern is None or pattern_is_solid(pattern):
             continue
         if pattern.Target != DB.FillPatternTarget.Model:
             continue
-        if pattern.GridCount < 1:
+        if not pattern_grids(pattern):
             continue
         return pattern, element.Name
     return None
@@ -457,8 +480,7 @@ def build_grids(pattern, transform):
     """Pattern grids -> GridSets in host coordinates. Ceiling patterns are
     mapped on the link's X / Y axes; the link transform rotates them."""
     grids = []
-    for index in range(pattern.GridCount):
-        fill_grid = pattern.GetFillGrid(index)
+    for fill_grid in pattern_grids(pattern):
         spacing = fill_grid.Offset
         if spacing <= mm(1.0):
             continue
@@ -569,16 +591,24 @@ def read_regions(doc, links):
                         sum(c[0] for c in first) / 3.0,
                         sum(c[1] for c in first) / 3.0,
                     )
-                found = surface_pattern(link_doc, face.MaterialElementId)
-                if found is None:
-                    if type_pattern is None:
-                        type_pattern = ceiling_type_pattern(
-                            link_doc, ceiling) or False
-                    found = type_pattern or None
-                if found:
-                    pattern, pattern_name = found
-                    region.grids = build_grids(pattern, transform)
-                    region.pattern_name = pattern_name
+                try:
+                    found = surface_pattern(link_doc, face.MaterialElementId)
+                    if found is None:
+                        if type_pattern is None:
+                            type_pattern = ceiling_type_pattern(
+                                link_doc, ceiling) or False
+                        found = type_pattern or None
+                    if found:
+                        pattern, pattern_name = found
+                        region.grids = build_grids(pattern, transform)
+                        region.pattern_name = pattern_name
+                except Exception as error:
+                    # One unreadable pattern must not stop the whole scan:
+                    # the ceiling is then treated as plain (height only).
+                    region.grids = []
+                    notes.append(u"Grid pattern unreadable on {} #{}: "
+                                 u"{}".format(type_name(ceiling_type),
+                                              region.ceiling_id, error))
                 regions.append(region)
     return regions, notes
 
@@ -2093,10 +2123,16 @@ class AlignWindow(forms.WPFWindow):
             lines.append(u"Grid origin: " + u", ".join(
                 u"{} x {}".format(count, source)
                 for source, count in sorted(sources.items())))
-        if notes:
+        sloped = len([n for n in notes if n.startswith(u"Sloped")])
+        if sloped:
             lines.append(u"")
-            lines.append(u"{} sloped ceiling face(s) skipped.".format(
-                len(notes)))
+            lines.append(u"{} sloped ceiling face(s) skipped.".format(sloped))
+        unreadable = [n for n in notes if n.startswith(u"Grid pattern")]
+        if unreadable:
+            lines.append(u"")
+            lines.append(u"{} ceiling(s) with an unreadable grid pattern "
+                         u"were treated as plain, e.g. {}".format(
+                             len(unreadable), unreadable[0]))
         if not regions:
             lines.append(u"No ceilings found in the chosen link(s).")
         self.txtSummary.Text = u"\n".join(lines)
