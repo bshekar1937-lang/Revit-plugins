@@ -682,10 +682,45 @@ def geometric_offset(fixture, item):
     return ox, oy
 
 
-def collect_fixtures(doc, uidoc, scope, use_centre=True):
-    if scope == "selection":
-        ids = list(uidoc.Selection.GetElementIds())
-        elements = [doc.GetElement(element_id) for element_id in ids]
+class FixturePickFilter(ISelectionFilter):
+    """Point-based family instances of THIS model (any category, so lights
+    modelled as Electrical Fixtures etc. can be picked too)."""
+
+    def AllowElement(self, element):
+        return (isinstance(element, DB.FamilyInstance)
+                and isinstance(element.Location, DB.LocationPoint))
+
+    def AllowReference(self, reference, point):
+        return False
+
+
+def collect_fixtures(doc, uidoc, scope, use_centre=True, options=None,
+                     notes=None):
+    """scope 'selection': the Revit selection right now, else the fixtures
+    remembered from the last selection / pick (pressing Esc in Revit clears
+    the selection - the remembered set keeps working)."""
+    by_selection = scope == "selection"
+    if by_selection:
+        ids = [element_id_value(i) for i in uidoc.Selection.GetElementIds()]
+        if ids and options is not None:
+            options.stored_ids[:] = ids
+        elif options is not None:
+            ids = list(options.stored_ids)
+        elements = [doc.GetElement(make_element_id(i)) for i in ids]
+        elements = [e for e in elements if e is not None]
+        if notes is not None:
+            if not ids:
+                notes.append(u"Nothing is selected in Revit - select the "
+                             u"fixtures (or use 'Pick fixtures...') and "
+                             u"press Scan.")
+            else:
+                usable = [e for e in elements
+                          if isinstance(e, DB.FamilyInstance)
+                          and isinstance(e.Location, DB.LocationPoint)]
+                if not usable:
+                    notes.append(u"{} element(s) selected but none is a "
+                                 u"point-based family (fixture).".format(
+                                     len(ids)))
     else:
         collector = None
         if scope == "view":
@@ -707,8 +742,12 @@ def collect_fixtures(doc, uidoc, scope, use_centre=True):
     for element in elements:
         if not isinstance(element, DB.FamilyInstance):
             continue
-        if (element.Category is None
-                or element_id_value(element.Category.Id) != category_id):
+        if element.Category is None:
+            continue
+        # A selection is taken as chosen (any category); view / model scan
+        # only Lighting Fixtures.
+        if (not by_selection
+                and element_id_value(element.Category.Id) != category_id):
             continue
         location = element.Location
         if not isinstance(location, DB.LocationPoint):
@@ -1176,6 +1215,7 @@ class Options(object):
         self.z_offset = 0.0
         self.scope = "view"         # view / selection / model
         self.use_centre = True      # snap geometric centre, not insertion
+        self.stored_ids = []        # remembered selection (shared list)
         self.link_id = None         # None = all loaded links
 
 
@@ -1368,7 +1408,8 @@ def build_plan(doc, uidoc, options, picks):
             raise Exception("The chosen Revit link is no longer loaded - "
                             "select the link again.")
     regions, notes = read_regions(doc, links)
-    items = collect_fixtures(doc, uidoc, options.scope, options.use_centre)
+    items = collect_fixtures(doc, uidoc, options.scope, options.use_centre,
+                             options, notes)
     assign_regions(items, regions, options.vertical)
     notes.extend(resolve_origins(doc, uidoc, regions, options, picks))
     plan_targets(items, options)
@@ -2033,11 +2074,26 @@ FORM_XAML = """
               </Grid>
               <TextBlock Text="Fixtures of this model to check"
                          Style="{StaticResource Hint}"/>
-              <ComboBox x:Name="cbScope" Margin="0,3,0,0">
-                <ComboBoxItem Content="Visible in active view" Tag="view"/>
-                <ComboBoxItem Content="Current selection" Tag="selection"/>
-                <ComboBoxItem Content="Whole model" Tag="model"/>
-              </ComboBox>
+              <Grid Margin="0,3,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <ComboBox x:Name="cbScope">
+                  <ComboBoxItem Content="Visible in active view" Tag="view"/>
+                  <ComboBoxItem Content="Selected / picked fixtures"
+                                Tag="selection"/>
+                  <ComboBoxItem Content="Whole model" Tag="model"/>
+                </ComboBox>
+                <Button x:Name="btnPickFix" Grid.Column="1"
+                        Content="Pick fixtures..." Height="26"
+                        Margin="6,0,0,0" Style="{StaticResource Btn}"
+                        ToolTip="Window-select or click the fixtures in Revit, then press Finish"
+                        Click="on_pick_fixtures"/>
+              </Grid>
+              <TextBlock x:Name="txtPicked" Style="{StaticResource Hint}"
+                         Margin="0,4,0,0"
+                         Text="Selected fixtures are remembered, so pressing Esc in Revit does not lose them."/>
             </StackPanel>
           </Border>
 
@@ -2261,6 +2317,7 @@ class AlignWindow(forms.WPFWindow):
         self.bridge.window = self
         self.event = UI.ExternalEvent.Create(self.bridge)
         self.busy = False
+        self.stored_ids = []
         self.wait_timer = DispatcherTimer()
         self.wait_timer.Interval = System.TimeSpan.FromSeconds(2.5)
         self.wait_timer.Tick += self.on_wait_tick
@@ -2344,6 +2401,7 @@ class AlignWindow(forms.WPFWindow):
         options.rotate = bool(self.cbRotate.IsChecked)
         options.use_centre = bool(self.cbGeoCentre.IsChecked)
         options.scope = self.selected_tag(self.cbScope) or "view"
+        options.stored_ids = self.stored_ids
         index = self.cbLink.SelectedIndex
         options.link_id = (self.link_ids[index - 1]
                            if 0 < index <= len(self.link_ids) else None)
@@ -2401,8 +2459,8 @@ class AlignWindow(forms.WPFWindow):
         self.wait_timer.Stop()
         if self.busy:
             self.set_status(
-                u"Waiting for Revit... press Esc in Revit to finish any "
-                u"active command, then move the mouse over the Revit view. "
+                u"Waiting for Revit... finish or cancel any active command "
+                u"in Revit, then move the mouse over the Revit view. "
                 u"You can press the button again at any time.")
 
     def report_error(self, error, details=""):
@@ -2553,6 +2611,8 @@ class AlignWindow(forms.WPFWindow):
             doc = uidoc.Document
             key = self.document_key(doc)
             if key != self.doc_key:
+                if self.doc_key is not None:
+                    self.stored_ids[:] = []     # ids of the other model
                 self.picks = []
                 self.update_picks_text()
                 self.doc_key = key
@@ -2563,6 +2623,8 @@ class AlignWindow(forms.WPFWindow):
                     options.link_id = None      # other model: all links
             regions, items, notes = build_plan(doc, uidoc, options,
                                                self.picks)
+            if options.scope == "selection":
+                self.update_picked_text()
             self.show_results(regions, items, notes, keep_ticks)
             self.set_status(message or u"Scanned {} - {} fixture(s), {} "
                             u"to align.".format(
@@ -2648,6 +2710,32 @@ class AlignWindow(forms.WPFWindow):
             self.scan_action(None, u"Link selected: {} - preview "
                              u"updated.".format(link_label(link)))(uiapp)
         self.run(action, "Click the architectural link in the Revit view...")
+
+    def on_pick_fixtures(self, sender, args):
+        def action(uiapp):
+            uidoc = uiapp.ActiveUIDocument
+            try:
+                references = uidoc.Selection.PickObjects(
+                    ObjectType.Element, FixturePickFilter(),
+                    "Select the light fixtures (window-select allowed), "
+                    "then press Finish")
+            except OperationCanceledException:
+                self.set_status("Fixture pick cancelled.")
+                return
+            self.stored_ids[:] = [element_id_value(r.ElementId)
+                                  for r in references]
+            self.doc_key = self.document_key(uidoc.Document)
+            self.select_tag(self.cbScope, "selection")
+            self.update_picked_text()
+            self.scan_action(None, u"{} fixture(s) picked - preview "
+                             u"updated.".format(len(self.stored_ids)))(uiapp)
+        self.run(action, "Select the fixtures in Revit, then press Finish...")
+
+    def update_picked_text(self):
+        if self.stored_ids:
+            self.txtPicked.Text = (u"{} fixture(s) remembered for 'Selected / "
+                                   u"picked fixtures'.".format(
+                                       len(self.stored_ids)))
 
     def remember_links(self, links):
         self.link_names = dict((element_id_value(link.Id), link_name(link))
