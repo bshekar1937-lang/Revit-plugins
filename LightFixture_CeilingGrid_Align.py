@@ -62,6 +62,7 @@ __persistentengine__ = True
 # =============================================================================
 
 import math
+import re
 import traceback
 
 from Autodesk.Revit import DB
@@ -120,10 +121,11 @@ APPLY_STATUSES = (ST_MOVE, ST_UNVERIFIED, ST_HEIGHT)
 SOURCE_VIEW = "ceiling plan lines"
 SOURCE_DIM = "Revit grid"
 SOURCE_PICK = "picked point"
-SOURCE_PICK_TYPE = "picked point (same type)"
+SOURCE_PICK_TYPE = "same type as picked / dimensioned"
+SOURCE_USERDIM = "dimension in model"
 SOURCE_FIT = "best fit to fixtures"
 SOURCE_LINK = "link origin (unverified)"
-VERIFIED_SOURCES = (SOURCE_VIEW, SOURCE_DIM, SOURCE_PICK, SOURCE_PICK_TYPE)
+USER_SOURCES = (SOURCE_PICK, SOURCE_USERDIM)
 
 
 # =============================================================================
@@ -331,6 +333,8 @@ class CeilingRegion(object):
         self.face_ref = None
         self.sample = None
         self.origin_source = ""
+        self.verified = False       # grid position really read / picked
+        self.user_set = False       # from a pick or a user dimension
         self.fixtures = []
 
     @property
@@ -1305,6 +1309,96 @@ def grid_offset(options, grid):
     return grid.s / 2.0 if options.target == "centre" else 0.0
 
 
+HATCH_REFERENCE = re.compile(r"SURFACE/\d+$")
+
+
+def dimension_phases(doc, regions):
+    """Grid line positions from dimensions already placed (by anyone, in any
+    view) on the linked ceilings' grid lines - e.g. the '600' dimensions
+    you draw in a ceiling plan. Returns {region.key: {grid index: phase}}."""
+    by_ceiling = {}
+    for region in regions:
+        key = (element_id_value(region.link.Id), region.ceiling_id)
+        by_ceiling.setdefault(key, []).append(region)
+    found = {}
+    for dimension in DB.FilteredElementCollector(doc).OfClass(DB.Dimension):
+        try:
+            references = list(dimension.References)
+        except Exception:
+            continue
+        if len(references) < 2:
+            continue
+        key = None
+        for reference in references:
+            try:
+                if reference.LinkedElementId == DB.ElementId.InvalidElementId:
+                    key = None
+                    break
+                stable = reference.ConvertToStableRepresentation(doc)
+                if not HATCH_REFERENCE.search(stable):
+                    key = None      # not a grid (pattern) line
+                    break
+                this = (element_id_value(reference.ElementId),
+                        element_id_value(reference.LinkedElementId))
+            except Exception:
+                key = None
+                break
+            if key is None:
+                key = this
+            elif key != this:
+                key = None
+                break
+        if key is None or key not in by_ceiling:
+            continue
+        try:
+            direction = dimension.Curve.Direction
+        except Exception:
+            continue
+        measures = []
+        try:
+            if dimension.NumberOfSegments > 0:
+                for segment in dimension.Segments:
+                    measures.append((segment.Origin, segment.Value))
+            else:
+                measures.append((dimension.Origin, dimension.Value))
+        except Exception:
+            continue
+        for region in by_ceiling[key]:
+            for index, grid in enumerate(region.grids):
+                along = direction.X * grid.n[0] + direction.Y * grid.n[1]
+                if abs(along) < 0.9999:
+                    continue        # dimension runs along another grid
+                for origin, value in measures:
+                    if value is None or value < mm(1.0):
+                        continue
+                    ratio = value / grid.s
+                    if abs(ratio - round(ratio)) * grid.s > mm(1.0):
+                        continue
+                    centre = grid.n[0] * origin.X + grid.n[1] * origin.Y
+                    found.setdefault(region.key, {})[index] = wrap(
+                        centre - value / 2.0, grid.s)
+    return found
+
+
+def ensure_work_plane(doc, view):
+    """Give a ceiling plan a work plane at its level so points can be
+    picked in it. Returns True when one was set."""
+    try:
+        if view.SketchPlane is not None:
+            return False
+        level = view.GenLevel
+        elevation = level_elevation(level) if level is not None else 0.0
+        transaction = DB.Transaction(doc, "Set work plane for grid pick")
+        transaction.Start()
+        plane = DB.Plane.CreateByNormalAndOrigin(
+            DB.XYZ.BasisZ, DB.XYZ(0.0, 0.0, elevation))
+        view.SketchPlane = DB.SketchPlane.Create(doc, plane)
+        transaction.Commit()
+        return True
+    except Exception:
+        return False
+
+
 def same_grid_layout(first, second):
     if len(first.grids) != len(second.grids):
         return False
@@ -1317,58 +1411,97 @@ def same_grid_layout(first, second):
 
 
 def resolve_origins(doc, uidoc, regions, options, picks):
-    """Set grid.phase of every grid region that has fixtures. Order:
-    picked point -> grid lines read from a ceiling plan -> rolled-back
-    dimension on the grid -> (best fit, only when chosen) -> link origin,
-    which is marked unverified so those fixtures are not ticked."""
+    """Set grid.phase of every grid region that has fixtures. Sources, in
+    order: picked point -> dimensions on the linked grid -> grid lines read
+    from a ceiling plan -> rolled-back dimension probe -> same type as a
+    picked / dimensioned ceiling -> (best fit, only when chosen) -> link
+    origin, which is marked unverified so those fixtures are not ticked."""
     used = [r for r in regions if r.is_grid and r.fixtures]
-    picked = {}
+    notes = []
+    sources = []
+
+    pick_map = {}
     for region in used:
         for px, py in picks:
             if region.contains(px, py):
-                picked[region.key] = (px, py)
-    need = [r for r in used if r.key not in picked]
-    from_view, from_dim = {}, {}
-    notes = []
-    if need:    # the real grid is ALWAYS read first, whatever the setting
+                pick_map[region.key] = dict(
+                    (i, wrap(g.n[0] * px + g.n[1] * py, g.s))
+                    for i, g in enumerate(region.grids))
+    sources.append((SOURCE_PICK, pick_map))
+
+    try:
+        dim_map = dimension_phases(doc, used)
+    except Exception as error:
+        dim_map = {}
+        notes.append(u"reading dimensions failed: {}".format(error))
+    sources.append((SOURCE_USERDIM, dim_map))
+    if dim_map:
+        notes.append(u"{} ceiling face(s) read from dimensions on the "
+                     u"grid.".format(len(dim_map)))
+
+    def complete(region):
+        return all(any(i in m.get(region.key, {}) for _, m in sources)
+                   for i in range(len(region.grids)))
+
+    need = [r for r in used if not complete(r)]
+    view_map = {}
+    if need:
         try:
-            from_view, note = view_phases(doc, need, uidoc.ActiveView)
+            phases, note = view_phases(doc, need, uidoc.ActiveView)
+            view_map = dict((k, dict(enumerate(v))) for k, v in phases.items())
             if note:
                 notes.append(note)
         except Exception as error:
             notes.append(u"ceiling plan read failed: {}".format(error))
-        rest = [r for r in need if r.key not in from_view]
-        if rest:
-            try:
-                from_dim = probe_phases(doc, rest, uidoc.ActiveView)
-            except Exception:
-                from_dim = {}
+    sources.append((SOURCE_VIEW, view_map))
+
+    need = [r for r in need if not complete(r)]
+    probe_map = {}
+    if need:
+        try:
+            phases = probe_phases(doc, need, uidoc.ActiveView)
+            probe_map = dict((k, dict(enumerate(v)))
+                             for k, v in phases.items())
+        except Exception as error:
+            notes.append(u"dimension probe failed: {}".format(error))
+        notes.append(u"Dimension probe: {} of {} ceiling face(s) "
+                     u"read.".format(len(probe_map), len(need)))
+    sources.append((SOURCE_DIM, probe_map))
+
+    unresolved = []
     for region in used:
-        if region.key in picked:
-            px, py = picked[region.key]
-            for grid in region.grids:
-                grid.phase = wrap(grid.n[0] * px + grid.n[1] * py, grid.s)
-            region.origin_source = SOURCE_PICK
-            continue
-        found = from_view.get(region.key) or from_dim.get(region.key)
-        if found:
-            for grid, phase in zip(region.grids, found):
-                grid.phase = phase
-            region.origin_source = (SOURCE_VIEW if region.key in from_view
-                                    else SOURCE_DIM)
-            continue
-        if options.pick_same_type and picks:
+        region.verified = region.user_set = False
+        phases = {}
+        labels = []
+        for label, mapping in sources:
+            got = mapping.get(region.key, {})
+            for index in range(len(region.grids)):
+                if index not in phases and index in got:
+                    phases[index] = got[index]
+                    if label not in labels:
+                        labels.append(label)
+        if len(phases) == len(region.grids):
+            for index, grid in enumerate(region.grids):
+                grid.phase = phases[index]
+            region.origin_source = u" + ".join(labels)
+            region.verified = True
+            region.user_set = all(l in USER_SOURCES for l in labels)
+        else:
+            unresolved.append(region)
+
+    for region in unresolved:
+        if options.pick_same_type:
             twin = None
             for other in used:
-                if (other.key in picked and other.name == region.name
+                if (other.user_set and other.name == region.name
                         and same_grid_layout(other, region)):
-                    twin = picked[other.key]
+                    twin = other
                     break
             if twin is not None:
-                for grid in region.grids:
-                    grid.phase = wrap(grid.n[0] * twin[0]
-                                      + grid.n[1] * twin[1], grid.s)
+                for grid, source in zip(region.grids, twin.grids):
+                    grid.phase = source.phase
                 region.origin_source = SOURCE_PICK_TYPE
+                region.verified = True
                 continue
         if options.origin == "fit" and len(region.fixtures) >= 2:
             phases = []
@@ -1447,12 +1580,11 @@ def plan_targets(items, options):
         elif (item.move_xy < mm(ALIGNED_MM) and abs(item.dz) < mm(ALIGNED_MM)
               and item.rotation == 0.0):
             item.status = ST_ALIGNED
-            if region.is_grid and region.origin_source not in \
-                    VERIFIED_SOURCES:
+            if region.is_grid and not region.verified:
                 item.note = (u"only aligned to a GUESSED grid - the real "
                              u"grid was not read")
         elif region.is_grid:
-            if region.origin_source in VERIFIED_SOURCES:
+            if region.verified:
                 item.status = ST_MOVE
             else:
                 item.status = ST_UNVERIFIED
@@ -1905,8 +2037,8 @@ class Preview3D(object):
                                  grid.n[1] * t + grid.d[1] * u0)
                             b = (grid.n[0] * t + grid.d[0] * u1,
                                  grid.n[1] * t + grid.d[1] * u1)
-                            batch("grid" if region.origin_source
-                                  in VERIFIED_SOURCES or not region.fixtures
+                            batch("grid" if region.verified
+                                  or not region.fixtures
                                   else "guess").add_segment(
                                 self.to_scene(a[0], a[1], z),
                                 self.to_scene(b[0], b[1], z), line_width)
@@ -2250,7 +2382,7 @@ FORM_XAML = """
                               Tag="fit"/>
               </ComboBox>
               <CheckBox x:Name="cbPickType" IsChecked="True"
-                        Content="A picked point also sets same-type ceilings"/>
+                        Content="A pick / dimension also sets same-type ceilings"/>
               <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                 <Button x:Name="btnPick" Content="Pick grid intersection..."
                         Style="{StaticResource Btn}" Click="on_pick"/>
@@ -2313,8 +2445,15 @@ FORM_XAML = """
                   HorizontalAlignment="Right" Margin="10,44,10,10"
                   Padding="10,6" CornerRadius="6" Background="#E6B45309"
                   MaxWidth="420" Visibility="Collapsed">
-            <TextBlock x:Name="txtGuess" Foreground="White" TextWrapping="Wrap"
-                       Text="Amber grid = GUESSED. The real ceiling grid was not read: open a ceiling plan showing the link and Scan, or use Pick grid intersection."/>
+            <StackPanel>
+              <TextBlock x:Name="txtGuess" Foreground="White"
+                         TextWrapping="Wrap"
+                         Text="Amber grid = GUESSED. The real ceiling grid was not read."/>
+              <Button Content="Pick grid point now" HorizontalAlignment="Left"
+                      Margin="0,6,0,0" Padding="10,3" Background="White"
+                      Foreground="#9A3412" FontWeight="SemiBold"
+                      Click="on_pick"/>
+            </StackPanel>
           </Border>
           <Border VerticalAlignment="Bottom" HorizontalAlignment="Left"
                   Margin="10" Padding="8,5" CornerRadius="6"
@@ -2685,16 +2824,17 @@ class AlignWindow(forms.WPFWindow):
                            moves_only=bool(self.cbMovesOnly.IsChecked))
         guessed = [r for r in self.regions
                    if r.is_grid and r.fixtures
-                   and r.origin_source not in VERIFIED_SOURCES]
+                   and not r.verified]
         self.bdGuess.Visibility = (Visibility.Visible if guessed
                                    else Visibility.Collapsed)
         if guessed:
             self.txtGuess.Text = (
                 u"Amber grid = GUESSED on {} ceiling(s): the real grid was not "
-                u"read, so 'Aligned' there means nothing. Open a ceiling plan "
-                u"that shows the link and press Scan, or use 'Pick grid "
-                u"intersection' (one click per ceiling type).".format(
-                    len(guessed)))
+                u"read, so these fixtures are not ticked. Fix it once per "
+                u"ceiling type: click 'Pick grid point now' and click one "
+                u"grid intersection in the ceiling plan - or place a "
+                u"dimension on two grid lines (like your 600 dims) and "
+                u"press Scan.".format(len(guessed)))
         if fit:
             self.preview.fit()
         self.on_row_selected(None, None)
@@ -2795,17 +2935,33 @@ class AlignWindow(forms.WPFWindow):
                     "then pick again.")
             snaps = (ObjectSnapTypes.Intersections
                      | ObjectSnapTypes.Endpoints)
-            try:
-                point = uidoc.Selection.PickPoint(
-                    snaps, "Click a ceiling grid intersection (Esc to stop)")
-            except OperationCanceledException:
-                self.set_status("Pick cancelled.")
+            prompt = (u"Click a ceiling GRID INTERSECTION (zoom in so it "
+                      u"snaps) - one per ceiling type / room. Esc when done.")
+            added = 0
+            work_plane_set = False
+            while True:
+                try:
+                    point = uidoc.Selection.PickPoint(snaps, prompt)
+                except OperationCanceledException:
+                    break
+                except Exception:
+                    # A ceiling plan without a work plane cannot be picked
+                    # in: give it one at its level, then try again.
+                    if work_plane_set or not ensure_work_plane(
+                            uidoc.Document, view):
+                        raise
+                    work_plane_set = True
+                    continue
+                self.picks.append((point.X, point.Y))
+                added += 1
+            if not added:
+                self.set_status("Pick cancelled - no grid point added.")
                 return
             self.doc_key = self.document_key(uidoc.Document)
-            self.picks.append((point.X, point.Y))
             self.update_picks_text()
             self.scan_action(self.ticked_ids() or None,
-                             u"Grid point picked - preview updated.")(uiapp)
+                             u"{} grid point(s) picked - preview "
+                             u"updated.".format(added))(uiapp)
         self.run(action, "Pick a grid intersection in the ceiling plan...")
 
     def on_pick_link(self, sender, args):
