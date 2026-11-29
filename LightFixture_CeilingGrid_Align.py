@@ -80,6 +80,7 @@ clr.AddReference("System.Data")
 import System
 from System.Data import DataTable
 from System.Windows import SystemParameters
+from System.Windows.Threading import DispatcherTimer
 from System.Windows.Input import MouseButton
 # Int32Collection is in System.Windows.Media (NOT Media3D).
 from System.Windows.Media import (
@@ -2260,6 +2261,9 @@ class AlignWindow(forms.WPFWindow):
         self.bridge.window = self
         self.event = UI.ExternalEvent.Create(self.bridge)
         self.busy = False
+        self.wait_timer = DispatcherTimer()
+        self.wait_timer.Interval = System.TimeSpan.FromSeconds(2.5)
+        self.wait_timer.Tick += self.on_wait_tick
         self.regions = []
         self.items = []
         self.item_by_id = {}
@@ -2365,20 +2369,41 @@ class AlignWindow(forms.WPFWindow):
         self.txtStatus.Text = text
 
     def set_busy(self, busy):
+        """Called when Revit has run a request. The buttons are never
+        disabled: while Revit runs a request this window is frozen anyway,
+        and a request that is still waiting can simply be sent again."""
         self.busy = busy
-        for button in (self.btnScan, self.btnApply, self.btnPick,
-                       self.btnPickLink):
-            button.IsEnabled = not busy
+        if not busy:
+            self.wait_timer.Stop()
 
     def run(self, action, message):
-        """Queue an action for Revit's API context (modeless-safe)."""
-        if self.busy:
-            self.set_status("Still working - please wait...")
-            return
-        self.set_busy(True)
-        self.set_status(message)
+        """Queue an action for Revit's API context (modeless-safe). A newer
+        request replaces one that Revit has not started yet."""
         self.bridge.action = action
-        self.event.Raise()
+        self.busy = True
+        self.set_status(message)
+        try:
+            result = self.event.Raise()
+        except Exception as error:
+            self.busy = False
+            self.set_status(u"Revit refused the request: {}".format(error))
+            return
+        if result not in (UI.ExternalEventRequest.Accepted,
+                          UI.ExternalEventRequest.Pending):
+            self.busy = False
+            self.set_status(u"Revit refused the request ({}). Close the "
+                            u"window and start the tool again.".format(result))
+            return
+        self.wait_timer.Stop()
+        self.wait_timer.Start()
+
+    def on_wait_tick(self, sender, args):
+        self.wait_timer.Stop()
+        if self.busy:
+            self.set_status(
+                u"Waiting for Revit... press Esc in Revit to finish any "
+                u"active command, then move the mouse over the Revit view. "
+                u"You can press the button again at any time.")
 
     def report_error(self, error, details=""):
         self.set_status(u"Error: {}".format(error))
@@ -2723,6 +2748,10 @@ class AlignWindow(forms.WPFWindow):
         self.Close()
 
     def on_closed(self, sender, args):
+        try:
+            self.wait_timer.Stop()
+        except Exception:
+            pass
         try:
             self.event.Dispose()
         except Exception:
