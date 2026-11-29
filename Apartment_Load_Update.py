@@ -12,8 +12,11 @@ __doc__ = (
 # What it does
 #   1. Collects the apartments: Rooms or MEP Spaces of this model, or Rooms
 #      of a linked architectural model. The apartment type is read from the
-#      room/space parameter you pick (e.g. "Apartment Type", "Department",
-#      "Name" ...). Every distinct value is one apartment type.
+#      room/space parameter you pick - by default "Short Name" (e.g. SK-B),
+#      else "Apartment Type", "Department", "Name" ... Every distinct value
+#      is one apartment type. Re-run after room changes: each dummy's
+#      Comments is brought up to date with the room it sits in now (the
+#      dialog shows how many dummies per type will change).
 #   2. Collects the dummy load family instances (the family you pick) that
 #      are already placed in the model.
 #   3. Finds the apartment each dummy sits in (by its insertion point) and
@@ -694,6 +697,7 @@ class TypeRow(object):
         self.name = name
         self.apartments = 0
         self.dummies = []
+        self.changed = 0        # dummies whose Comments differ from the room
         self.root = None
         self.new_boxes = [None, None]
         self.current_blocks = [None, None]
@@ -723,8 +727,16 @@ class LoadForm(forms.WPFWindow):
         for source in sources:
             self.cbSource.Items.Add(source.label)
         labels = [s.label for s in sources]
-        self.cbSource.SelectedIndex = (labels.index(settings["source"])
-                                       if settings["source"] in labels else 0)
+        if settings["source"] in labels:
+            self.cbSource.SelectedIndex = labels.index(settings["source"])
+        else:
+            # First run: the first source that really has rooms/spaces
+            # (host rooms, host spaces, then linked architectural models).
+            self.cbSource.SelectedIndex = 0
+            for index, source in enumerate(sources):
+                if source.elements():
+                    self.cbSource.SelectedIndex = index
+                    break
 
         for name in self.family_names:
             self.cbFamily.Items.Add(
@@ -745,6 +757,8 @@ class LoadForm(forms.WPFWindow):
         self.cbParam1.SelectionChanged += self.on_rescan
         self.cbParam2.SelectionChanged += self.on_rescan
         self.tbFilter.TextChanged += self.on_filter
+        self.cbWriteComments.Checked += self.on_comments_toggled
+        self.cbWriteComments.Unchecked += self.on_comments_toggled
         self.btnRefresh.Click += self.on_rescan
         self.btnCancel.Click += self.on_cancel
         self.btnApply.Click += self.on_apply
@@ -789,8 +803,8 @@ class LoadForm(forms.WPFWindow):
         if names:
             self.cbTypeParam.SelectedIndex = pick_default(
                 names, self.settings["type_param"],
-                ["apartment", "flat", "unit type", "unit", "department",
-                 "occupancy", "name"])
+                ["short name", "apartment", "flat", "unit type", "unit",
+                 "department", "occupancy", "name"])
         count = len(source.elements()) if source else 0
         self.tbSourceHint.Text = (
             "{} placed {} found.".format(
@@ -868,7 +882,10 @@ class LoadForm(forms.WPFWindow):
                                 container.LookupParameter(type_param))
                         value = cache[key]
             if value:
-                row_for(value).dummies.append(inst)
+                row = row_for(value)
+                row.dummies.append(inst)
+                if parameter_text(comments_param(inst)) != value:
+                    row.changed += 1
             else:
                 self.unmatched.append(inst)
 
@@ -917,6 +934,13 @@ class LoadForm(forms.WPFWindow):
             dummy_text = TextBlock()
             dummy_text.Text = str(len(row.dummies))
             dummy_text.VerticalAlignment = VerticalAlignment.Center
+            if row.changed and self.mode() == "room":
+                dummy_text.Text += "  ({} new)".format(row.changed)
+                dummy_text.Foreground = brush("#D97706")
+                dummy_text.ToolTip = (
+                    "{} dummy load(s) have Comments that do not match the "
+                    "room yet - they are updated to '{}'".format(
+                        row.changed, row.name))
             if not row.dummies:
                 dummy_text.Foreground = brush("#DC2626")
                 dummy_text.ToolTip = "No dummy load found in this apartment type"
@@ -1002,10 +1026,14 @@ class LoadForm(forms.WPFWindow):
                    for b in row.new_boxes):
                 to_update += len(row.dummies)
         family = self.family_name() or "-"
+        changed = sum(r.changed for r in self.rows)
+        comments_text = ""
+        if self.mode() == "room" and self.cbWriteComments.IsChecked:
+            comments_text = "  |  {} Comments to update".format(changed)
         self.tbSummary.Text = (
-            "{} apartment types  |  {} dummy loads matched  |  "
+            "{} apartment types  |  {} dummy loads matched{}  |  "
             "{} will get new load values".format(
-                len(self.rows), matched, to_update))
+                len(self.rows), matched, comments_text, to_update))
         if self.unmatched:
             reason = ("have no Comments" if self.mode() == "comments"
                       else "are not inside any apartment with a type")
@@ -1053,6 +1081,10 @@ class LoadForm(forms.WPFWindow):
     def on_rescan(self, sender, args):
         self.store_typed_values()
         self.scan()
+
+    def on_comments_toggled(self, sender, args):
+        if self.ready:
+            self.update_summary()
 
     def on_filter(self, sender, args):
         self.apply_filter()
