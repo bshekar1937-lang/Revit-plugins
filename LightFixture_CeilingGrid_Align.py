@@ -30,13 +30,18 @@ __persistentengine__ = True
 #      the vertical search distance.
 #   3. GRID ORIGIN. Revit does not expose where a moved ceiling grid starts,
 #      so the tool finds it per ceiling:
-#        Auto  -> a dimension is placed on the linked ceiling's grid lines
-#                 in a ceiling plan inside a transaction that is ALWAYS
-#                 rolled back; this reads the real grid position. If Revit
-#                 refuses, the grid position that best fits the existing
-#                 fixtures is used, else the link's origin (Revit default).
+#        Auto  -> the ceiling plan is exported in 2D (nothing changes) and
+#                 the linked ceiling's real grid lines are measured. If that
+#                 gives nothing, a dimension is placed on the grid lines in
+#                 a transaction that is ALWAYS rolled back. If both fail the
+#                 link origin is used and those fixtures show as 'Move?'
+#                 and are NOT ticked - check them or pick the grid.
 #        Pick  -> click a grid intersection in a ceiling plan; that ceiling
 #                 uses it (overrides everything else).
+#        Best fit to the existing fixtures is only used when chosen: it
+#        cannot see a grid that ALL fixtures are equally off from.
+#   The fixture's geometric centre (bounding box centre) is snapped, so
+#   families whose insertion point is not in the middle still sit centred.
 #   4. RADIUS RULE: a fixture is only moved when its plan move is within the
 #      radius (350 mm default). Two fixtures never take the same tile - the
 #      nearer one wins, the other is reported.
@@ -100,6 +105,7 @@ MAX_PROBES = 400            # ceiling faces probed with a rolled-back dim
 
 # Statuses shown in the list ---------------------------------------------------
 ST_MOVE = "Move"
+ST_UNVERIFIED = "Move?"     # grid position could not be read - check it
 ST_HEIGHT = "Height only"
 ST_ALIGNED = "Aligned"
 ST_RADIUS = "Out of radius"
@@ -109,7 +115,13 @@ ST_NOCEIL = "No ceiling"
 ST_PINNED = "Pinned"
 ST_GROUP = "In group"
 ST_NESTED = "Nested"
-APPLY_STATUSES = (ST_MOVE, ST_HEIGHT)
+APPLY_STATUSES = (ST_MOVE, ST_UNVERIFIED, ST_HEIGHT)
+SOURCE_VIEW = "ceiling plan lines"
+SOURCE_DIM = "Revit grid"
+SOURCE_PICK = "picked point"
+SOURCE_FIT = "best fit to fixtures"
+SOURCE_LINK = "link origin (unverified)"
+VERIFIED_SOURCES = (SOURCE_VIEW, SOURCE_DIM, SOURCE_PICK)
 
 
 # =============================================================================
@@ -342,6 +354,8 @@ class FixtureItem(object):
         self.x = self.y = self.z = 0.0
         self.angle = 0.0
         self.size = (mm(600.0), mm(600.0), mm(60.0))
+        self.ox = self.oy = 0.0     # geometric centre - insertion point
+        self.tcx = self.tcy = None  # target of the geometric centre
         self.region = None
         self.hosted = False
         self.pinned = False
@@ -357,6 +371,14 @@ class FixtureItem(object):
     @property
     def has_target(self):
         return self.tx is not None
+
+    @property
+    def cx(self):
+        return self.x + self.ox
+
+    @property
+    def cy(self):
+        return self.y + self.oy
 
 
 # =============================================================================
@@ -640,7 +662,26 @@ def fixture_size(fixture, angle):
     return (width, height, depth)
 
 
-def collect_fixtures(doc, uidoc, scope):
+def geometric_offset(fixture, item):
+    """Plan offset from the insertion point to the centre of the fixture's
+    3D geometry - families whose insertion point is not in the middle are
+    then still centred on the tile."""
+    try:
+        box = fixture.get_BoundingBox(None)
+    except Exception:
+        box = None
+    if box is None:
+        return 0.0, 0.0
+    ox = (box.Min.X + box.Max.X) / 2.0 - item.x
+    oy = (box.Min.Y + box.Max.Y) / 2.0 - item.y
+    if math.hypot(ox, oy) > max(item.size[0], item.size[1]) * 0.75:
+        return 0.0, 0.0     # odd bounding box (light cone etc.) - ignore
+    if math.hypot(ox, oy) < mm(0.5):
+        return 0.0, 0.0
+    return ox, oy
+
+
+def collect_fixtures(doc, uidoc, scope, use_centre=True):
     if scope == "selection":
         ids = list(uidoc.Selection.GetElementIds())
         elements = [doc.GetElement(element_id) for element_id in ids]
@@ -682,6 +723,8 @@ def collect_fixtures(doc, uidoc, scope):
         except Exception:
             item.angle = 0.0
         item.size = fixture_size(element, item.angle)
+        if use_centre:
+            item.ox, item.oy = geometric_offset(element, item)
         item.pinned = bool(element.Pinned)
         item.grouped = element.GroupId != DB.ElementId.InvalidElementId
         item.nested = element.SuperComponent is not None
@@ -858,6 +901,266 @@ def probe_phases(doc, regions, active_view):
 
 
 # =============================================================================
+# Grid origin: read the ceiling pattern lines straight from a ceiling plan
+# -----------------------------------------------------------------------------
+# A 2D CustomExporter run on a ceiling plan hands over every drawn line,
+# including the surface-pattern (grid) lines of linked ceilings when
+# Export2DGeometricObjectsIncludingPatternLines is on. Only elements inside
+# the chosen links' ceilings are processed; everything else is skipped.
+# Nothing in the model changes.
+# =============================================================================
+PROCEED = DB.RenderNodeAction.Proceed
+SKIP = DB.RenderNodeAction.Skip
+
+
+class PatternLineCollector(DB.IExportContext2D):
+    def __init__(self, doc, link_ids):
+        self.doc = doc
+        self.link_ids = set(link_ids)
+        self.segments = {}          # (link id, ceiling id) -> [(a, b)]
+        self.host_element = None    # id of the host element being exported
+        self.links = []             # stack of (link id, link document)
+        self.current = None         # (link id, ceiling id) being exported
+
+    # ---- base context ------------------------------------------------------
+    def Start(self):
+        return True
+
+    def Finish(self):
+        pass
+
+    def IsCanceled(self):
+        return False
+
+    def OnViewBegin(self, node):
+        return PROCEED
+
+    def OnViewEnd(self, element_id):
+        pass
+
+    def OnElementBegin(self, element_id):
+        return PROCEED
+
+    def OnElementEnd(self, element_id):
+        pass
+
+    def OnInstanceBegin(self, node):
+        return PROCEED
+
+    def OnInstanceEnd(self, node):
+        pass
+
+    def OnLinkBegin(self, node):
+        if self.host_element not in self.link_ids:
+            return SKIP
+        try:
+            link_doc = node.GetDocument()
+        except Exception:
+            link_doc = None
+        self.links.append((self.host_element, link_doc))
+        return PROCEED
+
+    def OnLinkEnd(self, node):
+        if self.links:
+            self.links.pop()
+
+    def OnLight(self, node):
+        pass
+
+    def OnRPC(self, node):
+        pass
+
+    def OnFaceBegin(self, node):
+        return PROCEED
+
+    def OnFaceEnd(self, node):
+        pass
+
+    def OnMaterial(self, node):
+        pass
+
+    def OnPolymesh(self, node):
+        pass
+
+    # ---- 2D context --------------------------------------------------------
+    def OnElementBegin2D(self, node):
+        element_id = node.ElementId
+        if not self.links:
+            self.host_element = element_id_value(element_id)
+            self.current = None
+            return PROCEED if self.host_element in self.link_ids else SKIP
+        link_id, link_doc = self.links[-1]
+        element = link_doc.GetElement(element_id) if link_doc else None
+        if (element is None or element.Category is None
+                or element_id_value(element.Category.Id)
+                != int(DB.BuiltInCategory.OST_Ceilings)):
+            return SKIP
+        self.current = (link_id, element_id_value(element_id))
+        return PROCEED
+
+    def OnElementEnd2D(self, node):
+        if self.links:
+            self.current = None
+
+    def OnFaceEdge2D(self, node):
+        return SKIP         # ceiling outline - not a grid line
+
+    def OnFaceSilhouette2D(self, node):
+        return SKIP
+
+    def OnCurve(self, node):
+        return PROCEED      # comes back as line segments
+
+    def OnPolyline(self, node):
+        return PROCEED
+
+    def OnText(self, node):
+        pass
+
+    def _add(self, a, b):
+        if self.current is None:
+            return
+        self.segments.setdefault(self.current, []).append(
+            ((a.X, a.Y), (b.X, b.Y)))
+
+    def OnLineSegment(self, segment):
+        try:
+            self._add(segment.StartPoint, segment.EndPoint)
+        except Exception:
+            pass
+
+    def OnPolylineSegments(self, segments):
+        try:
+            points = list(segments.GetVertices())
+        except Exception:
+            return
+        for index in range(len(points) - 1):
+            self._add(points[index], points[index + 1])
+
+
+def export_pattern_lines(doc, view, link_ids):
+    collector = PatternLineCollector(doc, link_ids)
+    exporter = DB.CustomExporter(doc, collector)
+    for name, value in (("Export2DGeometricObjectsIncludingPatternLines", True),
+                        ("Export2DIncludingAnnotationObjects", False),
+                        ("IncludeGeometricObjects", False),
+                        ("ShouldStopOnError", False)):
+        try:
+            setattr(exporter, name, value)
+        except Exception:
+            pass
+    try:
+        exporter.Export(view)
+    finally:
+        try:
+            exporter.Dispose()
+        except Exception:
+            pass
+    return collector.segments
+
+
+def phase_from_values(values, spacing):
+    """Most common line position (mod spacing) - robust to stray lines.
+    Returns the phase or None when there is no clear answer."""
+    if len(values) < 2:
+        return None
+    bin_size = mm(1.0)
+    bins = max(int(round(spacing / bin_size)), 1)
+    votes = {}
+    for value in values:
+        key = int(round(wrap(value, spacing) / bin_size)) % bins
+        votes[key] = votes.get(key, 0) + 1
+    best = max(votes, key=lambda k: votes.get(k, 0)
+               + votes.get((k - 1) % bins, 0) + votes.get((k + 1) % bins, 0))
+    support = (votes.get(best, 0) + votes.get((best - 1) % bins, 0)
+               + votes.get((best + 1) % bins, 0))
+    if support < 2 or support < 0.5 * len(values):
+        return None
+    centre = best * bin_size
+    close = []
+    for value in values:
+        delta = wrap(value - centre + spacing / 2.0, spacing) - spacing / 2.0
+        if abs(delta) <= mm(3.0):
+            close.append(delta)
+    return wrap(centre + sum(close) / len(close), spacing)
+
+
+def region_phases_from_segments(region, segments, transform):
+    """Phase of every grid of one ceiling face from its exported lines."""
+    phases = []
+    for grid in region.grids:
+        values = []
+        for a, b in segments:
+            if transform is not None:
+                pa = transform.OfPoint(DB.XYZ(a[0], a[1], 0.0))
+                pb = transform.OfPoint(DB.XYZ(b[0], b[1], 0.0))
+                a, b = (pa.X, pa.Y), (pb.X, pb.Y)
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            length = math.hypot(dx, dy)
+            if length < mm(5.0):
+                continue
+            if abs(dx * grid.d[1] - dy * grid.d[0]) / length > 0.002:
+                continue    # not parallel to this grid's lines
+            mx, my = (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0
+            if not region.contains(mx, my):
+                continue
+            values.append(grid.n[0] * mx + grid.n[1] * my)
+        phase = phase_from_values(values, grid.s)
+        if phase is None:
+            return None
+        phases.append(phase)
+    return phases
+
+
+def view_phases(doc, regions, active_view):
+    """{region.key: [phase per grid]} read from ceiling plan pattern lines."""
+    if not regions:
+        return {}, u""
+    views = ceiling_plan_views(doc)
+    chosen = []
+    for region in regions:
+        view = probe_view_for(region, active_view, views)
+        if view is not None and not any(
+                element_id_value(v.Id) == element_id_value(view.Id)
+                for v in chosen):
+            chosen.append(view)
+    if not chosen:
+        return {}, u"no ceiling plan view found"
+    link_ids = set(element_id_value(r.link.Id) for r in regions)
+    segments = {}
+    errors = []
+    for view in chosen[:6]:
+        try:
+            found = export_pattern_lines(doc, view, link_ids)
+        except Exception as error:
+            errors.append(u"{}: {}".format(view.Name, error))
+            continue
+        for key, lines in found.items():
+            segments.setdefault(key, []).extend(lines)
+    result = {}
+    for region in regions:
+        lines = segments.get((element_id_value(region.link.Id),
+                              region.ceiling_id))
+        if not lines:
+            continue
+        # Lines may arrive in host or in link coordinates - use whichever
+        # actually lies on this ceiling.
+        phases = region_phases_from_segments(region, lines, None)
+        if phases is None:
+            phases = region_phases_from_segments(
+                region, lines, region.link.GetTotalTransform())
+        if phases is not None:
+            result[region.key] = phases
+    note = u""
+    if errors:
+        note = u"ceiling plan export failed - " + errors[0]
+    elif not segments:
+        note = (u"no ceiling grid lines visible in the ceiling plan "
+                u"(check the link is shown and the view crop)")
+    return result, note
+
+
+# =============================================================================
 # The alignment plan
 # =============================================================================
 class Options(object):
@@ -871,6 +1174,7 @@ class Options(object):
         self.rotate = True
         self.z_offset = 0.0
         self.scope = "view"         # view / selection / model
+        self.use_centre = True      # snap geometric centre, not insertion
         self.link_id = None         # None = all loaded links
 
 
@@ -895,36 +1199,50 @@ def grid_offset(options, grid):
 
 
 def resolve_origins(doc, uidoc, regions, options, picks):
-    """Set grid.phase of every grid region that has fixtures."""
+    """Set grid.phase of every grid region that has fixtures. Order:
+    picked point -> grid lines read from a ceiling plan -> rolled-back
+    dimension on the grid -> (best fit, only when chosen) -> link origin,
+    which is marked unverified so those fixtures are not ticked."""
     used = [r for r in regions if r.is_grid and r.fixtures]
-    probed = {}
-    if options.origin == "auto":
-        need = [r for r in used
-                if not any(r.contains(px, py) for px, py in picks)]
-        try:
-            probed = probe_phases(doc, need, uidoc.ActiveView)
-        except Exception:
-            probed = {}
+    picked = {}
     for region in used:
-        pick = None
         for px, py in picks:
             if region.contains(px, py):
-                pick = (px, py)
-        if pick is not None:
+                picked[region.key] = (px, py)
+    need = [r for r in used if r.key not in picked]
+    from_view, from_dim = {}, {}
+    notes = []
+    if options.origin == "auto" and need:
+        try:
+            from_view, note = view_phases(doc, need, uidoc.ActiveView)
+            if note:
+                notes.append(note)
+        except Exception as error:
+            notes.append(u"ceiling plan read failed: {}".format(error))
+        rest = [r for r in need if r.key not in from_view]
+        if rest:
+            try:
+                from_dim = probe_phases(doc, rest, uidoc.ActiveView)
+            except Exception:
+                from_dim = {}
+    for region in used:
+        if region.key in picked:
+            px, py = picked[region.key]
             for grid in region.grids:
-                grid.phase = wrap(grid.n[0] * pick[0] + grid.n[1] * pick[1],
-                                  grid.s)
-            region.origin_source = "picked point"
+                grid.phase = wrap(grid.n[0] * px + grid.n[1] * py, grid.s)
+            region.origin_source = SOURCE_PICK
             continue
-        if region.key in probed:
-            for grid, phase in zip(region.grids, probed[region.key]):
+        found = from_view.get(region.key) or from_dim.get(region.key)
+        if found:
+            for grid, phase in zip(region.grids, found):
                 grid.phase = phase
-            region.origin_source = "Revit grid"
+            region.origin_source = (SOURCE_VIEW if region.key in from_view
+                                    else SOURCE_DIM)
             continue
-        if options.origin in ("auto", "fit") and len(region.fixtures) >= 2:
+        if options.origin == "fit" and len(region.fixtures) >= 2:
             phases = []
             for grid in region.grids:
-                values = [grid.n[0] * f.x + grid.n[1] * f.y
+                values = [grid.n[0] * f.cx + grid.n[1] * f.cy
                           - grid_offset(options, grid)
                           for f in region.fixtures]
                 phase, strength = circular_phase(values, grid.s)
@@ -935,16 +1253,18 @@ def resolve_origins(doc, uidoc, regions, options, picks):
             if phases:
                 for grid, phase in zip(region.grids, phases):
                     grid.phase = phase
-                region.origin_source = "best fit to fixtures"
+                region.origin_source = SOURCE_FIT
                 continue
         for grid in region.grids:
             grid.phase = grid.base_phase
-        region.origin_source = "link origin"
+        region.origin_source = SOURCE_LINK
+    return notes
 
 
 def plan_targets(items, options):
     for item in items:
         item.tx = item.ty = item.tz = None
+        item.tcx = item.tcy = None
         item.rotation = 0.0
         item.move_xy = item.dz = 0.0
         item.note = ""
@@ -959,20 +1279,28 @@ def plan_targets(items, options):
             item.status = ST_NOCEIL
             item.note = "plain ceiling (height-only switched off)"
             continue
-        tx, ty = item.x, item.y
+        tcx, tcy = item.cx, item.cy
         if region.is_grid:
-            constraints = []
-            for grid in region.grids:
-                value = grid.n[0] * item.x + grid.n[1] * item.y
-                constraints.append((grid.n, snap_scalar(
-                    value, grid.phase, grid.s, grid_offset(options, grid))))
-            tx, ty = solve_target(item.x, item.y, constraints)
             if options.rotate:
                 grid_angle = math.atan2(region.grids[0].d[1],
                                         region.grids[0].d[0])
                 rotation = angle_to_grid(item.angle, grid_angle)
                 if abs(math.degrees(rotation)) > ROTATION_TOL_DEG:
                     item.rotation = rotation
+            constraints = []
+            for grid in region.grids:
+                value = grid.n[0] * item.cx + grid.n[1] * item.cy
+                constraints.append((grid.n, snap_scalar(
+                    value, grid.phase, grid.s, grid_offset(options, grid))))
+            tcx, tcy = solve_target(item.cx, item.cy, constraints)
+        # The insertion point follows the centre; a rotation (about the
+        # insertion point) turns the centre offset with it.
+        cos_r = math.cos(item.rotation)
+        sin_r = math.sin(item.rotation)
+        rox = item.ox * cos_r - item.oy * sin_r
+        roy = item.ox * sin_r + item.oy * cos_r
+        tx, ty = tcx - rox, tcy - roy
+        item.tcx, item.tcy = tcx, tcy
         tz = item.z
         if options.align_z:
             tz = region.z + options.z_offset
@@ -983,13 +1311,18 @@ def plan_targets(items, options):
         item.dz = tz - item.z
         if item.move_xy > options.radius:
             item.status = ST_RADIUS
-        elif region.is_grid and not region.contains(tx, ty):
+        elif region.is_grid and not region.contains(tcx, tcy):
             item.status = ST_OUTSIDE
         elif (item.move_xy < mm(ALIGNED_MM) and abs(item.dz) < mm(ALIGNED_MM)
               and item.rotation == 0.0):
             item.status = ST_ALIGNED
         elif region.is_grid:
-            item.status = ST_MOVE
+            if region.origin_source in VERIFIED_SOURCES:
+                item.status = ST_MOVE
+            else:
+                item.status = ST_UNVERIFIED
+                item.note = (u"grid position not read - check the preview "
+                             u"or use Pick grid intersection")
         else:
             item.status = ST_HEIGHT
         if item.status in APPLY_STATUSES or item.status == ST_ALIGNED:
@@ -1000,25 +1333,27 @@ def plan_targets(items, options):
     # One fixture per tile: the closest (or already aligned) one keeps it.
     claimed = {}
     for item in items:
-        if item.status not in (ST_MOVE, ST_ALIGNED, ST_PINNED, ST_GROUP):
+        if item.status not in (ST_MOVE, ST_UNVERIFIED, ST_ALIGNED,
+                               ST_PINNED, ST_GROUP):
             continue
         if item.region is None or not item.region.is_grid:
             continue
-        key = (item.region.key, int(round(to_mm(item.tx))),
-               int(round(to_mm(item.ty))))
+        key = (item.region.key, int(round(to_mm(item.tcx))),
+               int(round(to_mm(item.tcy))))
         claimed.setdefault(key, []).append(item)
     for group in claimed.values():
         if len(group) < 2:
             continue
         keeper = None
         for item in group:
-            if item.status != ST_MOVE:      # aligned / locked stays put
+            if item.status not in (ST_MOVE, ST_UNVERIFIED):  # stays put
                 keeper = item
                 break
         if keeper is None:
             keeper = min(group, key=lambda f: f.move_xy)
         for item in group:
-            if item is not keeper and item.status == ST_MOVE:
+            if item is not keeper and item.status in (ST_MOVE,
+                                                      ST_UNVERIFIED):
                 item.status = ST_TAKEN
                 item.note = u"tile used by #{}".format(keeper.id)
 
@@ -1032,9 +1367,9 @@ def build_plan(doc, uidoc, options, picks):
             raise Exception("The chosen Revit link is no longer loaded - "
                             "select the link again.")
     regions, notes = read_regions(doc, links)
-    items = collect_fixtures(doc, uidoc, options.scope)
+    items = collect_fixtures(doc, uidoc, options.scope, options.use_centre)
     assign_regions(items, regions, options.vertical)
-    resolve_origins(doc, uidoc, regions, options, picks)
+    notes.extend(resolve_origins(doc, uidoc, regions, options, picks))
     plan_targets(items, options)
     return regions, items, notes
 
@@ -1377,8 +1712,8 @@ class Preview3D(object):
             ys.extend([region.bbox[1], region.bbox[3]])
             zs.append(region.z)
         for item in shown_items:
-            xs.append(item.x)
-            ys.append(item.y)
+            xs.append(item.cx)
+            ys.append(item.cy)
             zs.append(item.z)
         group = Model3DGroup()
         if not xs:
@@ -1442,7 +1777,7 @@ class Preview3D(object):
             hx, hy = item.size[0] / 2.0, item.size[1] / 2.0
             hz = max(item.size[2] / 2.0, mm(20.0)) * 0.6
             hx, hy, hz = hx * 0.3048, hy * 0.3048, hz * 0.3048
-            current = self.to_scene(item.x, item.y, item.z)
+            current = self.to_scene(item.cx, item.cy, item.z)
             self.positions[item.id] = current
             if item.status in APPLY_STATUSES:
                 colour = "current"
@@ -1456,7 +1791,7 @@ class Preview3D(object):
             batch(colour, True).add_box(centre, hx, hy, hz, item.angle,
                                         item.id)
             if item.has_target and item.status != ST_ALIGNED:
-                target = self.to_scene(item.tx, item.ty, item.tz)
+                target = self.to_scene(item.tcx, item.tcy, item.tz)
                 angle = item.angle + item.rotation
                 tcentre = (target[0], target[1], target[2] - hz * 0.6)
                 name = ("target" if item.status in APPLY_STATUSES
@@ -1504,7 +1839,7 @@ class Preview3D(object):
             marker.add_box((x, y, z - hz * 0.6), hx, hy, hz * 0.7,
                            item.angle)
             if item.has_target:
-                tx, ty, tz = self.to_scene(item.tx, item.ty, item.tz)
+                tx, ty, tz = self.to_scene(item.tcx, item.tcy, item.tz)
                 marker.add_segment((x, y, z - hz * 2.5),
                                    (tx, ty, tz - hz * 2.5), hx * 0.12)
             model = marker.build()
@@ -1525,6 +1860,7 @@ DEFAULT_SETTINGS = {
     "align_z": "1",
     "plain": "1",
     "rotate": "1",
+    "geo_centre": "1",
     "scope": "view",
     "link_name": "",
 }
@@ -1742,6 +2078,8 @@ FORM_XAML = """
                         Content="Plain / area ceilings: align height only"/>
               <CheckBox x:Name="cbRotate"
                         Content="Rotate fixtures square to the grid"/>
+              <CheckBox x:Name="cbGeoCentre"
+                        Content="Snap the fixture's geometric centre (not its insertion point)"/>
               <TextBlock Style="{StaticResource Hint}" Margin="0,8,0,0"
                          Text="Only existing fixtures are moved - no new families, types or instances are created. Pinned and grouped fixtures are never touched."/>
             </StackPanel>
@@ -1752,9 +2090,9 @@ FORM_XAML = """
               <TextBlock Text="3  Grid origin"
                          Style="{StaticResource CardTitle}"/>
               <ComboBox x:Name="cbOrigin">
-                <ComboBoxItem Content="Auto - read Revit grid, else best fit"
+                <ComboBoxItem Content="Auto - read grid from the ceiling plan"
                               Tag="auto"/>
-                <ComboBoxItem Content="Best fit to existing fixtures"
+                <ComboBoxItem Content="Best fit (only if most fixtures are on grid)"
                               Tag="fit"/>
                 <ComboBoxItem Content="Link origin (Revit default)"
                               Tag="link"/>
@@ -1952,6 +2290,7 @@ class AlignWindow(forms.WPFWindow):
         self.cbAlignZ.IsChecked = settings["align_z"] == "1"
         self.cbPlain.IsChecked = settings["plain"] == "1"
         self.cbRotate.IsChecked = settings["rotate"] == "1"
+        self.cbGeoCentre.IsChecked = settings.get("geo_centre", "1") == "1"
         self.Closed += self.on_closed
 
     # ---- helpers -----------------------------------------------------------
@@ -1999,6 +2338,7 @@ class AlignWindow(forms.WPFWindow):
         options.align_z = bool(self.cbAlignZ.IsChecked)
         options.plain = bool(self.cbPlain.IsChecked)
         options.rotate = bool(self.cbRotate.IsChecked)
+        options.use_centre = bool(self.cbGeoCentre.IsChecked)
         options.scope = self.selected_tag(self.cbScope) or "view"
         index = self.cbLink.SelectedIndex
         options.link_id = (self.link_ids[index - 1]
@@ -2015,6 +2355,7 @@ class AlignWindow(forms.WPFWindow):
             "align_z": "1" if options.align_z else "0",
             "plain": "1" if options.plain else "0",
             "rotate": "1" if options.rotate else "0",
+            "geo_centre": "1" if options.use_centre else "0",
             "scope": options.scope,
             "link_name": remembered_link,
         })
@@ -2070,13 +2411,13 @@ class AlignWindow(forms.WPFWindow):
         table.Columns.Add("Ceiling", clr.GetClrType(System.String))
         table.Columns.Add("Origin", clr.GetClrType(System.String))
         table.Columns.Add("Note", clr.GetClrType(System.String))
-        order = {ST_MOVE: 0, ST_HEIGHT: 1, ST_TAKEN: 2, ST_RADIUS: 3,
+        order = {ST_MOVE: 0, ST_UNVERIFIED: 0, ST_HEIGHT: 1, ST_TAKEN: 2, ST_RADIUS: 3,
                  ST_OUTSIDE: 4, ST_PINNED: 5, ST_GROUP: 6, ST_ALIGNED: 7,
                  ST_NOCEIL: 8, ST_NESTED: 9}
         for item in sorted(items, key=lambda i: (order.get(i.status, 99),
                                                  -i.move_xy)):
             row = table.NewRow()
-            applicable = item.status in APPLY_STATUSES
+            applicable = item.status in (ST_MOVE, ST_HEIGHT)
             if keep_ticks is not None:
                 row["Apply"] = applicable and item.id in keep_ticks
             else:
@@ -2108,7 +2449,7 @@ class AlignWindow(forms.WPFWindow):
             u"{} fixture(s) checked.".format(len(items)),
             u"",
         ]
-        for status in (ST_MOVE, ST_HEIGHT, ST_ALIGNED, ST_RADIUS, ST_TAKEN,
+        for status in (ST_MOVE, ST_UNVERIFIED, ST_HEIGHT, ST_ALIGNED, ST_RADIUS, ST_TAKEN,
                        ST_OUTSIDE, ST_NOCEIL, ST_PINNED, ST_GROUP,
                        ST_NESTED):
             if counts.get(status):
@@ -2133,6 +2474,18 @@ class AlignWindow(forms.WPFWindow):
             lines.append(u"{} ceiling(s) with an unreadable grid pattern "
                          u"were treated as plain, e.g. {}".format(
                              len(unreadable), unreadable[0]))
+        other = [n for n in notes
+                 if not n.startswith(u"Sloped")
+                 and not n.startswith(u"Grid pattern")]
+        if other:
+            lines.append(u"")
+            lines.extend(u"Note: " + n for n in other[:3])
+        if counts.get(ST_UNVERIFIED):
+            lines.append(u"")
+            lines.append(u"'Move?' = the ceiling grid could not be read, so "
+                         u"those fixtures are NOT ticked. Open a ceiling plan "
+                         u"showing the link and press Scan, or use 'Pick "
+                         u"grid intersection' on that ceiling.")
         if not regions:
             lines.append(u"No ceilings found in the chosen link(s).")
         self.txtSummary.Text = u"\n".join(lines)
@@ -2322,7 +2675,8 @@ class AlignWindow(forms.WPFWindow):
         if self.table is None:
             return
         for row in self.table.Rows:
-            row["Apply"] = bool(value) and row["Status"] in APPLY_STATUSES
+            row["Apply"] = bool(value) and row["Status"] in (ST_MOVE,
+                                                             ST_HEIGHT)
 
     def on_check_all(self, sender, args):
         self.set_all(True)
