@@ -76,14 +76,14 @@ import System
 from System.Data import DataTable
 from System.Windows import SystemParameters
 from System.Windows.Input import MouseButton
+# Int32Collection is in System.Windows.Media (NOT Media3D).
 from System.Windows.Media import (
     Color, SolidColorBrush, VisualTreeHelper, HitTestResultCallback,
-    HitTestResultBehavior
+    HitTestResultBehavior, Int32Collection, PointHitTestParameters
 )
-from System.Windows.Media import PointHitTestParameters
 from System.Windows.Media.Media3D import (
     AmbientLight, DirectionalLight, DiffuseMaterial, GeometryModel3D,
-    Int32Collection, MeshGeometry3D, Model3DGroup, ModelVisual3D,
+    MeshGeometry3D, Model3DGroup, ModelVisual3D,
     PerspectiveCamera, Point3D, Point3DCollection, Vector3D,
     RayMeshGeometry3DHitTestResult
 )
