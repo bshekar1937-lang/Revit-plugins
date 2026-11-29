@@ -79,7 +79,7 @@ clr.AddReference("WindowsBase")
 clr.AddReference("System.Data")
 import System
 from System.Data import DataTable
-from System.Windows import SystemParameters
+from System.Windows import SystemParameters, Visibility
 from System.Windows.Threading import DispatcherTimer
 from System.Windows.Input import MouseButton
 # Int32Collection is in System.Windows.Media (NOT Media3D).
@@ -120,9 +120,10 @@ APPLY_STATUSES = (ST_MOVE, ST_UNVERIFIED, ST_HEIGHT)
 SOURCE_VIEW = "ceiling plan lines"
 SOURCE_DIM = "Revit grid"
 SOURCE_PICK = "picked point"
+SOURCE_PICK_TYPE = "picked point (same type)"
 SOURCE_FIT = "best fit to fixtures"
 SOURCE_LINK = "link origin (unverified)"
-VERIFIED_SOURCES = (SOURCE_VIEW, SOURCE_DIM, SOURCE_PICK)
+VERIFIED_SOURCES = (SOURCE_VIEW, SOURCE_DIM, SOURCE_PICK, SOURCE_PICK_TYPE)
 
 
 # =============================================================================
@@ -954,13 +955,22 @@ SKIP = DB.RenderNodeAction.Skip
 
 
 class PatternLineCollector(DB.IExportContext2D):
-    def __init__(self, doc, link_ids):
+    def __init__(self, doc, links):
         self.doc = doc
-        self.link_ids = set(link_ids)
+        self.link_docs = []         # (link id, link document) of chosen links
+        for link in links:
+            try:
+                self.link_docs.append((element_id_value(link.Id),
+                                       link.GetLinkDocument()))
+            except Exception:
+                pass
+        self.link_ids = set(i for i, _ in self.link_docs)
         self.segments = {}          # (link id, ceiling id) -> [(a, b)]
         self.host_element = None    # id of the host element being exported
         self.links = []             # stack of (link id, link document)
         self.current = None         # (link id, ceiling id) being exported
+        self.links_entered = 0      # diagnostics
+        self.ceilings_seen = 0
 
     # ---- base context ------------------------------------------------------
     def Start(self):
@@ -990,14 +1000,36 @@ class PatternLineCollector(DB.IExportContext2D):
     def OnInstanceEnd(self, node):
         pass
 
+    def _match_link(self, link_doc):
+        """Which chosen link a LinkNode belongs to: by the host element that
+        was just announced, else by its document."""
+        if self.host_element in self.link_ids:
+            for link_id, document in self.link_docs:
+                if link_id == self.host_element:
+                    return link_id, document
+        if link_doc is not None:
+            for link_id, document in self.link_docs:
+                try:
+                    if document is not None and (
+                            document.Equals(link_doc)
+                            or (document.PathName
+                                and document.PathName == link_doc.PathName)
+                            or document.Title == link_doc.Title):
+                        return link_id, document
+                except Exception:
+                    pass
+        return None
+
     def OnLinkBegin(self, node):
-        if self.host_element not in self.link_ids:
-            return SKIP
         try:
             link_doc = node.GetDocument()
         except Exception:
             link_doc = None
-        self.links.append((self.host_element, link_doc))
+        match = self._match_link(link_doc)
+        if match is None:
+            return SKIP
+        self.links.append((match[0], link_doc or match[1]))
+        self.links_entered += 1
         return PROCEED
 
     def OnLinkEnd(self, node):
@@ -1028,7 +1060,11 @@ class PatternLineCollector(DB.IExportContext2D):
         if not self.links:
             self.host_element = element_id_value(element_id)
             self.current = None
-            return PROCEED if self.host_element in self.link_ids else SKIP
+            element = self.doc.GetElement(element_id)
+            # Proceed into links (the chosen ones are filtered in
+            # OnLinkBegin); skip every element of this model.
+            return (PROCEED if isinstance(element, DB.RevitLinkInstance)
+                    else SKIP)
         link_id, link_doc = self.links[-1]
         element = link_doc.GetElement(element_id) if link_doc else None
         if (element is None or element.Category is None
@@ -1036,6 +1072,7 @@ class PatternLineCollector(DB.IExportContext2D):
                 != int(DB.BuiltInCategory.OST_Ceilings)):
             return SKIP
         self.current = (link_id, element_id_value(element_id))
+        self.ceilings_seen += 1
         return PROCEED
 
     def OnElementEnd2D(self, node):
@@ -1049,9 +1086,21 @@ class PatternLineCollector(DB.IExportContext2D):
         return SKIP
 
     def OnCurve(self, node):
-        return PROCEED      # comes back as line segments
+        try:
+            curve = node.GetCurve()
+            if isinstance(curve, DB.Line):
+                self._add(curve.GetEndPoint(0), curve.GetEndPoint(1))
+        except Exception:
+            pass
+        return PROCEED      # may also come back as line segments
 
     def OnPolyline(self, node):
+        try:
+            points = list(node.GetPolyline().GetCoordinates())
+            for index in range(len(points) - 1):
+                self._add(points[index], points[index + 1])
+        except Exception:
+            pass
         return PROCEED
 
     def OnText(self, node):
@@ -1078,12 +1127,14 @@ class PatternLineCollector(DB.IExportContext2D):
             self._add(points[index], points[index + 1])
 
 
-def export_pattern_lines(doc, view, link_ids):
-    collector = PatternLineCollector(doc, link_ids)
+def export_pattern_lines(doc, view, links):
+    collector = PatternLineCollector(doc, links)
     exporter = DB.CustomExporter(doc, collector)
-    for name, value in (("Export2DGeometricObjectsIncludingPatternLines", True),
+    # IncludeGeometricObjects must stay ON: it switches the line output
+    # (and so the pattern lines) on.
+    for name, value in (("IncludeGeometricObjects", True),
+                        ("Export2DGeometricObjectsIncludingPatternLines", True),
                         ("Export2DIncludingAnnotationObjects", False),
-                        ("IncludeGeometricObjects", False),
                         ("ShouldStopOnError", False)):
         try:
             setattr(exporter, name, value)
@@ -1096,7 +1147,7 @@ def export_pattern_lines(doc, view, link_ids):
             exporter.Dispose()
         except Exception:
             pass
-    return collector.segments
+    return collector
 
 
 def phase_from_values(values, spacing):
@@ -1166,17 +1217,27 @@ def view_phases(doc, regions, active_view):
             chosen.append(view)
     if not chosen:
         return {}, u"no ceiling plan view found"
-    link_ids = set(element_id_value(r.link.Id) for r in regions)
+    links = []
+    for region in regions:
+        if not any(element_id_value(l.Id) == element_id_value(region.link.Id)
+                   for l in links):
+            links.append(region.link)
     segments = {}
     errors = []
+    stats = []
     for view in chosen[:6]:
         try:
-            found = export_pattern_lines(doc, view, link_ids)
+            collector = export_pattern_lines(doc, view, links)
         except Exception as error:
             errors.append(u"{}: {}".format(view.Name, error))
             continue
-        for key, lines in found.items():
+        count = 0
+        for key, lines in collector.segments.items():
             segments.setdefault(key, []).extend(lines)
+            count += len(lines)
+        stats.append(u"'{}': {} link(s) entered, {} ceiling(s), {} "
+                     u"line(s)".format(view.Name, collector.links_entered,
+                                       collector.ceilings_seen, count))
     result = {}
     for region in regions:
         lines = segments.get((element_id_value(region.link.Id),
@@ -1191,13 +1252,17 @@ def view_phases(doc, regions, active_view):
                 region, lines, region.link.GetTotalTransform())
         if phases is not None:
             result[region.key] = phases
-    note = u""
+    parts = [u"Grid read from ceiling plan " + u"; ".join(stats)] if stats \
+        else []
     if errors:
-        note = u"ceiling plan export failed - " + errors[0]
+        parts.append(u"ceiling plan export failed - " + errors[0])
     elif not segments:
-        note = (u"no ceiling grid lines visible in the ceiling plan "
-                u"(check the link is shown and the view crop)")
-    return result, note
+        parts.append(u"no linked ceiling grid lines came out of the ceiling "
+                     u"plan (is the link visible there, and are the "
+                     u"ceilings inside the crop?)")
+    parts.append(u"{} of {} ceiling face(s) read.".format(len(result),
+                                                         len(regions)))
+    return result, u" ".join(parts)
 
 
 # =============================================================================
@@ -1216,6 +1281,7 @@ class Options(object):
         self.scope = "view"         # view / selection / model
         self.use_centre = True      # snap geometric centre, not insertion
         self.stored_ids = []        # remembered selection (shared list)
+        self.pick_same_type = True  # a pick also fixes same-type ceilings
         self.link_id = None         # None = all loaded links
 
 
@@ -1239,6 +1305,17 @@ def grid_offset(options, grid):
     return grid.s / 2.0 if options.target == "centre" else 0.0
 
 
+def same_grid_layout(first, second):
+    if len(first.grids) != len(second.grids):
+        return False
+    for a, b in zip(first.grids, second.grids):
+        if abs(a.s - b.s) > mm(0.5):
+            return False
+        if abs(a.n[0] * b.n[1] - a.n[1] * b.n[0]) > 1e-4:
+            return False
+    return True
+
+
 def resolve_origins(doc, uidoc, regions, options, picks):
     """Set grid.phase of every grid region that has fixtures. Order:
     picked point -> grid lines read from a ceiling plan -> rolled-back
@@ -1253,7 +1330,7 @@ def resolve_origins(doc, uidoc, regions, options, picks):
     need = [r for r in used if r.key not in picked]
     from_view, from_dim = {}, {}
     notes = []
-    if options.origin == "auto" and need:
+    if need:    # the real grid is ALWAYS read first, whatever the setting
         try:
             from_view, note = view_phases(doc, need, uidoc.ActiveView)
             if note:
@@ -1280,6 +1357,19 @@ def resolve_origins(doc, uidoc, regions, options, picks):
             region.origin_source = (SOURCE_VIEW if region.key in from_view
                                     else SOURCE_DIM)
             continue
+        if options.pick_same_type and picks:
+            twin = None
+            for other in used:
+                if (other.key in picked and other.name == region.name
+                        and same_grid_layout(other, region)):
+                    twin = picked[other.key]
+                    break
+            if twin is not None:
+                for grid in region.grids:
+                    grid.phase = wrap(grid.n[0] * twin[0]
+                                      + grid.n[1] * twin[1], grid.s)
+                region.origin_source = SOURCE_PICK_TYPE
+                continue
         if options.origin == "fit" and len(region.fixtures) >= 2:
             phases = []
             for grid in region.grids:
@@ -1357,6 +1447,10 @@ def plan_targets(items, options):
         elif (item.move_xy < mm(ALIGNED_MM) and abs(item.dz) < mm(ALIGNED_MM)
               and item.rotation == 0.0):
             item.status = ST_ALIGNED
+            if region.is_grid and region.origin_source not in \
+                    VERIFIED_SOURCES:
+                item.note = (u"only aligned to a GUESSED grid - the real "
+                             u"grid was not read")
         elif region.is_grid:
             if region.origin_source in VERIFIED_SOURCES:
                 item.status = ST_MOVE
@@ -1479,6 +1573,7 @@ BRUSHES = {
     "ceiling": rgb(148, 163, 184, 70),
     "plain": rgb(203, 213, 225, 60),
     "grid": rgb(71, 85, 105),
+    "guess": rgb(245, 158, 11),
     "edge": rgb(30, 41, 59),
     "current": rgb(249, 115, 22),
     "target": rgb(34, 197, 94),
@@ -1810,7 +1905,9 @@ class Preview3D(object):
                                  grid.n[1] * t + grid.d[1] * u0)
                             b = (grid.n[0] * t + grid.d[0] * u1,
                                  grid.n[1] * t + grid.d[1] * u1)
-                            batch("grid").add_segment(
+                            batch("grid" if region.origin_source
+                                  in VERIFIED_SOURCES or not region.fixtures
+                                  else "guess").add_segment(
                                 self.to_scene(a[0], a[1], z),
                                 self.to_scene(b[0], b[1], z), line_width)
                             segments += 1
@@ -2151,9 +2248,9 @@ FORM_XAML = """
                               Tag="auto"/>
                 <ComboBoxItem Content="Best fit (only if most fixtures are on grid)"
                               Tag="fit"/>
-                <ComboBoxItem Content="Link origin (Revit default)"
-                              Tag="link"/>
               </ComboBox>
+              <CheckBox x:Name="cbPickType" IsChecked="True"
+                        Content="A picked point also sets same-type ceilings"/>
               <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                 <Button x:Name="btnPick" Content="Pick grid intersection..."
                         Style="{StaticResource Btn}" Click="on_pick"/>
@@ -2212,6 +2309,13 @@ FORM_XAML = """
                       Foreground="White" Margin="8,4,0,0"
                       Click="on_preview_option"/>
           </StackPanel>
+          <Border x:Name="bdGuess" VerticalAlignment="Top"
+                  HorizontalAlignment="Right" Margin="10,44,10,10"
+                  Padding="10,6" CornerRadius="6" Background="#E6B45309"
+                  MaxWidth="420" Visibility="Collapsed">
+            <TextBlock x:Name="txtGuess" Foreground="White" TextWrapping="Wrap"
+                       Text="Amber grid = GUESSED. The real ceiling grid was not read: open a ceiling plan showing the link and Scan, or use Pick grid intersection."/>
+          </Border>
           <Border VerticalAlignment="Bottom" HorizontalAlignment="Left"
                   Margin="10" Padding="8,5" CornerRadius="6"
                   Background="#CC0F172A">
@@ -2340,7 +2444,7 @@ class AlignWindow(forms.WPFWindow):
             element_id_value(start_link.Id) if start_link is not None
             else None)
         self.select_tag(self.cbScope, settings["scope"])
-        self.select_tag(self.cbOrigin, settings["origin"])
+        self.select_tag(self.cbOrigin, settings["origin"])  # 'link' -> auto
         self.tbRadius.Text = settings["radius"]
         self.tbVertical.Text = settings["vertical"]
         self.tbZOffset.Text = settings["z_offset"]
@@ -2396,6 +2500,7 @@ class AlignWindow(forms.WPFWindow):
         options.target = ("intersection" if self.rbCross.IsChecked
                           else "centre")
         options.origin = self.selected_tag(self.cbOrigin) or "auto"
+        options.pick_same_type = bool(self.cbPickType.IsChecked)
         options.align_z = bool(self.cbAlignZ.IsChecked)
         options.plain = bool(self.cbPlain.IsChecked)
         options.rotate = bool(self.cbRotate.IsChecked)
@@ -2578,6 +2683,18 @@ class AlignWindow(forms.WPFWindow):
                            show_grid=bool(self.cbShowGrid.IsChecked),
                            show_ceilings=bool(self.cbShowCeil.IsChecked),
                            moves_only=bool(self.cbMovesOnly.IsChecked))
+        guessed = [r for r in self.regions
+                   if r.is_grid and r.fixtures
+                   and r.origin_source not in VERIFIED_SOURCES]
+        self.bdGuess.Visibility = (Visibility.Visible if guessed
+                                   else Visibility.Collapsed)
+        if guessed:
+            self.txtGuess.Text = (
+                u"Amber grid = GUESSED on {} ceiling(s): the real grid was not "
+                u"read, so 'Aligned' there means nothing. Open a ceiling plan "
+                u"that shows the link and press Scan, or use 'Pick grid "
+                u"intersection' (one click per ceiling type).".format(
+                    len(guessed)))
         if fit:
             self.preview.fit()
         self.on_row_selected(None, None)
