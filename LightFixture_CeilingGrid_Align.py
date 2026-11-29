@@ -121,11 +121,12 @@ APPLY_STATUSES = (ST_MOVE, ST_UNVERIFIED, ST_HEIGHT)
 SOURCE_VIEW = "ceiling plan lines"
 SOURCE_DIM = "Revit grid"
 SOURCE_PICK = "picked point"
-SOURCE_PICK_TYPE = "same type as picked / dimensioned"
+SOURCE_PICK_TYPE = "same type as reference light"
 SOURCE_USERDIM = "dimension in model"
+SOURCE_REF = "reference fixture"
 SOURCE_FIT = "best fit to fixtures"
 SOURCE_CENTRE = "centred in ceiling / room"
-USER_SOURCES = (SOURCE_PICK, SOURCE_USERDIM)
+USER_SOURCES = (SOURCE_REF, SOURCE_PICK, SOURCE_USERDIM)
 
 
 # =============================================================================
@@ -1062,6 +1063,32 @@ class PatternLineCollector(DB.IExportContext2D):
     # ---- 2D context --------------------------------------------------------
     def OnElementBegin2D(self, node):
         element_id = node.ElementId
+        # Newer Revit versions announce linked elements directly, with the
+        # link instance on the node (no OnLinkBegin) - handle that first.
+        link_instance = None
+        try:
+            instance_id = node.LinkInstanceId
+            if (instance_id is not None
+                    and instance_id != DB.ElementId.InvalidElementId):
+                link_instance = element_id_value(instance_id)
+        except Exception:
+            link_instance = None
+        if link_instance is not None:
+            if link_instance not in self.link_ids:
+                return SKIP
+            link_doc = dict(self.link_docs).get(link_instance)
+            try:
+                link_doc = node.Document or link_doc
+            except Exception:
+                pass
+            element = link_doc.GetElement(element_id) if link_doc else None
+            if (element is None or element.Category is None
+                    or element_id_value(element.Category.Id)
+                    != int(DB.BuiltInCategory.OST_Ceilings)):
+                return SKIP
+            self.current = (link_instance, element_id_value(element_id))
+            self.ceilings_seen += 1
+            return PROCEED
         if not self.links:
             self.host_element = element_id_value(element_id)
             self.current = None
@@ -1287,6 +1314,8 @@ class Options(object):
         self.use_centre = True      # snap geometric centre, not insertion
         self.stored_ids = []        # remembered selection (shared list)
         self.pick_same_type = True  # a pick also fixes same-type ceilings
+        self.reference_ids = []     # fixtures already in a tile centre
+        self.references = []        # their (x, y, z, id)
         self.link_id = None         # None = all loaded links
 
 
@@ -1466,6 +1495,19 @@ def resolve_origins(doc, uidoc, regions, options, picks):
 
     # Picks and dimensions count on ANY ceiling (also rooms without
     # selected fixtures) - they can then set same-type ceilings.
+    ref_map = {}
+    for cx, cy, cz, ref_id in getattr(options, "references", []):
+        region = pick_region(grid_regions, (cx, cy, cz))
+        if region is None:
+            notes.append(u"Reference fixture #{} is not under a grid "
+                         u"ceiling of the chosen link.".format(ref_id))
+            continue
+        ref_map[region.key] = dict(
+            (i, wrap(g.n[0] * cx + g.n[1] * cy
+                     - grid_offset(options, g), g.s))
+            for i, g in enumerate(region.grids))
+    sources.append((SOURCE_REF, ref_map))
+
     pick_map = {}
     for pick in picks:
         region = pick_region(grid_regions, pick)
@@ -1681,6 +1723,30 @@ def plan_targets(items, options):
                 item.note = u"tile used by #{}".format(keeper.id)
 
 
+def reference_points(doc, ids, use_centre):
+    """(x, y, z) of the centre of each reference fixture - fixtures you have
+    put in a tile centre yourself; the grid is read from them."""
+    points = []
+    for value in ids:
+        element = doc.GetElement(make_element_id(value))
+        if element is None or not isinstance(element.Location,
+                                             DB.LocationPoint):
+            continue
+        item = FixtureItem()
+        point = element.Location.Point
+        item.x, item.y, item.z = point.X, point.Y, point.Z
+        try:
+            hand = element.HandOrientation
+            item.angle = math.atan2(hand.Y, hand.X)
+        except Exception:
+            pass
+        item.size = fixture_size(element, item.angle)
+        if use_centre:
+            item.ox, item.oy = geometric_offset(element, item)
+        points.append((item.cx, item.cy, item.z, value))
+    return points
+
+
 def build_plan(doc, uidoc, options, picks):
     links = loaded_links(doc)
     if options.link_id is not None:
@@ -1693,6 +1759,8 @@ def build_plan(doc, uidoc, options, picks):
     items = collect_fixtures(doc, uidoc, options.scope, options.use_centre,
                              options, notes)
     assign_regions(items, regions, options.vertical)
+    options.references = reference_points(doc, options.reference_ids,
+                                          options.use_centre)
     notes.extend(resolve_origins(doc, uidoc, regions, options, picks))
     plan_targets(items, options)
     return regions, items, notes
@@ -2433,8 +2501,25 @@ FORM_XAML = """
             <StackPanel>
               <TextBlock Text="3  Ceiling grid position"
                          Style="{StaticResource CardTitle}"/>
+              <Border Background="#EFF6FF" BorderBrush="#BFDBFE"
+                      BorderThickness="1" CornerRadius="8" Padding="10,8"
+                      Margin="0,0,0,8">
+                <StackPanel>
+                  <TextBlock FontWeight="SemiBold" Foreground="#1D4ED8"
+                             Text="Easiest way - one correct light"/>
+                  <TextBlock TextWrapping="Wrap" Margin="0,4,0,6"
+                             Text="1. In Revit, move ONE light so it sits exactly in a ceiling tile (Move or Align tool).&#10;2. Click the button below and click that light.&#10;3. All lights under ceilings of the same type follow that grid - check the preview, then Align."/>
+                  <Button x:Name="btnReference"
+                          Content="Use a correctly placed light..."
+                          Style="{StaticResource Primary}"
+                          HorizontalAlignment="Left" Click="on_reference"/>
+                  <TextBlock x:Name="txtReference" Style="{StaticResource Hint}"
+                             Margin="0,6,0,0"
+                             Text="No reference light yet."/>
+                </StackPanel>
+              </Border>
               <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,4"
-                         Text="The real grid is always read first (picked points, dimensions on the grid, the ceiling plan). If it cannot be read, use:"/>
+                         Text="Without a reference light the grid is read from dimensions on the grid / the ceiling plan; if that fails it is set out like this:"/>
               <ComboBox x:Name="cbOrigin">
                 <ComboBoxItem Content="Centred in each room - balanced borders"
                               Tag="auto"/>
@@ -2446,16 +2531,18 @@ FORM_XAML = """
                               Tag="fit"/>
               </ComboBox>
               <CheckBox x:Name="cbPickType" IsChecked="True"
-                        Content="A pick / dimension also sets same-type ceilings"/>
-              <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                <Button x:Name="btnPick" Content="Pick grid intersection..."
+                        Content="Reference light also sets same-type ceilings"/>
+              <TextBlock Style="{StaticResource Hint}" Margin="0,8,0,0"
+                         Text="Advanced: click where two ceiling grid lines cross (zoom in close)."/>
+              <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                <Button x:Name="btnPick" Content="Click a grid corner..."
                         Style="{StaticResource Btn}" Click="on_pick"/>
-                <Button Content="Clear picks" Style="{StaticResource Btn}"
+                <Button Content="Clear" Style="{StaticResource Btn}"
+                        ToolTip="Forget reference lights and grid corners"
                         Click="on_clear_picks"/>
               </StackPanel>
               <TextBlock x:Name="txtPicks" Style="{StaticResource Hint}"
-                         Margin="0,6,0,0"
-                         Text="Optional: in a ceiling plan, click a grid intersection of a ceiling to fix that ceiling's grid exactly."/>
+                         Margin="0,6,0,0" Text=""/>
             </StackPanel>
           </Border>
 
@@ -2513,10 +2600,11 @@ FORM_XAML = """
               <TextBlock x:Name="txtGuess" Foreground="White"
                          TextWrapping="Wrap"
                          Text="Amber grid = GUESSED. The real ceiling grid was not read."/>
-              <Button Content="Pick grid point now" HorizontalAlignment="Left"
+              <Button Content="Use a correctly placed light..."
+                      HorizontalAlignment="Left"
                       Margin="0,6,0,0" Padding="10,3" Background="White"
                       Foreground="#9A3412" FontWeight="SemiBold"
-                      Click="on_pick"/>
+                      Click="on_reference"/>
             </StackPanel>
           </Border>
           <Border VerticalAlignment="Bottom" HorizontalAlignment="Left"
@@ -2625,6 +2713,7 @@ class AlignWindow(forms.WPFWindow):
         self.event = UI.ExternalEvent.Create(self.bridge)
         self.busy = False
         self.stored_ids = []
+        self.reference_ids = []
         self.wait_timer = DispatcherTimer()
         self.wait_timer.Interval = System.TimeSpan.FromSeconds(2.5)
         self.wait_timer.Tick += self.on_wait_tick
@@ -2704,6 +2793,7 @@ class AlignWindow(forms.WPFWindow):
                           else "centre")
         options.origin = self.selected_tag(self.cbOrigin) or "auto"
         options.pick_same_type = bool(self.cbPickType.IsChecked)
+        options.reference_ids = list(self.reference_ids)
         options.align_z = bool(self.cbAlignZ.IsChecked)
         options.plain = bool(self.cbPlain.IsChecked)
         options.rotate = bool(self.cbRotate.IsChecked)
@@ -2893,12 +2983,10 @@ class AlignWindow(forms.WPFWindow):
                                    else Visibility.Collapsed)
         if guessed:
             self.txtGuess.Text = (
-                u"Blue grid on {} ceiling(s) = set out from the MIDDLE of the "
-                u"room (the real grid could not be read). Compare the preview "
-                u"with Revit before Align. If a room's grid differs, click "
-                u"'Pick grid point now' and click one grid intersection in "
-                u"that room, or change 'If the grid cannot be read' to tile "
-                u"/ line at centre.".format(len(guessed)))
+                u"Blue grid on {} ceiling(s) is ASSUMED (set out from the middle "
+                u"of the room) - the real grid could not be read. To make it "
+                u"exact: in Revit move ONE light into a tile, click the "
+                u"button below and click that light.".format(len(guessed)))
         if fit:
             self.preview.fit()
         self.on_row_selected(None, None)
@@ -2934,6 +3022,7 @@ class AlignWindow(forms.WPFWindow):
             if key != self.doc_key:
                 if self.doc_key is not None:
                     self.stored_ids[:] = []     # ids of the other model
+                    self.reference_ids = []
                 self.picks = []
                 self.update_picks_text()
                 self.doc_key = key
@@ -3105,20 +3194,53 @@ class AlignWindow(forms.WPFWindow):
         self.link_names = dict((element_id_value(link.Id), link_name(link))
                                for link in links)
 
+    def on_reference(self, sender, args):
+        def action(uiapp):
+            uidoc = uiapp.ActiveUIDocument
+            added = []
+            while True:
+                try:
+                    reference = uidoc.Selection.PickObject(
+                        ObjectType.Element, FixturePickFilter(),
+                        u"Click a light that already sits exactly in a "
+                        u"ceiling tile (one per ceiling type / room). "
+                        u"Esc when done.")
+                except OperationCanceledException:
+                    break
+                value = element_id_value(reference.ElementId)
+                if value not in self.reference_ids:
+                    self.reference_ids.append(value)
+                    added.append(value)
+            if not added:
+                self.set_status("No reference light picked.")
+                return
+            self.doc_key = self.document_key(uidoc.Document)
+            self.update_picks_text()
+            self.scan_action(None, None)(uiapp)
+            used = [r for r in self.regions
+                    if r.is_grid and SOURCE_REF in r.origin_source]
+            self.set_status(u"{} reference light(s) set - {} ceiling(s) now "
+                            u"use the grid of a reference light (incl. same "
+                            u"type). Check the preview, then Align.".format(
+                                len(added), len(used)))
+        self.run(action, u"Click the correctly placed light in Revit "
+                         u"(Esc when done)...")
+
     def on_clear_picks(self, sender, args):
         self.picks = []
+        self.reference_ids = []
         self.update_picks_text()
-        self.set_status("Picked grid points cleared - press Scan to update.")
+        self.set_status("Reference lights and grid corners cleared - press "
+                        "Scan to update.")
 
     def update_picks_text(self):
-        if self.picks:
-            self.txtPicks.Text = (u"{} picked grid point(s) in use. "
-                                  u"They override the grid of the ceiling "
-                                  u"they sit on.".format(len(self.picks)))
-        else:
-            self.txtPicks.Text = (u"Optional: in a ceiling plan, click a grid "
-                                  u"intersection of a ceiling to fix that "
-                                  u"ceiling's grid exactly.")
+        self.txtReference.Text = (
+            u"{} reference light(s) in use: #{}".format(
+                len(self.reference_ids),
+                u", #".join(str(i) for i in self.reference_ids))
+            if self.reference_ids else u"No reference light yet.")
+        self.txtPicks.Text = (u"{} grid corner(s) clicked.".format(
+            len(self.picks)) if self.picks else u"")
 
     def select_in_revit(self, zoom):
         ids = self.selected_ids()
