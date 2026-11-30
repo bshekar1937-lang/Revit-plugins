@@ -46,8 +46,10 @@ __doc__ = (
 
 import io
 import string
+import traceback
 
 from Autodesk.Revit import DB
+from Autodesk.Revit.DB.Architecture import Room
 from pyrevit import forms, revit, script
 
 import clr
@@ -313,9 +315,10 @@ class RoomSource(object):
         if self.to_local is not None:
             point = self.to_local.OfPoint(point)
         try:
-            return self.doc.GetRoomAtPoint(point)
+            room = self.doc.GetRoomAtPoint(point)
         except Exception:
             return None
+        return room if isinstance(room, Room) else None
 
 
 def room_sources(doc):
@@ -365,20 +368,47 @@ def find_room(source, panel):
     """Room holding the panel (cached per room source)."""
     key = (source.label, panel.id_int)
     if key not in ROOM_CACHE:
-        ROOM_CACHE[key] = locate_room(source, panel)
+        try:
+            ROOM_CACHE[key] = locate_room(source, panel)
+        except Exception:
+            ROOM_CACHE[key] = None
     return ROOM_CACHE[key]
 
 
-def locate_room(source, panel):
-    # Host-model rooms: Revit's own room of the instance first (honours the
-    # family's Room Calculation Point).
-    if source.to_local is None:
+def instance_room(element):
+    """Revit's own room of a family instance (honours the family's Room
+    Calculation Point). Read with get_Room(phase): in IronPython the plain
+    .Room property can return an 'indexer' helper object instead of a room
+    because FamilyInstance also has the indexed Room[Phase] property."""
+    doc = element.Document
+    phases = []
+    try:
+        created = doc.GetElement(element.CreatedPhaseId)
+        if created is not None:
+            phases.append(created)
+    except Exception:
+        pass
+    try:
+        if doc.Phases.Size > 0:
+            phases.append(doc.Phases.get_Item(doc.Phases.Size - 1))
+    except Exception:
+        pass
+    for phase in phases:
         try:
-            room = panel.element.Room
-            if room is not None:
-                return room
+            room = element.get_Room(phase)
         except Exception:
-            pass
+            room = None
+        if isinstance(room, Room):
+            return room
+    return None
+
+
+def locate_room(source, panel):
+    # Host-model rooms: Revit's own room of the instance first.
+    if source.to_local is None:
+        room = instance_room(panel.element)
+        if room is not None:
+            return room
     for point in probe_points(panel.element):
         room = source.room_at(point)
         if room is not None:
@@ -1303,4 +1333,10 @@ def main():
         title=TITLE)
 
 
-main()
+try:
+    main()
+except Exception as main_error:
+    print(traceback.format_exc())
+    forms.alert("{} stopped with an error:\n\n{}\n\nThe full details are in "
+                "the output window - please send a screenshot of its TOP "
+                "part.".format(TITLE, main_error), title=TITLE, warn_icon=True)
