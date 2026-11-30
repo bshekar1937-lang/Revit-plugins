@@ -1055,94 +1055,398 @@ def write_copies(panel, parameter_names):
 PREVIEW_XAML = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Panel Name from Room - Preview" Width="1200" Height="700"
+        Title="Panel Name from Room - Preview" Width="1280" Height="780"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
-        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
-        Foreground="#1E293B" UseLayoutRounding="True">
-  <DockPanel Margin="14">
-    <TextBlock x:Name="tbSummary" DockPanel.Dock="Top" FontSize="13"
-               TextWrapping="Wrap" Margin="0,0,0,8"/>
+        Background="#EEF2F7" FontFamily="Segoe UI" FontSize="12"
+        Foreground="#1E293B" UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Display">
+  <Window.Resources>
+    <!-- Buttons -->
+    <Style x:Key="BtnBase" TargetType="Button">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Height" Value="34"/>
+      <Setter Property="Padding" Value="16,0"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" CornerRadius="8" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
+                    Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Opacity" Value="0.88"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bd" Property="Opacity" Value="0.75"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="BtnPrimary" TargetType="Button" BasedOn="{StaticResource BtnBase}">
+      <Setter Property="Background" Value="#2563EB"/>
+      <Setter Property="BorderBrush" Value="#1D4ED8"/>
+      <Setter Property="Foreground" Value="White"/>
+    </Style>
+    <Style x:Key="BtnGhost" TargetType="Button" BasedOn="{StaticResource BtnBase}">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="Foreground" Value="#334155"/>
+    </Style>
 
-    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+    <!-- Summary cards -->
+    <Style x:Key="Stat" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="16,12"/>
+      <Setter Property="Margin" Value="0,0,12,0"/>
+    </Style>
+    <Style x:Key="StatNumber" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="26"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+    </Style>
+    <Style x:Key="StatLabel" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="Margin" Value="0,2,0,0"/>
+    </Style>
+
+    <!-- Grid cells -->
+    <Style x:Key="Cell" TargetType="DataGridCell">
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="DataGridCell">
+            <Border Background="Transparent" Padding="10,0">
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="IsSelected" Value="True">
+          <Setter Property="Foreground" Value="#0F172A"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="Muted" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+  </Window.Resources>
+
+  <Grid Margin="18">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <!-- Header -->
+    <Border Grid.Row="0" CornerRadius="14" Padding="22,18" Margin="0,0,0,14">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+          <GradientStop Color="#1E3A8A" Offset="0"/>
+          <GradientStop Color="#2563EB" Offset="1"/>
+        </LinearGradientBrush>
+      </Border.Background>
+      <DockPanel>
+        <Border DockPanel.Dock="Left" Width="46" Height="46" CornerRadius="12"
+                Background="#33FFFFFF" Margin="0,0,16,0">
+          <TextBlock Text="DB" Foreground="White" FontWeight="Bold" FontSize="16"
+                     HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock Text="Preview panel names" Foreground="White" FontSize="20"
+                     FontWeight="SemiBold"/>
+          <TextBlock x:Name="tbSummary" Foreground="#DBEAFE" FontSize="12"
+                     Margin="0,3,0,0" TextWrapping="Wrap"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
+    <!-- Summary cards -->
+    <UniformGrid Grid.Row="1" Columns="4" Margin="0,0,-12,14">
+      <Border Style="{StaticResource Stat}">
+        <StackPanel>
+          <TextBlock x:Name="tbStatRename" Style="{StaticResource StatNumber}" Foreground="#16A34A"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="Will be renamed"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Stat}">
+        <StackPanel>
+          <TextBlock x:Name="tbStatSame" Style="{StaticResource StatNumber}" Foreground="#475569"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="Already correct"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Stat}">
+        <StackPanel>
+          <TextBlock x:Name="tbStatSkip" Style="{StaticResource StatNumber}" Foreground="#D97706"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="Skipped (duplicate / invalid)"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Stat}">
+        <StackPanel>
+          <TextBlock x:Name="tbStatInfo" Style="{StaticResource StatNumber}" Foreground="#DC2626"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="No matching room / Short Name"/>
+        </StackPanel>
+      </Border>
+    </UniformGrid>
+
+    <!-- Toolbar -->
+    <DockPanel Grid.Row="2" Margin="0,0,0,10">
       <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
-        <CheckBox x:Name="chkShowAll" VerticalAlignment="Center"
-                  Content="Show unchanged / skipped panels" Margin="12,0,12,0"/>
-        <Button x:Name="btnTickAll" Content="Tick all" Padding="10,3" Margin="0,0,6,0"/>
-        <Button x:Name="btnTickNone" Content="Untick all" Padding="10,3"/>
+        <CheckBox x:Name="chkShowAll" VerticalAlignment="Center" Margin="14,0,14,0"
+                  Content="Show unchanged / skipped panels"/>
+        <Button x:Name="btnTickAll" Content="Tick all" Style="{StaticResource BtnGhost}" Margin="0,0,8,0"/>
+        <Button x:Name="btnTickNone" Content="Untick all" Style="{StaticResource BtnGhost}"/>
       </StackPanel>
-      <TextBlock Text="Search" VerticalAlignment="Center" Margin="0,0,8,0"
-                 FontWeight="SemiBold"/>
-      <TextBox x:Name="txtSearch" Height="28" VerticalContentAlignment="Center"
-               Padding="6,0"/>
+      <Border Background="White" CornerRadius="8" BorderBrush="#CBD5E1"
+              BorderThickness="1" Height="34">
+        <Grid>
+          <TextBlock Text="&#x1F50D;" FontFamily="Segoe UI Emoji" Foreground="#94A3B8"
+                     VerticalAlignment="Center" Margin="10,0,0,0"/>
+          <TextBox x:Name="txtSearch" BorderThickness="0" Background="Transparent"
+                   VerticalContentAlignment="Center" Margin="32,0,8,0"/>
+          <TextBlock Text="Search panel name, room number, room name, Short Name, level..."
+                     Foreground="#94A3B8" VerticalAlignment="Center" Margin="35,0,0,0"
+                     IsHitTestVisible="False">
+            <TextBlock.Style>
+              <Style TargetType="TextBlock">
+                <Setter Property="Visibility" Value="Collapsed"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Text, ElementName=txtSearch}" Value="">
+                    <Setter Property="Visibility" Value="Visible"/>
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </TextBlock.Style>
+          </TextBlock>
+        </Grid>
+      </Border>
     </DockPanel>
 
-    <Grid DockPanel.Dock="Bottom" Margin="0,10,0,0">
-      <TextBlock x:Name="tbCount" VerticalAlignment="Center" Foreground="#334155"
-                 Margin="0,0,330,0" TextWrapping="Wrap"/>
+    <!-- Table -->
+    <Border Grid.Row="3" Background="White" CornerRadius="12" BorderBrush="#E2E8F0"
+            BorderThickness="1" Padding="2">
+      <DataGrid x:Name="grid" AutoGenerateColumns="False" CanUserAddRows="False"
+                CanUserDeleteRows="False" CanUserResizeRows="False"
+                HeadersVisibility="Column" GridLinesVisibility="None"
+                RowHeight="44" Background="White" BorderThickness="0"
+                AlternationCount="2" SelectionMode="Extended" SelectionUnit="FullRow"
+                CellStyle="{StaticResource Cell}" VerticalScrollBarVisibility="Auto">
+        <DataGrid.ColumnHeaderStyle>
+          <Style TargetType="DataGridColumnHeader">
+            <Setter Property="Background" Value="#F8FAFC"/>
+            <Setter Property="Foreground" Value="#475569"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Height" Value="36"/>
+            <Setter Property="Padding" Value="10,0"/>
+            <Setter Property="BorderBrush" Value="#E2E8F0"/>
+            <Setter Property="BorderThickness" Value="0,0,0,1"/>
+          </Style>
+        </DataGrid.ColumnHeaderStyle>
+        <DataGrid.RowStyle>
+          <Style TargetType="DataGridRow">
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="BorderBrush" Value="#F1F5F9"/>
+            <Setter Property="BorderThickness" Value="0,0,0,1"/>
+            <Style.Triggers>
+              <Trigger Property="ItemsControl.AlternationIndex" Value="1">
+                <Setter Property="Background" Value="#FBFCFE"/>
+              </Trigger>
+              <DataTrigger Binding="{Binding CanApply}" Value="False">
+                <Setter Property="Opacity" Value="0.72"/>
+              </DataTrigger>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="#EFF6FF"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter Property="Background" Value="#DBEAFE"/>
+              </Trigger>
+            </Style.Triggers>
+          </Style>
+        </DataGrid.RowStyle>
+        <DataGrid.Columns>
+          <!-- Apply -->
+          <DataGridTemplateColumn Header="APPLY" Width="62" SortMemberPath="Apply">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center"
+                          IsChecked="{Binding Apply, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                          IsEnabled="{Binding CanApply}"/>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+
+          <!-- Existing -->
+          <DataGridTemplateColumn Header="EXISTING PANEL NAME" Width="190" SortMemberPath="Existing">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <TextBlock Text="{Binding Existing}" FontFamily="Consolas" FontSize="13"
+                           Foreground="#64748B" TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center"/>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+
+          <!-- Arrow -->
+          <DataGridTemplateColumn Header="" Width="34" CanUserSort="False" CanUserResize="False">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <TextBlock Text="&#x2192;" FontSize="16" Foreground="#94A3B8"
+                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+
+          <!-- New -->
+          <DataGridTemplateColumn Header="NEW PANEL NAME (FROM ROOM)" Width="210" SortMemberPath="New">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <Border x:Name="pill" CornerRadius="7" Padding="9,4" HorizontalAlignment="Left"
+                        Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1">
+                  <TextBlock x:Name="txt" Text="{Binding New}" FontFamily="Consolas" FontSize="13"
+                             FontWeight="Bold" Foreground="#1D4ED8"/>
+                </Border>
+                <DataTemplate.Triggers>
+                  <DataTrigger Binding="{Binding CanApply}" Value="False">
+                    <Setter TargetName="pill" Property="Background" Value="#F8FAFC"/>
+                    <Setter TargetName="pill" Property="BorderBrush" Value="#E2E8F0"/>
+                    <Setter TargetName="txt" Property="Foreground" Value="#64748B"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding New}" Value="">
+                    <Setter TargetName="pill" Property="Visibility" Value="Collapsed"/>
+                  </DataTrigger>
+                </DataTemplate.Triggers>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+
+          <!-- Room -->
+          <DataGridTemplateColumn Header="ROOM" Width="210" SortMemberPath="RoomNo">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock Text="{Binding RoomNo}" FontWeight="SemiBold" Foreground="#0F172A"/>
+                  <TextBlock Text="{Binding RoomName}" FontSize="11" Foreground="#64748B"
+                             TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+
+          <!-- Short Name -->
+          <DataGridTemplateColumn Header="SHORT NAME" Width="105" SortMemberPath="Short">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <Border x:Name="pill" CornerRadius="10" Padding="8,2" HorizontalAlignment="Left"
+                        Background="#F1F5F9">
+                  <TextBlock Text="{Binding Short}" FontSize="11" FontWeight="SemiBold"
+                             Foreground="#334155"/>
+                </Border>
+                <DataTemplate.Triggers>
+                  <DataTrigger Binding="{Binding Short}" Value="">
+                    <Setter TargetName="pill" Property="Visibility" Value="Collapsed"/>
+                  </DataTrigger>
+                </DataTemplate.Triggers>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+
+          <!-- Level -->
+          <DataGridTemplateColumn Header="LEVEL" Width="100" SortMemberPath="Level">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <TextBlock Text="{Binding Level}" Style="{StaticResource Muted}"/>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+
+          <!-- Status -->
+          <DataGridTemplateColumn Header="STATUS" Width="200" SortMemberPath="Status">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <Border x:Name="pill" CornerRadius="10" Padding="9,3" HorizontalAlignment="Left"
+                        Background="#DCFCE7">
+                  <StackPanel Orientation="Horizontal">
+                    <Ellipse x:Name="dot" Width="7" Height="7" Fill="#16A34A"
+                             VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBlock x:Name="txt" Text="{Binding Status}" FontSize="11"
+                               FontWeight="SemiBold" Foreground="#166534"/>
+                  </StackPanel>
+                </Border>
+                <DataTemplate.Triggers>
+                  <DataTrigger Binding="{Binding Kind}" Value="same">
+                    <Setter TargetName="pill" Property="Background" Value="#F1F5F9"/>
+                    <Setter TargetName="dot" Property="Fill" Value="#94A3B8"/>
+                    <Setter TargetName="txt" Property="Foreground" Value="#475569"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding Kind}" Value="skip">
+                    <Setter TargetName="pill" Property="Background" Value="#FEF3C7"/>
+                    <Setter TargetName="dot" Property="Fill" Value="#D97706"/>
+                    <Setter TargetName="txt" Property="Foreground" Value="#92400E"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding Kind}" Value="info">
+                    <Setter TargetName="pill" Property="Background" Value="#FEE2E2"/>
+                    <Setter TargetName="dot" Property="Fill" Value="#DC2626"/>
+                    <Setter TargetName="txt" Property="Foreground" Value="#991B1B"/>
+                  </DataTrigger>
+                </DataTemplate.Triggers>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+
+          <!-- Family : Type -->
+          <DataGridTemplateColumn Header="FAMILY : TYPE" Width="*" SortMemberPath="FamilyType">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <TextBlock Text="{Binding FamilyType}" Style="{StaticResource Muted}" FontSize="11"/>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+
+          <!-- Id -->
+          <DataGridTemplateColumn Header="ID" Width="80" SortMemberPath="Id">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <TextBlock Text="{Binding Id}" FontFamily="Consolas" FontSize="11"
+                           Foreground="#94A3B8" VerticalAlignment="Center"/>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+        </DataGrid.Columns>
+      </DataGrid>
+    </Border>
+
+    <!-- Footer -->
+    <Grid Grid.Row="4" Margin="0,14,0,0">
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+        <Border Background="#DBEAFE" CornerRadius="10" Padding="10,4" Margin="0,0,10,0">
+          <TextBlock x:Name="tbCount" Foreground="#1E3A8A" FontWeight="SemiBold"/>
+        </Border>
+        <TextBlock Text="Nothing is written until you press Rename. One Ctrl+Z undoes it."
+                   Foreground="#64748B" VerticalAlignment="Center"/>
+      </StackPanel>
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-        <Button x:Name="btnCancel" Content="Cancel" Width="90" Height="32"
-                Margin="0,0,8,0" IsCancel="True"/>
-        <Button x:Name="btnApply" Content="Rename ticked panels" Width="180"
-                Height="32" IsDefault="True" Background="#2563EB"
-                Foreground="White" BorderBrush="#1D4ED8" FontWeight="SemiBold"/>
+        <Button x:Name="btnCancel" Content="Cancel" Style="{StaticResource BtnGhost}"
+                Width="100" Margin="0,0,10,0" IsCancel="True"/>
+        <Button x:Name="btnApply" Content="Rename ticked panels  &#x2192;"
+                Style="{StaticResource BtnPrimary}" MinWidth="200" IsDefault="True"/>
       </StackPanel>
     </Grid>
-
-    <DataGrid x:Name="grid" AutoGenerateColumns="False" CanUserAddRows="False"
-              CanUserDeleteRows="False" HeadersVisibility="Column"
-              GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#E2E8F0"
-              RowHeight="26" Background="White" BorderBrush="#CBD5E1"
-              SelectionMode="Extended" SelectionUnit="FullRow">
-      <DataGrid.ColumnHeaderStyle>
-        <Style TargetType="DataGridColumnHeader">
-          <Setter Property="Background" Value="#E2E8F0"/>
-          <Setter Property="FontWeight" Value="SemiBold"/>
-          <Setter Property="Padding" Value="6,5"/>
-          <Setter Property="BorderBrush" Value="#CBD5E1"/>
-          <Setter Property="BorderThickness" Value="0,0,1,0"/>
-        </Style>
-      </DataGrid.ColumnHeaderStyle>
-      <DataGrid.RowStyle>
-        <Style TargetType="DataGridRow">
-          <Style.Triggers>
-            <DataTrigger Binding="{Binding CanApply}" Value="False">
-              <Setter Property="Foreground" Value="#94A3B8"/>
-              <Setter Property="Background" Value="#F8FAFC"/>
-            </DataTrigger>
-          </Style.Triggers>
-        </Style>
-      </DataGrid.RowStyle>
-      <DataGrid.Columns>
-        <DataGridTemplateColumn Header="Apply" Width="52" SortMemberPath="Apply">
-          <DataGridTemplateColumn.CellTemplate>
-            <DataTemplate>
-              <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center"
-                        IsChecked="{Binding Apply, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                        IsEnabled="{Binding CanApply}"/>
-            </DataTemplate>
-          </DataGridTemplateColumn.CellTemplate>
-        </DataGridTemplateColumn>
-        <DataGridTextColumn Header="Existing Panel Name" Binding="{Binding Existing}"
-                            IsReadOnly="True" Width="170"/>
-        <DataGridTextColumn Header="New Panel Name" Binding="{Binding New}"
-                            IsReadOnly="True" Width="170">
-          <DataGridTextColumn.ElementStyle>
-            <Style TargetType="TextBlock">
-              <Setter Property="FontWeight" Value="SemiBold"/>
-              <Setter Property="Foreground" Value="#1D4ED8"/>
-            </Style>
-          </DataGridTextColumn.ElementStyle>
-        </DataGridTextColumn>
-        <DataGridTextColumn Header="Room No." Binding="{Binding RoomNo}" IsReadOnly="True" Width="75"/>
-        <DataGridTextColumn Header="Room Name" Binding="{Binding RoomName}" IsReadOnly="True" Width="160"/>
-        <DataGridTextColumn Header="Short Name" Binding="{Binding Short}" IsReadOnly="True" Width="90"/>
-        <DataGridTextColumn Header="Level" Binding="{Binding Level}" IsReadOnly="True" Width="95"/>
-        <DataGridTextColumn Header="Status" Binding="{Binding Status}" IsReadOnly="True" Width="170"/>
-        <DataGridTextColumn Header="Family : Type" Binding="{Binding FamilyType}" IsReadOnly="True" Width="*"/>
-        <DataGridTextColumn Header="Element Id" Binding="{Binding Id}" IsReadOnly="True" Width="80"/>
-      </DataGrid.Columns>
-    </DataGrid>
-  </DockPanel>
+  </Grid>
 </Window>
 """
 
@@ -1166,11 +1470,11 @@ class PreviewWindow(forms.WPFWindow):
                            ("Existing", String), ("New", String),
                            ("RoomNo", String), ("RoomName", String),
                            ("Short", String), ("Level", String),
-                           ("Status", String), ("FamilyType", String),
-                           ("Id", Int64)):
+                           ("Status", String), ("Kind", String),
+                           ("FamilyType", String), ("Id", Int64)):
             table.Columns.Add(name, kind)
 
-        def add(panel, room, new_name, status, can_apply):
+        def add(panel, room, new_name, status, can_apply, kind):
             row = table.NewRow()
             row["Apply"] = can_apply
             row["CanApply"] = can_apply
@@ -1181,29 +1485,42 @@ class PreviewWindow(forms.WPFWindow):
             row["Short"] = room.short if room else u""
             row["Level"] = panel.level
             row["Status"] = status
+            row["Kind"] = kind
             row["FamilyType"] = u"{} : {}".format(panel.family,
                                                    panel.type_name)
             row["Id"] = panel.id_int
             table.Rows.Add(row)
 
+        same = [p for p in skipped if p.status == u"Unchanged"]
+        invalid = [p for p in skipped if p.status != u"Unchanged"]
         for panel in changes:
-            add(panel, panel.room, panel.new_name, STATUS_WILL_RENAME, True)
-        for panel in skipped:
-            add(panel, panel.room, panel.new_name, panel.status, False)
+            add(panel, panel.room, panel.new_name, STATUS_WILL_RENAME, True,
+                "rename")
+        for panel in same:
+            add(panel, panel.room, panel.new_name, u"Already correct", False,
+                "same")
+        for panel in invalid:
+            add(panel, panel.room, panel.new_name, panel.status, False,
+                "skip")
         for panel, room, status in info_rows:
-            add(panel, room, u"", status, False)
+            add(panel, room, u"", status, False, "info")
+
+        self.tbStatRename.Text = str(len(changes))
+        self.tbStatSame.Text = str(len(same))
+        self.tbStatSkip.Text = str(len(invalid))
+        self.tbStatInfo.Text = str(len(info_rows))
 
         self.table = table
         self.view = table.DefaultView
         self.view.Sort = "CanApply DESC, Level ASC, RoomNo ASC"
         self.grid.ItemsSource = self.view
         self.change_count = len(changes)
+        self.count_brush = self.tbCount.Foreground
 
         self.tbSummary.Text = (
-            u"Rooms from {}.  {} panel(s) will get a new name based on their "
-            u"room; {} other panel(s) are unchanged or skipped. Existing "
-            u"value on the left, new value in blue.".format(
-                source_label, len(changes), len(skipped) + len(info_rows)))
+            u"Rooms from {}  \u2022  existing Panel Name on the left, the "
+            u"new name built from the room in blue. Untick any row you want "
+            u"to keep as it is.".format(source_label))
 
         table.ColumnChanged += self.on_column_changed
         self.txtSearch.TextChanged += self.apply_filter
@@ -1244,11 +1561,9 @@ class PreviewWindow(forms.WPFWindow):
                    if row["CanApply"] and row["Apply"])
 
     def update_count(self):
-        self.tbCount.Foreground = Brushes.DimGray
-        self.tbCount.Text = u"{} of {} change(s) ticked  |  {} row(s) " \
-                            u"shown".format(len(self.ticked_ids()),
-                                            self.change_count,
-                                            self.view.Count)
+        self.tbCount.Foreground = self.count_brush
+        self.tbCount.Text = u"{} of {} ticked  \u2022  {} row(s) shown".format(
+            len(self.ticked_ids()), self.change_count, self.view.Count)
 
     def on_column_changed(self, sender, args):
         if args.Column.ColumnName == "Apply":
