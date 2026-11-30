@@ -1,0 +1,1040 @@
+# -*- coding: utf-8 -*-
+__title__ = "Panel Name\nfrom Room"
+__doc__ = (
+    "Name DB panels after the room they stand in (e.g. guest rooms). Rooms "
+    "can come from this model or a linked model. Filter rooms by name / "
+    "number and panels by level / family, build the name from a template "
+    "such as DB-{number}, review every change, then write Panel Name."
+)
+
+# =============================================================================
+# PANEL NAME FROM ROOM
+# -----------------------------------------------------------------------------
+# What it does
+#   1. A dialog collects:
+#        ROOMS  - source (this model or a loaded Revit link), room name
+#                 contains (default "GUEST"), room number contains, ignore
+#                 case.
+#        PANELS - scope (model / active view / selection), family or type
+#                 contains (default "DB"), level and family tick lists,
+#                 which panels may be renamed (all / only empty names /
+#                 only names that differ).
+#        NAME   - template with tokens {number} {name} {level} {old}
+#                 {mark}, e.g. "DB-{number}"; optional A / B / C suffix
+#                 when a room holds more than one panel; skip names that
+#                 would duplicate another panel's name.
+#   2. The room of each panel is found from its location point. Recessed /
+#      wall-mounted panels whose point lies inside the wall are found by
+#      probing a little in front of / behind the panel and higher up.
+#   3. Every proposed change "old -> new" is listed for you to tick or
+#      untick before anything is written.
+#   4. Panel Name is written in ONE transaction (a single Ctrl+Z undoes it).
+#   5. Report in the pyRevit output window (clickable ids), optional CSV,
+#      optional selection and 3D view of the renamed panels.
+#
+# MODIFIES THE MODEL - writes the Panel Name parameter of the panels you
+# confirm (and may create / update the 3D view "Panel Name from Room").
+#
+# Revit versions: 2023 - 2027 (pyRevit, IronPython engine).
+# =============================================================================
+
+import io
+import string
+
+from Autodesk.Revit import DB
+from pyrevit import forms, revit, script
+
+import clr
+clr.AddReference("PresentationFramework")
+clr.AddReference("PresentationCore")
+clr.AddReference("WindowsBase")
+from System.Collections.Generic import List
+from System.Windows import SystemParameters, Thickness
+from System.Windows.Controls import CheckBox, TextBlock
+from System.Windows.Media import Brushes
+
+TITLE = "Panel Name from Room"
+VIEW_NAME_PREFIX = "Panel Name from Room"
+SECTION_BOX_PADDING_MM = 1000.0
+PROBE_OFFSETS_MM = (300.0, 600.0)          # in front of / behind the panel
+PROBE_HEIGHTS_MM = (0.0, 500.0, 1500.0)    # above the location point
+COLOUR_DONE = (40, 170, 70)
+COLOUR_FAILED = (220, 30, 30)
+
+TOGGLES = ["chkIgnoreCase", "chkSuffix", "chkSkipDuplicates",
+           "chkReport", "chkSelect", "chk3D", "chkCsv"]
+
+DEFAULT_SETTINGS = {
+    "source": "",
+    "roomName": "GUEST",
+    "roomNumber": "",
+    "panelContains": "DB",
+    "template": "DB-{number}",
+    "separator": "-",
+    "scope": "model",
+    "rename": "differ",
+    "chkIgnoreCase": "1",
+    "chkSuffix": "1",
+    "chkSkipDuplicates": "1",
+    "chkReport": "1",
+    "chkSelect": "1",
+    "chk3D": "1",
+    "chkCsv": "0",
+}
+
+TOKENS = ("number", "name", "level", "old", "mark")
+
+
+# =============================================================================
+# Helpers
+# =============================================================================
+def element_id_value(element_id):
+    """ElementId -> integer on every Revit version (2023 - 2027)."""
+    try:
+        return element_id.Value
+    except AttributeError:
+        return element_id.IntegerValue
+
+
+def mm_to_internal(value):
+    try:
+        unit_id = DB.UnitTypeId.Millimeters
+    except AttributeError:
+        return DB.UnitUtils.ConvertToInternalUnits(
+            value, DB.DisplayUnitType.DUT_MILLIMETERS
+        )
+    return DB.UnitUtils.ConvertToInternalUnits(value, unit_id)
+
+
+def id_list(element_ids):
+    result = List[DB.ElementId]()
+    for element_id in element_ids:
+        result.Add(element_id)
+    return result
+
+
+def is_true(value):
+    return str(value) in ("1", "True", "true")
+
+
+def text_block(text):
+    block = TextBlock()
+    block.Text = text
+    return block
+
+
+def html_escape(text):
+    return (u"{}".format(text).replace(u"&", u"&amp;")
+            .replace(u"<", u"&lt;").replace(u">", u"&gt;"))
+
+
+def load_settings():
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        config = script.get_config()
+    except Exception:
+        return settings, None
+    for key in DEFAULT_SETTINGS:
+        try:
+            stored = config.get_option(key, None)
+        except Exception:
+            stored = None
+        if stored is not None:
+            settings[key] = str(stored)
+    return settings, config
+
+
+def save_settings(config, settings):
+    if config is None:
+        return
+    try:
+        for key, value in settings.items():
+            setattr(config, key, str(value))
+        script.save_config()
+    except Exception:
+        pass
+
+
+def suffix_letters(index):
+    """0 -> A, 25 -> Z, 26 -> AA ..."""
+    letters = ""
+    index += 1
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        letters = string.ascii_uppercase[remainder] + letters
+    return letters
+
+
+def fill_template(template, values):
+    result = template
+    for token in TOKENS:
+        result = result.replace(u"{" + token + u"}", values.get(token, u""))
+    return result.strip()
+
+
+# =============================================================================
+# Panels
+# =============================================================================
+class PanelRecord(object):
+    def __init__(self, doc, element):
+        self.element = element
+        self.id = element.Id
+        self.id_int = element_id_value(element.Id)
+        self.level = level_name(doc, element)
+        self.family, self.type_name = family_and_type(doc, element)
+        parameter = element.get_Parameter(
+            DB.BuiltInParameter.RBS_ELEC_PANEL_NAME)
+        self.name_parameter = parameter
+        self.old_name = (parameter.AsString() or u"") if parameter else u""
+        mark = element.get_Parameter(DB.BuiltInParameter.ALL_MODEL_MARK)
+        self.mark = (mark.AsString() or u"") if mark else u""
+        self.room = None            # RoomInfo
+        self.new_name = None
+        self.status = u""
+
+
+class RoomInfo(object):
+    def __init__(self, room):
+        self.key = element_id_value(room.Id)
+        self.number = room.Number or u""
+        parameter = room.get_Parameter(DB.BuiltInParameter.ROOM_NAME)
+        self.name = (parameter.AsString() or u"") if parameter else u""
+        level = room.Level
+        self.level = level.Name if level is not None else u""
+
+
+def level_name(doc, element):
+    level_id = element.LevelId
+    if level_id is None or level_id == DB.ElementId.InvalidElementId:
+        for name in ("FAMILY_LEVEL_PARAM", "INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM",
+                     "INSTANCE_REFERENCE_LEVEL_PARAM", "SCHEDULE_LEVEL_PARAM"):
+            bip = getattr(DB.BuiltInParameter, name, None)
+            if bip is None:
+                continue
+            parameter = element.get_Parameter(bip)
+            if parameter is not None and parameter.HasValue:
+                candidate = parameter.AsElementId()
+                if candidate != DB.ElementId.InvalidElementId:
+                    level_id = candidate
+                    break
+    if level_id is None or level_id == DB.ElementId.InvalidElementId:
+        return "(No level)"
+    level = doc.GetElement(level_id)
+    return level.Name if level is not None else "(No level)"
+
+
+def family_and_type(doc, element):
+    element_type = doc.GetElement(element.GetTypeId())
+    if element_type is None:
+        return "(No family)", "(No type)"
+    family = getattr(element_type, "FamilyName", None) or "(System family)"
+    parameter = element_type.get_Parameter(
+        DB.BuiltInParameter.SYMBOL_NAME_PARAM)
+    type_name = parameter.AsString() if parameter is not None else ""
+    return family, type_name or "(No type)"
+
+
+def collect_panels(doc):
+    panels = []
+    for element in (DB.FilteredElementCollector(doc)
+                    .OfCategory(DB.BuiltInCategory.OST_ElectricalEquipment)
+                    .WhereElementIsNotElementType()):
+        if not isinstance(element, DB.FamilyInstance):
+            continue
+        record = PanelRecord(doc, element)
+        if record.name_parameter is None:
+            continue
+        panels.append(record)
+    return panels
+
+
+# =============================================================================
+# Rooms
+# =============================================================================
+class RoomSource(object):
+    """This model, or one loaded Revit link."""
+
+    def __init__(self, label, room_doc, transform):
+        self.label = label
+        self.doc = room_doc
+        self.to_local = transform.Inverse if transform is not None else None
+
+    def room_at(self, point):
+        if self.to_local is not None:
+            point = self.to_local.OfPoint(point)
+        try:
+            return self.doc.GetRoomAtPoint(point)
+        except Exception:
+            return None
+
+
+def room_sources(doc):
+    sources = [RoomSource("This model", doc, None)]
+    for link in DB.FilteredElementCollector(doc).OfClass(
+            DB.RevitLinkInstance):
+        link_doc = link.GetLinkDocument()
+        if link_doc is None:
+            continue
+        sources.append(RoomSource(u"Link: {}".format(link.Name), link_doc,
+                                  link.GetTotalTransform()))
+    return sources
+
+
+def probe_points(element):
+    location = element.Location
+    if not isinstance(location, DB.LocationPoint):
+        box = element.get_BoundingBox(None)
+        if box is None:
+            return []
+        origin = (box.Min + box.Max) * 0.5
+    else:
+        origin = location.Point
+    try:
+        facing = element.FacingOrientation
+        facing = DB.XYZ(facing.X, facing.Y, 0.0)
+        facing = facing.Normalize() if facing.GetLength() > 1e-9 else None
+    except Exception:
+        facing = None
+
+    points = []
+    for height in PROBE_HEIGHTS_MM:
+        base = origin + DB.XYZ(0, 0, mm_to_internal(height))
+        points.append(base)
+        if facing is not None:
+            for offset in PROBE_OFFSETS_MM:
+                step = facing * mm_to_internal(offset)
+                points.append(base + step)
+                points.append(base - step)
+    return points
+
+
+def find_room(source, panel):
+    # Host-model rooms: Revit's own room of the instance first (honours the
+    # family's Room Calculation Point).
+    if source.to_local is None:
+        try:
+            room = panel.element.Room
+            if room is not None:
+                return room
+        except Exception:
+            pass
+    for point in probe_points(panel.element):
+        room = source.room_at(point)
+        if room is not None:
+            return room
+    return None
+
+
+# =============================================================================
+# Matching and naming
+# =============================================================================
+def text_match(value, wanted, ignore_case):
+    wanted = wanted.strip()
+    if not wanted:
+        return True
+    if ignore_case:
+        return wanted.upper() in value.upper()
+    return wanted in value
+
+
+def propose(doc, uidoc, panels, source, options):
+    """Fill room / new_name / status on the filtered panels.
+    Returns (proposals, no_room, other_room)."""
+    scope_ids = None
+    if options["scope"] == "view":
+        scope_ids = set(
+            element_id_value(element_id) for element_id in
+            DB.FilteredElementCollector(doc, doc.ActiveView.Id)
+            .WhereElementIsNotElementType().ToElementIds())
+    elif options["scope"] == "selection":
+        scope_ids = set(element_id_value(element_id) for element_id in
+                        uidoc.Selection.GetElementIds())
+
+    ignore_case = options["chkIgnoreCase"]
+    in_rooms = {}
+    no_room, other_room = [], []
+    for panel in panels:
+        panel.room = None
+        panel.new_name = None
+        panel.status = u""
+        if scope_ids is not None and panel.id_int not in scope_ids:
+            continue
+        if panel.level not in options["levels"]:
+            continue
+        if panel.family not in options["families"]:
+            continue
+        if not text_match(u"{} {}".format(panel.family, panel.type_name),
+                          options["panelContains"], ignore_case):
+            continue
+        if options["rename"] == "empty" and panel.old_name.strip():
+            continue
+        room = find_room(source, panel)
+        if room is None:
+            no_room.append(panel)
+            continue
+        info = RoomInfo(room)
+        if not (text_match(info.name, options["roomName"], ignore_case) and
+                text_match(info.number, options["roomNumber"], ignore_case)):
+            other_room.append(panel)
+            continue
+        panel.room = info
+        in_rooms.setdefault(info.key, []).append(panel)
+
+    proposals = []
+    for members in in_rooms.values():
+        members.sort(key=lambda p: p.id_int)
+        for index, panel in enumerate(members):
+            name = fill_template(options["template"], {
+                "number": panel.room.number, "name": panel.room.name,
+                "level": panel.room.level, "old": panel.old_name,
+                "mark": panel.mark})
+            if options["chkSuffix"] and len(members) > 1:
+                name = u"{}{}{}".format(name, options["separator"],
+                                        suffix_letters(index))
+            panel.new_name = name
+            if not name:
+                panel.status = u"Empty name"
+            elif name == panel.old_name:
+                panel.status = u"Unchanged"
+            proposals.append(panel)
+
+    # Duplicate check against every other panel and between the proposals.
+    if options["chkSkipDuplicates"]:
+        changing = set(p.id_int for p in proposals if not p.status)
+        taken = {}
+        for panel in panels:
+            if panel.id_int not in changing and panel.old_name:
+                taken.setdefault(panel.old_name.upper(), []).append(panel)
+        for panel in proposals:
+            if panel.status:
+                continue
+            key = panel.new_name.upper()
+            if key in taken:
+                panel.status = u"Duplicate name"
+            else:
+                taken[key] = [panel]
+
+    proposals.sort(key=lambda p: (p.level.upper(), p.room.number, p.id_int))
+    return proposals, no_room, other_room
+
+
+# =============================================================================
+# Dialog
+# =============================================================================
+FORM_XAML = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Panel Name from Room" Width="860" SizeToContent="Height"
+        ResizeMode="NoResize" WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False" Background="#F1F4F9"
+        FontFamily="Segoe UI" FontSize="12" Foreground="#1E293B"
+        UseLayoutRounding="True">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="16,14"/>
+      <Setter Property="Margin" Value="0,0,0,12"/>
+    </Style>
+    <Style x:Key="CardTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
+      <Setter Property="Margin" Value="0,0,0,8"/>
+    </Style>
+    <Style x:Key="Label" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,8,0,4"/>
+    </Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Margin" Value="0,3,0,0"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Margin" Value="0,3,14,3"/>
+    </Style>
+    <Style TargetType="RadioButton">
+      <Setter Property="Margin" Value="0,3,14,3"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Padding" Value="6,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Small" TargetType="Button">
+      <Setter Property="Padding" Value="8,1"/>
+      <Setter Property="Margin" Value="6,0,0,0"/>
+      <Setter Property="Background" Value="#F1F5F9"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+    </Style>
+    <Style x:Key="TickList" TargetType="Border">
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="8,4"/>
+      <Setter Property="Height" Value="110"/>
+    </Style>
+  </Window.Resources>
+
+  <DockPanel Margin="16">
+    <Grid DockPanel.Dock="Bottom" Margin="0,4,0,0">
+      <TextBlock x:Name="tbStatus" VerticalAlignment="Center"
+                 Foreground="#64748B" TextWrapping="Wrap" Margin="0,0,250,0"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="btnCancel" Content="Cancel" Width="90" Height="32"
+                Margin="0,0,8,0" IsCancel="True"/>
+        <Button x:Name="btnFind" Content="Preview changes" Width="150"
+                Height="32" IsDefault="True" Background="#2563EB"
+                Foreground="White" BorderBrush="#1D4ED8" FontWeight="SemiBold"/>
+      </StackPanel>
+    </Grid>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel>
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="12"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+
+          <!-- Rooms + name -->
+          <StackPanel Grid.Column="0">
+            <Border Style="{StaticResource Card}">
+              <StackPanel>
+                <TextBlock Style="{StaticResource CardTitle}" Text="1  Rooms"/>
+                <TextBlock Style="{StaticResource Label}" Text="Take rooms from" Margin="0,0,0,4"/>
+                <ComboBox x:Name="cbSource"/>
+                <TextBlock Style="{StaticResource Label}" Text="Room name contains"/>
+                <TextBox x:Name="txtRoomName"/>
+                <TextBlock Style="{StaticResource Label}" Text="Room number contains (optional)"/>
+                <TextBox x:Name="txtRoomNumber"/>
+                <CheckBox x:Name="chkIgnoreCase" Content="Ignore upper / lower case" Margin="0,8,0,0"/>
+                <TextBlock Style="{StaticResource Hint}"
+                           Text="Leave both texts empty to use every room."/>
+              </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource Card}">
+              <StackPanel>
+                <TextBlock Style="{StaticResource CardTitle}" Text="3  New panel name"/>
+                <TextBlock Style="{StaticResource Label}" Text="Name template" Margin="0,0,0,4"/>
+                <TextBox x:Name="txtTemplate"/>
+                <TextBlock Style="{StaticResource Hint}"
+                           Text="Tokens: {number} room number, {name} room name, {level} room level, {old} current panel name, {mark} panel Mark."/>
+                <TextBlock x:Name="tbExample" Style="{StaticResource Hint}" Foreground="#1D4ED8"/>
+                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                  <CheckBox x:Name="chkSuffix" Content="More than one panel in a room: add suffix A, B, C after" VerticalAlignment="Center"/>
+                  <TextBox x:Name="txtSeparator" Width="36" Margin="4,0,0,0"/>
+                </StackPanel>
+                <CheckBox x:Name="chkSkipDuplicates" Content="Skip names already used by another panel"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- Panels -->
+          <Border Grid.Column="2" Style="{StaticResource Card}">
+            <StackPanel>
+              <TextBlock Style="{StaticResource CardTitle}" Text="2  DB panels"/>
+              <TextBlock Style="{StaticResource Label}" Text="Scope" Margin="0,0,0,4"/>
+              <WrapPanel>
+                <RadioButton x:Name="rbModel" GroupName="scope" Content="Entire model"/>
+                <RadioButton x:Name="rbView" GroupName="scope" Content="Active view"/>
+                <RadioButton x:Name="rbSelection" GroupName="scope" Content="Current selection"/>
+              </WrapPanel>
+
+              <TextBlock Style="{StaticResource Label}" Text="Family or type name contains"/>
+              <TextBox x:Name="txtPanelContains"/>
+
+              <TextBlock Style="{StaticResource Label}" Text="Rename"/>
+              <WrapPanel>
+                <RadioButton x:Name="rbRenameDiffer" GroupName="rename" Content="All panels found"/>
+                <RadioButton x:Name="rbRenameEmpty" GroupName="rename" Content="Only panels with an empty name"/>
+              </WrapPanel>
+
+              <DockPanel Margin="0,8,0,4">
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                  <Button x:Name="btnLevelsAll" Content="All" Style="{StaticResource Small}"/>
+                  <Button x:Name="btnLevelsNone" Content="None" Style="{StaticResource Small}"/>
+                </StackPanel>
+                <TextBlock Style="{StaticResource Label}" Text="Levels" Margin="0" VerticalAlignment="Center"/>
+              </DockPanel>
+              <Border Style="{StaticResource TickList}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                  <StackPanel x:Name="spLevels"/>
+                </ScrollViewer>
+              </Border>
+
+              <DockPanel Margin="0,10,0,4">
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                  <Button x:Name="btnFamiliesAll" Content="All" Style="{StaticResource Small}"/>
+                  <Button x:Name="btnFamiliesNone" Content="None" Style="{StaticResource Small}"/>
+                </StackPanel>
+                <TextBlock Style="{StaticResource Label}" Text="Families" Margin="0" VerticalAlignment="Center"/>
+              </DockPanel>
+              <Border Style="{StaticResource TickList}" Height="140">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                  <StackPanel x:Name="spFamilies"/>
+                </ScrollViewer>
+              </Border>
+            </StackPanel>
+          </Border>
+        </Grid>
+
+        <Border Style="{StaticResource Card}">
+          <StackPanel>
+            <TextBlock Style="{StaticResource CardTitle}" Text="4  After renaming"/>
+            <WrapPanel>
+              <CheckBox x:Name="chkReport" Content="Report in output window"/>
+              <CheckBox x:Name="chkSelect" Content="Select the renamed panels"/>
+              <CheckBox x:Name="chk3D" Content="Show them in a 3D view (isolated, green)"/>
+              <CheckBox x:Name="chkCsv" Content="Export CSV"/>
+            </WrapPanel>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</Window>
+"""
+
+
+class RoomNameForm(forms.WPFWindow):
+    def __init__(self, panels, sources, settings, has_selection, view_ok):
+        forms.WPFWindow.__init__(self, FORM_XAML, literal_string=True)
+        self.sources = sources
+        self.values = None
+        try:
+            self.MaxHeight = SystemParameters.WorkArea.Height - 20
+        except Exception:
+            pass
+
+        selected = 0
+        for index, source in enumerate(sources):
+            self.cbSource.Items.Add(source.label)
+            if source.label == settings["source"]:
+                selected = index
+        self.cbSource.SelectedIndex = selected
+
+        self.txtRoomName.Text = settings["roomName"]
+        self.txtRoomNumber.Text = settings["roomNumber"]
+        self.txtPanelContains.Text = settings["panelContains"]
+        self.txtTemplate.Text = settings["template"]
+        self.txtSeparator.Text = settings["separator"]
+        for name in TOGGLES:
+            getattr(self, name).IsChecked = is_true(settings[name])
+
+        self.rbView.IsEnabled = view_ok
+        self.rbSelection.IsEnabled = has_selection
+        if settings["scope"] == "view" and view_ok:
+            self.rbView.IsChecked = True
+        elif settings["scope"] == "selection" and has_selection:
+            self.rbSelection.IsChecked = True
+        else:
+            self.rbModel.IsChecked = True
+        if settings["rename"] == "empty":
+            self.rbRenameEmpty.IsChecked = True
+        else:
+            self.rbRenameDiffer.IsChecked = True
+
+        self.level_boxes = self.fill_list(self.spLevels,
+                                          [p.level for p in panels])
+        self.family_boxes = self.fill_list(self.spFamilies,
+                                           [p.family for p in panels])
+        for prefix, boxes in (("Levels", self.level_boxes),
+                              ("Families", self.family_boxes)):
+            getattr(self, "btn" + prefix + "All").Click += \
+                self.ticker(boxes, True)
+            getattr(self, "btn" + prefix + "None").Click += \
+                self.ticker(boxes, False)
+
+        self.txtTemplate.TextChanged += self.update_example
+        self.txtSeparator.TextChanged += self.update_example
+        self.chkSuffix.Click += self.update_example
+        self.update_example(None, None)
+
+        self.btnFind.Click += self.on_find
+        self.btnCancel.Click += lambda s, e: self.Close()
+        self.tbStatus.Text = u"{} electrical equipment element(s) with a " \
+                             u"Panel Name in this model.".format(len(panels))
+
+    @staticmethod
+    def fill_list(panel, names):
+        counts = {}
+        for name in names:
+            counts[name] = counts.get(name, 0) + 1
+        boxes = []
+        for name in sorted(counts, key=lambda n: n.upper()):
+            box = CheckBox()
+            box.Content = text_block(u"{}  ({})".format(name, counts[name]))
+            box.Tag = name
+            box.IsChecked = True
+            box.Margin = Thickness(0, 2, 0, 2)
+            panel.Children.Add(box)
+            boxes.append(box)
+        return boxes
+
+    @staticmethod
+    def ticker(boxes, state):
+        def handler(sender, args):
+            for box in boxes:
+                box.IsChecked = state
+        return handler
+
+    def update_example(self, sender, args):
+        sample = {"number": u"1204", "name": u"GUEST ROOM",
+                  "level": u"Level 12", "old": u"DB-OLD", "mark": u"M1"}
+        name = fill_template(self.txtTemplate.Text or u"", sample)
+        text = u"Example (room 1204 GUEST ROOM): {}".format(name or u"(empty)")
+        if self.chkSuffix.IsChecked:
+            text += u"   two panels: {0}{1}A, {0}{1}B".format(
+                name, self.txtSeparator.Text or u"")
+        self.tbExample.Text = text
+
+    def fail(self, message):
+        self.tbStatus.Text = message
+        self.tbStatus.Foreground = Brushes.Firebrick
+
+    def on_find(self, sender, args):
+        values = {}
+        for name in TOGGLES:
+            values[name] = bool(getattr(self, name).IsChecked)
+        values["source"] = self.sources[self.cbSource.SelectedIndex].label
+        values["source_index"] = self.cbSource.SelectedIndex
+        values["roomName"] = self.txtRoomName.Text or u""
+        values["roomNumber"] = self.txtRoomNumber.Text or u""
+        values["panelContains"] = self.txtPanelContains.Text or u""
+        values["template"] = (self.txtTemplate.Text or u"").strip()
+        values["separator"] = self.txtSeparator.Text or u""
+        if self.rbView.IsChecked:
+            values["scope"] = "view"
+        elif self.rbSelection.IsChecked:
+            values["scope"] = "selection"
+        else:
+            values["scope"] = "model"
+        values["rename"] = "empty" if self.rbRenameEmpty.IsChecked \
+            else "differ"
+        values["levels"] = set(b.Tag for b in self.level_boxes if b.IsChecked)
+        values["families"] = set(b.Tag for b in self.family_boxes
+                                 if b.IsChecked)
+
+        if not values["template"]:
+            return self.fail("Enter a name template, e.g. DB-{number}.")
+        if not any(u"{" + t + u"}" in values["template"] for t in TOKENS):
+            return self.fail("The template needs at least one token such as "
+                             "{number} - otherwise every panel gets the same "
+                             "name.")
+        if not values["levels"]:
+            return self.fail("Tick at least one level.")
+        if not values["families"]:
+            return self.fail("Tick at least one family.")
+        self.values = values
+        self.Close()
+
+
+# =============================================================================
+# Confirmation list
+# =============================================================================
+class ChangeItem(forms.TemplateListItem):
+    @property
+    def name(self):
+        panel = self.item
+        return u"{}  →  {}      [room {} {} | {} | id {}]".format(
+            panel.old_name or u"(empty)", panel.new_name, panel.room.number,
+            panel.room.name, panel.level, panel.id_int)
+
+
+# =============================================================================
+# Report, CSV, 3D
+# =============================================================================
+def print_report(done, skipped, failed, no_room, other_room, source):
+    output = script.get_output()
+    output.set_title(TITLE)
+    output.print_md("# Panel Name from Room")
+    output.print_md(
+        "Rooms from **{}**: **{}** panel(s) renamed, **{}** skipped, "
+        "**{}** failed. Panels not in a matching room: **{}**, no room "
+        "found: **{}**.".format(source, len(done), len(skipped), len(failed),
+                                len(other_room), len(no_room)))
+
+    def table(title, rows_panels, with_change=True):
+        if not rows_panels:
+            return
+        rows = []
+        for p in rows_panels:
+            room = p.room
+            row = [output.linkify(p.id), p.old_name or u"-"]
+            if with_change:
+                row += [p.new_name or u"-", room.number if room else u"-",
+                        room.name if room else u"-", p.status]
+            row += [p.level, p.family, p.type_name]
+            rows.append(row)
+        columns = ["Element", "Old name"]
+        if with_change:
+            columns += ["New name", "Room no.", "Room name", "Status"]
+        columns += ["Level", "Family", "Type"]
+        output.print_md(u"## {}  {}".format(
+            html_escape(title),
+            output.linkify([p.id for p in rows_panels], title="select")))
+        output.print_table(rows, columns=columns)
+
+    table("Renamed", done)
+    table("Skipped / failed", skipped + failed)
+    table("No room found at the panel", no_room, with_change=False)
+
+
+def csv_cell(value):
+    text = u"{}".format(value if value is not None else u"")
+    if any(c in text for c in u',"\n\r'):
+        text = u'"' + text.replace(u'"', u'""') + u'"'
+    return text
+
+
+def export_csv(panels):
+    path = forms.save_file(file_ext="csv", default_name="Panel_Name_from_Room")
+    if not path:
+        return None
+    lines = [u"Element Id,Old name,New name,Room number,Room name,"
+             u"Room level,Status,Level,Family,Type"]
+    for p in panels:
+        room = p.room
+        lines.append(u",".join(csv_cell(v) for v in (
+            p.id_int, p.old_name, p.new_name,
+            room.number if room else u"", room.name if room else u"",
+            room.level if room else u"", p.status, p.level, p.family,
+            p.type_name)))
+    with io.open(path, "w", encoding="utf-8-sig") as handle:
+        handle.write(u"\n".join(lines) + u"\n")
+    return path
+
+
+def solid_fill_pattern_id(doc):
+    for pattern_element in DB.FilteredElementCollector(doc).OfClass(
+            DB.FillPatternElement):
+        if pattern_element.GetFillPattern().IsSolidFill:
+            return pattern_element.Id
+    return DB.ElementId.InvalidElementId
+
+
+def find_or_create_view(doc):
+    try:
+        user = doc.Application.Username
+    except Exception:
+        user = ""
+    name = "{} - {}".format(VIEW_NAME_PREFIX, user) if user \
+        else VIEW_NAME_PREFIX
+    for view in DB.FilteredElementCollector(doc).OfClass(DB.View3D):
+        if not view.IsTemplate and view.Name == name:
+            return view
+    view_type = None
+    for candidate in DB.FilteredElementCollector(doc).OfClass(
+            DB.ViewFamilyType):
+        if candidate.ViewFamily == DB.ViewFamily.ThreeDimensional:
+            view_type = candidate
+            break
+    if view_type is None:
+        raise Exception("No 3D view type exists in this project.")
+    view = DB.View3D.CreateIsometric(doc, view_type.Id)
+    try:
+        view.Name = name
+    except Exception:
+        view.Name = "{} ({})".format(name, element_id_value(view.Id))
+    return view
+
+
+def colour_settings(rgb, solid_id):
+    colour = DB.Color(*rgb)
+    settings = DB.OverrideGraphicSettings()
+    settings.SetProjectionLineColor(colour)
+    settings.SetProjectionLineWeight(6)
+    if solid_id != DB.ElementId.InvalidElementId:
+        settings.SetSurfaceForegroundPatternId(solid_id)
+        settings.SetSurfaceForegroundPatternColor(colour)
+    return settings
+
+
+def show_in_3d(doc, uidoc, done, failed):
+    shown = done + failed
+    solid_id = solid_fill_pattern_id(doc)
+    with revit.Transaction("Panel Name from Room - 3D view"):
+        view = find_or_create_view(doc)
+        if view.ViewTemplateId != DB.ElementId.InvalidElementId:
+            view.ViewTemplateId = DB.ElementId.InvalidElementId
+        if view.IsTemporaryHideIsolateActive():
+            view.DisableTemporaryViewMode(
+                DB.TemporaryViewMode.TemporaryHideIsolate)
+        view.IsSectionBoxActive = False
+        try:
+            view.DetailLevel = DB.ViewDetailLevel.Fine
+            view.DisplayStyle = DB.DisplayStyle.ShadingWithEdges
+        except Exception:
+            pass
+        category = DB.Category.GetCategory(
+            doc, DB.BuiltInCategory.OST_ElectricalEquipment)
+        if category is not None and view.CanCategoryBeHidden(category.Id):
+            view.SetCategoryHidden(category.Id, False)
+        clean = DB.OverrideGraphicSettings()
+        for element in (DB.FilteredElementCollector(doc)
+                        .OfCategory(DB.BuiltInCategory.OST_ElectricalEquipment)
+                        .WhereElementIsNotElementType()):
+            view.SetElementOverrides(element.Id, clean)
+        for panels, rgb in ((done, COLOUR_DONE), (failed, COLOUR_FAILED)):
+            settings = colour_settings(rgb, solid_id)
+            for panel in panels:
+                view.SetElementOverrides(panel.id, settings)
+        view.IsolateElementsTemporary(id_list([p.id for p in shown]))
+
+        low = high = None
+        padding = mm_to_internal(SECTION_BOX_PADDING_MM)
+        for panel in shown:
+            box = panel.element.get_BoundingBox(None)
+            if box is None:
+                continue
+            if low is None:
+                low, high = box.Min, box.Max
+            else:
+                low = DB.XYZ(min(low.X, box.Min.X), min(low.Y, box.Min.Y),
+                             min(low.Z, box.Min.Z))
+                high = DB.XYZ(max(high.X, box.Max.X), max(high.Y, box.Max.Y),
+                              max(high.Z, box.Max.Z))
+        if low is not None:
+            section = DB.BoundingBoxXYZ()
+            section.Min = low - DB.XYZ(padding, padding, padding)
+            section.Max = high + DB.XYZ(padding, padding, padding)
+            view.SetSectionBox(section)
+            view.IsSectionBoxActive = True
+
+    uidoc.ActiveView = view
+    for ui_view in uidoc.GetOpenUIViews():
+        if ui_view.ViewId == view.Id:
+            ui_view.ZoomToFit()
+            break
+
+
+# =============================================================================
+# Main
+# =============================================================================
+def main():
+    doc = revit.doc
+    uidoc = revit.uidoc
+    if doc.IsFamilyDocument:
+        forms.alert("Run this tool in a project, not in a family.",
+                    title=TITLE, warn_icon=True)
+        return
+
+    panels = collect_panels(doc)
+    if not panels:
+        forms.alert("No electrical equipment with a Panel Name parameter "
+                    "was found in this model.", title=TITLE)
+        return
+    sources = room_sources(doc)
+
+    try:
+        DB.FilteredElementCollector(doc, doc.ActiveView.Id)
+        view_ok = True
+    except Exception:
+        view_ok = False
+    has_selection = uidoc.Selection.GetElementIds().Count > 0
+
+    settings, config = load_settings()
+    while True:
+        form = RoomNameForm(panels, sources, settings, has_selection, view_ok)
+        form.show_dialog()
+        options = form.values
+        if options is None:
+            return
+        for key in DEFAULT_SETTINGS:
+            value = options.get(key, settings[key])
+            settings[key] = ("1" if value else "0") \
+                if isinstance(value, bool) else value
+        save_settings(config, settings)
+
+        source = sources[options["source_index"]]
+        proposals, no_room, other_room = propose(doc, uidoc, panels, source,
+                                                 options)
+        changes = [p for p in proposals if not p.status]
+        if changes:
+            break
+        message = ("No panel needs a new name.\n\n"
+                   "Panels in matching rooms: {}  (unchanged / duplicate / "
+                   "empty: {})\nPanels in other rooms: {}\nPanels where no "
+                   "room was found: {}".format(
+                       len(proposals), len(proposals) - len(changes),
+                       len(other_room), len(no_room)))
+        if no_room and source.to_local is None and len(sources) > 1:
+            message += ("\n\nTip: the rooms may be in a linked model - pick "
+                        "the link under 'Take rooms from'.")
+        if not forms.alert(message + "\n\nChange the options and try again?",
+                           title=TITLE, yes=True, no=True):
+            return
+
+    items = [ChangeItem(p, checked=True) for p in changes]
+    chosen = forms.SelectFromList.show(
+        items, multiselect=True,
+        title=u"{} - {} change(s) - untick any you do not want".format(
+            TITLE, len(changes)),
+        button_name="Rename ticked panels", width=900, height=640)
+    if not chosen:
+        return
+
+    chosen_ids = set(p.id_int for p in chosen)
+    skipped = [p for p in proposals if p.status]
+    for panel in changes:
+        if panel.id_int not in chosen_ids:
+            panel.status = u"Not ticked"
+            skipped.append(panel)
+
+    done, failed = [], []
+    with revit.Transaction("Panel Name from Room"):
+        for panel in chosen:
+            try:
+                if panel.name_parameter.IsReadOnly:
+                    raise Exception("Panel Name is read-only")
+                panel.name_parameter.Set(panel.new_name)
+                panel.status = u"Renamed"
+                done.append(panel)
+            except Exception as error:
+                panel.status = u"Failed: {}".format(error)
+                failed.append(panel)
+
+    if options["chkReport"]:
+        print_report(done, skipped, failed, no_room, other_room, source.label)
+    if options["chkCsv"]:
+        try:
+            path = export_csv(done + skipped + failed)
+        except Exception as error:
+            forms.alert("CSV export failed:\n{}".format(error), title=TITLE,
+                        warn_icon=True)
+        else:
+            if path:
+                print("CSV saved: {}".format(path))
+    if options["chk3D"] and (done or failed):
+        try:
+            show_in_3d(doc, uidoc, done, failed)
+        except Exception as error:
+            forms.alert("The 3D view could not be created:\n{}".format(error),
+                        title=TITLE, warn_icon=True)
+    if options["chkSelect"] and done:
+        uidoc.Selection.SetElementIds(id_list([p.id for p in done]))
+
+    forms.alert(
+        "{} panel(s) renamed.{}{}\n\nOne Undo (Ctrl+Z) reverts the renaming."
+        .format(len(done),
+                "\n{} failed - see the report.".format(len(failed))
+                if failed else "",
+                "\n{} skipped (unchanged / duplicate / not ticked).".format(
+                    len(skipped)) if skipped else ""),
+        title=TITLE)
+
+
+main()
