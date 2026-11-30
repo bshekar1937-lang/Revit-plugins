@@ -85,6 +85,7 @@ DEFAULT_SETTINGS = {
     "unitDigits": "2",
     "floorDigits": "2",
     "separator": "-",
+    "copyParams": "",
     "scope": "model",
     "rename": "differ",
     "chkIgnoreCase": "1",
@@ -691,6 +692,10 @@ FORM_XAML = """
                   <TextBox x:Name="txtSeparator" Width="36" Margin="4,0,0,0"/>
                 </StackPanel>
                 <CheckBox x:Name="chkSkipDuplicates" Content="Skip names already used by another panel"/>
+                <TextBlock Style="{StaticResource Label}" Text="Also write the name to (optional)"/>
+                <TextBox x:Name="txtCopyParams"/>
+                <TextBlock Style="{StaticResource Hint}"
+                           Text="Panel Name is always written. Add other text parameters here, e.g. Mark or a shared parameter your tag reads; separate several with ;"/>
               </StackPanel>
             </Border>
           </StackPanel>
@@ -794,6 +799,7 @@ class RoomNameForm(forms.WPFWindow):
         self.txtUnitDigits.Text = settings["unitDigits"]
         self.txtFloorDigits.Text = settings["floorDigits"]
         self.txtSeparator.Text = settings["separator"]
+        self.txtCopyParams.Text = settings["copyParams"]
         for name in TOGGLES:
             getattr(self, name).IsChecked = is_true(settings[name])
 
@@ -980,6 +986,7 @@ class RoomNameForm(forms.WPFWindow):
         values["unitDigits"] = self.read_digits(self.txtUnitDigits, 2)
         values["floorDigits"] = self.read_digits(self.txtFloorDigits, 2)
         values["separator"] = self.txtSeparator.Text or u""
+        values["copyParams"] = (self.txtCopyParams.Text or u"").strip()
         if self.rbView.IsChecked:
             values["scope"] = "view"
         elif self.rbSelection.IsChecked:
@@ -1016,6 +1023,24 @@ class RoomNameForm(forms.WPFWindow):
             return self.fail("Tick at least one family.")
         self.values = values
         self.Close()
+
+
+def write_copies(panel, parameter_names):
+    """Write the new name into extra INSTANCE text parameters (type
+    parameters are not touched - they would change every panel of the type).
+    Returns the names that could not be written, with the reason."""
+    problems = []
+    for name in parameter_names:
+        parameter = panel.element.LookupParameter(name)
+        if parameter is None:
+            problems.append(u"{} (not on the panel)".format(name))
+        elif parameter.IsReadOnly:
+            problems.append(u"{} (read-only)".format(name))
+        elif parameter.StorageType != DB.StorageType.String:
+            problems.append(u"{} (not a text parameter)".format(name))
+        elif not parameter.Set(panel.new_name):
+            problems.append(u"{} (could not be set)".format(name))
+    return problems
 
 
 # =============================================================================
@@ -1290,6 +1315,8 @@ def main():
             skipped.append(panel)
 
     done, failed = [], []
+    copy_names = [n.strip() for n in options["copyParams"].split(u";")
+                  if n.strip()]
     with revit.Transaction("Panel Name from Room"):
         for panel in chosen:
             try:
@@ -1297,6 +1324,10 @@ def main():
                     raise Exception("Panel Name is read-only")
                 panel.name_parameter.Set(panel.new_name)
                 panel.status = u"Renamed"
+                problems = write_copies(panel, copy_names)
+                if problems:
+                    panel.status = u"Renamed; not copied to {}".format(
+                        u", ".join(problems))
                 done.append(panel)
             except Exception as error:
                 panel.status = u"Failed: {}".format(error)
