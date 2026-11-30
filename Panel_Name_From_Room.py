@@ -22,8 +22,11 @@ __doc__ = (
 #                 contains (default "DB"), level and family tick lists,
 #                 which panels may be renamed (all / only empty names /
 #                 only names that differ).
-#        NAME   - template with tokens {number} {name} {short} {level}
-#                 {old} {mark}, e.g. "DB-{number}" or "DB-{short}"; optional A / B / C suffix
+#        NAME   - building prefix (default "DB-A2") and a template with
+#                 tokens {prefix} {floor} {unit} {number} {name} {short}
+#                 {level} {old} {mark}. Default "{prefix}-L{floor}-{unit}":
+#                 room 304 -> floor 03, unit 04 -> "DB-A2-L03-04"
+#                 (room 1204 -> "DB-A2-L12-04"). Optional A / B / C suffix
 #                 when a room holds more than one panel; skip names that
 #                 would duplicate another panel's name.
 #   2. The room of each panel is found from its location point. Recessed /
@@ -75,7 +78,10 @@ DEFAULT_SETTINGS = {
     "shortContains": "",
     "shortUnticked": "",
     "panelContains": "DB",
-    "template": "DB-{number}",
+    "template": "{prefix}-L{floor}-{unit}",
+    "prefix": "DB-A2",
+    "unitDigits": "2",
+    "floorDigits": "2",
     "separator": "-",
     "scope": "model",
     "rename": "differ",
@@ -89,7 +95,9 @@ DEFAULT_SETTINGS = {
     "chkCsv": "0",
 }
 
-TOKENS = ("number", "name", "short", "level", "old", "mark")
+TOKENS = ("prefix", "floor", "unit", "number", "name", "short", "level",
+          "old", "mark")
+OLD_DEFAULT_TEMPLATES = ("DB-{number}",)   # replaced by the new default
 
 
 # =============================================================================
@@ -148,6 +156,8 @@ def load_settings():
             stored = None
         if stored is not None:
             settings[key] = str(stored)
+    if settings["template"] in OLD_DEFAULT_TEMPLATES:
+        settings["template"] = DEFAULT_SETTINGS["template"]
     return settings, config
 
 
@@ -170,6 +180,23 @@ def suffix_letters(index):
         index, remainder = divmod(index - 1, 26)
         letters = string.ascii_uppercase[remainder] + letters
     return letters
+
+
+def split_room_number(number, unit_digits, floor_digits):
+    """'304' -> ('03', '04'); '1204' -> ('12', '04'); 'A-304' -> ('03', '04').
+    Uses the last run of digits in the room number: the last <unit_digits>
+    digits are the unit, the rest is the floor padded to <floor_digits>.
+    Returns (None, None) when the number has too few digits."""
+    digits = u""
+    for character in reversed(number or u""):
+        if character.isdigit():
+            digits = character + digits
+        elif digits:
+            break
+    if len(digits) <= unit_digits:
+        return None, None
+    floor = digits[:-unit_digits].lstrip(u"0") or u"0"
+    return floor.zfill(floor_digits), digits[-unit_digits:]
 
 
 def fill_template(template, values):
@@ -429,15 +456,24 @@ def propose(doc, uidoc, panels, source, options):
     for members in in_rooms.values():
         members.sort(key=lambda p: p.id_int)
         for index, panel in enumerate(members):
+            floor, unit = split_room_number(panel.room.number,
+                                            options["unitDigits"],
+                                            options["floorDigits"])
+            needs_split = (u"{floor}" in options["template"] or
+                           u"{unit}" in options["template"])
             name = fill_template(options["template"], {
+                "prefix": options["prefix"], "floor": floor or u"",
+                "unit": unit or u"",
                 "number": panel.room.number, "name": panel.room.name,
-                "short": panel.room.short, "level": panel.room.level, "old": panel.old_name,
-                "mark": panel.mark})
+                "short": panel.room.short, "level": panel.room.level,
+                "old": panel.old_name, "mark": panel.mark})
             if options["chkSuffix"] and len(members) > 1:
                 name = u"{}{}{}".format(name, options["separator"],
                                         suffix_letters(index))
             panel.new_name = name
-            if not name:
+            if needs_split and floor is None:
+                panel.status = u"Room number has too few digits"
+            elif not name:
                 panel.status = u"Empty name"
             elif name == panel.old_name:
                 panel.status = u"Unchanged"
@@ -592,10 +628,33 @@ FORM_XAML = """
             <Border Style="{StaticResource Card}">
               <StackPanel>
                 <TextBlock Style="{StaticResource CardTitle}" Text="3  New panel name"/>
-                <TextBlock Style="{StaticResource Label}" Text="Name template" Margin="0,0,0,4"/>
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="10"/>
+                    <ColumnDefinition Width="70"/>
+                    <ColumnDefinition Width="10"/>
+                    <ColumnDefinition Width="70"/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0">
+                    <TextBlock Style="{StaticResource Label}" Text="Building prefix" Margin="0,0,0,4"/>
+                    <TextBox x:Name="txtPrefix"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Style="{StaticResource Label}" Text="Unit digits" Margin="0,0,0,4"/>
+                    <TextBox x:Name="txtUnitDigits"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="4">
+                    <TextBlock Style="{StaticResource Label}" Text="Floor digits" Margin="0,0,0,4"/>
+                    <TextBox x:Name="txtFloorDigits"/>
+                  </StackPanel>
+                </Grid>
+                <TextBlock Style="{StaticResource Hint}"
+                           Text="Room number 304 with 2 unit digits: floor = 03, unit = 04."/>
+                <TextBlock Style="{StaticResource Label}" Text="Name template"/>
                 <TextBox x:Name="txtTemplate"/>
                 <TextBlock Style="{StaticResource Hint}"
-                           Text="Tokens: {number} room number, {name} room name, {short} room Short Name, {level} room level, {old} current panel name, {mark} panel Mark."/>
+                           Text="Tokens: {prefix} building prefix, {floor} floor from room number, {unit} unit from room number, {number} room number, {name} room name, {short} room Short Name, {level} room level, {old} current panel name, {mark} panel Mark."/>
                 <TextBlock x:Name="tbExample" Style="{StaticResource Hint}" Foreground="#1D4ED8"/>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                   <CheckBox x:Name="chkSuffix" Content="More than one panel in a room: add suffix A, B, C after" VerticalAlignment="Center"/>
@@ -701,6 +760,9 @@ class RoomNameForm(forms.WPFWindow):
         self.txtShortContains.Text = settings["shortContains"]
         self.txtPanelContains.Text = settings["panelContains"]
         self.txtTemplate.Text = settings["template"]
+        self.txtPrefix.Text = settings["prefix"]
+        self.txtUnitDigits.Text = settings["unitDigits"]
+        self.txtFloorDigits.Text = settings["floorDigits"]
         self.txtSeparator.Text = settings["separator"]
         for name in TOGGLES:
             getattr(self, name).IsChecked = is_true(settings[name])
@@ -730,6 +792,9 @@ class RoomNameForm(forms.WPFWindow):
                 self.ticker(boxes, False)
 
         self.txtTemplate.TextChanged += self.update_example
+        self.txtPrefix.TextChanged += self.update_example
+        self.txtUnitDigits.TextChanged += self.update_example
+        self.txtFloorDigits.TextChanged += self.update_example
         self.txtSeparator.TextChanged += self.update_example
         self.chkSuffix.Click += self.update_example
         self.update_example(None, None)
@@ -834,11 +899,24 @@ class RoomNameForm(forms.WPFWindow):
             u"Press Reload after changing other filters.".format(
                 len(counts), found))
 
+    @staticmethod
+    def read_digits(textbox, default):
+        try:
+            value = int((textbox.Text or u"").strip())
+        except ValueError:
+            return None
+        return value if 1 <= value <= 6 else None
+
     def update_example(self, sender, args):
-        sample = {"number": u"1204", "name": u"GUEST ROOM", "short": u"GR",
-                  "level": u"Level 12", "old": u"DB-OLD", "mark": u"M1"}
+        unit_digits = self.read_digits(self.txtUnitDigits, 2) or 2
+        floor_digits = self.read_digits(self.txtFloorDigits, 2) or 2
+        floor, unit = split_room_number(u"304", unit_digits, floor_digits)
+        sample = {"prefix": (self.txtPrefix.Text or u"").strip(),
+                  "floor": floor or u"", "unit": unit or u"",
+                  "number": u"304", "name": u"GUEST ROOM", "short": u"GR",
+                  "level": u"Level 3", "old": u"DB-OLD", "mark": u"M1"}
         name = fill_template(self.txtTemplate.Text or u"", sample)
-        text = u"Example (room 1204 GUEST ROOM, Short Name GR): {}".format(
+        text = u"Example (room 304 GUEST ROOM, Short Name GR): {}".format(
             name or u"(empty)")
         if self.chkSuffix.IsChecked:
             text += u"   two panels: {0}{1}A, {0}{1}B".format(
@@ -868,6 +946,9 @@ class RoomNameForm(forms.WPFWindow):
         values["shortUnticked"] = u"|".join(sorted(unticked))
         values["panelContains"] = self.txtPanelContains.Text or u""
         values["template"] = (self.txtTemplate.Text or u"").strip()
+        values["prefix"] = (self.txtPrefix.Text or u"").strip()
+        values["unitDigits"] = self.read_digits(self.txtUnitDigits, 2)
+        values["floorDigits"] = self.read_digits(self.txtFloorDigits, 2)
         values["separator"] = self.txtSeparator.Text or u""
         if self.rbView.IsChecked:
             values["scope"] = "view"
@@ -882,8 +963,14 @@ class RoomNameForm(forms.WPFWindow):
                                  if b.IsChecked)
 
         if not values["template"]:
-            return self.fail("Enter a name template, e.g. DB-{number}.")
-        if not any(u"{" + t + u"}" in values["template"] for t in TOKENS):
+            return self.fail("Enter a name template, e.g. {prefix}-L{floor}-{unit}.")
+        if values["unitDigits"] is None or values["floorDigits"] is None:
+            return self.fail("Unit digits and floor digits must be whole "
+                             "numbers from 1 to 6.")
+        if u"{prefix}" in values["template"] and not values["prefix"]:
+            return self.fail("Enter the building prefix, e.g. DB-A2.")
+        if not any(u"{" + t + u"}" in values["template"]
+                   for t in TOKENS if t != "prefix"):
             return self.fail("The template needs at least one token such as "
                              "{number} - otherwise every panel gets the same "
                              "name.")
