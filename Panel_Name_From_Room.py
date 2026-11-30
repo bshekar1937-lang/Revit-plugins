@@ -32,8 +32,11 @@ __doc__ = (
 #   2. The room of each panel is found from its location point. Recessed /
 #      wall-mounted panels whose point lies inside the wall are found by
 #      probing a little in front of / behind the panel and higher up.
-#   3. Every proposed change "old -> new" is listed for you to tick or
-#      untick before anything is written.
+#   3. PREVIEW TABLE: every panel is listed with its EXISTING Panel Name
+#      next to the NEW name built from its room, plus room number / name /
+#      Short Name, level and status. Search, sort by any column, show or
+#      hide unchanged / skipped panels, tick or untick rows - nothing is
+#      written until you press "Rename ticked panels".
 #   4. Panel Name is written in ONE transaction (a single Ctrl+Z undoes it).
 #   5. Report in the pyRevit output window (clickable ids), optional CSV,
 #      optional selection and 3D view of the renamed panels.
@@ -56,7 +59,10 @@ import clr
 clr.AddReference("PresentationFramework")
 clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
+clr.AddReference("System.Data")
+from System import Boolean, Int64, String
 from System.Collections.Generic import List
+from System.Data import DataTable
 from System.Windows import SystemParameters, Thickness
 from System.Windows.Controls import CheckBox, TextBlock
 from System.Windows.Media import Brushes
@@ -1046,14 +1052,226 @@ def write_copies(panel, parameter_names):
 # =============================================================================
 # Confirmation list
 # =============================================================================
-class ChangeItem(forms.TemplateListItem):
-    @property
-    def name(self):
-        panel = self.item
-        return u"{}  →  {}      [room {} {} | short {} | {} | id {}]".format(
-            panel.old_name or u"(empty)", panel.new_name, panel.room.number,
-            panel.room.name, panel.room.short or u"-", panel.level,
-            panel.id_int)
+PREVIEW_XAML = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Panel Name from Room - Preview" Width="1200" Height="700"
+        WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
+        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
+        Foreground="#1E293B" UseLayoutRounding="True">
+  <DockPanel Margin="14">
+    <TextBlock x:Name="tbSummary" DockPanel.Dock="Top" FontSize="13"
+               TextWrapping="Wrap" Margin="0,0,0,8"/>
+
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+      <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+        <CheckBox x:Name="chkShowAll" VerticalAlignment="Center"
+                  Content="Show unchanged / skipped panels" Margin="12,0,12,0"/>
+        <Button x:Name="btnTickAll" Content="Tick all" Padding="10,3" Margin="0,0,6,0"/>
+        <Button x:Name="btnTickNone" Content="Untick all" Padding="10,3"/>
+      </StackPanel>
+      <TextBlock Text="Search" VerticalAlignment="Center" Margin="0,0,8,0"
+                 FontWeight="SemiBold"/>
+      <TextBox x:Name="txtSearch" Height="28" VerticalContentAlignment="Center"
+               Padding="6,0"/>
+    </DockPanel>
+
+    <Grid DockPanel.Dock="Bottom" Margin="0,10,0,0">
+      <TextBlock x:Name="tbCount" VerticalAlignment="Center" Foreground="#334155"
+                 Margin="0,0,330,0" TextWrapping="Wrap"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="btnCancel" Content="Cancel" Width="90" Height="32"
+                Margin="0,0,8,0" IsCancel="True"/>
+        <Button x:Name="btnApply" Content="Rename ticked panels" Width="180"
+                Height="32" IsDefault="True" Background="#2563EB"
+                Foreground="White" BorderBrush="#1D4ED8" FontWeight="SemiBold"/>
+      </StackPanel>
+    </Grid>
+
+    <DataGrid x:Name="grid" AutoGenerateColumns="False" CanUserAddRows="False"
+              CanUserDeleteRows="False" HeadersVisibility="Column"
+              GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#E2E8F0"
+              RowHeight="26" Background="White" BorderBrush="#CBD5E1"
+              SelectionMode="Extended" SelectionUnit="FullRow">
+      <DataGrid.ColumnHeaderStyle>
+        <Style TargetType="DataGridColumnHeader">
+          <Setter Property="Background" Value="#E2E8F0"/>
+          <Setter Property="FontWeight" Value="SemiBold"/>
+          <Setter Property="Padding" Value="6,5"/>
+          <Setter Property="BorderBrush" Value="#CBD5E1"/>
+          <Setter Property="BorderThickness" Value="0,0,1,0"/>
+        </Style>
+      </DataGrid.ColumnHeaderStyle>
+      <DataGrid.RowStyle>
+        <Style TargetType="DataGridRow">
+          <Style.Triggers>
+            <DataTrigger Binding="{Binding CanApply}" Value="False">
+              <Setter Property="Foreground" Value="#94A3B8"/>
+              <Setter Property="Background" Value="#F8FAFC"/>
+            </DataTrigger>
+          </Style.Triggers>
+        </Style>
+      </DataGrid.RowStyle>
+      <DataGrid.Columns>
+        <DataGridTemplateColumn Header="Apply" Width="52" SortMemberPath="Apply">
+          <DataGridTemplateColumn.CellTemplate>
+            <DataTemplate>
+              <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center"
+                        IsChecked="{Binding Apply, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                        IsEnabled="{Binding CanApply}"/>
+            </DataTemplate>
+          </DataGridTemplateColumn.CellTemplate>
+        </DataGridTemplateColumn>
+        <DataGridTextColumn Header="Existing Panel Name" Binding="{Binding Existing}"
+                            IsReadOnly="True" Width="170"/>
+        <DataGridTextColumn Header="New Panel Name" Binding="{Binding New}"
+                            IsReadOnly="True" Width="170">
+          <DataGridTextColumn.ElementStyle>
+            <Style TargetType="TextBlock">
+              <Setter Property="FontWeight" Value="SemiBold"/>
+              <Setter Property="Foreground" Value="#1D4ED8"/>
+            </Style>
+          </DataGridTextColumn.ElementStyle>
+        </DataGridTextColumn>
+        <DataGridTextColumn Header="Room No." Binding="{Binding RoomNo}" IsReadOnly="True" Width="75"/>
+        <DataGridTextColumn Header="Room Name" Binding="{Binding RoomName}" IsReadOnly="True" Width="160"/>
+        <DataGridTextColumn Header="Short Name" Binding="{Binding Short}" IsReadOnly="True" Width="90"/>
+        <DataGridTextColumn Header="Level" Binding="{Binding Level}" IsReadOnly="True" Width="95"/>
+        <DataGridTextColumn Header="Status" Binding="{Binding Status}" IsReadOnly="True" Width="170"/>
+        <DataGridTextColumn Header="Family : Type" Binding="{Binding FamilyType}" IsReadOnly="True" Width="*"/>
+        <DataGridTextColumn Header="Element Id" Binding="{Binding Id}" IsReadOnly="True" Width="80"/>
+      </DataGrid.Columns>
+    </DataGrid>
+  </DockPanel>
+</Window>
+"""
+
+STATUS_WILL_RENAME = u"Will be renamed"
+
+
+class PreviewWindow(forms.WPFWindow):
+    """Existing value vs new value for every panel; returns the ids of the
+    ticked rows in self.result_ids (None = cancelled)."""
+
+    def __init__(self, changes, skipped, info_rows, source_label):
+        forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
+        self.result_ids = None
+        try:
+            self.MaxHeight = SystemParameters.WorkArea.Height - 20
+        except Exception:
+            pass
+
+        table = DataTable("Preview")
+        for name, kind in (("Apply", Boolean), ("CanApply", Boolean),
+                           ("Existing", String), ("New", String),
+                           ("RoomNo", String), ("RoomName", String),
+                           ("Short", String), ("Level", String),
+                           ("Status", String), ("FamilyType", String),
+                           ("Id", Int64)):
+            table.Columns.Add(name, kind)
+
+        def add(panel, room, new_name, status, can_apply):
+            row = table.NewRow()
+            row["Apply"] = can_apply
+            row["CanApply"] = can_apply
+            row["Existing"] = panel.old_name or u"(empty)"
+            row["New"] = new_name or u""
+            row["RoomNo"] = room.number if room else u""
+            row["RoomName"] = room.name if room else u""
+            row["Short"] = room.short if room else u""
+            row["Level"] = panel.level
+            row["Status"] = status
+            row["FamilyType"] = u"{} : {}".format(panel.family,
+                                                   panel.type_name)
+            row["Id"] = panel.id_int
+            table.Rows.Add(row)
+
+        for panel in changes:
+            add(panel, panel.room, panel.new_name, STATUS_WILL_RENAME, True)
+        for panel in skipped:
+            add(panel, panel.room, panel.new_name, panel.status, False)
+        for panel, room, status in info_rows:
+            add(panel, room, u"", status, False)
+
+        self.table = table
+        self.view = table.DefaultView
+        self.view.Sort = "CanApply DESC, Level ASC, RoomNo ASC"
+        self.grid.ItemsSource = self.view
+        self.change_count = len(changes)
+
+        self.tbSummary.Text = (
+            u"Rooms from {}.  {} panel(s) will get a new name based on their "
+            u"room; {} other panel(s) are unchanged or skipped. Existing "
+            u"value on the left, new value in blue.".format(
+                source_label, len(changes), len(skipped) + len(info_rows)))
+
+        table.ColumnChanged += self.on_column_changed
+        self.txtSearch.TextChanged += self.apply_filter
+        self.chkShowAll.Click += self.apply_filter
+        self.btnTickAll.Click += self.tick_visible(True)
+        self.btnTickNone.Click += self.tick_visible(False)
+        self.btnApply.Click += self.on_apply
+        self.btnCancel.Click += lambda s, e: self.Close()
+        self.apply_filter(None, None)
+
+    @staticmethod
+    def like_text(text):
+        text = text.replace(u"'", u"''")
+        return u"".join(u"[" + c + u"]" if c in u"[]%*" else c for c in text)
+
+    def apply_filter(self, sender, args):
+        parts = []
+        if not self.chkShowAll.IsChecked:
+            parts.append(u"CanApply = true")
+        search = (self.txtSearch.Text or u"").strip()
+        if search:
+            pattern = self.like_text(search)
+            columns = ("Existing", "New", "RoomNo", "RoomName", "Short",
+                       "Level", "Status", "FamilyType")
+            parts.append(u"(" + u" OR ".join(
+                u"[{}] LIKE '%{}%'".format(c, pattern) for c in columns) +
+                u" OR CONVERT([Id], 'System.String') LIKE '%{}%')".format(
+                    pattern))
+        try:
+            self.view.RowFilter = u" AND ".join(parts)
+        except Exception:
+            self.view.RowFilter = u"CanApply = true" \
+                if not self.chkShowAll.IsChecked else u""
+        self.update_count()
+
+    def ticked_ids(self):
+        return set(int(row["Id"]) for row in self.table.Rows
+                   if row["CanApply"] and row["Apply"])
+
+    def update_count(self):
+        self.tbCount.Foreground = Brushes.DimGray
+        self.tbCount.Text = u"{} of {} change(s) ticked  |  {} row(s) " \
+                            u"shown".format(len(self.ticked_ids()),
+                                            self.change_count,
+                                            self.view.Count)
+
+    def on_column_changed(self, sender, args):
+        if args.Column.ColumnName == "Apply":
+            self.update_count()
+
+    def tick_visible(self, state):
+        def handler(sender, args):
+            self.grid.CommitEdit()
+            for row_view in list(self.view):
+                if row_view.Row["CanApply"]:
+                    row_view.Row["Apply"] = state
+            self.update_count()
+        return handler
+
+    def on_apply(self, sender, args):
+        self.grid.CommitEdit()
+        ids = self.ticked_ids()
+        if not ids:
+            self.tbCount.Text = u"Tick at least one panel to rename."
+            self.tbCount.Foreground = Brushes.Firebrick
+            return
+        self.result_ids = ids
+        self.Close()
 
 
 # =============================================================================
@@ -1298,17 +1516,20 @@ def main():
                            title=TITLE, yes=True, no=True):
             return
 
-    items = [ChangeItem(p, checked=True) for p in changes]
-    chosen = forms.SelectFromList.show(
-        items, multiselect=True,
-        title=u"{} - {} change(s) - untick any you do not want".format(
-            TITLE, len(changes)),
-        button_name="Rename ticked panels", width=900, height=640)
-    if not chosen:
+    skipped = [p for p in proposals if p.status]
+    short_label = options["shortParam"] or u"Short Name"
+    info_rows = ([(p, getattr(p, "short_room", None),
+                   u"Room has no {}".format(short_label)) for p in no_short] +
+                 [(p, None, u"Room does not match the filters")
+                  for p in other_room] +
+                 [(p, None, u"No room found") for p in no_room])
+    preview = PreviewWindow(changes, skipped, info_rows, source.label)
+    preview.show_dialog()
+    if not preview.result_ids:
         return
 
-    chosen_ids = set(p.id_int for p in chosen)
-    skipped = [p for p in proposals if p.status]
+    chosen_ids = preview.result_ids
+    chosen = [p for p in changes if p.id_int in chosen_ids]
     for panel in changes:
         if panel.id_int not in chosen_ids:
             panel.status = u"Not ticked"
