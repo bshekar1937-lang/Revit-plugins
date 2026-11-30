@@ -3,7 +3,7 @@ __title__ = "Panel Name\nfrom Room"
 __doc__ = (
     "Name DB panels after the room they stand in (e.g. guest rooms). Rooms "
     "can come from this model or a linked model. Filter rooms by name / "
-    "number and panels by level / family, build the name from a template "
+    "number / Short Name and panels by level / family, build the name from a template "
     "such as DB-{number}, review every change, then write Panel Name."
 )
 
@@ -14,13 +14,14 @@ __doc__ = (
 #   1. A dialog collects:
 #        ROOMS  - source (this model or a loaded Revit link), room name
 #                 contains (default "GUEST"), room number contains, ignore
-#                 case.
+#                 case, only rooms whose "Short Name" parameter (name
+#                 editable) has a value, optional Short Name contains.
 #        PANELS - scope (model / active view / selection), family or type
 #                 contains (default "DB"), level and family tick lists,
 #                 which panels may be renamed (all / only empty names /
 #                 only names that differ).
-#        NAME   - template with tokens {number} {name} {level} {old}
-#                 {mark}, e.g. "DB-{number}"; optional A / B / C suffix
+#        NAME   - template with tokens {number} {name} {short} {level}
+#                 {old} {mark}, e.g. "DB-{number}" or "DB-{short}"; optional A / B / C suffix
 #                 when a room holds more than one panel; skip names that
 #                 would duplicate another panel's name.
 #   2. The room of each panel is found from its location point. Recessed /
@@ -61,19 +62,22 @@ PROBE_HEIGHTS_MM = (0.0, 500.0, 1500.0)    # above the location point
 COLOUR_DONE = (40, 170, 70)
 COLOUR_FAILED = (220, 30, 30)
 
-TOGGLES = ["chkIgnoreCase", "chkSuffix", "chkSkipDuplicates",
+TOGGLES = ["chkIgnoreCase", "chkShortName", "chkSuffix", "chkSkipDuplicates",
            "chkReport", "chkSelect", "chk3D", "chkCsv"]
 
 DEFAULT_SETTINGS = {
     "source": "",
     "roomName": "GUEST",
     "roomNumber": "",
+    "shortParam": "Short Name",
+    "shortContains": "",
     "panelContains": "DB",
     "template": "DB-{number}",
     "separator": "-",
     "scope": "model",
     "rename": "differ",
     "chkIgnoreCase": "1",
+    "chkShortName": "1",
     "chkSuffix": "1",
     "chkSkipDuplicates": "1",
     "chkReport": "1",
@@ -82,7 +86,7 @@ DEFAULT_SETTINGS = {
     "chkCsv": "0",
 }
 
-TOKENS = ("number", "name", "level", "old", "mark")
+TOKENS = ("number", "name", "short", "level", "old", "mark")
 
 
 # =============================================================================
@@ -194,13 +198,29 @@ class PanelRecord(object):
 
 
 class RoomInfo(object):
-    def __init__(self, room):
+    def __init__(self, room, short_parameter):
         self.key = element_id_value(room.Id)
         self.number = room.Number or u""
         parameter = room.get_Parameter(DB.BuiltInParameter.ROOM_NAME)
         self.name = (parameter.AsString() or u"") if parameter else u""
         level = room.Level
         self.level = level.Name if level is not None else u""
+        self.short = room_parameter_text(room, short_parameter)
+
+
+def room_parameter_text(room, parameter_name):
+    """Text of a room parameter ("Short Name"); "" when the room does not
+    have it or it is empty."""
+    if not parameter_name:
+        return u""
+    parameter = room.LookupParameter(parameter_name)
+    if parameter is None or not parameter.HasValue:
+        return u""
+    if parameter.StorageType == DB.StorageType.String:
+        value = parameter.AsString()
+    else:
+        value = parameter.AsValueString()
+    return (value or u"").strip()
 
 
 def level_name(doc, element):
@@ -339,7 +359,7 @@ def text_match(value, wanted, ignore_case):
 
 def propose(doc, uidoc, panels, source, options):
     """Fill room / new_name / status on the filtered panels.
-    Returns (proposals, no_room, other_room)."""
+    Returns (proposals, no_room, other_room, no_short)."""
     scope_ids = None
     if options["scope"] == "view":
         scope_ids = set(
@@ -352,7 +372,7 @@ def propose(doc, uidoc, panels, source, options):
 
     ignore_case = options["chkIgnoreCase"]
     in_rooms = {}
-    no_room, other_room = [], []
+    no_room, other_room, no_short = [], [], []
     for panel in panels:
         panel.room = None
         panel.new_name = None
@@ -372,9 +392,16 @@ def propose(doc, uidoc, panels, source, options):
         if room is None:
             no_room.append(panel)
             continue
-        info = RoomInfo(room)
+        info = RoomInfo(room, options["shortParam"])
         if not (text_match(info.name, options["roomName"], ignore_case) and
                 text_match(info.number, options["roomNumber"], ignore_case)):
+            other_room.append(panel)
+            continue
+        if options["chkShortName"] and not info.short:
+            panel.short_room = info
+            no_short.append(panel)
+            continue
+        if not text_match(info.short, options["shortContains"], ignore_case):
             other_room.append(panel)
             continue
         panel.room = info
@@ -386,7 +413,7 @@ def propose(doc, uidoc, panels, source, options):
         for index, panel in enumerate(members):
             name = fill_template(options["template"], {
                 "number": panel.room.number, "name": panel.room.name,
-                "level": panel.room.level, "old": panel.old_name,
+                "short": panel.room.short, "level": panel.room.level, "old": panel.old_name,
                 "mark": panel.mark})
             if options["chkSuffix"] and len(members) > 1:
                 name = u"{}{}{}".format(name, options["separator"],
@@ -415,7 +442,7 @@ def propose(doc, uidoc, panels, source, options):
                 taken[key] = [panel]
 
     proposals.sort(key=lambda p: (p.level.upper(), p.room.number, p.id_int))
-    return proposals, no_room, other_room
+    return proposals, no_room, other_room, no_short
 
 
 # =============================================================================
@@ -519,9 +546,14 @@ FORM_XAML = """
                 <TextBox x:Name="txtRoomName"/>
                 <TextBlock Style="{StaticResource Label}" Text="Room number contains (optional)"/>
                 <TextBox x:Name="txtRoomNumber"/>
+                <TextBlock Style="{StaticResource Label}" Text="Short Name parameter"/>
+                <TextBox x:Name="txtShortParam"/>
+                <CheckBox x:Name="chkShortName" Content="Only rooms where this parameter has a value" Margin="0,6,0,0"/>
+                <TextBlock Style="{StaticResource Label}" Text="Short Name contains (optional)"/>
+                <TextBox x:Name="txtShortContains"/>
                 <CheckBox x:Name="chkIgnoreCase" Content="Ignore upper / lower case" Margin="0,8,0,0"/>
                 <TextBlock Style="{StaticResource Hint}"
-                           Text="Leave both texts empty to use every room."/>
+                           Text="Empty texts are not used as filters. The Short Name value is available as {short} in the name template."/>
               </StackPanel>
             </Border>
 
@@ -531,7 +563,7 @@ FORM_XAML = """
                 <TextBlock Style="{StaticResource Label}" Text="Name template" Margin="0,0,0,4"/>
                 <TextBox x:Name="txtTemplate"/>
                 <TextBlock Style="{StaticResource Hint}"
-                           Text="Tokens: {number} room number, {name} room name, {level} room level, {old} current panel name, {mark} panel Mark."/>
+                           Text="Tokens: {number} room number, {name} room name, {short} room Short Name, {level} room level, {old} current panel name, {mark} panel Mark."/>
                 <TextBlock x:Name="tbExample" Style="{StaticResource Hint}" Foreground="#1D4ED8"/>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                   <CheckBox x:Name="chkSuffix" Content="More than one panel in a room: add suffix A, B, C after" VerticalAlignment="Center"/>
@@ -628,6 +660,8 @@ class RoomNameForm(forms.WPFWindow):
 
         self.txtRoomName.Text = settings["roomName"]
         self.txtRoomNumber.Text = settings["roomNumber"]
+        self.txtShortParam.Text = settings["shortParam"]
+        self.txtShortContains.Text = settings["shortContains"]
         self.txtPanelContains.Text = settings["panelContains"]
         self.txtTemplate.Text = settings["template"]
         self.txtSeparator.Text = settings["separator"]
@@ -692,10 +726,11 @@ class RoomNameForm(forms.WPFWindow):
         return handler
 
     def update_example(self, sender, args):
-        sample = {"number": u"1204", "name": u"GUEST ROOM",
+        sample = {"number": u"1204", "name": u"GUEST ROOM", "short": u"GR",
                   "level": u"Level 12", "old": u"DB-OLD", "mark": u"M1"}
         name = fill_template(self.txtTemplate.Text or u"", sample)
-        text = u"Example (room 1204 GUEST ROOM): {}".format(name or u"(empty)")
+        text = u"Example (room 1204 GUEST ROOM, Short Name GR): {}".format(
+            name or u"(empty)")
         if self.chkSuffix.IsChecked:
             text += u"   two panels: {0}{1}A, {0}{1}B".format(
                 name, self.txtSeparator.Text or u"")
@@ -713,6 +748,8 @@ class RoomNameForm(forms.WPFWindow):
         values["source_index"] = self.cbSource.SelectedIndex
         values["roomName"] = self.txtRoomName.Text or u""
         values["roomNumber"] = self.txtRoomNumber.Text or u""
+        values["shortParam"] = (self.txtShortParam.Text or u"").strip()
+        values["shortContains"] = self.txtShortContains.Text or u""
         values["panelContains"] = self.txtPanelContains.Text or u""
         values["template"] = (self.txtTemplate.Text or u"").strip()
         values["separator"] = self.txtSeparator.Text or u""
@@ -734,6 +771,10 @@ class RoomNameForm(forms.WPFWindow):
             return self.fail("The template needs at least one token such as "
                              "{number} - otherwise every panel gets the same "
                              "name.")
+        uses_short = (values["chkShortName"] or values["shortContains"].strip()
+                      or u"{short}" in values["template"])
+        if uses_short and not values["shortParam"]:
+            return self.fail("Enter the room parameter name for Short Name.")
         if not values["levels"]:
             return self.fail("Tick at least one level.")
         if not values["families"]:
@@ -749,23 +790,26 @@ class ChangeItem(forms.TemplateListItem):
     @property
     def name(self):
         panel = self.item
-        return u"{}  →  {}      [room {} {} | {} | id {}]".format(
+        return u"{}  →  {}      [room {} {} | short {} | {} | id {}]".format(
             panel.old_name or u"(empty)", panel.new_name, panel.room.number,
-            panel.room.name, panel.level, panel.id_int)
+            panel.room.name, panel.room.short or u"-", panel.level,
+            panel.id_int)
 
 
 # =============================================================================
 # Report, CSV, 3D
 # =============================================================================
-def print_report(done, skipped, failed, no_room, other_room, source):
+def print_report(done, skipped, failed, no_room, other_room, no_short,
+                 source, short_parameter):
     output = script.get_output()
     output.set_title(TITLE)
     output.print_md("# Panel Name from Room")
     output.print_md(
         "Rooms from **{}**: **{}** panel(s) renamed, **{}** skipped, "
-        "**{}** failed. Panels not in a matching room: **{}**, no room "
-        "found: **{}**.".format(source, len(done), len(skipped), len(failed),
-                                len(other_room), len(no_room)))
+        "**{}** failed. Panels not in a matching room: **{}**, in a room "
+        "without {}: **{}**, no room found: **{}**.".format(
+            source, len(done), len(skipped), len(failed), len(other_room),
+            short_parameter or "Short Name", len(no_short), len(no_room)))
 
     def table(title, rows_panels, with_change=True):
         if not rows_panels:
@@ -776,12 +820,14 @@ def print_report(done, skipped, failed, no_room, other_room, source):
             row = [output.linkify(p.id), p.old_name or u"-"]
             if with_change:
                 row += [p.new_name or u"-", room.number if room else u"-",
-                        room.name if room else u"-", p.status]
+                        room.name if room else u"-",
+                        (room.short or u"-") if room else u"-", p.status]
             row += [p.level, p.family, p.type_name]
             rows.append(row)
         columns = ["Element", "Old name"]
         if with_change:
-            columns += ["New name", "Room no.", "Room name", "Status"]
+            columns += ["New name", "Room no.", "Room name", "Short Name",
+                        "Status"]
         columns += ["Level", "Family", "Type"]
         output.print_md(u"## {}  {}".format(
             html_escape(title),
@@ -790,6 +836,19 @@ def print_report(done, skipped, failed, no_room, other_room, source):
 
     table("Renamed", done)
     table("Skipped / failed", skipped + failed)
+    if no_short:
+        rows = []
+        for p in no_short:
+            room = p.short_room
+            rows.append([output.linkify(p.id), p.old_name or u"-",
+                         room.number, room.name, p.level, p.family,
+                         p.type_name])
+        output.print_md(u"## Room has no {}  {}".format(
+            html_escape(short_parameter or u"Short Name"),
+            output.linkify([p.id for p in no_short], title="select")))
+        output.print_table(rows, columns=["Element", "Old name", "Room no.",
+                                          "Room name", "Level", "Family",
+                                          "Type"])
     table("No room found at the panel", no_room, with_change=False)
 
 
@@ -805,13 +864,13 @@ def export_csv(panels):
     if not path:
         return None
     lines = [u"Element Id,Old name,New name,Room number,Room name,"
-             u"Room level,Status,Level,Family,Type"]
+             u"Room Short Name,Room level,Status,Level,Family,Type"]
     for p in panels:
         room = p.room
         lines.append(u",".join(csv_cell(v) for v in (
             p.id_int, p.old_name, p.new_name,
             room.number if room else u"", room.name if room else u"",
-            room.level if room else u"", p.status, p.level, p.family,
+            room.short if room else u"", room.level if room else u"", p.status, p.level, p.family,
             p.type_name)))
     with io.open(path, "w", encoding="utf-8-sig") as handle:
         handle.write(u"\n".join(lines) + u"\n")
@@ -960,17 +1019,18 @@ def main():
         save_settings(config, settings)
 
         source = sources[options["source_index"]]
-        proposals, no_room, other_room = propose(doc, uidoc, panels, source,
-                                                 options)
+        proposals, no_room, other_room, no_short = propose(
+            doc, uidoc, panels, source, options)
         changes = [p for p in proposals if not p.status]
         if changes:
             break
         message = ("No panel needs a new name.\n\n"
                    "Panels in matching rooms: {}  (unchanged / duplicate / "
-                   "empty: {})\nPanels in other rooms: {}\nPanels where no "
-                   "room was found: {}".format(
+                   "empty: {})\nPanels in other rooms: {}\nPanels in rooms "
+                   "without {}: {}\nPanels where no room was found: {}".format(
                        len(proposals), len(proposals) - len(changes),
-                       len(other_room), len(no_room)))
+                       len(other_room), options["shortParam"] or "Short Name",
+                       len(no_short), len(no_room)))
         if no_room and source.to_local is None and len(sources) > 1:
             message += ("\n\nTip: the rooms may be in a linked model - pick "
                         "the link under 'Take rooms from'.")
@@ -1008,7 +1068,8 @@ def main():
                 failed.append(panel)
 
     if options["chkReport"]:
-        print_report(done, skipped, failed, no_room, other_room, source.label)
+        print_report(done, skipped, failed, no_room, other_room, no_short,
+                     source.label, options["shortParam"])
     if options["chkCsv"]:
         try:
             path = export_csv(done + skipped + failed)
