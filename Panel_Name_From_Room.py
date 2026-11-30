@@ -15,7 +15,9 @@ __doc__ = (
 #        ROOMS  - source (this model or a loaded Revit link), room name
 #                 contains (default "GUEST"), room number contains, ignore
 #                 case, only rooms whose "Short Name" parameter (name
-#                 editable) has a value, optional Short Name contains.
+#                 editable) has a value, optional Short Name contains,
+#                 tick list of the Short Name values found in the rooms
+#                 that hold panels (untick values to leave them out).
 #        PANELS - scope (model / active view / selection), family or type
 #                 contains (default "DB"), level and family tick lists,
 #                 which panels may be renamed (all / only empty names /
@@ -71,6 +73,7 @@ DEFAULT_SETTINGS = {
     "roomNumber": "",
     "shortParam": "Short Name",
     "shortContains": "",
+    "shortUnticked": "",
     "panelContains": "DB",
     "template": "DB-{number}",
     "separator": "-",
@@ -328,7 +331,18 @@ def probe_points(element):
     return points
 
 
+ROOM_CACHE = {}
+
+
 def find_room(source, panel):
+    """Room holding the panel (cached per room source)."""
+    key = (source.label, panel.id_int)
+    if key not in ROOM_CACHE:
+        ROOM_CACHE[key] = locate_room(source, panel)
+    return ROOM_CACHE[key]
+
+
+def locate_room(source, panel):
     # Host-model rooms: Revit's own room of the instance first (honours the
     # family's Room Calculation Point).
     if source.to_local is None:
@@ -402,6 +416,10 @@ def propose(doc, uidoc, panels, source, options):
             no_short.append(panel)
             continue
         if not text_match(info.short, options["shortContains"], ignore_case):
+            other_room.append(panel)
+            continue
+        if options["shortValues"] is not None and \
+                info.short not in options["shortValues"]:
             other_room.append(panel)
             continue
         panel.room = info
@@ -551,6 +569,20 @@ FORM_XAML = """
                 <CheckBox x:Name="chkShortName" Content="Only rooms where this parameter has a value" Margin="0,6,0,0"/>
                 <TextBlock Style="{StaticResource Label}" Text="Short Name contains (optional)"/>
                 <TextBox x:Name="txtShortContains"/>
+                <DockPanel Margin="0,8,0,4">
+                  <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                    <Button x:Name="btnShortAll" Content="All" Style="{StaticResource Small}"/>
+                    <Button x:Name="btnShortNone" Content="None" Style="{StaticResource Small}"/>
+                    <Button x:Name="btnShortReload" Content="Reload" Style="{StaticResource Small}"/>
+                  </StackPanel>
+                  <TextBlock Style="{StaticResource Label}" Text="Short Names of rooms with panels" Margin="0" VerticalAlignment="Center"/>
+                </DockPanel>
+                <Border Style="{StaticResource TickList}" Height="130">
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="spShort"/>
+                  </ScrollViewer>
+                </Border>
+                <TextBlock x:Name="tbShortInfo" Style="{StaticResource Hint}"/>
                 <CheckBox x:Name="chkIgnoreCase" Content="Ignore upper / lower case" Margin="0,8,0,0"/>
                 <TextBlock Style="{StaticResource Hint}"
                            Text="Empty texts are not used as filters. The Short Name value is available as {short} in the name template."/>
@@ -645,7 +677,12 @@ class RoomNameForm(forms.WPFWindow):
     def __init__(self, panels, sources, settings, has_selection, view_ok):
         forms.WPFWindow.__init__(self, FORM_XAML, literal_string=True)
         self.sources = sources
+        self.panels = panels
         self.values = None
+        self.short_boxes = []
+        self.short_key = None       # (source, parameter) the list was built for
+        self.short_unticked = set(v for v in settings["shortUnticked"].split("|")
+                                  if v) if settings["shortUnticked"] else set()
         try:
             self.MaxHeight = SystemParameters.WorkArea.Height - 20
         except Exception:
@@ -697,6 +734,13 @@ class RoomNameForm(forms.WPFWindow):
         self.chkSuffix.Click += self.update_example
         self.update_example(None, None)
 
+        self.btnShortAll.Click += self.ticker_short(True)
+        self.btnShortNone.Click += self.ticker_short(False)
+        self.btnShortReload.Click += self.load_short_names
+        self.cbSource.SelectionChanged += self.load_short_names
+        self.txtShortParam.LostFocus += self.reload_if_changed
+        self.load_short_names(None, None)
+
         self.btnFind.Click += self.on_find
         self.btnCancel.Click += lambda s, e: self.Close()
         self.tbStatus.Text = u"{} electrical equipment element(s) with a " \
@@ -725,6 +769,71 @@ class RoomNameForm(forms.WPFWindow):
                 box.IsChecked = state
         return handler
 
+    def ticker_short(self, state):
+        def handler(sender, args):
+            for box in self.short_boxes:
+                box.IsChecked = state
+        return handler
+
+    def current_short_key(self):
+        return (self.cbSource.SelectedIndex,
+                (self.txtShortParam.Text or u"").strip())
+
+    def reload_if_changed(self, sender, args):
+        if self.short_key != self.current_short_key():
+            self.load_short_names(None, None)
+
+    def load_short_names(self, sender, args):
+        """Fill the Short Name tick list from the rooms that hold panels
+        passing the current panel and room-name / number filters."""
+        if self.short_boxes:        # keep what the user unticked
+            self.short_unticked = set(b.Tag for b in self.short_boxes
+                                      if not b.IsChecked)
+        self.spShort.Children.Clear()
+        self.short_boxes = []
+        self.short_key = self.current_short_key()
+        source = self.sources[self.cbSource.SelectedIndex]
+        parameter = self.short_key[1]
+        if not parameter:
+            self.tbShortInfo.Text = u"Enter the Short Name parameter, then Reload."
+            return
+        ignore_case = bool(self.chkIgnoreCase.IsChecked)
+        levels = set(b.Tag for b in self.level_boxes if b.IsChecked)
+        families = set(b.Tag for b in self.family_boxes if b.IsChecked)
+        counts = {}
+        found = 0
+        for panel in self.panels:
+            if panel.level not in levels or panel.family not in families:
+                continue
+            if not text_match(u"{} {}".format(panel.family, panel.type_name),
+                              self.txtPanelContains.Text or u"", ignore_case):
+                continue
+            room = find_room(source, panel)
+            if room is None:
+                continue
+            info = RoomInfo(room, parameter)
+            if not (text_match(info.name, self.txtRoomName.Text or u"",
+                               ignore_case) and
+                    text_match(info.number, self.txtRoomNumber.Text or u"",
+                               ignore_case)):
+                continue
+            found += 1
+            counts[info.short] = counts.get(info.short, 0) + 1
+        for value in sorted(counts, key=lambda v: (v == u"", v.upper())):
+            box = CheckBox()
+            box.Content = text_block(u"{}  ({} panel{})".format(
+                value or u"(empty)", counts[value],
+                u"" if counts[value] == 1 else u"s"))
+            box.Tag = value
+            box.IsChecked = value not in self.short_unticked
+            box.Margin = Thickness(0, 2, 0, 2)
+            self.spShort.Children.Add(box)
+            self.short_boxes.append(box)
+        self.tbShortInfo.Text = (
+            u"{} Short Name value(s) from {} panel(s) in matching rooms. "
+            u"Press Reload after changing other filters.".format(
+                len(counts), found))
+
     def update_example(self, sender, args):
         sample = {"number": u"1204", "name": u"GUEST ROOM", "short": u"GR",
                   "level": u"Level 12", "old": u"DB-OLD", "mark": u"M1"}
@@ -750,6 +859,13 @@ class RoomNameForm(forms.WPFWindow):
         values["roomNumber"] = self.txtRoomNumber.Text or u""
         values["shortParam"] = (self.txtShortParam.Text or u"").strip()
         values["shortContains"] = self.txtShortContains.Text or u""
+        if self.short_key != self.current_short_key():
+            self.load_short_names(None, None)
+        ticked = set(b.Tag for b in self.short_boxes if b.IsChecked)
+        unticked = set(b.Tag for b in self.short_boxes if not b.IsChecked)
+        # All ticked = no filter, so rooms not in the list are not excluded.
+        values["shortValues"] = ticked if unticked else None
+        values["shortUnticked"] = u"|".join(sorted(unticked))
         values["panelContains"] = self.txtPanelContains.Text or u""
         values["template"] = (self.txtTemplate.Text or u"").strip()
         values["separator"] = self.txtSeparator.Text or u""
@@ -775,6 +891,8 @@ class RoomNameForm(forms.WPFWindow):
                       or u"{short}" in values["template"])
         if uses_short and not values["shortParam"]:
             return self.fail("Enter the room parameter name for Short Name.")
+        if self.short_boxes and not ticked:
+            return self.fail("Tick at least one Short Name value.")
         if not values["levels"]:
             return self.fail("Tick at least one level.")
         if not values["families"]:
