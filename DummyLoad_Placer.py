@@ -23,6 +23,11 @@ __doc__ = (
 #        Equals              - the whole value is one of the short names
 #      For the three search rules, an empty list uses every room.
 #   2. LEVELS - tick the levels to work on.
+#      LOAD PER APARTMENT TYPE - the preview panel lists every Short Name
+#      value found (= apartment type, e.g. AK-B) with its number of loads,
+#      an editable load value and the total. Each dummy load gets the load
+#      of its type; a type left empty uses the default load value. The
+#      values are remembered for the next run.
 #   3. PLACE - a dummy load is placed at the centre of every matching room.
 #   4. CONNECT - each dummy load is circuited to the DB (Electrical
 #      Equipment) that is already placed INSIDE THAT ROOM. With "one load
@@ -66,8 +71,8 @@ clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 from System.Collections.Generic import List
 from System.Windows import (
-    FontWeights, GridLength, GridUnitType, TextTrimming, Thickness,
-    Visibility
+    FontWeights, GridLength, GridUnitType, TextTrimming, TextWrapping,
+    Thickness, VerticalAlignment, Visibility
 )
 from System.Windows.Controls import (
     Border, CheckBox, ColumnDefinition, Grid, TextBlock
@@ -140,6 +145,7 @@ DEFAULT_SETTINGS = {
     "offset_mm": "0",
     "load_param": "Apparent Load",
     "load_value": "1000",
+    "type_loads": "",
     "mark_prefix": "DL-",
     "mark_start": "1",
     "comments": "Dummy load {short}",
@@ -209,6 +215,28 @@ def parse_int(text, label):
 
 def normalise(text):
     return u" ".join((text or u"").split()).upper()
+
+
+def parse_type_loads(text):
+    """'AK-B=1500;AK-C=2000' -> {'AK-B': '1500', 'AK-C': '2000'}."""
+    loads = {}
+    for item in (text or u"").split(";"):
+        if "=" in item:
+            key, value = item.rsplit("=", 1)
+            if key.strip():
+                loads[normalise(key)] = value.strip()
+    return loads
+
+
+def format_type_loads(loads):
+    return u";".join(u"{}={}".format(k, v) for k, v in sorted(loads.items())
+                     if str(v).strip())
+
+
+def load_for(target, values):
+    """Load value for the target's apartment type, else the default."""
+    return values["type_loads"].get(normalise(target.short),
+                                    values["load_value"])
 
 
 def parameter_text(element, name):
@@ -533,6 +561,7 @@ class Target(object):
         self.mark = u""
         self.circuited = False
         self.circuit_error = ""
+        self.load = None
 
     @property
     def room_label(self):
@@ -871,7 +900,7 @@ FORM_XAML = """
                 <TextBox x:Name="tbOffset"/>
               </StackPanel>
               <StackPanel Grid.Column="2">
-                <TextBlock Style="{StaticResource Label}" Text="Load value (VA / W)"/>
+                <TextBlock Style="{StaticResource Label}" Text="Default load (VA / W)"/>
                 <TextBox x:Name="tbLoad"/>
               </StackPanel>
             </Grid>
@@ -932,14 +961,37 @@ FORM_XAML = """
               BorderBrush="#CBD5E1" BorderThickness="1"/>
       <TextBlock x:Name="txtPreviewSummary" Grid.Row="2" Margin="0,8,0,6"
                  FontWeight="SemiBold" TextWrapping="Wrap"/>
-      <Border Grid.Row="3" Background="White" BorderBrush="#CBD5E1" BorderThickness="1">
-        <DockPanel>
-          <Border x:Name="tableHeader" DockPanel.Dock="Top"/>
-          <ScrollViewer VerticalScrollBarVisibility="Auto">
-            <StackPanel x:Name="spTable"/>
-          </ScrollViewer>
-        </DockPanel>
-      </Border>
+      <Grid Grid.Row="3">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="360"/>
+          <ColumnDefinition Width="10"/>
+          <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+        <Border Grid.Column="0" Background="White" BorderBrush="#CBD5E1" BorderThickness="1">
+          <DockPanel>
+            <DockPanel DockPanel.Dock="Top" Margin="8,6">
+              <Button DockPanel.Dock="Right" Content="Default to all" Height="24"
+                      Padding="8,0" Click="default_all_clicked"/>
+              <TextBlock FontWeight="SemiBold" VerticalAlignment="Center"
+                         Text="Load per apartment type (VA)"/>
+            </DockPanel>
+            <Border x:Name="typeHeader" DockPanel.Dock="Top"/>
+            <TextBlock x:Name="txtTypeTotal" DockPanel.Dock="Bottom" Margin="8,4"
+                       FontWeight="SemiBold"/>
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="spTypes"/>
+            </ScrollViewer>
+          </DockPanel>
+        </Border>
+        <Border Grid.Column="2" Background="White" BorderBrush="#CBD5E1" BorderThickness="1">
+          <DockPanel>
+            <Border x:Name="tableHeader" DockPanel.Dock="Top"/>
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="spTable"/>
+            </ScrollViewer>
+          </DockPanel>
+        </Border>
+      </Grid>
     </Grid>
 
     <StackPanel Grid.Row="1" Grid.ColumnSpan="3" Orientation="Horizontal"
@@ -953,8 +1005,55 @@ FORM_XAML = """
 </Window>
 """
 
-PLAN_WIDTHS = (0.9, 1.8, 0.8, 1.2, 1.4)
-PLAN_HEADER = ("Level", "Room", "Short", "DB", "Bulk loads to remove")
+PLAN_WIDTHS = (0.9, 1.7, 0.8, 0.7, 1.1, 1.4)
+PLAN_HEADER = ("Level", "Room", "Type", "Load", "DB", "Bulk loads to remove")
+TYPE_WIDTHS = (1.2, 0.6, 1.0, 1.0)
+TYPE_HEADER = ("Type (Short Name)", "Loads", "Load each", "Total")
+
+
+def format_load(value):
+    if value is None:
+        return u"-"
+    return u"{:,.0f}".format(value)
+
+
+def type_row(short, count, text, on_change):
+    """One editable row of the apartment-type table; returns (row, box,
+    total block)."""
+    from System.Windows.Controls import TextBox
+    grid = Grid()
+    for width in TYPE_WIDTHS:
+        column = ColumnDefinition()
+        column.Width = GridLength(width, GridUnitType.Star)
+        grid.ColumnDefinitions.Add(column)
+    cells = []
+    for index, value in enumerate((short, str(count))):
+        block = TextBlock()
+        block.Text = value
+        block.ToolTip = value
+        block.Margin = Thickness(6, 4, 6, 4)
+        block.VerticalAlignment = VerticalAlignment.Center
+        block.TextTrimming = TextTrimming.CharacterEllipsis
+        Grid.SetColumn(block, index)
+        grid.Children.Add(block)
+        cells.append(block)
+    box = TextBox()
+    box.Text = text
+    box.Height = 24
+    box.Margin = Thickness(2, 2, 6, 2)
+    Grid.SetColumn(box, 2)
+    grid.Children.Add(box)
+    total = TextBlock()
+    total.Margin = Thickness(6, 4, 6, 4)
+    total.VerticalAlignment = VerticalAlignment.Center
+    Grid.SetColumn(total, 3)
+    grid.Children.Add(total)
+    box.TextChanged += lambda sender, args: on_change()
+    border = Border()
+    border.Child = grid
+    border.BorderBrush = to_brush((226, 232, 240))
+    border.BorderThickness = Thickness(0, 0, 0, 1)
+    return border, box, total
 
 
 def describe_bulk(items):
@@ -974,7 +1073,8 @@ def plan_rows(targets, plan):
     for target in targets:
         if target.panel is None:
             rows.append(((target.level.Name, target.room_label,
-                          target.short or "-", target.reason or "-", "-"),
+                          target.short or "-", format_load(target.load),
+                          target.reason or "-", "-"),
                          None, True))
             continue
         key = element_id_value(target.panel.Id)
@@ -986,8 +1086,8 @@ def plan_rows(targets, plan):
             bulk_text = describe_bulk(items)
             accent = COLOR_BULK if items else None
         rows.append(((target.level.Name, target.room_label,
-                      target.short or "-", panel_label(target.panel),
-                      bulk_text), accent, False))
+                      target.short or "-", format_load(target.load),
+                      panel_label(target.panel), bulk_text), accent, False))
     return rows
 
 
@@ -1000,6 +1100,8 @@ class DummyLoadForm(forms.WPFWindow):
         self.values = None
         self.preview = PreviewHost(self.previewBorder)
         self.painted = []           # elements coloured in the preview
+        self.type_text = parse_type_loads(settings["type_loads"])
+        self.type_boxes = {}        # normalised short -> (TextBox, total, n)
         self.Closed += self.on_closed
 
         self.cbFamily.SelectedIndex = self._fill(
@@ -1050,6 +1152,10 @@ class DummyLoadForm(forms.WPFWindow):
         self.txtTokens.Text = "Tokens: " + COMMENT_TOKENS
         self.tableHeader.Child = table_row(PLAN_HEADER, PLAN_WIDTHS,
                                            header=True)
+        self.typeHeader.Child = table_row(TYPE_HEADER, TYPE_WIDTHS,
+                                          header=True)
+        self.tbLoad.TextChanged += \
+            lambda sender, args: self.update_type_totals()
         self.mode_changed(None, None)
         self.circuit_changed(None, None)
         self.Loaded += self.on_loaded
@@ -1110,6 +1216,87 @@ class DummyLoadForm(forms.WPFWindow):
             return
         self.Close()
 
+    def remember_type_text(self):
+        for key, (box, _, _) in self.type_boxes.items():
+            self.type_text[key] = box.Text.strip()
+
+    def build_type_table(self, targets):
+        """One row per apartment type (Short Name) found."""
+        self.remember_type_text()
+        self.spTypes.Children.Clear()
+        self.type_boxes = {}
+        counts, names = {}, {}
+        for target in targets:
+            if not target.short:
+                continue
+            key = normalise(target.short)
+            counts[key] = counts.get(key, 0) + 1
+            names.setdefault(key, target.short)
+        for key in sorted(counts):
+            row, box, total = type_row(
+                names[key], counts[key], self.type_text.get(key, u""),
+                self.update_type_totals)
+            self.spTypes.Children.Add(row)
+            self.type_boxes[key] = (box, total, counts[key])
+        if not counts:
+            hint = TextBlock()
+            hint.Margin = Thickness(8, 6, 8, 6)
+            hint.TextWrapping = TextWrapping.Wrap
+            hint.Text = ("Apartment types appear here after Refresh preview "
+                         "(room modes only). Empty load = default load.")
+            self.spTypes.Children.Add(hint)
+        self.update_type_totals()
+
+    def default_load(self):
+        try:
+            return float(self.tbLoad.Text.strip().replace(",", "."))
+        except ValueError:
+            return None
+
+    def update_type_totals(self):
+        default = self.default_load()
+        grand, bad = 0.0, False
+        for key, (box, total, count) in self.type_boxes.items():
+            text = box.Text.strip()
+            try:
+                each = float(text.replace(",", ".")) if text else default
+            except ValueError:
+                each = None
+            if each is None:
+                total.Text = u"?"
+                bad = True
+                continue
+            total.Text = format_load(each * count)
+            grand += each * count
+        if self.type_boxes:
+            self.txtTypeTotal.Text = (
+                u"Total: {} VA ({:,.1f} kVA){}".format(
+                    format_load(grand), grand / 1000.0,
+                    u"  - check the '?' rows" if bad else u""))
+        else:
+            self.txtTypeTotal.Text = u""
+
+    def default_all_clicked(self, sender, args):
+        for box, _, _ in self.type_boxes.values():
+            box.Text = self.tbLoad.Text.strip()
+
+    def read_type_loads(self):
+        """{normalised short: float} from the type table + remembered."""
+        self.remember_type_text()
+        loads = {}
+        for key, text in self.type_text.items():
+            if not text:
+                continue
+            try:
+                loads[key] = float(text.replace(",", "."))
+            except ValueError:
+                raise ValueError(u"Load for type '{}' must be a number.".format(
+                    key))
+            if loads[key] < 0:
+                raise ValueError(u"Load for type '{}' cannot be negative."
+                                 .format(key))
+        return loads
+
     def refresh_clicked(self, sender, args):
         """Find the rooms, their DBs and bulk loads; update table and 3D."""
         self.spTable.Children.Clear()
@@ -1125,6 +1312,10 @@ class DummyLoadForm(forms.WPFWindow):
             targets = expand_targets(
                 collect_area_targets(values, interactive=False), values)
             plan = bulk_plan(targets, values)
+        for target in targets:
+            target.load = (load_for(target, values)
+                           if values["load_param"] else None)
+        self.build_type_table(targets)
 
         for cells, accent, problem in plan_rows(targets, plan):
             row = table_row(cells, PLAN_WIDTHS, accent=accent)
@@ -1220,8 +1411,11 @@ class DummyLoadForm(forms.WPFWindow):
             "spacing_x": None,
             "spacing_y": None,
         }
+        values["type_loads"] = {}
         if values["load_param"]:
-            values["load_value"] = parse_float(self.tbLoad.Text, "Load value")
+            values["load_value"] = parse_float(self.tbLoad.Text,
+                                               "Default load")
+            values["type_loads"] = self.read_type_loads()
         if mode == MODE_GRID:
             values["spacing_x"] = parse_float(
                 self.tbSpacingX.Text, "Grid spacing X", minimum=100)
@@ -1243,6 +1437,7 @@ class DummyLoadForm(forms.WPFWindow):
             "offset_mm": self.tbOffset.Text,
             "load_param": self.tbLoadParam.Text,
             "load_value": self.tbLoad.Text,
+            "type_loads": format_type_loads(self.type_text),
             "mark_prefix": self.tbMarkPrefix.Text,
             "mark_start": self.tbMarkStart.Text,
             "comments": self.tbComments.Text,
@@ -1503,8 +1698,9 @@ def place_loads(targets, values, bulk):
                          DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS,
                          format_comment(values["comments"], target))
             if values["load_param"]:
+                target.load = load_for(target, values)
                 problem = set_load(instance, values["load_param"],
-                                   values["load_value"])
+                                   target.load)
                 if problem:
                     report["load"].append(problem)
 
@@ -1577,7 +1773,7 @@ RESULT_XAML = """
 </Window>
 """
 
-RESULT_WIDTHS = (0.8, 0.9, 1.7, 0.7, 1.6)
+RESULT_WIDTHS = (0.8, 0.9, 1.6, 0.7, 0.7, 1.5)
 
 
 class ResultWindow(forms.WPFWindow):
@@ -1588,7 +1784,7 @@ class ResultWindow(forms.WPFWindow):
         self.Closed += self.on_closed
         self.txtSummary.Text = summary
         self.tableHeader.Child = table_row(
-            ("Mark", "Level", "Room", "Short", "DB / status"),
+            ("Mark", "Level", "Room", "Type", "Load", "DB / status"),
             RESULT_WIDTHS, header=True)
         for target in targets:
             if target.instance is None:
@@ -1604,7 +1800,8 @@ class ResultWindow(forms.WPFWindow):
                 accent = COLOR_LOAD_FREE
             self.spTable.Children.Add(table_row(
                 (target.mark or "-", target.level.Name, target.room_label,
-                 target.short or "-", status), RESULT_WIDTHS, accent=accent))
+                 target.short or "-", format_load(target.load), status),
+                RESULT_WIDTHS, accent=accent))
         self.preview.show(view)
 
     def on_closed(self, sender, args):
@@ -1627,6 +1824,10 @@ def build_summary(targets, values, report):
     if values["circuit"] is not None:
         lines.append("Connected to a DB: {} of {}.".format(
             len([t for t in placed if t.circuited]), len(placed)))
+    loaded = [t.load for t in placed if t.load is not None]
+    if loaded:
+        lines.append("Total dummy load: {:,.1f} kVA.".format(
+            sum(loaded) / 1000.0))
     if values["remove_bulk"]:
         lines.append("Bulk loads removed: {}.".format(report["removed"]))
     if report["remove_error"]:
