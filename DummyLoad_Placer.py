@@ -595,27 +595,99 @@ def area_diagnostics(category, levels, room_filter, source):
     return u"\n".join(lines)
 
 
-def panels_in_area(area, panels):
-    """DBs standing inside the room / space, nearest to its centre first."""
-    level = area.level
-    centre = area.point
-    found = []
+PANEL_PROBES_MM = (300.0, 600.0)        # in front of a wall-mounted DB
+PANEL_LOCATION_PARAMS = ("Location", "Room", "Room Name")
+
+
+def panel_probe_points(panel, level):
+    """Points to test for the room a DB serves: its insertion point, then
+    300 / 600 mm in front of it (a wall-mounted DB sits IN the wall, its
+    front faces the room it serves). Each also at floor height in case
+    the DB is mounted above the room's height."""
+    point = element_point(panel)
+    if point is None:
+        return []
+    points = [point]
+    facing = getattr(panel, "FacingOrientation", None)
+    if facing is not None and facing.GetLength() > 1e-6:
+        flat = DB.XYZ(facing.X, facing.Y, 0)
+        if flat.GetLength() > 1e-6:
+            flat = flat.Normalize()
+            for distance in PANEL_PROBES_MM:
+                points.append(point + flat * mm_to_internal(distance))
+    if level is not None:
+        floor = level_z(level) + mm_to_internal(ROOM_PROBE_MM)
+        points += [DB.XYZ(p.X, p.Y, floor) for p in list(points)]
+    return points
+
+
+def panel_location_text(panel):
+    for name in PANEL_LOCATION_PARAMS:
+        text = parameter_text(panel, name).strip()
+        if text:
+            return normalise(text)
+    return u""
+
+
+def area_matches_text(area, text):
+    """True when a DB's Location text names this room, e.g.
+    'STANDARD TWIN ROOM 605' for room 605 'STANDARD TWIN ROOM'."""
+    if not text:
+        return False
+    number = normalise(parameter_text(area, "Number"))
+    name = normalise(parameter_text(area, "Name"))
+    if number and re.search(u"(?<![A-Z0-9]){}(?![A-Z0-9])".format(
+            re.escape(number)), text):
+        return not name or name in text or len(number) >= 3
+    return False
+
+
+def assign_panels(areas, panels):
+    """{area key: [DBs]} - each DB goes to ONE room on ITS OWN level:
+    the room containing its insertion point, else the room in front of it
+    (wall-mounted DBs), else the room named in its Location parameter."""
+    by_level = {}
+    for area in areas:
+        if area.level is not None:
+            by_level.setdefault(element_id_value(area.level.Id),
+                                []).append(area)
+    result = {}
+    levels = all_levels()
     for panel in panels:
-        point = element_point(panel)
-        if point is None:
-            continue
-        inside = area.contains(point)
-        if not inside and level is not None and element_id_value(
-                element_level_id(panel)) == element_id_value(level.Id):
-            # Panel mounted above the room's height: test at floor level.
-            inside = area.contains(DB.XYZ(
-                point.X, point.Y,
-                level_z(level) + mm_to_internal(ROOM_PROBE_MM)))
-        if inside:
-            found.append(panel)
-    found.sort(key=lambda p: element_point(p).DistanceTo(
-        DB.XYZ(centre.X, centre.Y, element_point(p).Z)))
-    return found
+        level_id = element_id_value(element_level_id(panel))
+        if level_id not in by_level:
+            # Wall-hosted DBs may report no level: use their real height.
+            point = element_point(panel)
+            if point is not None:
+                level = host_level_for(point.Z, levels)
+                if level is not None:
+                    level_id = element_id_value(level.Id)
+        candidates = by_level.get(level_id)
+        if candidates is None:
+            continue                    # DB on a level with no target room
+        level = candidates[0].level
+        owner = None
+        for point in panel_probe_points(panel, level):
+            for area in candidates:
+                if area.contains(point):
+                    owner = area
+                    break
+            if owner is not None:
+                break
+        if owner is None:
+            text = panel_location_text(panel)
+            for area in candidates:
+                if area_matches_text(area, text):
+                    owner = area
+                    break
+        if owner is not None:
+            result.setdefault(owner.key, []).append(panel)
+    for key, items in result.items():   # nearest to the room point first
+        area = [a for a in areas if a.key == key][0]
+        centre = area.point
+        items.sort(key=lambda p: element_point(p).DistanceTo(
+            DB.XYZ(centre.X, centre.Y, element_point(p).Z)))
+    return result
 
 
 # =============================================================================
@@ -881,12 +953,19 @@ def expand_targets(base_targets, values):
     circuit = values["circuit"]
     step = mm_to_internal(SECOND_LOAD_STEP_MM)
     result = []
+    kept = []
     for target in base_targets:
         target.short = room_filter.short_of(target.area)
         if room_filter.active and not target.short:
             continue                    # room has no short name value
         if target.short == u"*":
             target.short = u""
+        kept.append(target)
+    owners = {}
+    if circuit == SAME_ROOM:
+        owners = assign_panels([t.area for t in kept if t.area is not None],
+                               values["panels"])
+    for target in kept:
         if circuit is None:
             result.append(target)
             continue
@@ -898,7 +977,7 @@ def expand_targets(base_targets, values):
             target.reason = "not inside a room or space"
             result.append(target)
             continue
-        panels = panels_in_area(target.area, values["panels"])
+        panels = owners.get(target.area.key, [])
         if not panels:
             target.reason = "no DB in this room"
             result.append(target)
