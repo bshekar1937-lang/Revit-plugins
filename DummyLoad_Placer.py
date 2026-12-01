@@ -3048,8 +3048,24 @@ def main():
                 if target.instance.IsValidObject:
                     ids.Add(target.instance.Id)
             uidoc.Selection.SetElementIds(ids)   # show what was placed
+            uidoc.ShowElements(ids)              # and zoom to them
         except Exception:
             pass
+        kept = [t for t in placed if t.instance.IsValidObject]
+        connected = len([t for t in kept if t.circuited])
+        first = kept[0] if kept else None
+        forms.alert(
+            u"{} dummy load(s) kept and SELECTED in the model "
+            u"({} connected to a DB).\n\n"
+            u"Family: {}\nFirst one: id {} in room {} on {}\n\n"
+            u"If you cannot see them, the family has no symbol visible in "
+            u"this view (check Visibility/Graphics for its category and the "
+            u"view range). The pyRevit output window lists every room."
+            .format(len(kept), connected, symbol_label(values["symbol"]),
+                    element_id_value(first.instance.Id) if first else "-",
+                    first.room_label if first else "-",
+                    first.level.Name if first else "-"),
+            title=TITLE)
     else:
         group.RollBack()
 
