@@ -140,13 +140,13 @@ FREE_PLACEMENT = (
 )
 
 MODES = (
-    "Pick rooms - click inside each room (works with the arch link)",
-    "All rooms on the ticked levels",
-    "All MEP spaces on the ticked levels",
-    "Pick points (Esc to finish)",
+    "All rooms with a Short Name on the ticked levels (automatic)",
+    "All MEP spaces on the ticked levels (automatic)",
+    "Pick rooms - click inside each room, Esc to finish",
+    "Pick points - click each location, Esc to finish",
     "Grid inside a picked rectangle",
 )
-MODE_PICK_ROOMS, MODE_ROOMS, MODE_SPACES, MODE_POINTS, MODE_GRID = range(5)
+MODE_ROOMS, MODE_SPACES, MODE_PICK_ROOMS, MODE_POINTS, MODE_GRID = range(5)
 ROOM_MODES = (MODE_PICK_ROOMS, MODE_ROOMS, MODE_SPACES)
 
 SOURCE_ALL = "This model + all linked models"
@@ -170,7 +170,7 @@ COLOR_LOAD_FREE = (234, 88, 12)     # orange - load not circuited
 
 DEFAULT_SETTINGS = {
     "family_name": "",
-    "place_mode": "0",
+    "placement": "0",
     "levels": "",
     "use_selection": "0",
     "short_param": "Short Name",
@@ -1443,7 +1443,7 @@ __HEADER__
               <ComboBox x:Name="cbMode" SelectionChanged="mode_changed"/>
               <CheckBox x:Name="chkSelection" Content="Only the selected rooms (this model)"/>
               <TextBlock x:Name="txtLevelHint" Style="{StaticResource Hint}"
-                         Text="Open the floor plan and click inside each room; the arch link's room under the click is used even if it is not visible."/>
+                         Text="Pick modes: after Place loads, click in the floor plan (prompt at the bottom of Revit) and press Esc to finish."/>
               <Grid x:Name="gridSpacing">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>
@@ -1773,7 +1773,7 @@ class DummyLoadForm(forms.WPFWindow):
             settings["family_name"])
         for mode in MODES:
             self.cbMode.Items.Add(mode)
-        self.cbMode.SelectedIndex = self._index(settings["place_mode"],
+        self.cbMode.SelectedIndex = self._index(settings["placement"],
                                                 len(MODES))
         for mode in SHORT_MODES:
             self.cbShortMode.Items.Add(mode)
@@ -2179,7 +2179,7 @@ class DummyLoadForm(forms.WPFWindow):
         mode = self.cbMode.SelectedIndex
         return {
             "family_name": self.cbFamily.SelectedItem or u"",
-            "place_mode": str(mode),
+            "placement": str(mode),
             "levels": "|".join(level.Name for level in self.ticked_levels()),
             "use_selection": "1" if self.chkSelection.IsChecked else "0",
             "arch_link": self.cbSource.SelectedItem or u"",
@@ -2301,6 +2301,9 @@ def pick_room_targets(fallback_level, source, room_filter):
     room at its centre. Esc finishes."""
     level = plan_view_level(fallback_level)
     ensure_work_plane(doc.ActiveView, level)
+    forms.alert(u"Click inside each room in the plan '{}'.\n\n"
+                u"Press Esc when you have finished.".format(
+                    doc.ActiveView.Name), title=TITLE)
     targets, seen = [], set()
     misses = 0
     while True:
@@ -2941,7 +2944,16 @@ def main():
             base, values["pick_misses"] = pick_room_targets(
                 first_level, values["source"], values["room_filter"])
             if not base:
-                return              # nothing clicked
+                forms.alert(
+                    u"No room was found under your clicks ({} click(s)).\n\n"
+                    u"Check that 'Rooms from' in card 1 is your "
+                    u"architectural link and that the plan shows the level "
+                    u"of the rooms.\n\n".format(values["pick_misses"]) +
+                    area_diagnostics(DB.BuiltInCategory.OST_Rooms,
+                                     values["levels"], values["room_filter"],
+                                     values["source"]),
+                    title=TITLE, warn_icon=True)
+                return
         elif mode == MODE_POINTS:
             base = pick_targets(first_level, values["source"])
         elif mode == MODE_GRID:
