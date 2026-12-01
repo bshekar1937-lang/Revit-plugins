@@ -28,6 +28,8 @@ __doc__ = (
 #      empty = default load. Values are remembered.
 #   4. PLACE - press Place loads: a dummy load is placed on the REFERENCE
 #      POINT of every qualifying room. No picking or selecting.
+#      Rooms whose NAME contains "APARTMENT" (editable list) get the
+#      3-phase dummy family, all other rooms the single-phase one.
 #   5. CONNECT - each dummy load is circuited to the DB (Electrical
 #      Equipment) standing inside that room ("one load per DB" when a room
 #      has several), or to <No circuit> / a fixed panel.
@@ -124,6 +126,7 @@ SHORT_MODES = (
 SHORT_HAS_VALUE, SHORT_WORD, SHORT_ANYWHERE, SHORT_EQUALS = range(4)
 
 NO_PANEL = "<No circuit>"
+NO_THREE_PHASE = "<None - single-phase everywhere>"
 SAME_ROOM = "<DB in the same room>"
 
 COLOR_PANEL = (37, 99, 235)         # blue   - DB receiving a dummy load
@@ -133,6 +136,8 @@ COLOR_LOAD_FREE = (234, 88, 12)     # orange - load not circuited
 
 DEFAULT_SETTINGS = {
     "family_name": "",
+    "family3_name": "",
+    "three_phase_words": "APARTMENT",
     "read_from": "0",
     "levels": "",
     "short_param": "Short Name",
@@ -238,6 +243,39 @@ def load_for(target, values):
     """Load value for the target's apartment type, else the default."""
     return values["type_loads"].get(normalise(target.short),
                                     values["load_value"])
+
+
+PHASE_HINT_3 = re.compile(r"(3\s*-?\s*PH|THREE|3P\b|TPN|400\s*V)")
+
+
+def guess_three_phase(labels):
+    """Index of the family type that looks 3-phase, -1 if none."""
+    for index, label in enumerate(labels):
+        if PHASE_HINT_3.search(label.upper()):
+            return index
+    return -1
+
+
+def is_three_phase_room(target, values):
+    """Room NAME contains one of the 3-phase words (e.g. APARTMENT)."""
+    words = values.get("three_phase_words") or []
+    if not words or target.area is None:
+        return False
+    name = normalise(parameter_text(target.area, "Name"))
+    return any(word in name for word in words)
+
+
+def symbol_for(target, values):
+    if values.get("symbol3") is not None and is_three_phase_room(target,
+                                                                 values):
+        return values["symbol3"]
+    return values["symbol"]
+
+
+def phase_label(target, values):
+    if values.get("symbol3") is None:
+        return u"1PH"
+    return u"3PH" if is_three_phase_room(target, values) else u"1PH"
 
 
 def parameter_text(element, name):
@@ -786,7 +824,7 @@ def is_spare(system):
         return False
 
 
-def bulk_loads_on(panel, keyword, exclude_type_id):
+def bulk_loads_on(panel, keyword, exclude_type_ids):
     """Bulk loads on the panel, two kinds:
       - SPARE circuits whose Load Name contains the keyword (a bulk load
         entered in the panel schedule, e.g. 'Bulk load' 2880 VA), and
@@ -810,8 +848,7 @@ def bulk_loads_on(panel, keyword, exclude_type_id):
         for element in elements:
             if element.Id == panel.Id:
                 continue
-            if exclude_type_id is not None and \
-                    element.GetTypeId() == exclude_type_id:
+            if element_id_value(element.GetTypeId()) in exclude_type_ids:
                 continue
             if name_hit or key in normalise(family_and_type(element)):
                 found.append(element)
@@ -937,6 +974,7 @@ class Target(object):
         self.circuited = False
         self.circuit_error = ""
         self.place_error = ""
+        self.phase = u""
         self.load = None
 
     @property
@@ -1018,7 +1056,8 @@ def bulk_plan(targets, values):
     plan = {}
     if not values["remove_bulk"]:
         return plan
-    exclude = values["symbol"].Id
+    exclude = set(element_id_value(s.Id) for s in
+                  (values["symbol"], values.get("symbol3")) if s is not None)
     for target in targets:
         if target.panel is None:
             continue
@@ -1519,8 +1558,14 @@ __HEADER__
                 </Border>
                 <TextBlock Text="Dummy load family" Style="{StaticResource CardTitle}"/>
               </DockPanel>
-              <TextBlock Style="{StaticResource Label}" Text="Family type"/>
+              <TextBlock Style="{StaticResource Label}" Text="Single-phase family type (all other rooms)"/>
               <ComboBox x:Name="cbFamily"/>
+              <TextBlock Style="{StaticResource Label}" Text="3-phase family type"/>
+              <ComboBox x:Name="cbFamily3"/>
+              <TextBlock Style="{StaticResource Label}" Text="Use 3-phase when the room name contains"/>
+              <TextBox x:Name="tbThreePhase"/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Comma separated, e.g. 'APARTMENT' - '1101 2 BEDROOM APARTMENT' gets the 3-phase family, a hotel room the single-phase one."/>
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>
@@ -1714,8 +1759,8 @@ FORM_XAML = build_xaml(
     ((COLOR_PANEL, "DB"), (COLOR_BULK, "Bulk load to remove")))
 
 
-PLAN_WIDTHS = (0.8, 1.6, 0.9, 0.7, 0.6, 1.0, 1.3)
-PLAN_HEADER = ("Level", "Room", "Room type", "Short", "Load", "DB",
+PLAN_WIDTHS = (0.7, 1.6, 0.9, 0.7, 0.6, 0.5, 1.0, 1.3)
+PLAN_HEADER = ("Level", "Room", "Room type", "Short", "Load", "Phase", "DB",
                "Bulk loads to remove")
 TYPE_WIDTHS = (0.9, 1.1, 0.5, 0.9, 0.9)
 TYPE_HEADER = ("Short Name", "Room type", "Loads", "Load each", "Total")
@@ -1780,7 +1825,7 @@ def describe_bulk(items):
     return u"{} loads ({} types)".format(len(items), len(names))
 
 
-def plan_rows(targets, plan, room_type_param):
+def plan_rows(targets, plan, room_type_param, values):
     """(cells, accent colour, has_problem) per target. A DB's bulk loads are
     listed on its first row only."""
     rows = []
@@ -1790,6 +1835,7 @@ def plan_rows(targets, plan, room_type_param):
             rows.append(((target.level.Name, target.room_label,
                           target.room_type(room_type_param),
                           target.short or "-", format_load(target.load),
+                          phase_label(target, values),
                           target.reason or "-", "-"),
                          None, True))
             continue
@@ -1804,6 +1850,7 @@ def plan_rows(targets, plan, room_type_param):
         rows.append(((target.level.Name, target.room_label,
                       target.room_type(room_type_param),
                       target.short or "-", format_load(target.load),
+                      phase_label(target, values),
                       panel_label(target.panel), bulk_text), accent, False))
     return rows
 
@@ -1821,9 +1868,16 @@ class DummyLoadForm(forms.WPFWindow):
         self.type_boxes = {}        # normalised short -> (TextBox, total, n)
         self.Closed += self.on_closed
 
+        labels = [symbol_label(s) for s in symbols]
         self.cbFamily.SelectedIndex = self._fill(
-            self.cbFamily, [symbol_label(s) for s in symbols],
-            settings["family_name"])
+            self.cbFamily, labels, settings["family_name"])
+        wanted3 = settings["family3_name"]
+        self.cbFamily3.SelectedIndex = self._fill(
+            self.cbFamily3, [NO_THREE_PHASE] + labels, wanted3)
+        if not wanted3:
+            guess = guess_three_phase(labels)
+            self.cbFamily3.SelectedIndex = guess + 1 if guess >= 0 else 0
+        self.tbThreePhase.Text = settings["three_phase_words"]
         for mode in MODES:
             self.cbMode.Items.Add(mode)
         self.cbMode.SelectedIndex = self._index(settings["read_from"],
@@ -2090,7 +2144,7 @@ class DummyLoadForm(forms.WPFWindow):
         self.build_type_table(targets, values["room_type_param"])
 
         for number, (cells, accent, problem) in enumerate(plan_rows(
-                targets, plan, values["room_type_param"])):
+                targets, plan, values["room_type_param"], values)):
             row = table_row(cells, PLAN_WIDTHS, accent=accent, index=number)
             if problem and values["circuit"] == SAME_ROOM:
                 row.Background = to_brush(ROW_PROBLEM)
@@ -2176,6 +2230,11 @@ class DummyLoadForm(forms.WPFWindow):
 
         values = {
             "symbol": self.symbols[self.cbFamily.SelectedIndex],
+            "symbol3": (self.symbols[self.cbFamily3.SelectedIndex - 1]
+                        if self.cbFamily3.SelectedIndex > 0 else None),
+            "three_phase_words": [normalise(w) for w in
+                                  self.tbThreePhase.Text.split(",")
+                                  if w.strip()],
             "mode": mode,
             "levels": levels,
             "source": self.selected_source(),
@@ -2213,6 +2272,8 @@ class DummyLoadForm(forms.WPFWindow):
         mode = self.cbMode.SelectedIndex
         return {
             "family_name": self.cbFamily.SelectedItem or u"",
+            "family3_name": self.cbFamily3.SelectedItem or u"",
+            "three_phase_words": self.tbThreePhase.Text,
             "read_from": str(mode),
             "levels": "|".join(level.Name for level in self.ticked_levels()),
             "arch_link": self.cbSource.SelectedItem or u"",
@@ -2466,7 +2527,6 @@ def place_loads(targets, values, bulk):
     """Remove bulk loads and place the dummy loads (transaction 1), then
     circuit them (transaction 2) - a circuit problem can never undo the
     placement. Runs inside the caller's TransactionGroup."""
-    symbol = values["symbol"]
     offset = mm_to_internal(values["offset_mm"])
     report = {"failed": [], "offset": 0, "load": [], "warnings": 0,
               "removed": 0, "remove_error": "", "errors": [],
@@ -2476,19 +2536,22 @@ def place_loads(targets, values, bulk):
     transaction, swallower = safe_transaction("Place dummy loads")
     transaction.Start()
     try:
-        if not symbol.IsActive:
-            symbol.Activate()
-            doc.Regenerate()
+        for symbol in (values["symbol"], values.get("symbol3")):
+            if symbol is not None and not symbol.IsActive:
+                symbol.Activate()
+        doc.Regenerate()
         number = values["mark_start"]
         for target in targets:
             location = DB.XYZ(target.point.X, target.point.Y,
                               level_z(target.level))
-            instance, error = create_instance(location, symbol, target.level)
+            instance, error = create_instance(
+                location, symbol_for(target, values), target.level)
             if instance is None:
                 target.place_error = error
                 report["failed"].append(error)
                 continue
             target.instance = instance
+            target.phase = phase_label(target, values)
             set_offset(instance, offset)    # checked after the loop
             if values["mark_prefix"]:
                 target.mark = u"{}{:03d}".format(values["mark_prefix"], number)
@@ -2622,9 +2685,11 @@ def write_log(targets, values, report):
                 state = u"NOT placed: " + (target.place_error or u"-")
             rows.append([target.level.Name, target.room_label,
                          target.short or u"-", format_load(target.load),
+                         target.phase or phase_label(target, values),
                          load_id, state])
         output.print_table(table_data=rows, columns=[
-            "Level", "Room", "Short", "Load", "Dummy load", "Result"])
+            "Level", "Room", "Short", "Load", "Phase", "Dummy load",
+            "Result"])
         if report["errors"]:
             output.print_md(u"**Revit errors resolved:** " +
                             u"; ".join(sorted(set(report["errors"]))[:10]))
@@ -2744,7 +2809,7 @@ RESULT_XAML = build_xaml(
      (COLOR_PANEL, "DB")))
 
 
-RESULT_WIDTHS = (0.7, 0.8, 1.5, 0.9, 0.7, 0.6, 1.4)
+RESULT_WIDTHS = (0.7, 0.8, 1.5, 0.9, 0.7, 0.6, 0.5, 1.4)
 
 
 class ResultWindow(forms.WPFWindow):
@@ -2765,7 +2830,7 @@ class ResultWindow(forms.WPFWindow):
         self.Closed += self.on_closed
         self.txtSummary.Text = summary
         self.tableHeader.Child = table_row(
-            ("Mark", "Level", "Room", "Room type", "Short", "Load",
+            ("Mark", "Level", "Room", "Room type", "Short", "Load", "Phase",
              "DB / status"),
             RESULT_WIDTHS, header=True)
         for number, target in enumerate(placed):
@@ -2781,7 +2846,8 @@ class ResultWindow(forms.WPFWindow):
             self.spTable.Children.Add(table_row(
                 (target.mark or "-", target.level.Name, target.room_label,
                  target.room_type(self.room_type_param),
-                 target.short or "-", format_load(target.load), status),
+                 target.short or "-", format_load(target.load),
+                 target.phase or "-", status),
                 RESULT_WIDTHS, accent=accent, index=number))
         self.preview.show(view)
 
@@ -2800,6 +2866,10 @@ class ResultWindow(forms.WPFWindow):
 def build_summary(targets, values, report):
     placed = [t for t in targets if t.instance is not None]
     lines = ["Placed {} dummy load(s).".format(len(placed))]
+    three = len([t for t in placed if t.phase == u"3PH"])
+    if values.get("symbol3") is not None:
+        lines.append("{} x 3-phase, {} x single-phase.".format(
+            three, len(placed) - three))
     if values["mark_prefix"] and placed:
         lines.append("Marks {} to {}.".format(placed[0].mark, placed[-1].mark))
     if values["circuit"] is not None:
@@ -2982,7 +3052,10 @@ def main():
             u"If you cannot see them, the family has no symbol visible in "
             u"this view (check Visibility/Graphics for its category and the "
             u"view range). The pyRevit output window lists every room."
-            .format(len(kept), connected, symbol_label(values["symbol"]),
+            .format(len(kept), connected,
+                    symbol_label(values["symbol"]) + (
+                        u"  /  3-phase: " + symbol_label(values["symbol3"])
+                        if values.get("symbol3") is not None else u""),
                     element_id_value(first.instance.Id) if first else "-",
                     first.room_label if first else "-",
                     first.level.Name if first else "-"),
