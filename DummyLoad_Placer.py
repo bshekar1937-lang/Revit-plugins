@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 __title__ = "Dummy Load Placer"
 __doc__ = (
-    "Find the rooms whose name contains one of your short names (e.g. ER, "
-    "EDB, ELEC), place a dummy load family in each, circuit it to the DB "
+    "Find the rooms whose Short Name parameter has a value (e.g. AK-B), "
+    "place a dummy load family in each, circuit it to the DB "
     "already standing in that room and remove the DB's old bulk loads. "
     "Works level by level with a live 3D preview and Keep / Undo."
 )
@@ -11,13 +11,17 @@ __doc__ = (
 # DUMMY LOAD PLACER
 # -----------------------------------------------------------------------------
 # What it does
-#   1. ROOM FILTER - you enter one or more SHORT NAMES, e.g. "ER, EDB, ELEC".
-#      Only rooms (or MEP spaces) whose name contains one of them are used:
+#   1. ROOM FILTER - by default every room (or MEP space) whose
+#      "Short Name" parameter HAS A VALUE (e.g. "AK-B") is used; rooms with
+#      an empty Short Name are skipped. Optionally enter short names
+#      (e.g. "AK-B, AK-C") to use only rooms with those values.
+#      The parameter is editable, and other rules are available:
+#        Parameter has a value (default) - optional list = exact values
 #        Contains as a word  - "EDB" matches "EDB ROOM", "L2-EDB-01"
 #                              but "ER" does not match "OFFICER"
 #        Contains anywhere   - plain text search
-#        Equals              - the whole name is the short name
-#      Leave the short names empty to use every room.
+#        Equals              - the whole value is one of the short names
+#      For the three search rules, an empty list uses every room.
 #   2. LEVELS - tick the levels to work on.
 #   3. PLACE - a dummy load is placed at the centre of every matching room.
 #   4. CONNECT - each dummy load is circuited to the DB (Electrical
@@ -106,11 +110,12 @@ MODES = (
 MODE_ROOMS, MODE_SPACES, MODE_POINTS, MODE_GRID = range(4)
 
 SHORT_MODES = (
-    "Room name contains the short name as a word",
-    "Room name contains the short name anywhere",
-    "Room name equals the short name",
+    "Parameter has a value (list = only these values)",
+    "Parameter contains a short name as a word",
+    "Parameter contains a short name anywhere",
+    "Parameter equals a short name",
 )
-SHORT_WORD, SHORT_ANYWHERE, SHORT_EQUALS = range(3)
+SHORT_HAS_VALUE, SHORT_WORD, SHORT_ANYWHERE, SHORT_EQUALS = range(4)
 
 NO_PANEL = "<No circuit>"
 SAME_ROOM = "<DB in the same room>"
@@ -125,9 +130,9 @@ DEFAULT_SETTINGS = {
     "mode": "0",
     "levels": "",
     "use_selection": "0",
-    "room_param": "Name",
+    "short_param": "Short Name",
     "shorts": "",
-    "short_mode": "0",
+    "short_rule": "0",
     "circuit": SAME_ROOM,
     "one_per_panel": "1",
     "remove_bulk": "1",
@@ -405,16 +410,23 @@ class RoomFilter(object):
 
     @property
     def active(self):
-        return bool(self.shorts)
+        return self.mode == SHORT_HAS_VALUE or bool(self.shorts)
 
     def short_of(self, area):
-        """The short name found in the room name, '' if none matches.
-        With no short names entered every room matches ('*')."""
+        """The room's short name, '' if the room does not qualify.
+        For the search rules with no list every room matches ('*')."""
         if area is None:
             return u""
+        raw = parameter_text(area, self.room_param).strip()
+        if self.mode == SHORT_HAS_VALUE:
+            if not raw:
+                return u""
+            if self.shorts and normalise(raw) not in self.shorts:
+                return u""
+            return raw
         if not self.shorts:
             return u"*"
-        value = normalise(parameter_text(area, self.room_param))
+        value = normalise(raw)
         hits = []
         for short in self.shorts:
             if self.mode == SHORT_EQUALS:
@@ -541,7 +553,7 @@ def expand_targets(base_targets, values):
     for target in base_targets:
         target.short = room_filter.short_of(target.area)
         if room_filter.active and not target.short:
-            continue                    # room name has no short name
+            continue                    # room has no short name value
         if target.short == u"*":
             target.short = u""
         if circuit is None:
@@ -806,13 +818,14 @@ FORM_XAML = """
         <Border Style="{StaticResource Card}">
           <StackPanel>
             <TextBlock Style="{StaticResource Title}" Text="1  Rooms with a short name"/>
-            <TextBlock Style="{StaticResource Label}" Text="Short names (comma separated)" Margin="0,0,0,4"/>
-            <TextBox x:Name="tbShorts"/>
-            <ComboBox x:Name="cbShortMode" Margin="0,6,0,0"/>
-            <TextBlock Style="{StaticResource Label}" Text="Room parameter to search"/>
+            <TextBlock Style="{StaticResource Label}" Text="Room parameter" Margin="0,0,0,4"/>
             <TextBox x:Name="tbRoomParam"/>
+            <TextBlock Style="{StaticResource Label}" Text="Rule"/>
+            <ComboBox x:Name="cbShortMode"/>
+            <TextBlock Style="{StaticResource Label}" Text="Only these short names (optional, comma separated)"/>
+            <TextBox x:Name="tbShorts"/>
             <TextBlock Style="{StaticResource Hint}"
-                       Text="Example: 'ER, EDB' finds 'ER-01', 'L2 EDB ROOM' but not 'OFFICER'. Empty = every room."/>
+                       Text="Default: every room whose 'Short Name' has a value (e.g. AK-B) gets a dummy load; rooms with an empty Short Name are skipped. Enter e.g. 'AK-B, AK-C' to use only those."/>
             <TextBlock Style="{StaticResource Label}" Text="Levels"/>
             <Border BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="4" MaxHeight="130">
               <ScrollViewer VerticalScrollBarVisibility="Auto">
@@ -998,7 +1011,7 @@ class DummyLoadForm(forms.WPFWindow):
         for mode in SHORT_MODES:
             self.cbShortMode.Items.Add(mode)
         self.cbShortMode.SelectedIndex = self._index(
-            settings["short_mode"], len(SHORT_MODES))
+            settings["short_rule"], len(SHORT_MODES))
         self.cbCircuit.SelectedIndex = self._fill(
             self.cbCircuit,
             [SAME_ROOM, NO_PANEL] + [panel_label(p) for p in panels],
@@ -1021,7 +1034,7 @@ class DummyLoadForm(forms.WPFWindow):
             self.level_boxes.append((box, level))
 
         self.tbShorts.Text = settings["shorts"]
-        self.tbRoomParam.Text = settings["room_param"]
+        self.tbRoomParam.Text = settings["short_param"]
         self.chkSelection.IsChecked = settings["use_selection"] == "1"
         self.chkOnePerPanel.IsChecked = settings["one_per_panel"] == "1"
         self.chkRemoveBulk.IsChecked = settings["remove_bulk"] == "1"
@@ -1133,8 +1146,8 @@ class DummyLoadForm(forms.WPFWindow):
                 text += ", {} bulk load(s) to remove".format(len(bulk))
             text += "."
             if not targets:
-                text = ("No room on the ticked levels has one of the short "
-                        "names in its '{}'.".format(
+                text = ("No room on the ticked levels qualifies: check that "
+                        "the rooms' '{}' parameter has a value.".format(
                             values["room_filter"].room_param))
         else:
             text = ("Points are picked after you press Place loads; each one "
@@ -1178,7 +1191,7 @@ class DummyLoadForm(forms.WPFWindow):
             circuit = None
         else:
             circuit = self.panels[self.cbCircuit.SelectedIndex - 2]
-        room_param = self.tbRoomParam.Text.strip() or "Name"
+        room_param = self.tbRoomParam.Text.strip() or "Short Name"
         remove_bulk = bool(self.chkRemoveBulk.IsChecked) and circuit is not None
         bulk_keyword = self.tbBulkKeyword.Text.strip()
         if remove_bulk and not bulk_keyword:
@@ -1220,9 +1233,9 @@ class DummyLoadForm(forms.WPFWindow):
             "mode": str(mode),
             "levels": "|".join(level.Name for level in levels),
             "use_selection": "1" if self.chkSelection.IsChecked else "0",
-            "room_param": room_param,
+            "short_param": room_param,
             "shorts": self.tbShorts.Text,
-            "short_mode": str(self.cbShortMode.SelectedIndex),
+            "short_rule": str(self.cbShortMode.SelectedIndex),
             "circuit": circuit_item or SAME_ROOM,
             "one_per_panel": "1" if self.chkOnePerPanel.IsChecked else "0",
             "remove_bulk": "1" if self.chkRemoveBulk.IsChecked else "0",
@@ -1674,8 +1687,9 @@ def main():
 
     targets = expand_targets(base, values)
     if not targets:
-        forms.alert("Nothing to place - no room with one of the short names "
-                    "was found on the ticked levels.", title=TITLE)
+        forms.alert("Nothing to place - no room on the ticked levels has a "
+                    "value in its '{}' parameter.".format(
+                        values["room_filter"].room_param), title=TITLE)
         return
     if len(targets) > MAX_WITHOUT_ASKING and not forms.alert(
             "{} dummy loads will be placed. Continue?".format(len(targets)),
