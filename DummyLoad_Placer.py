@@ -30,7 +30,13 @@ __doc__ = (
 #      has and how many have a Short Name value.
 #   2. LEVELS - tick the levels to work on.
 #      PLACEMENT
-#        Pick rooms (default) - open the floor plan and click inside each
+#        All rooms (default)  - every room with a Short Name on the ticked
+#                               levels, load on the room reference point.
+#        Select reference pts - select the rooms' reference points (X) of
+#                               the arch link (window-select works, only
+#                               rooms are taken), Finish; load placed
+#                               exactly on each reference point.
+#        Pick rooms           - open the floor plan and click inside each
 #                               room; the room of the ARCH LINK under the
 #                               click is used (no need for the linked
 #                               rooms to be visible or selectable). The
@@ -142,12 +148,15 @@ FREE_PLACEMENT = (
 MODES = (
     "All rooms with a Short Name on the ticked levels (automatic)",
     "All MEP spaces on the ticked levels (automatic)",
+    "Select room reference points (X) in the arch link - Finish when done",
     "Pick rooms - click inside each room, Esc to finish",
     "Pick points - click each location, Esc to finish",
     "Grid inside a picked rectangle",
 )
-MODE_ROOMS, MODE_SPACES, MODE_PICK_ROOMS, MODE_POINTS, MODE_GRID = range(5)
-ROOM_MODES = (MODE_PICK_ROOMS, MODE_ROOMS, MODE_SPACES)
+(MODE_ROOMS, MODE_SPACES, MODE_SELECT_REFS, MODE_PICK_ROOMS, MODE_POINTS,
+ MODE_GRID) = range(6)
+ROOM_MODES = (MODE_SELECT_REFS, MODE_PICK_ROOMS, MODE_ROOMS, MODE_SPACES)
+PICK_MODES = (MODE_SELECT_REFS, MODE_PICK_ROOMS)
 
 SOURCE_ALL = "This model + all linked models"
 SOURCE_HOST = "This model only"
@@ -1443,7 +1452,7 @@ __HEADER__
               <ComboBox x:Name="cbMode" SelectionChanged="mode_changed"/>
               <CheckBox x:Name="chkSelection" Content="Only the selected rooms (this model)"/>
               <TextBlock x:Name="txtLevelHint" Style="{StaticResource Hint}"
-                         Text="Pick modes: after Place loads, click in the floor plan (prompt at the bottom of Revit) and press Esc to finish."/>
+                         Text="Select / pick modes: after Place loads, select the room reference points (X) or click in the floor plan; the dummy load goes on each room's reference point."/>
               <Grid x:Name="gridSpacing">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>
@@ -2053,7 +2062,7 @@ class DummyLoadForm(forms.WPFWindow):
         bulk = bulk_elements(plan)
         if area_mode:
             rooms = len(set(t.area.key for t in targets))
-            if values["mode"] == MODE_PICK_ROOMS:
+            if values["mode"] in PICK_MODES:
                 text = ("PICK MODE - {} room(s) with a Short Name are "
                         "available on the ticked levels (you click the "
                         "ones you want after Place loads); for all of "
@@ -2294,6 +2303,97 @@ def plan_view_level(fallback):
         raise ValueError("Open the floor plan of the level and run again - "
                          "rooms are picked by clicking in a plan view.")
     return view.GenLevel or fallback
+
+
+class RoomReferenceFilter(ISelectionFilter):
+    """Lets only ROOMS be selected - in a link (all links, or the chosen
+    one) or in this model."""
+
+    def __init__(self, source):
+        self.source = source
+        self.room_category = element_id_value(
+            DB.ElementId(DB.BuiltInCategory.OST_Rooms))
+
+    def _is_room(self, element):
+        return (element is not None and element.Category is not None and
+                element_id_value(element.Category.Id) == self.room_category)
+
+    def _link_allowed(self, link):
+        if self.source == SOURCE_HOST:
+            return False
+        if self.source == SOURCE_ALL:
+            return True
+        return link.Id == self.source.Id
+
+    def AllowElement(self, element):
+        if isinstance(element, DB.RevitLinkInstance):
+            return self._link_allowed(element)
+        return self.source in (SOURCE_ALL, SOURCE_HOST) and \
+            self._is_room(element)
+
+    def AllowReference(self, reference, point):
+        element = doc.GetElement(reference.ElementId)
+        if isinstance(element, DB.RevitLinkInstance):
+            if not self._link_allowed(element):
+                return False
+            link_doc = element.GetLinkDocument()
+            if link_doc is None:
+                return False
+            return self._is_room(link_doc.GetElement(
+                reference.LinkedElementId))
+        return self._is_room(element)
+
+
+def select_room_targets(source):
+    """Select rooms by their reference point (the X) - linked or local.
+    The dummy load is placed exactly on each room's reference point."""
+    if not isinstance(doc.ActiveView, DB.ViewPlan):
+        raise ValueError("Open the floor plan of the level and run again - "
+                         "room reference points are selected in a plan.")
+    forms.alert(
+        u"Select the rooms by clicking their REFERENCE POINT (the X of "
+        u"each room) in '{}'.\n\n"
+        u"Tips:\n"
+        u" - Window-select works: only rooms are picked up.\n"
+        u" - If the X is not visible: Visibility/Graphics > Revit Links > "
+        u"your arch link > Custom > Model Categories > Rooms > tick "
+        u"Reference (and Interior).\n\n"
+        u"Click FINISH in the options bar (top left) when done.".format(
+            doc.ActiveView.Name), title=TITLE)
+    room_filter = RoomReferenceFilter(source)
+    references = []
+    if source != SOURCE_HOST:
+        try:
+            references = list(uidoc.Selection.PickObjects(
+                ObjectType.LinkedElement, room_filter,
+                "Select room reference points (X) - click Finish when done"))
+        except OperationCanceledException:
+            references = []
+    if not references and source in (SOURCE_ALL, SOURCE_HOST):
+        try:
+            references = list(uidoc.Selection.PickObjects(
+                ObjectType.Element, room_filter,
+                "Select rooms of this model - click Finish when done"))
+        except OperationCanceledException:
+            references = []
+
+    levels = all_levels()
+    targets, seen = [], set()
+    for reference in references:
+        element = doc.GetElement(reference.ElementId)
+        link = None
+        if isinstance(element, DB.RevitLinkInstance):
+            link = element
+            element = link.GetLinkDocument().GetElement(
+                reference.LinkedElementId)
+        if element is None or not is_placed_area(element):
+            continue
+        area = make_area(element, link, levels)
+        if area is None or area.key in seen or area.level is None:
+            continue
+        seen.add(area.key)
+        targets.append(Target(area.point, area.level, area))
+    return targets
 
 
 def pick_room_targets(fallback_level, source, room_filter):
@@ -2940,7 +3040,18 @@ def main():
     mode = values["mode"]
     first_level = values["levels"][0]
     try:
-        if mode == MODE_PICK_ROOMS:
+        if mode == MODE_SELECT_REFS:
+            base = select_room_targets(values["source"])
+            if not base:
+                forms.alert(
+                    u"No room was selected.\n\nMake the room reference "
+                    u"points (X) of the arch link visible in this plan "
+                    u"(Visibility/Graphics > Revit Links > Custom > Rooms > "
+                    u"Reference), check that 'Rooms from' is your arch "
+                    u"link, then run again and click Finish after "
+                    u"selecting.", title=TITLE, warn_icon=True)
+                return
+        elif mode == MODE_PICK_ROOMS:
             base, values["pick_misses"] = pick_room_targets(
                 first_level, values["source"], values["room_filter"])
             if not base:
@@ -2968,8 +3079,8 @@ def main():
     targets = expand_targets(base, values)
     if not targets:
         message = u"Nothing to place."
-        if mode == MODE_PICK_ROOMS:
-            message += (u"\n\nNone of the clicked rooms has a value in "
+        if mode in PICK_MODES:
+            message += (u"\n\nNone of the selected rooms has a value in "
                         u"'{}'.".format(values["room_filter"].room_param))
         if mode in ROOM_MODES:
             message += u"\n\n" + area_diagnostics(
