@@ -28,8 +28,10 @@ __doc__ = (
 #      empty = default load. Values are remembered.
 #   4. PLACE - press Place loads: a dummy load is placed on the REFERENCE
 #      POINT of every qualifying room. No picking or selecting.
-#      Rooms whose NAME contains "APARTMENT" (editable list) get the
-#      3-phase dummy family, all other rooms the single-phase one.
+#      PHASE by the DB: a load on a TPN board gets the 3-phase dummy
+#      family, on an SPN board the single-phase one (TPN / SPN read from
+#      the board's family / type name, else its distribution system).
+#      Rooms without a DB fall back to room-name words (e.g. APARTMENT).
 #   5. CONNECT - each dummy load is circuited to the DB (Electrical
 #      Equipment) standing inside that room ("one load per DB" when a room
 #      has several), or to <No circuit> / a fixed panel.
@@ -57,7 +59,8 @@ import re
 
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import (
-    CircuitType, ElectricalSystem, ElectricalSystemType, PanelScheduleView
+    CircuitType, ElectricalPhase, ElectricalSystem, ElectricalSystemType,
+    PanelScheduleView
 )
 from Autodesk.Revit.DB.Structure import StructuralType
 from Autodesk.Revit.Exceptions import OperationCanceledException
@@ -138,6 +141,7 @@ DEFAULT_SETTINGS = {
     "family_name": "",
     "family3_name": "",
     "three_phase_words": "APARTMENT",
+    "phase_rule": "0",
     "read_from": "0",
     "levels": "",
     "short_param": "Short Name",
@@ -256,13 +260,61 @@ def guess_three_phase(labels):
     return -1
 
 
-def is_three_phase_room(target, values):
-    """Room NAME contains one of the 3-phase words (e.g. APARTMENT)."""
+PHASE_RULES = (
+    "By the DB: TPN board = 3-phase, SPN board = single-phase",
+    "By the room name (words below)",
+)
+PHASE_BY_DB, PHASE_BY_ROOM = range(2)
+DB_HINT_3 = re.compile(r"(TPN|TP\s*&\s*N|3\s*-?\s*PH|THREE\s*PHASE|400\s*V)")
+DB_HINT_1 = re.compile(r"(SPN|SP\s*&\s*N|1\s*-?\s*PH|SINGLE\s*PHASE|230\s*V)")
+_db_phase_cache = {}
+
+
+def db_phase(panel):
+    """3 or 1 for a DB, None if unknown:
+    1. TPN / SPN (or 3PH / 1PH...) in its family or type name;
+    2. else the phase of its distribution system."""
+    if panel is None:
+        return None
+    key = element_id_value(panel.Id)
+    if key in _db_phase_cache:
+        return _db_phase_cache[key]
+    phase = None
+    name = normalise(family_and_type(panel))
+    if DB_HINT_3.search(name):
+        phase = 3
+    elif DB_HINT_1.search(name):
+        phase = 1
+    else:
+        try:
+            parameter = panel.get_Parameter(
+                DB.BuiltInParameter.RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
+            system = doc.GetElement(parameter.AsElementId())
+            phase = 3 if system.ElectricalPhase == \
+                ElectricalPhase.ThreePhase else 1
+        except Exception:
+            phase = None
+    _db_phase_cache[key] = phase
+    return phase
+
+
+def room_wants_three_phase(target, values):
     words = values.get("three_phase_words") or []
     if not words or target.area is None:
         return False
     name = normalise(parameter_text(target.area, "Name"))
     return any(word in name for word in words)
+
+
+def is_three_phase_room(target, values):
+    """By the DB (TPN = 3-phase, SPN = single-phase); a room without a DB,
+    or a DB of unknown type, falls back to the room-name words."""
+    if values.get("phase_rule", PHASE_BY_DB) == PHASE_BY_DB and \
+            target.panel is not None:
+        phase = db_phase(target.panel)
+        if phase is not None:
+            return phase == 3
+    return room_wants_three_phase(target, values)
 
 
 def symbol_for(target, values):
@@ -275,7 +327,12 @@ def symbol_for(target, values):
 def phase_label(target, values):
     if values.get("symbol3") is None:
         return u"1PH"
-    return u"3PH" if is_three_phase_room(target, values) else u"1PH"
+    three = is_three_phase_room(target, values)
+    label = u"3PH" if three else u"1PH"
+    if values.get("phase_rule", PHASE_BY_DB) == PHASE_BY_DB and \
+            target.panel is not None and db_phase(target.panel) is not None:
+        return label + (u" (TPN)" if three else u" (SPN)")
+    return label
 
 
 def parameter_text(element, name):
@@ -1562,10 +1619,12 @@ __HEADER__
               <ComboBox x:Name="cbFamily"/>
               <TextBlock Style="{StaticResource Label}" Text="3-phase family type"/>
               <ComboBox x:Name="cbFamily3"/>
-              <TextBlock Style="{StaticResource Label}" Text="Use 3-phase when the room name contains"/>
+              <TextBlock Style="{StaticResource Label}" Text="Choose the phase"/>
+              <ComboBox x:Name="cbPhaseRule"/>
+              <TextBlock Style="{StaticResource Label}" Text="Room name words for 3-phase (rule 2, or when the DB type is unknown)"/>
               <TextBox x:Name="tbThreePhase"/>
               <TextBlock Style="{StaticResource Hint}"
-                         Text="Comma separated, e.g. 'APARTMENT' - '1101 2 BEDROOM APARTMENT' gets the 3-phase family, a hotel room the single-phase one."/>
+                         Text="By the DB: the board's family / type name (TPN / SPN), else its distribution system, decides. Room words, e.g. 'APARTMENT', are used for rooms without a DB."/>
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>
@@ -1878,6 +1937,10 @@ class DummyLoadForm(forms.WPFWindow):
             guess = guess_three_phase(labels)
             self.cbFamily3.SelectedIndex = guess + 1 if guess >= 0 else 0
         self.tbThreePhase.Text = settings["three_phase_words"]
+        for rule in PHASE_RULES:
+            self.cbPhaseRule.Items.Add(rule)
+        self.cbPhaseRule.SelectedIndex = self._index(settings["phase_rule"],
+                                                     len(PHASE_RULES))
         for mode in MODES:
             self.cbMode.Items.Add(mode)
         self.cbMode.SelectedIndex = self._index(settings["read_from"],
@@ -2232,6 +2295,7 @@ class DummyLoadForm(forms.WPFWindow):
             "symbol": self.symbols[self.cbFamily.SelectedIndex],
             "symbol3": (self.symbols[self.cbFamily3.SelectedIndex - 1]
                         if self.cbFamily3.SelectedIndex > 0 else None),
+            "phase_rule": max(0, self.cbPhaseRule.SelectedIndex),
             "three_phase_words": [normalise(w) for w in
                                   self.tbThreePhase.Text.split(",")
                                   if w.strip()],
@@ -2274,6 +2338,7 @@ class DummyLoadForm(forms.WPFWindow):
             "family_name": self.cbFamily.SelectedItem or u"",
             "family3_name": self.cbFamily3.SelectedItem or u"",
             "three_phase_words": self.tbThreePhase.Text,
+            "phase_rule": str(max(0, self.cbPhaseRule.SelectedIndex)),
             "read_from": str(mode),
             "levels": "|".join(level.Name for level in self.ticked_levels()),
             "arch_link": self.cbSource.SelectedItem or u"",
@@ -2866,7 +2931,7 @@ class ResultWindow(forms.WPFWindow):
 def build_summary(targets, values, report):
     placed = [t for t in targets if t.instance is not None]
     lines = ["Placed {} dummy load(s).".format(len(placed))]
-    three = len([t for t in placed if t.phase == u"3PH"])
+    three = len([t for t in placed if t.phase.startswith(u"3PH")])
     if values.get("symbol3") is not None:
         lines.append("{} x 3-phase, {} x single-phase.".format(
             three, len(placed) - three))
