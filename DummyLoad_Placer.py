@@ -22,8 +22,12 @@ __doc__ = (
 #        Contains anywhere   - plain text search
 #        Equals              - the whole value is one of the short names
 #      For the three search rules, an empty list uses every room.
-#      ROOMS FROM - "This model + all linked models", "This model only" or
-#      one link (choose your architectural model).
+#      ARCHITECTURAL MODEL - card 1 chooses the link the rooms come from:
+#      pick it in the list or press "Pick link in view" and click it. The
+#      link that looks architectural (AR / ARCH in its name, with rooms) is
+#      chosen the first time; "This model + all linked models" and "This
+#      model only" are also offered. The card shows how many rooms the link
+#      has and how many have a Short Name value.
 #   2. LEVELS - tick the levels to work on.
 #      PLACEMENT
 #        Pick rooms (default) - open the floor plan and click inside each
@@ -164,7 +168,7 @@ DEFAULT_SETTINGS = {
     "use_selection": "0",
     "short_param": "Short Name",
     "room_type_param": "Room Type",
-    "room_source": SOURCE_ALL,
+    "arch_link": "",
     "shorts": "",
     "short_rule": "0",
     "circuit": SAME_ROOM,
@@ -517,6 +521,46 @@ def unloaded_link_names():
         except Exception:
             continue
     return names
+
+
+ARCH_HINT = re.compile(r"(^|[^A-Z])(AR|ARC|ARCH|ARCHI|ARCHITECT\w*)"
+                       r"([^A-Z]|$)")
+
+
+def guess_arch_link(links):
+    """Name of the link that looks architectural (AR / ARCH in its name)
+    and has rooms; '' if none."""
+    best = u""
+    for link in links:
+        name = link.Name
+        if ARCH_HINT.search(name.upper()):
+            try:
+                has_rooms = DB.FilteredElementCollector(
+                    link.GetLinkDocument()).OfCategory(
+                    DB.BuiltInCategory.OST_Rooms).GetElementCount() > 0
+            except Exception:
+                has_rooms = False
+            if has_rooms:
+                return name
+            best = best or name
+    if best:
+        return best
+    for link in links:     # else the first link that has rooms
+        try:
+            if DB.FilteredElementCollector(link.GetLinkDocument()).OfCategory(
+                    DB.BuiltInCategory.OST_Rooms).GetElementCount():
+                return link.Name
+        except Exception:
+            continue
+    return u""
+
+
+class LinkFilter(ISelectionFilter):
+    def AllowElement(self, element):
+        return isinstance(element, DB.RevitLinkInstance)
+
+    def AllowReference(self, reference, point):
+        return False
 
 
 def area_diagnostics(category, levels, room_filter, source):
@@ -1042,255 +1086,572 @@ class PreviewHost(object):
 # =============================================================================
 # Table rows built in code
 # =============================================================================
-def table_row(cells, widths, header=False, accent=None):
+ROW_LINE = (226, 232, 240)
+ROW_ZEBRA = (248, 250, 252)
+HEAD_BACK = (241, 245, 249)
+HEAD_TEXT = (100, 116, 139)
+ROW_PROBLEM = (255, 247, 237)
+
+
+def table_row(cells, widths, header=False, accent=None, index=0):
+    """A striped table row (or the header row) built in code."""
     grid = Grid()
     for width in widths:
         column = ColumnDefinition()
         column.Width = GridLength(width, GridUnitType.Star)
         grid.ColumnDefinitions.Add(column)
-    for index, text in enumerate(cells):
+    for column_index, text in enumerate(cells):
         block = TextBlock()
         block.Text = text
         block.ToolTip = text
-        block.Margin = Thickness(6, 3, 6, 3)
+        block.Margin = Thickness(10, 6, 6, 6) if header else \
+            Thickness(10, 5, 6, 5)
         block.TextTrimming = TextTrimming.CharacterEllipsis
+        block.VerticalAlignment = VerticalAlignment.Center
         if header:
             block.FontWeight = FontWeights.SemiBold
-        if accent is not None and index == len(cells) - 1:
+            block.FontSize = 11
+            block.Foreground = to_brush(HEAD_TEXT)
+        elif accent is not None and column_index == len(cells) - 1:
             block.Foreground = to_brush(accent)
-        Grid.SetColumn(block, index)
+            block.FontWeight = FontWeights.SemiBold
+        Grid.SetColumn(block, column_index)
         grid.Children.Add(block)
     border = Border()
     border.Child = grid
-    border.BorderBrush = to_brush((226, 232, 240))
+    border.BorderBrush = to_brush(ROW_LINE)
     border.BorderThickness = Thickness(0, 0, 0, 1)
     if header:
-        border.Background = to_brush((241, 245, 249))
+        border.Background = to_brush(HEAD_BACK)
+    elif index % 2:
+        border.Background = to_brush(ROW_ZEBRA)
     return border
 
 
 # =============================================================================
-# Main dialog
+# Shared look (same template as Cable Tray Auto Route Pro)
 # =============================================================================
-FORM_XAML = """
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Dummy Load Placer" Width="1220" Height="880"
-        WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
-        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
-        Foreground="#1E293B">
-  <Window.Resources>
+STYLES_XAML = """
     <Style x:Key="Card" TargetType="Border">
       <Setter Property="Background" Value="White"/>
       <Setter Property="BorderBrush" Value="#E2E8F0"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="CornerRadius" Value="10"/>
-      <Setter Property="Padding" Value="14,12"/>
-      <Setter Property="Margin" Value="0,0,0,10"/>
+      <Setter Property="Padding" Value="16,14"/>
+      <Setter Property="Margin" Value="0,0,0,12"/>
     </Style>
-    <Style x:Key="Title" TargetType="TextBlock">
+    <Style x:Key="Badge" TargetType="Border">
+      <Setter Property="Width" Value="24"/>
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="Background" Value="#DBEAFE"/>
+      <Setter Property="Margin" Value="0,0,10,0"/>
+    </Style>
+    <Style x:Key="BadgeText" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#1D4ED8"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="CardTitle" TargetType="TextBlock">
       <Setter Property="FontSize" Value="14"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Margin" Value="0,0,0,6"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
     </Style>
     <Style x:Key="Label" TargetType="TextBlock">
       <Setter Property="Foreground" Value="#334155"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Margin" Value="0,8,0,4"/>
+      <Setter Property="Margin" Value="0,10,0,5"/>
     </Style>
     <Style x:Key="Hint" TargetType="TextBlock">
       <Setter Property="Foreground" Value="#64748B"/>
       <Setter Property="FontSize" Value="11"/>
       <Setter Property="TextWrapping" Value="Wrap"/>
-      <Setter Property="Margin" Value="0,4,0,0"/>
+      <Setter Property="Margin" Value="0,5,0,0"/>
+    </Style>
+    <Style x:Key="StatValue" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="20"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
+    </Style>
+    <Style x:Key="StatLabel" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Foreground" Value="#64748B"/>
+    </Style>
+    <Style x:Key="Tile" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="12,8"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+    </Style>
+    <Style x:Key="Legend" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Foreground" Value="#475569"/>
+      <Setter Property="Margin" Value="5,0,14,0"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="Margin" Value="0,8,0,0"/>
     </Style>
     <Style TargetType="TextBox">
-      <Setter Property="Height" Value="28"/>
-      <Setter Property="Padding" Value="6,0"/>
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="8,0"/>
       <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="1" CornerRadius="6">
+              <ScrollViewer x:Name="PART_ContentHost"
+                            Margin="{TemplateBinding Padding}"
+                            VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+                <Setter Property="Foreground" Value="#94A3B8"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
     <Style TargetType="ComboBox">
-      <Setter Property="Height" Value="28"/>
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="8,0"/>
       <Setter Property="VerticalContentAlignment" Value="Center"/>
     </Style>
+    <Style x:Key="PrimaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="#2563EB"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="20,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1D4ED8"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1E40AF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SecondaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="16,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="#CBD5E1" BorderThickness="1"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+      <Setter Property="Foreground" Value="#B91C1C"/>
+    </Style>
+"""
+
+HEADER_XAML = """
+    <Border Grid.Row="0" Padding="24,16">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Color="#1E3A8A" Offset="0"/>
+          <GradientStop Color="#2563EB" Offset="1"/>
+        </LinearGradientBrush>
+      </Border.Background>
+      <DockPanel>
+        <Border DockPanel.Dock="Left" Width="46" Height="46" CornerRadius="10"
+                Background="#33FFFFFF" Margin="0,0,14,0">
+          <Path Fill="White" HorizontalAlignment="Center" VerticalAlignment="Center"
+                Data="M 13,0 L 2,15 L 10,15 L 8,26 L 20,10 L 12,10 Z"/>
+        </Border>
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock Text="__TITLE__" FontSize="20" FontWeight="SemiBold"
+                     Foreground="White"/>
+          <TextBlock Text="__SUBTITLE__" FontSize="12" Foreground="#DBEAFE"
+                     Margin="0,2,0,0"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+"""
+
+LEGEND_XAML = """
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            __ITEMS__
+          </StackPanel>
+"""
+
+
+def legend_item(colour, text):
+    return ('<Ellipse Width="10" Height="10" Fill="#{:02X}{:02X}{:02X}" '
+            'VerticalAlignment="Center"/><TextBlock Style="{{StaticResource '
+            'Legend}}" Text="{}"/>').format(colour[0], colour[1], colour[2],
+                                            text)
+
+
+def build_xaml(body, title, subtitle, legend):
+    header = HEADER_XAML.replace("__TITLE__", title).replace(
+        "__SUBTITLE__", subtitle)
+    items = "".join(legend_item(c, t) for c, t in legend)
+    return (body.replace("__STYLES__", STYLES_XAML)
+            .replace("__HEADER__", header)
+            .replace("__LEGEND__", LEGEND_XAML.replace("__ITEMS__", items)))
+
+
+# =============================================================================
+# Main dialog
+# =============================================================================
+FORM_BODY = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Dummy Load Placer" Width="1360" Height="920"
+        WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
+        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
+        Foreground="#1E293B" UseLayoutRounding="True">
+  <Window.Resources>
+__STYLES__
   </Window.Resources>
-  <Grid Margin="14">
-    <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="440"/>
-      <ColumnDefinition Width="14"/>
-      <ColumnDefinition Width="*"/>
-    </Grid.ColumnDefinitions>
+  <Grid>
     <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
       <RowDefinition Height="*"/>
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
+__HEADER__
+    <Grid Grid.Row="1" Margin="20,16,20,4">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="440"/>
+        <ColumnDefinition Width="16"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
 
-    <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto">
-      <StackPanel Margin="0,0,6,0">
-        <Border Style="{StaticResource Card}">
-          <StackPanel>
-            <TextBlock Style="{StaticResource Title}" Text="1  Rooms with a short name"/>
-            <TextBlock Style="{StaticResource Label}" Text="Room parameter" Margin="0,0,0,4"/>
-            <TextBox x:Name="tbRoomParam"/>
-            <TextBlock Style="{StaticResource Label}" Text="Rule"/>
-            <ComboBox x:Name="cbShortMode"/>
-            <TextBlock Style="{StaticResource Label}" Text="Only these short names (optional, comma separated)"/>
-            <TextBox x:Name="tbShorts"/>
-            <TextBlock Style="{StaticResource Label}" Text="Rooms from"/>
-            <ComboBox x:Name="cbSource"/>
-            <TextBlock Style="{StaticResource Label}" Text="Room type parameter (shown in the tables)"/>
-            <TextBox x:Name="tbRoomTypeParam"/>
-            <TextBlock Style="{StaticResource Hint}"
-                       Text="Default: every room whose 'Short Name' has a value (e.g. AK-B) gets a dummy load; rooms with an empty Short Name are skipped. Enter e.g. 'AK-B, AK-C' to use only those."/>
-            <TextBlock Style="{StaticResource Label}" Text="Levels"/>
-            <Border BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="4" MaxHeight="130">
+      <!-- ===== Settings ===== -->
+      <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="0,0,6,0">
+
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <DockPanel>
+                <Border Style="{StaticResource Badge}">
+                  <TextBlock Text="1" Style="{StaticResource BadgeText}"/>
+                </Border>
+                <TextBlock Text="Architectural model" Style="{StaticResource CardTitle}"/>
+              </DockPanel>
+              <TextBlock Style="{StaticResource Label}" Text="Rooms from"/>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="8"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <ComboBox x:Name="cbSource" Grid.Column="0"
+                          SelectionChanged="source_changed"/>
+                <Button Grid.Column="2" Content="Pick link in view"
+                        Style="{StaticResource SecondaryButton}" Height="32"
+                        Padding="10,0" Click="pick_link_clicked"/>
+              </Grid>
+              <Border Background="#F8FAFC" CornerRadius="6" Padding="10,8" Margin="0,8,0,0">
+                <TextBlock x:Name="txtLinkInfo" TextWrapping="Wrap" Foreground="#334155"/>
+              </Border>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <DockPanel>
+                <Border Style="{StaticResource Badge}">
+                  <TextBlock Text="2" Style="{StaticResource BadgeText}"/>
+                </Border>
+                <TextBlock Text="Rooms and levels" Style="{StaticResource CardTitle}"/>
+              </DockPanel>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="10"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0">
+                  <TextBlock Style="{StaticResource Label}" Text="Short name parameter"/>
+                  <TextBox x:Name="tbRoomParam"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                  <TextBlock Style="{StaticResource Label}" Text="Room type parameter"/>
+                  <TextBox x:Name="tbRoomTypeParam"/>
+                </StackPanel>
+              </Grid>
+              <TextBlock Style="{StaticResource Label}" Text="Rule"/>
+              <ComboBox x:Name="cbShortMode"/>
+              <TextBlock Style="{StaticResource Label}" Text="Only these short names (optional)"/>
+              <TextBox x:Name="tbShorts"/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Default: every room whose Short Name has a value (e.g. AK-B). Enter 'AK-B, AK-C' to use only those."/>
+              <TextBlock Style="{StaticResource Label}" Text="Levels"/>
+              <Border BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="6" MaxHeight="120">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                  <StackPanel x:Name="spLevels" Margin="8,4"/>
+                </ScrollViewer>
+              </Border>
+              <TextBlock Style="{StaticResource Label}" Text="Placement"/>
+              <ComboBox x:Name="cbMode" SelectionChanged="mode_changed"/>
+              <CheckBox x:Name="chkSelection" Content="Only the selected rooms (this model)"/>
+              <TextBlock x:Name="txtLevelHint" Style="{StaticResource Hint}"
+                         Text="Open the floor plan and click inside each room; the arch link's room under the click is used even if it is not visible."/>
+              <Grid x:Name="gridSpacing">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="10"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0">
+                  <TextBlock Style="{StaticResource Label}" Text="Grid spacing X (mm)"/>
+                  <TextBox x:Name="tbSpacingX"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                  <TextBlock Style="{StaticResource Label}" Text="Grid spacing Y (mm)"/>
+                  <TextBox x:Name="tbSpacingY"/>
+                </StackPanel>
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <DockPanel>
+                <Border Style="{StaticResource Badge}">
+                  <TextBlock Text="3" Style="{StaticResource BadgeText}"/>
+                </Border>
+                <TextBlock Text="Dummy load family" Style="{StaticResource CardTitle}"/>
+              </DockPanel>
+              <TextBlock Style="{StaticResource Label}" Text="Family type"/>
+              <ComboBox x:Name="cbFamily"/>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="10"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0">
+                  <TextBlock Style="{StaticResource Label}" Text="Offset from level (mm)"/>
+                  <TextBox x:Name="tbOffset"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                  <TextBlock Style="{StaticResource Label}" Text="Default load (VA)"/>
+                  <TextBox x:Name="tbLoad"/>
+                </StackPanel>
+              </Grid>
+              <TextBlock Style="{StaticResource Label}" Text="Load parameter (empty = keep family value)"/>
+              <TextBox x:Name="tbLoadParam"/>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="10"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0">
+                  <TextBlock Style="{StaticResource Label}" Text="Mark prefix"/>
+                  <TextBox x:Name="tbMarkPrefix"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                  <TextBlock Style="{StaticResource Label}" Text="Mark start number"/>
+                  <TextBox x:Name="tbMarkStart"/>
+                </StackPanel>
+              </Grid>
+              <TextBlock Style="{StaticResource Label}" Text="Comments"/>
+              <TextBox x:Name="tbComments"/>
+              <TextBlock x:Name="txtTokens" Style="{StaticResource Hint}"/>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <DockPanel>
+                <Border Style="{StaticResource Badge}">
+                  <TextBlock Text="4" Style="{StaticResource BadgeText}"/>
+                </Border>
+                <TextBlock Text="Connect to DB and clean up" Style="{StaticResource CardTitle}"/>
+              </DockPanel>
+              <TextBlock Style="{StaticResource Label}" Text="Circuit to"/>
+              <ComboBox x:Name="cbCircuit" SelectionChanged="circuit_changed"/>
+              <CheckBox x:Name="chkOnePerPanel"
+                        Content="One dummy load per DB when a room has several DBs"/>
+              <CheckBox x:Name="chkRemoveBulk"
+                        Content="Remove existing bulk loads on those DBs"/>
+              <TextBlock Style="{StaticResource Label}" Text="Bulk load name contains"/>
+              <TextBox x:Name="tbBulkKeyword"/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Removes spare circuits whose Load Name contains this text (e.g. 'Bulk load' in the panel schedule) and bulk-load families circuited to the DB. You confirm first."/>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- ===== Preview ===== -->
+      <Grid Grid.Column="2">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="5*"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="4*"/>
+        </Grid.RowDefinitions>
+
+        <UniformGrid Grid.Row="0" Rows="1" Columns="5" Margin="0,0,-8,12">
+          <Border Style="{StaticResource Tile}">
+            <StackPanel>
+              <TextBlock x:Name="txtStatRooms" Style="{StaticResource StatValue}" Text="-"/>
+              <TextBlock Style="{StaticResource StatLabel}" Text="Rooms with short name"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Tile}">
+            <StackPanel>
+              <TextBlock x:Name="txtStatTypes" Style="{StaticResource StatValue}" Text="-"/>
+              <TextBlock Style="{StaticResource StatLabel}" Text="Apartment types"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Tile}">
+            <StackPanel>
+              <TextBlock x:Name="txtStatDbs" Style="{StaticResource StatValue}" Text="-"/>
+              <TextBlock Style="{StaticResource StatLabel}" Text="DBs to connect"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Tile}">
+            <StackPanel>
+              <TextBlock x:Name="txtStatBulk" Style="{StaticResource StatValue}" Text="-"
+                         Foreground="#DC2626"/>
+              <TextBlock Style="{StaticResource StatLabel}" Text="Bulk loads to remove"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Tile}">
+            <StackPanel>
+              <TextBlock x:Name="txtStatKva" Style="{StaticResource StatValue}" Text="-"
+                         Foreground="#16A34A"/>
+              <TextBlock Style="{StaticResource StatLabel}" Text="Total dummy load (kVA)"/>
+            </StackPanel>
+          </Border>
+        </UniformGrid>
+
+        <DockPanel Grid.Row="1" Margin="0,0,0,8">
+          <Button DockPanel.Dock="Right" Content="Refresh preview"
+                  Style="{StaticResource SecondaryButton}" Height="32"
+                  Click="refresh_clicked"/>
+          <TextBlock Text="3D preview" Style="{StaticResource CardTitle}" Margin="0,0,16,0"/>
+__LEGEND__
+        </DockPanel>
+        <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0"
+                BorderThickness="1" CornerRadius="10" Padding="2">
+          <Border x:Name="previewBorder" Background="White"/>
+        </Border>
+        <Border Grid.Row="3" Background="#EFF6FF" BorderBrush="#BFDBFE"
+                BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,10,0,10">
+          <TextBlock x:Name="txtPreviewSummary" TextWrapping="Wrap"
+                     Foreground="#1E3A8A"/>
+        </Border>
+        <Grid Grid.Row="4">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="420"/>
+            <ColumnDefinition Width="12"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <Border Grid.Column="0" Background="White" BorderBrush="#E2E8F0"
+                  BorderThickness="1" CornerRadius="10">
+            <DockPanel>
+              <DockPanel DockPanel.Dock="Top" Margin="12,10,12,8">
+                <Button DockPanel.Dock="Right" Content="Default to all"
+                        Style="{StaticResource SecondaryButton}" Height="28"
+                        Padding="10,0" Click="default_all_clicked"/>
+                <TextBlock Text="Load per apartment type" Style="{StaticResource CardTitle}"/>
+              </DockPanel>
+              <Border x:Name="typeHeader" DockPanel.Dock="Top"/>
+              <Border DockPanel.Dock="Bottom" Background="#F8FAFC"
+                      BorderBrush="#E2E8F0" BorderThickness="0,1,0,0"
+                      CornerRadius="0,0,10,10" Padding="12,8">
+                <TextBlock x:Name="txtTypeTotal" FontWeight="SemiBold"/>
+              </Border>
               <ScrollViewer VerticalScrollBarVisibility="Auto">
-                <StackPanel x:Name="spLevels" Margin="6,4"/>
+                <StackPanel x:Name="spTypes"/>
               </ScrollViewer>
-            </Border>
-            <TextBlock Style="{StaticResource Label}" Text="Placement"/>
-            <ComboBox x:Name="cbMode" SelectionChanged="mode_changed"/>
-            <CheckBox x:Name="chkSelection" Margin="0,8,0,0"
-                      Content="Only the selected rooms / spaces"/>
-            <TextBlock x:Name="txtLevelHint" Style="{StaticResource Hint}"
-                       Text="Pick rooms / points / grid: open the floor plan of the level and click; the arch link's rooms are found under each click, even if they are not visible."/>
-            <Grid x:Name="gridSpacing">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="10"/>
-                <ColumnDefinition Width="*"/>
-              </Grid.ColumnDefinitions>
-              <StackPanel Grid.Column="0">
-                <TextBlock Style="{StaticResource Label}" Text="Grid spacing X (mm)"/>
-                <TextBox x:Name="tbSpacingX"/>
-              </StackPanel>
-              <StackPanel Grid.Column="2">
-                <TextBlock Style="{StaticResource Label}" Text="Grid spacing Y (mm)"/>
-                <TextBox x:Name="tbSpacingY"/>
-              </StackPanel>
-            </Grid>
-          </StackPanel>
-        </Border>
-
-        <Border Style="{StaticResource Card}">
-          <StackPanel>
-            <TextBlock Style="{StaticResource Title}" Text="2  Dummy load family"/>
-            <ComboBox x:Name="cbFamily"/>
-            <Grid>
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="10"/>
-                <ColumnDefinition Width="*"/>
-              </Grid.ColumnDefinitions>
-              <StackPanel Grid.Column="0">
-                <TextBlock Style="{StaticResource Label}" Text="Offset from level (mm)"/>
-                <TextBox x:Name="tbOffset"/>
-              </StackPanel>
-              <StackPanel Grid.Column="2">
-                <TextBlock Style="{StaticResource Label}" Text="Default load (VA / W)"/>
-                <TextBox x:Name="tbLoad"/>
-              </StackPanel>
-            </Grid>
-            <TextBlock Style="{StaticResource Label}" Text="Load parameter (empty = keep family value)"/>
-            <TextBox x:Name="tbLoadParam"/>
-            <Grid>
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="10"/>
-                <ColumnDefinition Width="*"/>
-              </Grid.ColumnDefinitions>
-              <StackPanel Grid.Column="0">
-                <TextBlock Style="{StaticResource Label}" Text="Mark prefix"/>
-                <TextBox x:Name="tbMarkPrefix"/>
-              </StackPanel>
-              <StackPanel Grid.Column="2">
-                <TextBlock Style="{StaticResource Label}" Text="Mark start number"/>
-                <TextBox x:Name="tbMarkStart"/>
-              </StackPanel>
-            </Grid>
-            <TextBlock Style="{StaticResource Label}" Text="Comments"/>
-            <TextBox x:Name="tbComments"/>
-            <TextBlock x:Name="txtTokens" Style="{StaticResource Hint}"/>
-          </StackPanel>
-        </Border>
-
-        <Border Style="{StaticResource Card}">
-          <StackPanel>
-            <TextBlock Style="{StaticResource Title}" Text="3  Connect and clean up"/>
-            <ComboBox x:Name="cbCircuit" SelectionChanged="circuit_changed"/>
-            <CheckBox x:Name="chkOnePerPanel" Margin="0,8,0,0"
-                      Content="One dummy load per DB when a room has several DBs"/>
-            <CheckBox x:Name="chkRemoveBulk" Margin="0,8,0,0"
-                      Content="Remove existing bulk loads on those DBs"/>
-            <TextBlock Style="{StaticResource Label}" Text="Bulk load name contains (Load Name of a spare, or family / type name)"/>
-            <TextBox x:Name="tbBulkKeyword"/>
-            <TextBlock Style="{StaticResource Hint}"
-                       Text="On each DB that receives a dummy load: spare circuits whose Load Name contains this text (e.g. 'Bulk load' in the panel schedule) are removed, and so are bulk-load families circuited to it. You confirm before anything is removed."/>
-          </StackPanel>
-        </Border>
-      </StackPanel>
-    </ScrollViewer>
-
-    <Grid Grid.Column="2">
-      <Grid.RowDefinitions>
-        <RowDefinition Height="Auto"/>
-        <RowDefinition Height="3*"/>
-        <RowDefinition Height="Auto"/>
-        <RowDefinition Height="2*"/>
-      </Grid.RowDefinitions>
-      <DockPanel Grid.Row="0" Margin="0,0,0,8">
-        <Button DockPanel.Dock="Right" Content="Refresh preview"
-                Width="130" Height="28" Click="refresh_clicked"/>
-        <TextBlock Style="{StaticResource Title}" Margin="0" VerticalAlignment="Center"
-                   Text="3D preview  (blue = DB, red = bulk load to remove)"/>
-      </DockPanel>
-      <Border x:Name="previewBorder" Grid.Row="1" Background="White"
-              BorderBrush="#CBD5E1" BorderThickness="1"/>
-      <TextBlock x:Name="txtPreviewSummary" Grid.Row="2" Margin="0,8,0,6"
-                 FontWeight="SemiBold" TextWrapping="Wrap"/>
-      <Grid Grid.Row="3">
-        <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="360"/>
-          <ColumnDefinition Width="10"/>
-          <ColumnDefinition Width="*"/>
-        </Grid.ColumnDefinitions>
-        <Border Grid.Column="0" Background="White" BorderBrush="#CBD5E1" BorderThickness="1">
-          <DockPanel>
-            <DockPanel DockPanel.Dock="Top" Margin="8,6">
-              <Button DockPanel.Dock="Right" Content="Default to all" Height="24"
-                      Padding="8,0" Click="default_all_clicked"/>
-              <TextBlock FontWeight="SemiBold" VerticalAlignment="Center"
-                         Text="Load per apartment type (VA)"/>
             </DockPanel>
-            <Border x:Name="typeHeader" DockPanel.Dock="Top"/>
-            <TextBlock x:Name="txtTypeTotal" DockPanel.Dock="Bottom" Margin="8,4"
-                       FontWeight="SemiBold"/>
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
-              <StackPanel x:Name="spTypes"/>
-            </ScrollViewer>
-          </DockPanel>
-        </Border>
-        <Border Grid.Column="2" Background="White" BorderBrush="#CBD5E1" BorderThickness="1">
-          <DockPanel>
-            <Border x:Name="tableHeader" DockPanel.Dock="Top"/>
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
-              <StackPanel x:Name="spTable"/>
-            </ScrollViewer>
-          </DockPanel>
-        </Border>
+          </Border>
+          <Border Grid.Column="2" Background="White" BorderBrush="#E2E8F0"
+                  BorderThickness="1" CornerRadius="10">
+            <DockPanel>
+              <TextBlock DockPanel.Dock="Top" Text="Rooms, DBs and bulk loads"
+                         Style="{StaticResource CardTitle}" Margin="12,12,12,10"/>
+              <Border x:Name="tableHeader" DockPanel.Dock="Top"/>
+              <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="spTable"/>
+              </ScrollViewer>
+            </DockPanel>
+          </Border>
+        </Grid>
       </Grid>
     </Grid>
 
-    <StackPanel Grid.Row="1" Grid.ColumnSpan="3" Orientation="Horizontal"
-                HorizontalAlignment="Right" Margin="0,12,0,0">
-      <Button Content="Cancel" Width="100" Height="32" Margin="0,0,10,0"
-              Click="cancel_clicked" IsCancel="True"/>
-      <Button Content="Place loads" Width="130" Height="32"
-              Click="place_clicked" IsDefault="True"/>
-    </StackPanel>
+    <!-- ===== Footer ===== -->
+    <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0"
+            BorderThickness="0,1,0,0" Padding="20,14">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <Button Content="Cancel" Style="{StaticResource SecondaryButton}"
+                  Margin="0,0,10,0" Click="cancel_clicked" IsCancel="True"/>
+          <Button Content="Place loads" Style="{StaticResource PrimaryButton}"
+                  Click="place_clicked" IsDefault="True"/>
+        </StackPanel>
+        <TextBlock VerticalAlignment="Center" TextWrapping="Wrap"
+                   Foreground="#64748B" FontSize="11" Margin="0,0,16,0"
+                   Text="Nothing is changed until you press Place loads. The result is shown in 3D before you keep it, and Undo all restores everything - including removed bulk loads."/>
+      </DockPanel>
+    </Border>
   </Grid>
 </Window>
 """
+
+FORM_XAML = build_xaml(
+    FORM_BODY, "Dummy Load Placer",
+    "Dummy loads in rooms with a Short Name - connected to the DB in the "
+    "room, bulk loads removed",
+    ((COLOR_PANEL, "DB"), (COLOR_BULK, "Bulk load to remove")))
+
 
 PLAN_WIDTHS = (0.8, 1.6, 0.9, 0.7, 0.6, 1.0, 1.3)
 PLAN_HEADER = ("Level", "Room", "Room type", "Short", "Load", "DB",
@@ -1305,7 +1666,7 @@ def format_load(value):
     return u"{:,.0f}".format(value)
 
 
-def type_row(short, room_type, count, text, on_change):
+def type_row(short, room_type, count, text, on_change, index=0):
     """One editable row of the apartment-type table; returns (row, box,
     total block)."""
     from System.Windows.Controls import TextBox
@@ -1315,25 +1676,28 @@ def type_row(short, room_type, count, text, on_change):
         column.Width = GridLength(width, GridUnitType.Star)
         grid.ColumnDefinitions.Add(column)
     cells = []
-    for index, value in enumerate((short, room_type, str(count))):
+    for column, value in enumerate((short, room_type, str(count))):
         block = TextBlock()
         block.Text = value
         block.ToolTip = value
-        block.Margin = Thickness(6, 4, 6, 4)
+        block.Margin = Thickness(10, 4, 6, 4)
         block.VerticalAlignment = VerticalAlignment.Center
         block.TextTrimming = TextTrimming.CharacterEllipsis
-        Grid.SetColumn(block, index)
+        if column == 0:
+            block.FontWeight = FontWeights.SemiBold
+        Grid.SetColumn(block, column)
         grid.Children.Add(block)
         cells.append(block)
     box = TextBox()
     box.Text = text
-    box.Height = 24
-    box.Margin = Thickness(2, 2, 6, 2)
+    box.Height = 28
+    box.Margin = Thickness(2, 3, 6, 3)
     Grid.SetColumn(box, 3)
     grid.Children.Add(box)
     total = TextBlock()
-    total.Margin = Thickness(6, 4, 6, 4)
+    total.Margin = Thickness(10, 4, 6, 4)
     total.VerticalAlignment = VerticalAlignment.Center
+    total.FontWeight = FontWeights.SemiBold
     Grid.SetColumn(total, 4)
     grid.Children.Add(total)
     box.TextChanged += lambda sender, args: on_change()
@@ -1341,6 +1705,8 @@ def type_row(short, room_type, count, text, on_change):
     border.Child = grid
     border.BorderBrush = to_brush((226, 232, 240))
     border.BorderThickness = Thickness(0, 0, 0, 1)
+    if index % 2:
+        border.Background = to_brush(ROW_ZEBRA)
     return border, box, total
 
 
@@ -1430,9 +1796,15 @@ class DummyLoadForm(forms.WPFWindow):
         self.tbRoomParam.Text = settings["short_param"]
         self.chkSelection.IsChecked = settings["use_selection"] == "1"
         self.links = loaded_links()
+        self.ready = False
+        self.request = None
+        self.pending_settings = None
+        wanted = settings["arch_link"] or guess_arch_link(self.links)
         self.cbSource.SelectedIndex = self._fill(
-            self.cbSource, [SOURCE_ALL, SOURCE_HOST] +
-            [l.Name for l in self.links], settings["room_source"])
+            self.cbSource, [l.Name for l in self.links] +
+            [SOURCE_ALL, SOURCE_HOST], wanted)
+        if not wanted and self.links:
+            self.cbSource.SelectedIndex = 0
         self.tbRoomTypeParam.Text = settings["room_type_param"]
         self.chkOnePerPanel.IsChecked = settings["one_per_panel"] == "1"
         self.chkRemoveBulk.IsChecked = settings["remove_bulk"] == "1"
@@ -1475,18 +1847,54 @@ class DummyLoadForm(forms.WPFWindow):
 
     def selected_source(self):
         index = self.cbSource.SelectedIndex
-        if index <= 0:
-            return SOURCE_ALL
-        if index == 1:
+        if 0 <= index < len(self.links):
+            return self.links[index]
+        if self.cbSource.SelectedItem == SOURCE_HOST:
             return SOURCE_HOST
-        return self.links[index - 2]
+        return SOURCE_ALL
+
+    def update_link_info(self):
+        source = self.selected_source()
+        param = self.tbRoomParam.Text.strip() or "Short Name"
+        try:
+            areas = all_areas(DB.BuiltInCategory.OST_Rooms, source)
+        except Exception as error:
+            self.txtLinkInfo.Text = u"Could not read rooms: {}".format(error)
+            return
+        with_value = len([a for a in areas
+                          if parameter_text(a, param).strip()])
+        if source in (SOURCE_ALL, SOURCE_HOST):
+            name = source
+        else:
+            name = source.Name.split(":")[0].strip()
+        lines = [u"{}  -  {} rooms, {} with a '{}' value".format(
+            name, len(areas), with_value, param)]
+        if not self.links:
+            lines.append(u"No loaded Revit link found in this model.")
+        unloaded = unloaded_link_names()
+        if unloaded:
+            lines.append(u"Not loaded: " + u", ".join(unloaded))
+        self.txtLinkInfo.Text = u"\n".join(lines)
+
+    def source_changed(self, sender, args):
+        if self.ready:
+            self.update_link_info()
+            self.refresh_clicked(None, None)
+
+    def pick_link_clicked(self, sender, args):
+        """Close, let the user click the link in the view, then reopen."""
+        self.pending_settings = self.collect_settings()
+        self.request = "pick_link"
+        self.Close()
 
     def ticked_levels(self):
         return [level for box, level in self.level_boxes if box.IsChecked]
 
     # ---- events ---------------------------------------------------------
     def on_loaded(self, sender, args):
+        self.update_link_info()
         self.refresh_clicked(None, None)
+        self.ready = True
 
     def on_closed(self, sender, args):
         self.preview.dispose()
@@ -1545,7 +1953,7 @@ class DummyLoadForm(forms.WPFWindow):
                 if kinds else u"-"
             row, box, total = type_row(
                 names[key], kind, counts[key], self.type_text.get(key, u""),
-                self.update_type_totals)
+                self.update_type_totals, index=len(self.type_boxes))
             self.spTypes.Children.Add(row)
             self.type_boxes[key] = (box, total, counts[key])
         if not counts:
@@ -1627,11 +2035,11 @@ class DummyLoadForm(forms.WPFWindow):
                            if values["load_param"] else None)
         self.build_type_table(targets, values["room_type_param"])
 
-        for cells, accent, problem in plan_rows(targets, plan,
-                                                values["room_type_param"]):
-            row = table_row(cells, PLAN_WIDTHS, accent=accent)
+        for number, (cells, accent, problem) in enumerate(plan_rows(
+                targets, plan, values["room_type_param"])):
+            row = table_row(cells, PLAN_WIDTHS, accent=accent, index=number)
             if problem and values["circuit"] == SAME_ROOM:
-                row.Background = to_brush((255, 247, 237))
+                row.Background = to_brush(ROW_PROBLEM)
             self.spTable.Children.Add(row)
 
         bulk = bulk_elements(plan)
@@ -1662,6 +2070,17 @@ class DummyLoadForm(forms.WPFWindow):
                     "uses the room it falls in. The preview shows the first "
                     "ticked level.")
         self.txtPreviewSummary.Text = text
+        loads = [t.load for t in targets if t.load is not None]
+        self.txtStatRooms.Text = str(len(set(t.area.key for t in targets
+                                            if t.area is not None)))
+        self.txtStatTypes.Text = str(len(set(normalise(t.short)
+                                             for t in targets if t.short)))
+        self.txtStatDbs.Text = str(len(plan)) if values["circuit"] \
+            is not None else u"-"
+        self.txtStatBulk.Text = str(len(bulk)) if values["remove_bulk"] \
+            else u"-"
+        self.txtStatKva.Text = u"{:,.1f}".format(sum(loads) / 1000.0) \
+            if loads else u"-"
 
         self.preview.dispose()
         view = ensure_preview_view()
@@ -1743,17 +2162,24 @@ class DummyLoadForm(forms.WPFWindow):
             values["spacing_y"] = parse_float(
                 self.tbSpacingY.Text, "Grid spacing Y", minimum=100)
 
-        values["settings"] = {
-            "family_name": self.cbFamily.SelectedItem,
+        values["settings"] = self.collect_settings()
+        return values
+
+    def collect_settings(self):
+        """Current dialog state as text (no validation)."""
+        self.remember_type_text()
+        mode = self.cbMode.SelectedIndex
+        return {
+            "family_name": self.cbFamily.SelectedItem or u"",
             "place_mode": str(mode),
-            "levels": "|".join(level.Name for level in levels),
+            "levels": "|".join(level.Name for level in self.ticked_levels()),
             "use_selection": "1" if self.chkSelection.IsChecked else "0",
-            "room_source": self.cbSource.SelectedItem or SOURCE_ALL,
+            "arch_link": self.cbSource.SelectedItem or u"",
             "room_type_param": self.tbRoomTypeParam.Text,
-            "short_param": room_param,
+            "short_param": self.tbRoomParam.Text.strip() or "Short Name",
             "shorts": self.tbShorts.Text,
             "short_rule": str(self.cbShortMode.SelectedIndex),
-            "circuit": circuit_item or SAME_ROOM,
+            "circuit": self.cbCircuit.SelectedItem or SAME_ROOM,
             "one_per_panel": "1" if self.chkOnePerPanel.IsChecked else "0",
             "remove_bulk": "1" if self.chkRemoveBulk.IsChecked else "0",
             "bulk_keyword": self.tbBulkKeyword.Text,
@@ -1767,7 +2193,6 @@ class DummyLoadForm(forms.WPFWindow):
             "spacing_x": self.tbSpacingX.Text,
             "spacing_y": self.tbSpacingY.Text,
         }
-        return values
 
 
 # =============================================================================
@@ -2089,58 +2514,130 @@ def place_loads(targets, values, bulk):
 # =============================================================================
 # Results window: 3D preview + table, Keep / Undo all
 # =============================================================================
-RESULT_XAML = """
+RESULT_BODY = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Dummy Load Placer - result" Width="1220" Height="800"
+        Title="Dummy Load Placer - result" Width="1320" Height="860"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
-        Foreground="#1E293B">
-  <Grid Margin="14">
-    <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="3*"/>
-      <ColumnDefinition Width="14"/>
-      <ColumnDefinition Width="2*"/>
-    </Grid.ColumnDefinitions>
+        Foreground="#1E293B" UseLayoutRounding="True">
+  <Window.Resources>
+__STYLES__
+  </Window.Resources>
+  <Grid>
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="*"/>
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
-    <TextBlock Grid.Row="0" Grid.ColumnSpan="3" FontSize="14" FontWeight="SemiBold"
-               Margin="0,0,0,8"
-               Text="Dummy loads: green = connected to the DB, orange = not connected; blue = DB"/>
-    <Border x:Name="previewBorder" Grid.Row="1" Grid.Column="0" Background="White"
-            BorderBrush="#CBD5E1" BorderThickness="1"/>
-    <Border Grid.Row="1" Grid.Column="2" Background="White" BorderBrush="#CBD5E1"
-            BorderThickness="1">
+__HEADER__
+    <Grid Grid.Row="1" Margin="20,16,20,4">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
+      <UniformGrid Grid.Row="0" Rows="1" Columns="5" Margin="0,0,-8,12">
+        <Border Style="{StaticResource Tile}">
+          <StackPanel>
+            <TextBlock x:Name="txtStatPlaced" Style="{StaticResource StatValue}"/>
+            <TextBlock Style="{StaticResource StatLabel}" Text="Dummy loads placed"/>
+          </StackPanel>
+        </Border>
+        <Border Style="{StaticResource Tile}">
+          <StackPanel>
+            <TextBlock x:Name="txtStatConnected" Style="{StaticResource StatValue}"
+                       Foreground="#16A34A"/>
+            <TextBlock Style="{StaticResource StatLabel}" Text="Connected to DB"/>
+          </StackPanel>
+        </Border>
+        <Border Style="{StaticResource Tile}">
+          <StackPanel>
+            <TextBlock x:Name="txtStatFree" Style="{StaticResource StatValue}"
+                       Foreground="#EA580C"/>
+            <TextBlock Style="{StaticResource StatLabel}" Text="Not connected"/>
+          </StackPanel>
+        </Border>
+        <Border Style="{StaticResource Tile}">
+          <StackPanel>
+            <TextBlock x:Name="txtStatRemoved" Style="{StaticResource StatValue}"
+                       Foreground="#DC2626"/>
+            <TextBlock Style="{StaticResource StatLabel}" Text="Bulk loads removed"/>
+          </StackPanel>
+        </Border>
+        <Border Style="{StaticResource Tile}">
+          <StackPanel>
+            <TextBlock x:Name="txtStatKva" Style="{StaticResource StatValue}"/>
+            <TextBlock Style="{StaticResource StatLabel}" Text="Total dummy load (kVA)"/>
+          </StackPanel>
+        </Border>
+      </UniformGrid>
+      <DockPanel Grid.Row="1" Margin="0,0,0,8">
+        <TextBlock Text="Result in 3D" Style="{StaticResource CardTitle}" Margin="0,0,16,0"/>
+__LEGEND__
+      </DockPanel>
+      <Grid Grid.Row="2">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="5*"/>
+          <ColumnDefinition Width="12"/>
+          <ColumnDefinition Width="4*"/>
+        </Grid.ColumnDefinitions>
+        <Border Grid.Column="0" Background="White" BorderBrush="#E2E8F0"
+                BorderThickness="1" CornerRadius="10" Padding="2">
+          <Border x:Name="previewBorder" Background="White"/>
+        </Border>
+        <Border Grid.Column="2" Background="White" BorderBrush="#E2E8F0"
+                BorderThickness="1" CornerRadius="10">
+          <DockPanel>
+            <TextBlock DockPanel.Dock="Top" Text="Placed dummy loads"
+                       Style="{StaticResource CardTitle}" Margin="12,12,12,10"/>
+            <Border x:Name="tableHeader" DockPanel.Dock="Top"/>
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="spTable"/>
+            </ScrollViewer>
+          </DockPanel>
+        </Border>
+      </Grid>
+    </Grid>
+    <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0"
+            BorderThickness="0,1,0,0" Padding="20,14">
       <DockPanel>
-        <Border x:Name="tableHeader" DockPanel.Dock="Top"/>
-        <ScrollViewer VerticalScrollBarVisibility="Auto">
-          <StackPanel x:Name="spTable"/>
-        </ScrollViewer>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <Button Content="Undo all" Style="{StaticResource DangerButton}"
+                  Margin="0,0,10,0" Click="undo_clicked"/>
+          <Button Content="Keep" Style="{StaticResource PrimaryButton}"
+                  IsDefault="True" Click="keep_clicked"/>
+        </StackPanel>
+        <TextBlock x:Name="txtSummary" VerticalAlignment="Center" TextWrapping="Wrap"
+                   Foreground="#475569" Margin="0,0,16,0"/>
       </DockPanel>
     </Border>
-    <DockPanel Grid.Row="2" Grid.ColumnSpan="3" Margin="0,12,0,0">
-      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-        <Button Content="Undo all" Width="110" Height="32" Margin="0,0,10,0"
-                Click="undo_clicked"/>
-        <Button Content="Keep" Width="130" Height="32" IsDefault="True"
-                Click="keep_clicked"/>
-      </StackPanel>
-      <TextBlock x:Name="txtSummary" TextWrapping="Wrap" VerticalAlignment="Center"
-                 Margin="0,0,12,0"/>
-    </DockPanel>
   </Grid>
 </Window>
 """
+
+RESULT_XAML = build_xaml(
+    RESULT_BODY, "Dummy Load Placer - result",
+    "Check the new dummy loads, then Keep or Undo all",
+    ((COLOR_LOAD_OK, "Connected to DB"), (COLOR_LOAD_FREE, "Not connected"),
+     (COLOR_PANEL, "DB")))
+
 
 RESULT_WIDTHS = (0.7, 0.8, 1.5, 0.9, 0.7, 0.6, 1.4)
 
 
 class ResultWindow(forms.WPFWindow):
-    def __init__(self, view, targets, summary, room_type_param):
+    def __init__(self, view, targets, summary, room_type_param, report):
         forms.WPFWindow.__init__(self, RESULT_XAML, literal_string=True)
+        placed = [t for t in targets if t.instance is not None]
+        connected = [t for t in placed if t.circuited]
+        loads = [t.load for t in placed if t.load is not None]
+        self.txtStatPlaced.Text = str(len(placed))
+        self.txtStatConnected.Text = str(len(connected))
+        self.txtStatFree.Text = str(len(placed) - len(connected))
+        self.txtStatRemoved.Text = str(report["removed"])
+        self.txtStatKva.Text = u"{:,.1f}".format(sum(loads) / 1000.0) \
+            if loads else u"-"
         self.room_type_param = room_type_param
         self.keep = True            # closing with X keeps the work
         self.preview = PreviewHost(self.previewBorder)
@@ -2150,9 +2647,7 @@ class ResultWindow(forms.WPFWindow):
             ("Mark", "Level", "Room", "Room type", "Short", "Load",
              "DB / status"),
             RESULT_WIDTHS, header=True)
-        for target in targets:
-            if target.instance is None:
-                continue
+        for number, target in enumerate(placed):
             if target.circuited:
                 status, accent = panel_label(target.panel), COLOR_LOAD_OK
             elif target.panel is not None:
@@ -2166,7 +2661,7 @@ class ResultWindow(forms.WPFWindow):
                 (target.mark or "-", target.level.Name, target.room_label,
                  target.room_type(self.room_type_param),
                  target.short or "-", format_load(target.load), status),
-                RESULT_WIDTHS, accent=accent))
+                RESULT_WIDTHS, accent=accent, index=number))
         self.preview.show(view)
 
     def on_closed(self, sender, args):
@@ -2233,8 +2728,19 @@ def main():
     panels = all_panels()
     settings, config = load_settings()
 
-    form = DummyLoadForm(symbols, levels, panels, settings)
-    form.ShowDialog()
+    while True:
+        form = DummyLoadForm(symbols, levels, panels, settings)
+        form.ShowDialog()
+        if form.request != "pick_link":
+            break
+        settings.update(form.pending_settings)
+        try:
+            reference = uidoc.Selection.PickObject(
+                ObjectType.Element, LinkFilter(),
+                "Click the architectural link (any element of it)")
+            settings["arch_link"] = doc.GetElement(reference).Name
+        except OperationCanceledException:
+            pass                    # keep the previous choice
     values = form.values
     if values is None:
         return
@@ -2317,7 +2823,7 @@ def main():
 
         result = ResultWindow(view, targets,
                               build_summary(targets, values, report),
-                              values["room_type_param"])
+                              values["room_type_param"], report)
         result.ShowDialog()
         if result.keep:
             group.Assimilate()
