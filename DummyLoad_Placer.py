@@ -1,63 +1,46 @@
 # -*- coding: utf-8 -*-
 __title__ = "Dummy Load Placer"
 __doc__ = (
-    "Place a dummy electrical load family at picked points, at the centre "
-    "of rooms or MEP spaces (level by level), or on a grid. Each load can "
-    "be circuited to the panel whose name matches the room's short name. "
-    "A live 3D preview shows the levels, matched panels and new loads, and "
-    "everything can be kept or undone from the preview."
+    "Find the rooms whose name contains one of your short names (e.g. ER, "
+    "EDB, ELEC), place a dummy load family in each, circuit it to the DB "
+    "already standing in that room and remove the DB's old bulk loads. "
+    "Works level by level with a live 3D preview and Keep / Undo."
 )
 
 # =============================================================================
 # DUMMY LOAD PLACER
 # -----------------------------------------------------------------------------
 # What it does
-#   1. A dialog collects:
-#        - the family type to place (Electrical Fixtures / Electrical
-#          Equipment / Mechanical Equipment / Generic Models / Lighting
-#          Devices; types whose name contains "load" or "dummy" come first),
-#        - the placement mode and the LEVELS to work on (tick boxes),
-#        - the offset from level (mm), the load value and its parameter,
-#        - Mark prefix + start number, and Comments with tokens,
-#        - how to circuit the loads:
-#            <No circuit>
-#            <Match room short name>  - see SHORT-NAME MATCHING below
-#            a fixed panel            - every load on that panel
-#   2. Placement modes
-#        Pick points          - click points, Esc ends (first ticked level).
-#        Room centres         - every room on the ticked levels, or only
-#                               the selected rooms.
-#        MEP space centres    - the same for MEP spaces.
-#        Grid in a rectangle  - drag a box; loads are spaced X by Y mm
-#                               (first ticked level).
-#      Picked / grid points are matched to the room (or space) they fall in.
-#   3. SHORT-NAME MATCHING
-#      A short name is read from a room parameter (default "Name") by one
-#      of these rules:
-#        Whole value                - "DB-01"              -> DB-01
-#        Text in brackets ( )       - "Office (DB-01)"     -> DB-01
-#        Text before separator      - "DB-01 - Office"     -> DB-01
-#        Text after last separator  - "Office - DB-01"     -> DB-01
-#      (the separator is used exactly as typed, spaces included; the
-#      default " - " keeps hyphens inside "DB-01" intact)
-#        Room value contains panel  - any panel name found inside the room
-#                                     value (longest match wins)
-#      It is compared, ignoring case and extra spaces, with a panel
-#      parameter (default "Panel Name"). When several panels match, one on
-#      the room's level wins, then the nearest one. Tick "Panel must be on
-#      the same level" to match level by level only.
-#   4. PREVIEW
-#      The dialog shows a live 3D view (a 3D view named "Dummy Load Preview"
-#      is created / reused) cut to the ticked levels, with the matched
-#      panels in blue, and a table Room -> short name -> panel. Press
-#      "Refresh preview" after changing settings.
-#      After placing, a results window shows the new loads in 3D - green
-#      circuited, orange not circuited - with a table, and you choose
-#      KEEP or UNDO ALL.
-#   5. Everything is created in ONE undo step.
+#   1. ROOM FILTER - you enter one or more SHORT NAMES, e.g. "ER, EDB, ELEC".
+#      Only rooms (or MEP spaces) whose name contains one of them are used:
+#        Contains as a word  - "EDB" matches "EDB ROOM", "L2-EDB-01"
+#                              but "ER" does not match "OFFICER"
+#        Contains anywhere   - plain text search
+#        Equals              - the whole name is the short name
+#      Leave the short names empty to use every room.
+#   2. LEVELS - tick the levels to work on.
+#   3. PLACE - a dummy load is placed at the centre of every matching room.
+#   4. CONNECT - each dummy load is circuited to the DB (Electrical
+#      Equipment) that is already placed INSIDE THAT ROOM. With "one load
+#      per DB" ticked, a room with two DBs gets two loads, one per DB.
+#      (Or choose <No circuit> / a fixed panel instead.)
+#   5. REMOVE BULK LOADS - for every DB that receives a dummy load, the
+#      loads already circuited to it whose family or type name contains the
+#      bulk-load keyword (default "Bulk Load") are deleted, together with
+#      circuits left empty. You confirm the count first.
+#   6. PREVIEW - the dialog shows a live 3D view cut to the ticked levels:
+#      DBs in blue, bulk loads to remove in red, plus a table
+#      Level | Room | Short name | DB | Bulk loads to remove.
+#      After placing, a results window shows the new loads (green =
+#      circuited, orange = not) and you choose KEEP or UNDO ALL.
+#   7. Everything - placing, circuiting and deleting - is ONE undo step.
 #
-# Face-hosted and wall/ceiling-hosted families are not listed: they need a
-# host face. Rooms / spaces must be in this model (not in a linked model).
+# Other placement modes (pick points / grid) are still available: each point
+# is checked against the room it falls in, so the same short-name filter,
+# DB connection and bulk-load removal apply.
+#
+# Face-hosted and wall/ceiling-hosted dummy families are not listed: they
+# need a host face. Rooms / spaces must be in this model (not a link).
 #
 # Revit versions: 2023 - 2027 (pyRevit, IronPython engine).
 # =============================================================================
@@ -96,6 +79,8 @@ PREVIEW_VIEW_NAME = "Dummy Load Preview"
 MAX_WITHOUT_ASKING = 300        # confirm before placing more than this
 STOREY_FALLBACK_MM = 4000.0     # section box height above the top level
 MARGIN_MM = 2000.0              # section box margin around the work
+SECOND_LOAD_STEP_MM = 600.0     # spacing of extra loads in a multi-DB room
+ROOM_PROBE_MM = 500.0           # height above level used for room tests
 
 PLACEABLE_CATEGORIES = (
     DB.BuiltInCategory.OST_ElectricalFixtures,
@@ -113,34 +98,40 @@ FREE_PLACEMENT = (
 )
 
 MODES = (
-    "Pick points (Esc to finish)",
     "Centre of rooms",
     "Centre of MEP spaces",
+    "Pick points (Esc to finish)",
     "Grid inside a picked rectangle",
 )
-MODE_POINTS, MODE_ROOMS, MODE_SPACES, MODE_GRID = range(4)
+MODE_ROOMS, MODE_SPACES, MODE_POINTS, MODE_GRID = range(4)
 
-RULES = (
-    "Whole value",
-    "Text in brackets ( )",
-    "Text before separator",
-    "Text after last separator",
-    "Room value contains panel name",
+SHORT_MODES = (
+    "Room name contains the short name as a word",
+    "Room name contains the short name anywhere",
+    "Room name equals the short name",
 )
-RULE_WHOLE, RULE_BRACKETS, RULE_BEFORE, RULE_AFTER, RULE_CONTAINS = range(5)
+SHORT_WORD, SHORT_ANYWHERE, SHORT_EQUALS = range(3)
 
 NO_PANEL = "<No circuit>"
-MATCH_PANEL = "<Match room short name>"
+SAME_ROOM = "<DB in the same room>"
 
-COLOR_PANEL = (37, 99, 235)         # blue   - matched panel
+COLOR_PANEL = (37, 99, 235)         # blue   - DB receiving a dummy load
+COLOR_BULK = (220, 38, 38)          # red    - bulk load to be removed
 COLOR_LOAD_OK = (22, 163, 74)       # green  - load circuited
 COLOR_LOAD_FREE = (234, 88, 12)     # orange - load not circuited
 
 DEFAULT_SETTINGS = {
     "family_name": "",
-    "mode": "1",
+    "mode": "0",
     "levels": "",
     "use_selection": "0",
+    "room_param": "Name",
+    "shorts": "",
+    "short_mode": "0",
+    "circuit": SAME_ROOM,
+    "one_per_panel": "1",
+    "remove_bulk": "1",
+    "bulk_keyword": "Bulk Load",
     "offset_mm": "0",
     "load_param": "Apparent Load",
     "load_value": "1000",
@@ -149,12 +140,6 @@ DEFAULT_SETTINGS = {
     "comments": "Dummy load {short}",
     "spacing_x": "3000",
     "spacing_y": "3000",
-    "circuit": MATCH_PANEL,
-    "room_param": "Name",
-    "rule": "0",
-    "separator": " - ",
-    "panel_param": "Panel Name",
-    "same_level": "0",
 }
 
 COMMENT_TOKENS = "{room} {number} {short} {panel} {level} {mark}"
@@ -190,6 +175,14 @@ def symbol_label(symbol):
     )
 
 
+def family_and_type(element):
+    """'Family : Type' of an instance (empty for non-family elements)."""
+    symbol = getattr(element, "Symbol", None)
+    if symbol is None:
+        return element.Name or u""
+    return u"{} : {}".format(symbol.Family.Name, element_name(symbol))
+
+
 def parse_float(text, label, allow_negative=False, minimum=None):
     try:
         value = float(str(text).strip().replace(",", "."))
@@ -214,8 +207,8 @@ def normalise(text):
 
 
 def parameter_text(element, name):
-    """Text of a named parameter; 'Name' / 'Number' fall back to the room
-    built-ins so the defaults work on rooms and spaces in any language."""
+    """Text of a named parameter; 'Name' / 'Number' / 'Panel Name' fall back
+    to the built-ins so the defaults work in any Revit language."""
     parameter = element.LookupParameter(name)
     if parameter is None:
         fallback = {
@@ -230,6 +223,13 @@ def parameter_text(element, name):
     if parameter.StorageType == DB.StorageType.String:
         return parameter.AsString() or u""
     return parameter.AsValueString() or u""
+
+
+def panel_label(panel):
+    if panel is None:
+        return u""
+    return parameter_text(panel, "Panel Name") or u"{} [{}]".format(
+        panel.Name, element_id_value(panel.Id))
 
 
 def to_brush(rgb):
@@ -248,7 +248,7 @@ def load_settings():
             stored = config.get_option(key, None)
         except Exception:
             stored = None
-        if stored is not None and str(stored).strip() != "":
+        if stored is not None:
             settings[key] = stored
     return settings, config
 
@@ -284,7 +284,7 @@ def placeable_symbols():
 
     def sort_key(symbol):
         label = symbol_label(symbol).lower()
-        preferred = "dummy" in label or "load" in label
+        preferred = "dummy" in label
         return (0 if preferred else 1, label)
 
     return sorted(symbols, key=sort_key)
@@ -302,12 +302,7 @@ def all_panels():
         .WhereElementIsNotElementType()
         .ToElements()
     )
-    named = []
-    for panel in panels:
-        name = parameter_text(panel, "Panel Name")
-        named.append((name or u"{} [{}]".format(
-            panel.Name, element_id_value(panel.Id)), panel))
-    return sorted(named, key=lambda item: item[0].lower())
+    return sorted(panels, key=lambda panel: panel_label(panel).lower())
 
 
 def element_level_id(element):
@@ -318,9 +313,10 @@ def element_level_id(element):
                      DB.BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM,
                      DB.BuiltInParameter.SCHEDULE_LEVEL_PARAM):
         parameter = element.get_Parameter(built_in)
-        if parameter is not None and parameter.AsElementId() is not None:
-            if parameter.AsElementId() != DB.ElementId.InvalidElementId:
-                return parameter.AsElementId()
+        if parameter is not None:
+            value = parameter.AsElementId()
+            if value is not None and value != DB.ElementId.InvalidElementId:
+                return value
     return DB.ElementId.InvalidElementId
 
 
@@ -334,113 +330,191 @@ def element_point(element):
     return None
 
 
+def is_placed_area(element):
+    return (getattr(element, "Area", 0) > 0 and
+            isinstance(element.Location, DB.LocationPoint))
+
+
 def areas_on_levels(category, level_ids):
-    """Placed, bounded rooms / spaces on the given levels."""
     wanted = set(element_id_value(i) for i in level_ids)
-    found = []
     collector = (
         DB.FilteredElementCollector(doc)
         .OfCategory(category)
         .WhereElementIsNotElementType()
     )
-    for element in collector:
-        if element_id_value(element.LevelId) not in wanted:
+    return [e for e in collector
+            if element_id_value(e.LevelId) in wanted and is_placed_area(e)]
+
+
+def point_in_area(area, point):
+    try:
+        if isinstance(area, DB.Architecture.Room):
+            return area.IsPointInRoom(point)
+        return area.IsPointInSpace(point)
+    except Exception:
+        return False
+
+
+def area_at_point(point, level):
+    probe = DB.XYZ(point.X, point.Y,
+                   level.Elevation + mm_to_internal(ROOM_PROBE_MM))
+    try:
+        room = doc.GetRoomAtPoint(probe)
+    except Exception:
+        room = None
+    if room is not None:
+        return room
+    try:
+        return doc.GetSpaceAtPoint(probe)
+    except Exception:
+        return None
+
+
+def panels_in_area(area, panels):
+    """DBs standing inside the room / space, nearest to its centre first."""
+    level = doc.GetElement(area.LevelId)
+    centre = area.Location.Point
+    found = []
+    for panel in panels:
+        point = element_point(panel)
+        if point is None:
             continue
-        if getattr(element, "Area", 0) <= 0:
-            continue
-        if not isinstance(element.Location, DB.LocationPoint):
-            continue
-        found.append(element)
+        inside = point_in_area(area, point)
+        if not inside and level is not None and element_id_value(
+                element_level_id(panel)) == element_id_value(level.Id):
+            # Panel mounted above the room's height: test at floor level.
+            inside = point_in_area(area, DB.XYZ(
+                point.X, point.Y,
+                level.Elevation + mm_to_internal(ROOM_PROBE_MM)))
+        if inside:
+            found.append(panel)
+    found.sort(key=lambda p: element_point(p).DistanceTo(
+        DB.XYZ(centre.X, centre.Y, element_point(p).Z)))
     return found
 
 
 # =============================================================================
-# Short-name matching
+# Short-name room filter
 # =============================================================================
-class Matcher(object):
-    """Finds the panel for a room from its short name."""
-
-    def __init__(self, panels, room_param, rule, separator, panel_param,
-                 same_level):
+class RoomFilter(object):
+    def __init__(self, room_param, shorts_text, mode):
         self.room_param = room_param
-        self.rule = rule
-        self.separator = separator
-        self.same_level = same_level
-        self.panels = []        # (normalised key, panel, display name)
-        for display, panel in panels:
-            key = normalise(parameter_text(panel, panel_param))
-            if key:
-                self.panels.append((key, panel, display))
+        self.mode = mode
+        self.shorts = [normalise(s) for s in re.split(r"[,;\n]", shorts_text)
+                       if s.strip()]
 
-    def short_name(self, area):
-        value = parameter_text(area, self.room_param).strip()
-        if not value:
+    @property
+    def active(self):
+        return bool(self.shorts)
+
+    def short_of(self, area):
+        """The short name found in the room name, '' if none matches.
+        With no short names entered every room matches ('*')."""
+        if area is None:
             return u""
-        if self.rule == RULE_BRACKETS:
-            found = re.findall(r"\(([^()]*)\)", value)
-            return found[-1].strip() if found else u""
-        if self.rule == RULE_BEFORE and self.separator:
-            return value.split(self.separator)[0].strip()
-        if self.rule == RULE_AFTER and self.separator:
-            return value.split(self.separator)[-1].strip()
-        if self.rule == RULE_CONTAINS:
-            match = self._contained(value)
-            return match[2] if match else u""
-        return value
-
-    def _contained(self, value):
-        text = normalise(value)
-        hits = [p for p in self.panels if p[0] and p[0] in text]
+        if not self.shorts:
+            return u"*"
+        value = normalise(parameter_text(area, self.room_param))
+        hits = []
+        for short in self.shorts:
+            if self.mode == SHORT_EQUALS:
+                ok = value == short
+            elif self.mode == SHORT_ANYWHERE:
+                ok = short in value
+            else:
+                ok = re.search(u"(?<![A-Z0-9]){}(?![A-Z0-9])".format(
+                    re.escape(short)), value) is not None
+            if ok:
+                hits.append(short)
         if not hits:
-            return None
-        longest = max(len(p[0]) for p in hits)
-        return [p for p in hits if len(p[0]) == longest][0]
-
-    def panel_for(self, area, level_id, point):
-        """(short name, panel or None, reason)."""
-        if self.rule == RULE_CONTAINS:
-            value = normalise(parameter_text(area, self.room_param))
-            hits = [p for p in self.panels if p[0] and p[0] in value]
-            if hits:
-                longest = max(len(p[0]) for p in hits)
-                hits = [p for p in hits if len(p[0]) == longest]
-            short = hits[0][2] if hits else u""
-        else:
-            short = self.short_name(area)
-            key = normalise(short)
-            hits = [p for p in self.panels if key and p[0] == key]
-        if not short:
-            return short, None, "no short name"
-        if not hits:
-            return short, None, "no panel named '{}'".format(short)
-
-        level_value = element_id_value(level_id)
-        on_level = [p for p in hits
-                    if element_id_value(element_level_id(p[1])) == level_value]
-        if self.same_level:
-            if not on_level:
-                return short, None, "panel '{}' is on another level".format(
-                    short)
-            hits = on_level
-        elif on_level:
-            hits = on_level
-        if len(hits) > 1 and point is not None:
-            def distance(item):
-                panel_point = element_point(item[1])
-                return (panel_point.DistanceTo(point)
-                        if panel_point is not None else 1e12)
-            hits = sorted(hits, key=distance)
-        return short, hits[0][1], ""
+            return u""
+        return max(hits, key=len)
 
 
+# =============================================================================
+# Bulk loads
+# =============================================================================
+def panel_circuits(panel):
+    mep = panel.MEPModel
+    if mep is None:
+        return []
+    try:
+        return list(mep.GetAssignedElectricalSystems())
+    except Exception:
+        pass
+    try:
+        return [s for s in mep.GetElectricalSystems()
+                if s.BaseEquipment is not None and
+                s.BaseEquipment.Id == panel.Id]
+    except Exception:
+        return []
+
+
+def bulk_loads_on(panel, keyword, exclude_type_id):
+    """Elements circuited from the panel whose family / type name contains
+    the keyword. Never returns the dummy load type being placed."""
+    key = normalise(keyword)
+    if not key:
+        return []
+    found = []
+    for system in panel_circuits(panel):
+        try:
+            elements = list(system.Elements)
+        except Exception:
+            continue
+        for element in elements:
+            if element.Id == panel.Id:
+                continue
+            if exclude_type_id is not None and \
+                    element.GetTypeId() == exclude_type_id:
+                continue
+            if key in normalise(family_and_type(element)):
+                found.append(element)
+    return found
+
+
+def remove_bulk_loads(elements):
+    """Delete the bulk loads and any circuit they leave empty."""
+    systems = {}
+    for element in elements:
+        mep = getattr(element, "MEPModel", None)
+        try:
+            for system in mep.GetElectricalSystems():
+                systems[element_id_value(system.Id)] = system.Id
+        except Exception:
+            pass
+    ids = List[DB.ElementId]()
+    seen = set()
+    for element in elements:
+        if element_id_value(element.Id) not in seen:
+            seen.add(element_id_value(element.Id))
+            ids.Add(element.Id)
+    removed = 0
+    if ids.Count:
+        doc.Delete(ids)
+        removed = ids.Count
+    doc.Regenerate()
+    for system_id in systems.values():
+        system = doc.GetElement(system_id)
+        try:
+            if system is not None and system.Elements.Size == 0:
+                doc.Delete(system_id)
+        except Exception:
+            pass
+    return removed
+
+
+# =============================================================================
+# Targets
+# =============================================================================
 class Target(object):
-    """One load to place."""
+    """One dummy load to place."""
 
-    def __init__(self, point, level, area=None):
+    def __init__(self, point, level, area=None, short=u""):
         self.point = point
         self.level = level
         self.area = area
-        self.short = u""
+        self.short = short
         self.panel = None
         self.reason = ""
         self.instance = None
@@ -456,43 +530,69 @@ class Target(object):
             parameter_text(self.area, "Number"),
             parameter_text(self.area, "Name")).strip() or u"-"
 
-    @property
-    def panel_label(self):
-        if self.panel is None:
-            return u""
-        return parameter_text(self.panel, "Panel Name") or self.panel.Name
 
-
-def area_at_point(point, level):
-    probe = DB.XYZ(point.X, point.Y, level.Elevation + mm_to_internal(500))
-    try:
-        room = doc.GetRoomAtPoint(probe)
-    except Exception:
-        room = None
-    if room is not None:
-        return room
-    try:
-        return doc.GetSpaceAtPoint(probe)
-    except Exception:
-        return None
-
-
-def resolve_circuits(targets, values):
+def expand_targets(base_targets, values):
+    """Filter by short name, attach the DB(s) in the room, and split a room
+    with several DBs into one target per DB."""
+    room_filter = values["room_filter"]
     circuit = values["circuit"]
-    for target in targets:
-        if circuit == MATCH_PANEL:
-            if target.area is None:
-                target.reason = "not inside a room or space"
-                continue
-            target.short, target.panel, target.reason = (
-                values["matcher"].panel_for(
-                    target.area, target.level.Id, target.point))
-        elif circuit is not None:
+    step = mm_to_internal(SECOND_LOAD_STEP_MM)
+    result = []
+    for target in base_targets:
+        target.short = room_filter.short_of(target.area)
+        if room_filter.active and not target.short:
+            continue                    # room name has no short name
+        if target.short == u"*":
+            target.short = u""
+        if circuit is None:
+            result.append(target)
+            continue
+        if circuit != SAME_ROOM:
             target.panel = circuit
-            if target.area is not None and values["matcher"] is not None:
-                target.short = values["matcher"].short_name(target.area)
-        elif target.area is not None and values["matcher"] is not None:
-            target.short = values["matcher"].short_name(target.area)
+            result.append(target)
+            continue
+        if target.area is None:
+            target.reason = "not inside a room or space"
+            result.append(target)
+            continue
+        panels = panels_in_area(target.area, values["panels"])
+        if not panels:
+            target.reason = "no DB in this room"
+            result.append(target)
+            continue
+        if not values["one_per_panel"]:
+            panels = panels[:1]
+        for index, panel in enumerate(panels):
+            point = target.point
+            if index:
+                point = DB.XYZ(point.X + index * step, point.Y, point.Z)
+            copy = Target(point, target.level, target.area, target.short)
+            copy.panel = panel
+            result.append(copy)
+    return result
+
+
+def bulk_plan(targets, values):
+    """{panel id: (panel, [bulk elements])} for the DBs receiving loads."""
+    plan = {}
+    if not values["remove_bulk"]:
+        return plan
+    exclude = values["symbol"].Id
+    for target in targets:
+        if target.panel is None:
+            continue
+        key = element_id_value(target.panel.Id)
+        if key not in plan:
+            plan[key] = (target.panel, bulk_loads_on(
+                target.panel, values["bulk_keyword"], exclude))
+    return plan
+
+
+def bulk_elements(plan):
+    elements = []
+    for _, items in plan.values():
+        elements.extend(items)
+    return elements
 
 
 # =============================================================================
@@ -541,11 +641,9 @@ def ensure_preview_view():
 
 
 def level_band(levels):
-    """(bottom, top) elevations covering the given levels."""
-    all_sorted = all_levels()
     bottom = min(level.Elevation for level in levels)
     highest = max(level.Elevation for level in levels)
-    above = [level.Elevation for level in all_sorted
+    above = [level.Elevation for level in all_levels()
              if level.Elevation > highest + 1e-6]
     top = min(above) if above else highest + mm_to_internal(
         STOREY_FALLBACK_MM)
@@ -554,12 +652,11 @@ def level_band(levels):
 
 def frame_view(view, levels, points):
     """Section box around the points, cut to the level band."""
-    if not levels:
-        return
-    bottom, top = level_band(levels)
-    if not points:
+    points = [p for p in points if p is not None]
+    if not levels or not points:
         view.IsSectionBoxActive = False
         return
+    bottom, top = level_band(levels)
     margin = mm_to_internal(MARGIN_MM)
     box = DB.BoundingBoxXYZ()
     box.Min = DB.XYZ(min(p.X for p in points) - margin,
@@ -581,12 +678,15 @@ def colour_override(rgb, fill_id):
     return settings
 
 
-def paint(view, coloured, all_panel_elements):
-    """coloured: list of (element, rgb). Panels not listed are reset."""
+def paint(view, coloured, reset_elements):
+    """coloured: list of (element, rgb). reset_elements lose old colours."""
     fill_id = solid_fill_id()
     plain = DB.OverrideGraphicSettings()
-    for _, panel in all_panel_elements:
-        view.SetElementOverrides(panel.Id, plain)
+    for element in reset_elements:
+        try:
+            view.SetElementOverrides(element.Id, plain)
+        except Exception:
+            pass
     for element, rgb in coloured:
         view.SetElementOverrides(element.Id, colour_override(rgb, fill_id))
 
@@ -627,6 +727,7 @@ def table_row(cells, widths, header=False, accent=None):
     for index, text in enumerate(cells):
         block = TextBlock()
         block.Text = text
+        block.ToolTip = text
         block.Margin = Thickness(6, 3, 6, 3)
         block.TextTrimming = TextTrimming.CharacterEllipsis
         if header:
@@ -650,7 +751,7 @@ def table_row(cells, widths, header=False, accent=None):
 FORM_XAML = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Dummy Load Placer" Width="1180" Height="860"
+        Title="Dummy Load Placer" Width="1220" Height="880"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
         Foreground="#1E293B">
@@ -666,7 +767,7 @@ FORM_XAML = """
     <Style x:Key="Title" TargetType="TextBlock">
       <Setter Property="FontSize" Value="14"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Margin" Value="0,0,0,8"/>
+      <Setter Property="Margin" Value="0,0,0,6"/>
     </Style>
     <Style x:Key="Label" TargetType="TextBlock">
       <Setter Property="Foreground" Value="#334155"/>
@@ -691,7 +792,7 @@ FORM_XAML = """
   </Window.Resources>
   <Grid Margin="14">
     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="430"/>
+      <ColumnDefinition Width="440"/>
       <ColumnDefinition Width="14"/>
       <ColumnDefinition Width="*"/>
     </Grid.ColumnDefinitions>
@@ -704,24 +805,26 @@ FORM_XAML = """
       <StackPanel Margin="0,0,6,0">
         <Border Style="{StaticResource Card}">
           <StackPanel>
-            <TextBlock Style="{StaticResource Title}" Text="1  Family and placement"/>
-            <TextBlock Style="{StaticResource Label}" Text="Family type" Margin="0,0,0,4"/>
-            <ComboBox x:Name="cbFamily"/>
-            <TextBlock Style="{StaticResource Label}" Text="Placement mode"/>
-            <ComboBox x:Name="cbMode" SelectionChanged="mode_changed"/>
-            <CheckBox x:Name="chkSelection" Margin="0,8,0,0"
-                      Content="Only the selected rooms / spaces (else all on the ticked levels)"/>
+            <TextBlock Style="{StaticResource Title}" Text="1  Rooms with a short name"/>
+            <TextBlock Style="{StaticResource Label}" Text="Short names (comma separated)" Margin="0,0,0,4"/>
+            <TextBox x:Name="tbShorts"/>
+            <ComboBox x:Name="cbShortMode" Margin="0,6,0,0"/>
+            <TextBlock Style="{StaticResource Label}" Text="Room parameter to search"/>
+            <TextBox x:Name="tbRoomParam"/>
+            <TextBlock Style="{StaticResource Hint}"
+                       Text="Example: 'ER, EDB' finds 'ER-01', 'L2 EDB ROOM' but not 'OFFICER'. Empty = every room."/>
             <TextBlock Style="{StaticResource Label}" Text="Levels"/>
-            <Border BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="4"
-                    MaxHeight="130">
+            <Border BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="4" MaxHeight="130">
               <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel x:Name="spLevels" Margin="6,4"/>
               </ScrollViewer>
             </Border>
+            <TextBlock Style="{StaticResource Label}" Text="Placement"/>
+            <ComboBox x:Name="cbMode" SelectionChanged="mode_changed"/>
+            <CheckBox x:Name="chkSelection" Margin="0,8,0,0"
+                      Content="Only the selected rooms / spaces"/>
             <TextBlock x:Name="txtLevelHint" Style="{StaticResource Hint}"
-                       Text="Pick points and Grid use the first ticked level."/>
-            <TextBlock Style="{StaticResource Label}" Text="Offset from level (mm)"/>
-            <TextBox x:Name="tbOffset"/>
+                       Text="Pick points and Grid use the first ticked level; each point uses the room it falls in."/>
             <Grid x:Name="gridSpacing">
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
@@ -742,50 +845,8 @@ FORM_XAML = """
 
         <Border Style="{StaticResource Card}">
           <StackPanel>
-            <TextBlock Style="{StaticResource Title}" Text="2  Circuit to panel"/>
-            <ComboBox x:Name="cbCircuit" SelectionChanged="circuit_changed"/>
-            <StackPanel x:Name="spMatch">
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="*"/>
-                  <ColumnDefinition Width="10"/>
-                  <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0">
-                  <TextBlock Style="{StaticResource Label}" Text="Room parameter"/>
-                  <TextBox x:Name="tbRoomParam"/>
-                </StackPanel>
-                <StackPanel Grid.Column="2">
-                  <TextBlock Style="{StaticResource Label}" Text="Panel parameter"/>
-                  <TextBox x:Name="tbPanelParam"/>
-                </StackPanel>
-              </Grid>
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="*"/>
-                  <ColumnDefinition Width="10"/>
-                  <ColumnDefinition Width="70"/>
-                </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0">
-                  <TextBlock Style="{StaticResource Label}" Text="Short name rule"/>
-                  <ComboBox x:Name="cbRule"/>
-                </StackPanel>
-                <StackPanel Grid.Column="2">
-                  <TextBlock Style="{StaticResource Label}" Text="Separator"/>
-                  <TextBox x:Name="tbSeparator"/>
-                </StackPanel>
-              </Grid>
-              <CheckBox x:Name="chkSameLevel" Margin="0,8,0,0"
-                        Content="Panel must be on the same level as the room"/>
-              <TextBlock Style="{StaticResource Hint}"
-                         Text="Example: room 'Office (DB-01)' with rule 'Text in brackets' is circuited to the panel named 'DB-01'. Case and extra spaces are ignored."/>
-            </StackPanel>
-          </StackPanel>
-        </Border>
-
-        <Border Style="{StaticResource Card}">
-          <StackPanel>
-            <TextBlock Style="{StaticResource Title}" Text="3  Load and data"/>
+            <TextBlock Style="{StaticResource Title}" Text="2  Dummy load family"/>
+            <ComboBox x:Name="cbFamily"/>
             <Grid>
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
@@ -793,16 +854,16 @@ FORM_XAML = """
                 <ColumnDefinition Width="*"/>
               </Grid.ColumnDefinitions>
               <StackPanel Grid.Column="0">
-                <TextBlock Style="{StaticResource Label}" Text="Load parameter" Margin="0,0,0,4"/>
-                <TextBox x:Name="tbLoadParam"/>
+                <TextBlock Style="{StaticResource Label}" Text="Offset from level (mm)"/>
+                <TextBox x:Name="tbOffset"/>
               </StackPanel>
               <StackPanel Grid.Column="2">
-                <TextBlock Style="{StaticResource Label}" Text="Load value (VA / W)" Margin="0,0,0,4"/>
+                <TextBlock Style="{StaticResource Label}" Text="Load value (VA / W)"/>
                 <TextBox x:Name="tbLoad"/>
               </StackPanel>
             </Grid>
-            <TextBlock Style="{StaticResource Hint}"
-                       Text="Leave the parameter empty to keep the family's own load."/>
+            <TextBlock Style="{StaticResource Label}" Text="Load parameter (empty = keep family value)"/>
+            <TextBox x:Name="tbLoadParam"/>
             <Grid>
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
@@ -823,6 +884,21 @@ FORM_XAML = """
             <TextBlock x:Name="txtTokens" Style="{StaticResource Hint}"/>
           </StackPanel>
         </Border>
+
+        <Border Style="{StaticResource Card}">
+          <StackPanel>
+            <TextBlock Style="{StaticResource Title}" Text="3  Connect and clean up"/>
+            <ComboBox x:Name="cbCircuit" SelectionChanged="circuit_changed"/>
+            <CheckBox x:Name="chkOnePerPanel" Margin="0,8,0,0"
+                      Content="One dummy load per DB when a room has several DBs"/>
+            <CheckBox x:Name="chkRemoveBulk" Margin="0,8,0,0"
+                      Content="Remove existing bulk loads on those DBs"/>
+            <TextBlock Style="{StaticResource Label}" Text="Bulk load family / type name contains"/>
+            <TextBox x:Name="tbBulkKeyword"/>
+            <TextBlock Style="{StaticResource Hint}"
+                       Text="Only loads circuited to a DB that receives a dummy load are removed. Circuits left empty are deleted too. You confirm before anything is deleted."/>
+          </StackPanel>
+        </Border>
       </StackPanel>
     </ScrollViewer>
 
@@ -834,10 +910,10 @@ FORM_XAML = """
         <RowDefinition Height="2*"/>
       </Grid.RowDefinitions>
       <DockPanel Grid.Row="0" Margin="0,0,0,8">
-        <Button x:Name="btnRefresh" DockPanel.Dock="Right" Content="Refresh preview"
+        <Button DockPanel.Dock="Right" Content="Refresh preview"
                 Width="130" Height="28" Click="refresh_clicked"/>
         <TextBlock Style="{StaticResource Title}" Margin="0" VerticalAlignment="Center"
-                   Text="3D preview  (blue = matched panel; orbit / zoom with the mouse)"/>
+                   Text="3D preview  (blue = DB, red = bulk load to remove)"/>
       </DockPanel>
       <Border x:Name="previewBorder" Grid.Row="1" Background="White"
               BorderBrush="#CBD5E1" BorderThickness="1"/>
@@ -864,7 +940,42 @@ FORM_XAML = """
 </Window>
 """
 
-MATCH_WIDTHS = (1.0, 2.2, 1.2, 1.4)
+PLAN_WIDTHS = (0.9, 1.8, 0.8, 1.2, 1.4)
+PLAN_HEADER = ("Level", "Room", "Short", "DB", "Bulk loads to remove")
+
+
+def describe_bulk(items):
+    if not items:
+        return u"none"
+    names = sorted(set(family_and_type(i) for i in items))
+    if len(names) == 1:
+        return u"{} x {}".format(len(items), names[0])
+    return u"{} loads ({} types)".format(len(items), len(names))
+
+
+def plan_rows(targets, plan):
+    """(cells, accent colour, has_problem) per target. A DB's bulk loads are
+    listed on its first row only."""
+    rows = []
+    listed = set()
+    for target in targets:
+        if target.panel is None:
+            rows.append(((target.level.Name, target.room_label,
+                          target.short or "-", target.reason or "-", "-"),
+                         None, True))
+            continue
+        key = element_id_value(target.panel.Id)
+        items = plan.get(key, (None, []))[1]
+        if key in listed:
+            bulk_text, accent = u"(same DB as above)", None
+        else:
+            listed.add(key)
+            bulk_text = describe_bulk(items)
+            accent = COLOR_BULK if items else None
+        rows.append(((target.level.Name, target.room_label,
+                      target.short or "-", panel_label(target.panel),
+                      bulk_text), accent, False))
+    return rows
 
 
 class DummyLoadForm(forms.WPFWindow):
@@ -875,6 +986,7 @@ class DummyLoadForm(forms.WPFWindow):
         self.panels = panels
         self.values = None
         self.preview = PreviewHost(self.previewBorder)
+        self.painted = []           # elements coloured in the preview
         self.Closed += self.on_closed
 
         self.cbFamily.SelectedIndex = self._fill(
@@ -883,12 +995,13 @@ class DummyLoadForm(forms.WPFWindow):
         for mode in MODES:
             self.cbMode.Items.Add(mode)
         self.cbMode.SelectedIndex = self._index(settings["mode"], len(MODES))
-        for rule in RULES:
-            self.cbRule.Items.Add(rule)
-        self.cbRule.SelectedIndex = self._index(settings["rule"], len(RULES))
+        for mode in SHORT_MODES:
+            self.cbShortMode.Items.Add(mode)
+        self.cbShortMode.SelectedIndex = self._index(
+            settings["short_mode"], len(SHORT_MODES))
         self.cbCircuit.SelectedIndex = self._fill(
             self.cbCircuit,
-            [NO_PANEL, MATCH_PANEL] + [name for name, _ in panels],
+            [SAME_ROOM, NO_PANEL] + [panel_label(p) for p in panels],
             settings["circuit"])
 
         ticked = set(n for n in settings["levels"].split("|") if n)
@@ -907,8 +1020,12 @@ class DummyLoadForm(forms.WPFWindow):
             self.spLevels.Children.Add(box)
             self.level_boxes.append((box, level))
 
+        self.tbShorts.Text = settings["shorts"]
+        self.tbRoomParam.Text = settings["room_param"]
         self.chkSelection.IsChecked = settings["use_selection"] == "1"
-        self.chkSameLevel.IsChecked = settings["same_level"] == "1"
+        self.chkOnePerPanel.IsChecked = settings["one_per_panel"] == "1"
+        self.chkRemoveBulk.IsChecked = settings["remove_bulk"] == "1"
+        self.tbBulkKeyword.Text = settings["bulk_keyword"]
         self.tbOffset.Text = settings["offset_mm"]
         self.tbSpacingX.Text = settings["spacing_x"]
         self.tbSpacingY.Text = settings["spacing_y"]
@@ -917,13 +1034,9 @@ class DummyLoadForm(forms.WPFWindow):
         self.tbMarkPrefix.Text = settings["mark_prefix"]
         self.tbMarkStart.Text = settings["mark_start"]
         self.tbComments.Text = settings["comments"]
-        self.tbRoomParam.Text = settings["room_param"]
-        self.tbPanelParam.Text = settings["panel_param"]
-        self.tbSeparator.Text = settings["separator"]
         self.txtTokens.Text = "Tokens: " + COMMENT_TOKENS
-        self.tableHeader.Child = table_row(
-            ("Level", "Room", "Short name", "Panel"), MATCH_WIDTHS,
-            header=True)
+        self.tableHeader.Child = table_row(PLAN_HEADER, PLAN_WIDTHS,
+                                           header=True)
         self.mode_changed(None, None)
         self.circuit_changed(None, None)
         self.Loaded += self.on_loaded
@@ -966,9 +1079,11 @@ class DummyLoadForm(forms.WPFWindow):
             Visibility.Collapsed if area_mode else Visibility.Visible)
 
     def circuit_changed(self, sender, args):
-        self.spMatch.Visibility = (
-            Visibility.Visible if self.cbCircuit.SelectedItem == MATCH_PANEL
-            else Visibility.Collapsed)
+        same_room = self.cbCircuit.SelectedItem == SAME_ROOM
+        self.chkOnePerPanel.IsEnabled = same_room
+        self.chkRemoveBulk.IsEnabled = \
+            self.cbCircuit.SelectedItem != NO_PANEL
+        self.tbBulkKeyword.IsEnabled = self.chkRemoveBulk.IsEnabled
 
     def cancel_clicked(self, sender, args):
         self.Close()
@@ -983,7 +1098,7 @@ class DummyLoadForm(forms.WPFWindow):
         self.Close()
 
     def refresh_clicked(self, sender, args):
-        """Match rooms on the ticked levels and update the 3D preview."""
+        """Find the rooms, their DBs and bulk loads; update table and 3D."""
         self.spTable.Children.Clear()
         try:
             values = self.read_values()
@@ -991,85 +1106,96 @@ class DummyLoadForm(forms.WPFWindow):
             self.txtPreviewSummary.Text = str(error)
             return
         levels = values["levels"]
-        targets = []
-        if values["mode"] in (MODE_ROOMS, MODE_SPACES):
-            targets = collect_area_targets(values, interactive=False)
-            resolve_circuits(targets, values)
+        area_mode = values["mode"] in (MODE_ROOMS, MODE_SPACES)
+        targets, plan = [], {}
+        if area_mode:
+            targets = expand_targets(
+                collect_area_targets(values, interactive=False), values)
+            plan = bulk_plan(targets, values)
 
-        matched = [t for t in targets if t.panel is not None]
-        for target in targets:
-            accent = (COLOR_LOAD_OK if target.panel is not None
-                      else COLOR_LOAD_FREE)
-            status = target.panel_label or (target.reason or "-")
-            self.spTable.Children.Add(table_row(
-                (target.level.Name, target.room_label, target.short or "-",
-                 status), MATCH_WIDTHS, accent=accent))
+        for cells, accent, problem in plan_rows(targets, plan):
+            row = table_row(cells, PLAN_WIDTHS, accent=accent)
+            if problem and values["circuit"] == SAME_ROOM:
+                row.Background = to_brush((255, 247, 237))
+            self.spTable.Children.Add(row)
 
-        if values["mode"] in (MODE_ROOMS, MODE_SPACES):
-            text = "{} load(s) to place on {} level(s)".format(
-                len(targets), len(levels))
-            if values["circuit"] == MATCH_PANEL:
-                text += " - {} matched to a panel, {} not matched".format(
-                    len(matched), len(targets) - len(matched))
-            elif values["circuit"] is not None:
-                text += " - all on the chosen panel"
+        bulk = bulk_elements(plan)
+        if area_mode:
+            rooms = len(set(element_id_value(t.area.Id) for t in targets))
+            text = "{} room(s) found, {} dummy load(s) to place".format(
+                rooms, len(targets))
+            if values["circuit"] == SAME_ROOM:
+                no_db = len([t for t in targets if t.panel is None])
+                text += ", {} DB(s) to connect".format(len(plan))
+                if no_db:
+                    text += ", {} room(s) without a DB".format(no_db)
+            if values["remove_bulk"]:
+                text += ", {} bulk load(s) to remove".format(len(bulk))
+            text += "."
+            if not targets:
+                text = ("No room on the ticked levels has one of the short "
+                        "names in its '{}'.".format(
+                            values["room_filter"].room_param))
         else:
             text = ("Points are picked after you press Place loads; each one "
-                    "is matched to the room it falls in. The preview shows "
-                    "the first ticked level.")
+                    "uses the room it falls in. The preview shows the first "
+                    "ticked level.")
         self.txtPreviewSummary.Text = text
 
-        # 3D: frame the work, colour matched panels.
         self.preview.dispose()
         view = ensure_preview_view()
         if view is None:
             self.txtPreviewSummary.Text += "  (No 3D view type available.)"
             return
-        if values["mode"] in (MODE_ROOMS, MODE_SPACES):
+        coloured = [(panel, COLOR_PANEL) for panel, _ in plan.values()]
+        coloured += [(element, COLOR_BULK) for element in bulk]
+        if area_mode:
             points = [t.point for t in targets]
+            frame_levels = levels
         else:
+            frame_levels = levels[:1]
             points = [element_point(a) for a in areas_on_levels(
-                DB.BuiltInCategory.OST_Rooms, [l.Id for l in levels[:1]])]
-        points += [element_point(t.panel) for t in matched
-                   if element_point(t.panel) is not None]
-        panels_used = dict((element_id_value(t.panel.Id), t.panel)
-                           for t in matched)
+                DB.BuiltInCategory.OST_Rooms, [l.Id for l in frame_levels])]
+        points += [element_point(e) for e, _ in coloured]
         with revit.Transaction("Dummy load preview"):
-            frame_view(view, levels if values["mode"] in (
-                MODE_ROOMS, MODE_SPACES) else levels[:1],
-                [p for p in points if p is not None])
-            paint(view, [(p, COLOR_PANEL) for p in panels_used.values()],
-                  self.panels)
+            frame_view(view, frame_levels, points)
+            paint(view, coloured, self.painted)
+        self.painted = [e for e, _ in coloured]
         self.preview.show(view)
 
     # ---- values ---------------------------------------------------------
     def read_values(self):
         if self.cbFamily.SelectedIndex < 0:
-            raise ValueError("Choose a family type.")
+            raise ValueError("Choose a dummy load family type.")
         levels = self.ticked_levels()
         if not levels:
             raise ValueError("Tick at least one level.")
         mode = self.cbMode.SelectedIndex
         circuit_item = self.cbCircuit.SelectedItem
-        if circuit_item == MATCH_PANEL:
-            circuit = MATCH_PANEL
+        if circuit_item == SAME_ROOM:
+            circuit = SAME_ROOM
         elif circuit_item in (None, NO_PANEL):
             circuit = None
         else:
-            circuit = self.panels[self.cbCircuit.SelectedIndex - 2][1]
-
+            circuit = self.panels[self.cbCircuit.SelectedIndex - 2]
         room_param = self.tbRoomParam.Text.strip() or "Name"
-        panel_param = self.tbPanelParam.Text.strip() or "Panel Name"
-        rule = self.cbRule.SelectedIndex
-        separator = self.tbSeparator.Text
-        if rule in (RULE_BEFORE, RULE_AFTER) and not separator:
-            raise ValueError("Enter the separator for the short name rule.")
+        remove_bulk = bool(self.chkRemoveBulk.IsChecked) and circuit is not None
+        bulk_keyword = self.tbBulkKeyword.Text.strip()
+        if remove_bulk and not bulk_keyword:
+            raise ValueError("Enter the bulk load name to search for.")
 
         values = {
             "symbol": self.symbols[self.cbFamily.SelectedIndex],
             "mode": mode,
             "levels": levels,
             "use_selection": bool(self.chkSelection.IsChecked),
+            "room_filter": RoomFilter(room_param, self.tbShorts.Text,
+                                      self.cbShortMode.SelectedIndex),
+            "panels": self.panels,
+            "circuit": circuit,
+            "one_per_panel": bool(self.chkOnePerPanel.IsChecked),
+            "remove_bulk": remove_bulk,
+            "bulk_keyword": bulk_keyword,
             "offset_mm": parse_float(self.tbOffset.Text, "Offset",
                                      allow_negative=True),
             "load_param": self.tbLoadParam.Text.strip(),
@@ -1078,10 +1204,6 @@ class DummyLoadForm(forms.WPFWindow):
             "mark_start": parse_int(self.tbMarkStart.Text,
                                     "Mark start number"),
             "comments": self.tbComments.Text.strip(),
-            "circuit": circuit,
-            "matcher": Matcher(self.panels, room_param, rule,
-                               separator, panel_param,
-                               bool(self.chkSameLevel.IsChecked)),
             "spacing_x": None,
             "spacing_y": None,
         }
@@ -1098,6 +1220,13 @@ class DummyLoadForm(forms.WPFWindow):
             "mode": str(mode),
             "levels": "|".join(level.Name for level in levels),
             "use_selection": "1" if self.chkSelection.IsChecked else "0",
+            "room_param": room_param,
+            "shorts": self.tbShorts.Text,
+            "short_mode": str(self.cbShortMode.SelectedIndex),
+            "circuit": circuit_item or SAME_ROOM,
+            "one_per_panel": "1" if self.chkOnePerPanel.IsChecked else "0",
+            "remove_bulk": "1" if self.chkRemoveBulk.IsChecked else "0",
+            "bulk_keyword": self.tbBulkKeyword.Text,
             "offset_mm": self.tbOffset.Text,
             "load_param": self.tbLoadParam.Text,
             "load_value": self.tbLoad.Text,
@@ -1106,18 +1235,12 @@ class DummyLoadForm(forms.WPFWindow):
             "comments": self.tbComments.Text,
             "spacing_x": self.tbSpacingX.Text,
             "spacing_y": self.tbSpacingY.Text,
-            "circuit": circuit_item or NO_PANEL,
-            "room_param": room_param,
-            "rule": str(rule),
-            "separator": separator,
-            "panel_param": panel_param,
-            "same_level": "1" if self.chkSameLevel.IsChecked else "0",
         }
         return values
 
 
 # =============================================================================
-# Collecting targets
+# Collecting placement points
 # =============================================================================
 class CategoryFilter(ISelectionFilter):
     def __init__(self, category):
@@ -1137,6 +1260,8 @@ def area_category(mode):
 
 
 def collect_area_targets(values, interactive=True):
+    """One target at the centre of every room / space on the ticked levels
+    (short-name filtering happens in expand_targets)."""
     category = area_category(values["mode"])
     label = "rooms" if values["mode"] == MODE_ROOMS else "spaces"
     level_ids = [level.Id for level in values["levels"]]
@@ -1158,8 +1283,7 @@ def collect_area_targets(values, interactive=True):
         wanted = set(element_id_value(i) for i in level_ids)
         elements = [e for e in elements
                     if element_id_value(e.LevelId) in wanted and
-                    getattr(e, "Area", 0) > 0 and
-                    isinstance(e.Location, DB.LocationPoint)]
+                    is_placed_area(e)]
     else:
         elements = areas_on_levels(category, level_ids)
 
@@ -1296,7 +1420,7 @@ def format_comment(template, target):
         "{number}": (parameter_text(target.area, "Number")
                      if target.area else ""),
         "{short}": target.short or "",
-        "{panel}": target.panel_label,
+        "{panel}": panel_label(target.panel),
         "{level}": target.level.Name,
         "{mark}": target.mark,
     }
@@ -1311,16 +1435,18 @@ def create_circuit(instance, panel):
     ids.Add(instance.Id)
     system = ElectricalSystem.Create(doc, ids, ElectricalSystemType.PowerCircuit)
     if system is None:
-        raise Exception("the family has no power connector")
+        raise Exception("the dummy family has no power connector")
     system.SelectPanel(panel)
     return system
 
 
-def place_loads(targets, values):
-    """Runs inside the caller's TransactionGroup."""
+def place_loads(targets, values, bulk):
+    """Remove bulk loads, place and circuit the dummy loads. Runs inside the
+    caller's TransactionGroup."""
     symbol = values["symbol"]
     offset = mm_to_internal(values["offset_mm"])
-    report = {"failed": [], "offset": 0, "load": [], "warnings": 0}
+    report = {"failed": [], "offset": 0, "load": [], "warnings": 0,
+              "removed": 0, "remove_error": ""}
 
     transaction = DB.Transaction(doc, "Place dummy loads")
     options = transaction.GetFailureHandlingOptions()
@@ -1329,10 +1455,17 @@ def place_loads(targets, values):
     transaction.SetFailureHandlingOptions(options)
     transaction.Start()
     try:
+        # 1. Bulk loads first, so the DB has its ways / capacity back.
+        if bulk:
+            try:
+                report["removed"] = remove_bulk_loads(bulk)
+            except Exception as error:
+                report["remove_error"] = str(error)
+
+        # 2. Dummy loads.
         if not symbol.IsActive:
             symbol.Activate()
             doc.Regenerate()
-
         number = values["mark_start"]
         for target in targets:
             location = DB.XYZ(target.point.X, target.point.Y,
@@ -1362,6 +1495,7 @@ def place_loads(targets, values):
                 if problem:
                     report["load"].append(problem)
 
+        # 3. Circuit each dummy load to its DB.
         doc.Regenerate()
         for target in targets:
             if target.instance is None or target.panel is None:
@@ -1387,7 +1521,7 @@ def place_loads(targets, values):
 RESULT_XAML = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Dummy Load Placer - result" Width="1180" Height="800"
+        Title="Dummy Load Placer - result" Width="1220" Height="800"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
         Foreground="#1E293B">
@@ -1404,7 +1538,7 @@ RESULT_XAML = """
     </Grid.RowDefinitions>
     <TextBlock Grid.Row="0" Grid.ColumnSpan="3" FontSize="14" FontWeight="SemiBold"
                Margin="0,0,0,8"
-               Text="New loads: green = circuited, orange = not circuited; blue = panel"/>
+               Text="Dummy loads: green = connected to the DB, orange = not connected; blue = DB"/>
     <Border x:Name="previewBorder" Grid.Row="1" Grid.Column="0" Background="White"
             BorderBrush="#CBD5E1" BorderThickness="1"/>
     <Border Grid.Row="1" Grid.Column="2" Background="White" BorderBrush="#CBD5E1"
@@ -1430,30 +1564,30 @@ RESULT_XAML = """
 </Window>
 """
 
-RESULT_WIDTHS = (0.9, 0.9, 1.8, 1.0, 1.6)
+RESULT_WIDTHS = (0.8, 0.9, 1.7, 0.7, 1.6)
 
 
 class ResultWindow(forms.WPFWindow):
     def __init__(self, view, targets, summary):
         forms.WPFWindow.__init__(self, RESULT_XAML, literal_string=True)
-        self.keep = True            # closing with X keeps the loads
+        self.keep = True            # closing with X keeps the work
         self.preview = PreviewHost(self.previewBorder)
         self.Closed += self.on_closed
         self.txtSummary.Text = summary
         self.tableHeader.Child = table_row(
-            ("Mark", "Level", "Room", "Short name", "Panel / status"),
+            ("Mark", "Level", "Room", "Short", "DB / status"),
             RESULT_WIDTHS, header=True)
         for target in targets:
             if target.instance is None:
                 continue
             if target.circuited:
-                status, accent = target.panel_label, COLOR_LOAD_OK
+                status, accent = panel_label(target.panel), COLOR_LOAD_OK
             elif target.panel is not None:
                 status = u"{} - failed: {}".format(
-                    target.panel_label, target.circuit_error)
+                    panel_label(target.panel), target.circuit_error)
                 accent = COLOR_LOAD_FREE
             else:
-                status = target.reason or "not circuited"
+                status = target.reason or "not connected"
                 accent = COLOR_LOAD_FREE
             self.spTable.Children.Add(table_row(
                 (target.mark or "-", target.level.Name, target.room_label,
@@ -1474,13 +1608,17 @@ class ResultWindow(forms.WPFWindow):
 
 def build_summary(targets, values, report):
     placed = [t for t in targets if t.instance is not None]
-    lines = ["Placed {} x {}.".format(len(placed),
-                                      symbol_label(values["symbol"]))]
+    lines = ["Placed {} dummy load(s).".format(len(placed))]
     if values["mark_prefix"] and placed:
         lines.append("Marks {} to {}.".format(placed[0].mark, placed[-1].mark))
     if values["circuit"] is not None:
-        lines.append("Circuited: {} of {}.".format(
+        lines.append("Connected to a DB: {} of {}.".format(
             len([t for t in placed if t.circuited]), len(placed)))
+    if values["remove_bulk"]:
+        lines.append("Bulk loads removed: {}.".format(report["removed"]))
+    if report["remove_error"]:
+        lines.append("Bulk load removal failed: {}".format(
+            report["remove_error"]))
     if report["failed"]:
         lines.append("{} could not be placed: {}".format(
             len(report["failed"]), report["failed"][0]))
@@ -1524,49 +1662,64 @@ def main():
     first_level = values["levels"][0]
     try:
         if mode == MODE_POINTS:
-            targets = pick_targets(first_level)
+            base = pick_targets(first_level)
         elif mode == MODE_GRID:
-            targets = grid_targets(first_level, values["spacing_x"],
-                                   values["spacing_y"])
+            base = grid_targets(first_level, values["spacing_x"],
+                                values["spacing_y"])
         else:
-            targets = collect_area_targets(values, interactive=True)
+            base = collect_area_targets(values, interactive=True)
     except ValueError as error:
         forms.alert(str(error), title=TITLE, warn_icon=True)
         return
 
+    targets = expand_targets(base, values)
     if not targets:
-        forms.alert("Nothing to place - no points, rooms or spaces found "
-                    "on the ticked levels.", title=TITLE)
+        forms.alert("Nothing to place - no room with one of the short names "
+                    "was found on the ticked levels.", title=TITLE)
         return
     if len(targets) > MAX_WITHOUT_ASKING and not forms.alert(
             "{} dummy loads will be placed. Continue?".format(len(targets)),
             title=TITLE, yes=True, no=True):
         return
 
-    resolve_circuits(targets, values)
-    view = ensure_preview_view()
+    plan = bulk_plan(targets, values)
+    bulk = bulk_elements(plan)
+    if bulk:
+        lines = ["{} bulk load(s) will be DELETED from {} DB(s):".format(
+            len(bulk), len([1 for _, items in plan.values() if items]))]
+        for panel, items in plan.values():
+            if items:
+                lines.append(u"  {}: {} load(s)".format(
+                    panel_label(panel), len(items)))
+        lines.append("")
+        lines.append("You can still Undo all from the result window. "
+                     "Continue?")
+        if not forms.alert("\n".join(lines[:25]), title=TITLE,
+                           yes=True, no=True):
+            return
 
+    view = ensure_preview_view()
     group = DB.TransactionGroup(doc, "Place dummy loads")
     group.Start()
     try:
-        report = place_loads(targets, values)
+        report = place_loads(targets, values, bulk)
         placed = [t for t in targets if t.instance is not None]
         if view is not None and placed:
             used_levels = []
             for target in placed:
-                if target.level.Id not in [l.Id for l in used_levels]:
+                if element_id_value(target.level.Id) not in [
+                        element_id_value(l.Id) for l in used_levels]:
                     used_levels.append(target.level)
             coloured = [(t.instance, COLOR_LOAD_OK if t.circuited
                          else COLOR_LOAD_FREE) for t in placed]
             panel_map = dict((element_id_value(t.panel.Id), t.panel)
-                             for t in placed if t.circuited)
+                             for t in placed if t.panel is not None)
             coloured += [(p, COLOR_PANEL) for p in panel_map.values()]
             points = [t.point for t in placed]
             points += [element_point(p) for p in panel_map.values()]
             with revit.Transaction("Dummy load result preview"):
-                frame_view(view, used_levels,
-                           [p for p in points if p is not None])
-                paint(view, coloured, panels)
+                frame_view(view, used_levels, points)
+                paint(view, coloured, [])
 
         result = ResultWindow(view, targets,
                               build_summary(targets, values, report))
