@@ -42,10 +42,14 @@ __doc__ = (
 #      Equipment) that is already placed INSIDE THAT ROOM. With "one load
 #      per DB" ticked, a room with two DBs gets two loads, one per DB.
 #      (Or choose <No circuit> / a fixed panel instead.)
-#   5. REMOVE BULK LOADS - for every DB that receives a dummy load, the
-#      loads already circuited to it whose family or type name contains the
-#      bulk-load keyword (default "Bulk Load") are deleted, together with
-#      circuits left empty. You confirm the count first.
+#   5. REMOVE BULK LOADS - for every DB that receives a dummy load:
+#        - SPARE circuits in its panel schedule whose Load Name contains the
+#          keyword (default "Bulk Load", case ignored) are removed - this is
+#          how a bulk load such as "Bulk load  2880 VA" is usually entered;
+#        - load families circuited to it whose family / type name (or
+#          circuit Load Name) contains the keyword are deleted, together
+#          with circuits left empty.
+#      You confirm the list first.
 #   6. PREVIEW - the dialog shows a live 3D view cut to the ticked levels:
 #      DBs in blue, bulk loads to remove in red, plus a table
 #      Level | Room | Short name | DB | Bulk loads to remove.
@@ -73,7 +77,9 @@ __doc__ = (
 import re
 
 from Autodesk.Revit import DB
-from Autodesk.Revit.DB.Electrical import ElectricalSystem, ElectricalSystemType
+from Autodesk.Revit.DB.Electrical import (
+    CircuitType, ElectricalSystem, ElectricalSystemType, PanelScheduleView
+)
 from Autodesk.Revit.DB.Structure import StructuralType
 from Autodesk.Revit.Exceptions import OperationCanceledException
 from Autodesk.Revit.UI import PreviewControl
@@ -643,29 +649,63 @@ class RoomFilter(object):
 # Bulk loads
 # =============================================================================
 def panel_circuits(panel):
+    """Every circuit fed from the panel, INCLUDING spare circuits."""
+    found = {}
     mep = panel.MEPModel
-    if mep is None:
-        return []
+    if mep is not None:
+        for getter in ("GetAssignedElectricalSystems", "GetElectricalSystems"):
+            try:
+                for system in getattr(mep, getter)():
+                    if system.BaseEquipment is not None and \
+                            system.BaseEquipment.Id == panel.Id:
+                        found[element_id_value(system.Id)] = system
+            except Exception:
+                continue
+    # Spare circuits are not always returned above - collect them directly.
+    for system in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
+        try:
+            if system.BaseEquipment is not None and \
+                    system.BaseEquipment.Id == panel.Id:
+                found[element_id_value(system.Id)] = system
+        except Exception:
+            continue
+    return list(found.values())
+
+
+def circuit_load_name(system):
     try:
-        return list(mep.GetAssignedElectricalSystems())
+        if system.LoadName:
+            return system.LoadName
     except Exception:
         pass
+    parameter = system.get_Parameter(DB.BuiltInParameter.RBS_ELEC_CIRCUIT_NAME)
+    return (parameter.AsString() or u"") if parameter is not None else u""
+
+
+def is_spare(system):
     try:
-        return [s for s in mep.GetElectricalSystems()
-                if s.BaseEquipment is not None and
-                s.BaseEquipment.Id == panel.Id]
+        return system.CircuitType == CircuitType.Spare
     except Exception:
-        return []
+        return False
 
 
 def bulk_loads_on(panel, keyword, exclude_type_id):
-    """Elements circuited from the panel whose family / type name contains
-    the keyword. Never returns the dummy load type being placed."""
+    """Bulk loads on the panel, two kinds:
+      - SPARE circuits whose Load Name contains the keyword (a bulk load
+        entered in the panel schedule, e.g. 'Bulk load' 2880 VA), and
+      - load families circuited from the panel whose family / type name
+        (or the circuit's Load Name) contains the keyword.
+    Never returns the dummy load type being placed."""
     key = normalise(keyword)
     if not key:
         return []
     found = []
     for system in panel_circuits(panel):
+        name_hit = key in normalise(circuit_load_name(system))
+        if is_spare(system):
+            if name_hit:
+                found.append(system)
+            continue
         try:
             elements = list(system.Elements)
         except Exception:
@@ -676,13 +716,81 @@ def bulk_loads_on(panel, keyword, exclude_type_id):
             if exclude_type_id is not None and \
                     element.GetTypeId() == exclude_type_id:
                 continue
-            if key in normalise(family_and_type(element)):
+            if name_hit or key in normalise(family_and_type(element)):
                 found.append(element)
     return found
 
 
-def remove_bulk_loads(elements):
-    """Delete the bulk loads and any circuit they leave empty."""
+def bulk_label(item):
+    if isinstance(item, ElectricalSystem):
+        return u"spare circuit '{}'".format(circuit_load_name(item))
+    return family_and_type(item)
+
+
+def schedule_views_of(panel):
+    return [v for v in DB.FilteredElementCollector(doc).OfClass(
+        PanelScheduleView) if not v.IsTemplate and v.GetPanel() == panel.Id]
+
+
+def remove_spare(system):
+    """Remove a spare circuit through the panel's schedule (the way Revit
+    removes spares); a temporary schedule is made if the panel has none."""
+    panel = system.BaseEquipment
+    views = schedule_views_of(panel) if panel is not None else []
+    temporary = None
+    if panel is not None and not views:
+        temporary = PanelScheduleView.CreateInstanceView(doc, panel.Id)
+        views = [temporary]
+    removed = False
+    try:
+        for view in views:
+            body = view.GetTableData().GetSectionData(DB.SectionType.Body)
+            for row in range(body.NumberOfRows):
+                for column in range(body.NumberOfColumns):
+                    try:
+                        if view.GetCircuitIdByCell(row, column) != system.Id:
+                            continue
+                        if view.IsSpare(row, column):
+                            view.RemoveSpare(row, column)
+                            removed = True
+                            break
+                    except Exception:
+                        continue
+                if removed:
+                    break
+            if removed:
+                break
+    finally:
+        if temporary is not None:
+            try:
+                doc.Delete(temporary.Id)
+            except Exception:
+                pass
+    if not removed and doc.GetElement(system.Id) is not None:
+        doc.Delete(system.Id)       # last resort
+        removed = True
+    return removed
+
+
+def remove_bulk_loads(items):
+    """Remove spare bulk-load circuits, delete bulk-load families and any
+    circuit they leave empty. Returns (removed count, problems)."""
+    problems = []
+    removed = 0
+    spares = [i for i in items if isinstance(i, ElectricalSystem)]
+    elements = [i for i in items if not isinstance(i, ElectricalSystem)]
+
+    seen = set()
+    for system in spares:
+        if element_id_value(system.Id) in seen:
+            continue
+        seen.add(element_id_value(system.Id))
+        try:
+            if remove_spare(system):
+                removed += 1
+        except Exception as error:
+            problems.append(u"{}: {}".format(bulk_label(system), error))
+
     systems = {}
     for element in elements:
         mep = getattr(element, "MEPModel", None)
@@ -692,15 +800,17 @@ def remove_bulk_loads(elements):
         except Exception:
             pass
     ids = List[DB.ElementId]()
-    seen = set()
     for element in elements:
-        if element_id_value(element.Id) not in seen:
+        if element_id_value(element.Id) not in seen and \
+                doc.GetElement(element.Id) is not None:
             seen.add(element_id_value(element.Id))
             ids.Add(element.Id)
-    removed = 0
     if ids.Count:
-        doc.Delete(ids)
-        removed = ids.Count
+        try:
+            doc.Delete(ids)
+            removed += ids.Count
+        except Exception as error:
+            problems.append(str(error))
     doc.Regenerate()
     for system_id in systems.values():
         system = doc.GetElement(system_id)
@@ -709,7 +819,7 @@ def remove_bulk_loads(elements):
                 doc.Delete(system_id)
         except Exception:
             pass
-    return removed
+    return removed, problems
 
 
 # =============================================================================
@@ -1112,10 +1222,10 @@ FORM_XAML = """
                       Content="One dummy load per DB when a room has several DBs"/>
             <CheckBox x:Name="chkRemoveBulk" Margin="0,8,0,0"
                       Content="Remove existing bulk loads on those DBs"/>
-            <TextBlock Style="{StaticResource Label}" Text="Bulk load family / type name contains"/>
+            <TextBlock Style="{StaticResource Label}" Text="Bulk load name contains (Load Name of a spare, or family / type name)"/>
             <TextBox x:Name="tbBulkKeyword"/>
             <TextBlock Style="{StaticResource Hint}"
-                       Text="Only loads circuited to a DB that receives a dummy load are removed. Circuits left empty are deleted too. You confirm before anything is deleted."/>
+                       Text="On each DB that receives a dummy load: spare circuits whose Load Name contains this text (e.g. 'Bulk load' in the panel schedule) are removed, and so are bulk-load families circuited to it. You confirm before anything is removed."/>
           </StackPanel>
         </Border>
       </StackPanel>
@@ -1237,7 +1347,7 @@ def type_row(short, room_type, count, text, on_change):
 def describe_bulk(items):
     if not items:
         return u"none"
-    names = sorted(set(family_and_type(i) for i in items))
+    names = sorted(set(bulk_label(i) for i in items))
     if len(names) == 1:
         return u"{} x {}".format(len(items), names[0])
     return u"{} loads ({} types)".format(len(items), len(names))
@@ -1559,7 +1669,8 @@ class DummyLoadForm(forms.WPFWindow):
             self.txtPreviewSummary.Text += "  (No 3D view type available.)"
             return
         coloured = [(panel, COLOR_PANEL) for panel, _ in plan.values()]
-        coloured += [(element, COLOR_BULK) for element in bulk]
+        coloured += [(element, COLOR_BULK) for element in bulk
+                     if not isinstance(element, ElectricalSystem)]
         if area_mode:
             points = [t.point for t in targets]
             frame_levels = levels
@@ -1915,7 +2026,9 @@ def place_loads(targets, values, bulk):
         # 1. Bulk loads first, so the DB has its ways / capacity back.
         if bulk:
             try:
-                report["removed"] = remove_bulk_loads(bulk)
+                report["removed"], problems = remove_bulk_loads(bulk)
+                if problems:
+                    report["remove_error"] = u"; ".join(problems[:3])
             except Exception as error:
                 report["remove_error"] = str(error)
 
@@ -2166,12 +2279,12 @@ def main():
     plan = bulk_plan(targets, values)
     bulk = bulk_elements(plan)
     if bulk:
-        lines = ["{} bulk load(s) will be DELETED from {} DB(s):".format(
+        lines = ["{} bulk load(s) will be REMOVED from {} DB(s):".format(
             len(bulk), len([1 for _, items in plan.values() if items]))]
         for panel, items in plan.values():
             if items:
-                lines.append(u"  {}: {} load(s)".format(
-                    panel_label(panel), len(items)))
+                lines.append(u"  {}: {}".format(
+                    panel_label(panel), describe_bulk(items)))
         lines.append("")
         lines.append("You can still Undo all from the result window. "
                      "Continue?")
