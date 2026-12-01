@@ -12,10 +12,25 @@ It adds a **MEP Tools** ribbon tab with an **Electrical** panel:
 
 ## Install
 
-- **MSI**: run `dist/MEPTools-Revit-2.0.0.msi` (per-user, no admin rights), start Revit, click *Always Load*.
-- **ZIP**: unzip `dist/MEPTools-Revit-2.0.0.zip`, right-click `install-addin.ps1` > *Run with PowerShell*.
+- **MSI**: run `dist/MEPTools-Revit-2.1.0.msi` (per-user, no admin rights), start Revit, click *Always Load*.
+- **ZIP**: unzip `dist/MEPTools-Revit-2.1.0.zip`, right-click `install-addin.ps1` > *Run with PowerShell*.
 
 Files go to `%APPDATA%\Autodesk\Revit\Addins\<year>\MEPTools.addin` and `...\<year>\MEPTools\MEPTools.dll`.
+
+## Licence (30-day trial)
+
+Every user gets a 30-day trial (counted from the first time a tool is used). After that each tool
+asks for an activation key (*MEP Tools > About > Licence*):
+
+1. The user copies their **request code** (identifies their PC + Windows user) and sends it to the admin.
+2. The admin opens the same Licence window on a PC that has the private key file at
+   `%APPDATA%\MEPTools\MEPTools.private.key`; an extra *Administrator* section appears there.
+   Enter the request code (or `*` for any PC), the name and the number of days (0 = no expiry) and click *Create key*.
+3. The user pastes the key and clicks *Activate*.
+
+Keys are signed with ECDSA P-256; only the public key is in the add-in (`Common/LicenseCore.cs`),
+so keys cannot be made without the private key file. **Never commit or share the private key file.**
+The trial start date is kept in the registry and in `%LOCALAPPDATA%\MEPTools\license.dat`.
 
 ## Build
 

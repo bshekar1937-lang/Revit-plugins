@@ -22,7 +22,7 @@ from xml.sax.saxutils import quoteattr
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from build_installer import fix_short_names  # noqa: E402  (shared MSI helper)
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 PRODUCT = "MEP Tools for Revit"
 MANUFACTURER = "MEP Tools"
 YEARS = ["2023", "2024", "2025", "2026", "2027"]

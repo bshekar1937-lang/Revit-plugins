@@ -86,6 +86,7 @@ namespace MEPTools.Tools
 
         public Result Execute(ExternalCommandData data, ref string message, ElementSet elements)
         {
+            if (!License.Check()) return Result.Cancelled;
             try { return Run(data.Application.ActiveUIDocument); }
             catch (Autodesk.Revit.Exceptions.OperationCanceledException) { return Result.Cancelled; }
             catch (Exception ex) { Ui.Error(Tool, ex); return Result.Failed; }

@@ -38,6 +38,14 @@ namespace MEPTools
                     "Measures in the panel's own axes. Batch mode reads many .rvt files in the background " +
                     "(detached, closed without saving) into one table and CSV. Works with no model open.");
                 dims.AvailabilityClassName = "MEPTools.Tools.AlwaysAvailable";
+
+                RibbonPanel about = application.GetRibbonPanels(TabName).FirstOrDefault(p => p.Name == "About")
+                                    ?? application.CreateRibbonPanel(TabName, "About");
+                PushButton licence = Add(about, dll, "License", "Licence", "MEPTools.Common.LicenseCommand",
+                    "Licence status, request code and activation.",
+                    "MEP Tools can be used free for 30 days. After that each user needs an activation key from the " +
+                    "administrator: send the request code shown here and paste the key you receive.");
+                licence.AvailabilityClassName = "MEPTools.Tools.AlwaysAvailable";
                 return Result.Succeeded;
             }
             catch (Exception ex)

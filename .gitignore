@@ -4,3 +4,6 @@ dist/*.wxs
 addin/MEPTools/bin/
 addin/MEPTools/obj/
 dist/stage/
+
+# licence private key - never commit
+*.private.key

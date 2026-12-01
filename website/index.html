@@ -124,7 +124,7 @@ footer .note{font-size:13px;color:var(--mute);margin-top:12px}
   <a class="l" href="#install">Install</a>
   <a class="l" href="#batch">Batch</a>
   <a class="l" href="#faq">FAQ</a>
-  <a class="btn p" href="https://github.com/bshekar1937-lang/Revit-plugins/raw/ccr-5ea884b4-cxbcue/dist/MEPTools-Revit-2.0.0.msi">Download</a>
+  <a class="btn p" href="https://github.com/bshekar1937-lang/Revit-plugins/raw/ccr-5ea884b4-cxbcue/dist/MEPTools-Revit-2.1.0.msi">Download</a>
 </div></nav>
 
 <header class="band sheet" id="top"><div class="wrap">
@@ -135,10 +135,10 @@ footer .note{font-size:13px;color:var(--mute);margin-top:12px}
     </div>
     <div class="cta">
       <div class="row">
-        <a class="btn p" href="https://github.com/bshekar1937-lang/Revit-plugins/raw/ccr-5ea884b4-cxbcue/dist/MEPTools-Revit-2.0.0.msi">Download MSI <small>v2.0.0</small></a>
-        <a class="btn s" href="https://github.com/bshekar1937-lang/Revit-plugins/raw/ccr-5ea884b4-cxbcue/dist/MEPTools-Revit-2.0.0.zip">ZIP + PowerShell</a>
+        <a class="btn p" href="https://github.com/bshekar1937-lang/Revit-plugins/raw/ccr-5ea884b4-cxbcue/dist/MEPTools-Revit-2.1.0.msi">Download MSI <small>v2.1.0</small></a>
+        <a class="btn s" href="https://github.com/bshekar1937-lang/Revit-plugins/raw/ccr-5ea884b4-cxbcue/dist/MEPTools-Revit-2.1.0.zip">ZIP + PowerShell</a>
       </div>
-      <div class="req"><b>Revit 2023 – 2027</b> · standalone, no pyRevit · no admin rights</div>
+      <div class="req"><b>Revit 2023 – 2027</b> · standalone, no pyRevit · 30-day free trial</div>
     </div>
   </div>
 
@@ -208,11 +208,11 @@ footer .note{font-size:13px;color:var(--mute);margin-top:12px}
   <h2>Install in one minute</h2>
   <div class="steps">
     <div class="step"><h3>Close Revit</h3><p>Close every open Revit session so the add-in loads the next time Revit starts.</p></div>
-    <div class="step"><h3>Run the MSI</h3><p>Double-click <code>MEPTools-Revit-2.0.0.msi</code>. It installs for Revit 2023 – 2027, for your user only, and needs no admin rights.</p></div>
+    <div class="step"><h3>Run the MSI</h3><p>Double-click <code>MEPTools-Revit-2.1.0.msi</code>. It installs for Revit 2023 – 2027, for your user only, and needs no admin rights.</p></div>
     <div class="step"><h3>Open Revit</h3><p>Click <b>Always Load</b> when Revit asks about MEP Tools. The <b>MEP Tools</b> tab then appears on the ribbon.</p></div>
   </div>
   <div class="alt">
-    <div class="box"><h3>No MSI allowed?</h3><p>Unzip the ZIP package, right-click <code>install-addin.ps1</code> and choose <b>Run with PowerShell</b>. It copies the same files and unblocks the DLL.</p><a class="btn s" href="https://github.com/bshekar1937-lang/Revit-plugins/raw/ccr-5ea884b4-cxbcue/dist/MEPTools-Revit-2.0.0.zip">Download ZIP</a></div>
+    <div class="box"><h3>No MSI allowed?</h3><p>Unzip the ZIP package, right-click <code>install-addin.ps1</code> and choose <b>Run with PowerShell</b>. It copies the same files and unblocks the DLL.</p><a class="btn s" href="https://github.com/bshekar1937-lang/Revit-plugins/raw/ccr-5ea884b4-cxbcue/dist/MEPTools-Revit-2.1.0.zip">Download ZIP</a></div>
     <div class="box"><h3>Where the files go</h3><p><code>%APPDATA%\Autodesk\Revit\Addins\&lt;year&gt;\MEPTools.addin</code> and <code>…\&lt;year&gt;\MEPTools\MEPTools.dll</code></p><p>To uninstall, use Windows Settings › Apps › “MEP Tools for Revit”, or run <code>install-addin.ps1 -Uninstall</code>.</p></div>
   </div>
 </div></section>
@@ -235,6 +235,7 @@ footer .note{font-size:13px;color:var(--mute);margin-top:12px}
   <h2>Questions</h2>
   <details><summary>Do the tools change my model?</summary><p>Only Panel Name from Room writes data: it sets Panel Name, and optional extra text parameters, on panels you tick in the preview. The other tools only read, apart from creating or updating one 3D view of their own.</p></details>
   <details><summary>Do I need pyRevit or Dynamo?</summary><p>No. MEP Tools is a native Revit add-in: one compiled DLL per Revit version plus a .addin manifest, installed straight into Revit's add-ins folder.</p></details>
+  <details><summary>Is there a free trial?</summary><p>Yes. Every user can use MEP Tools free for 30 days. After that each tool asks for an activation key: open <b>MEP Tools › About › Licence</b>, send the request code to your administrator and paste the key you get back. Keys are tied to one PC and Windows user, or the administrator can make a key for any PC, with or without an end date.</p></details>
   <details><summary>Which Revit versions work?</summary><p>Revit 2023 and 2024 (.NET Framework 4.8), 2025 and 2026 (.NET 8) and 2027 (.NET 10). The installer adds the right build for each version.</p></details>
   <details><summary>Can I use it with linked architectural models?</summary><p>Yes. Panel Name from Room can take rooms from any loaded Revit link. The other tools read the model you have open.</p></details>
   <details><summary>How do I update to a new version?</summary><p>Run the newer MSI and it replaces the old version automatically. With the ZIP, run install-addin.ps1 again. Restart Revit afterwards.</p></details>
@@ -243,7 +244,7 @@ footer .note{font-size:13px;color:var(--mute);margin-top:12px}
 <footer class="band"><div class="wrap">
   <div class="tb">
     <div><span>Project</span><b>MEP Tools for Revit</b></div>
-    <div><span>Version</span><b>2.0.0</b></div>
+    <div><span>Version</span><b>2.1.0</b></div>
     <div><span>Date</span><b>Dec 2026</b></div>
     <div><span>Source</span><b><a href="https://github.com/bshekar1937-lang/Revit-plugins/tree/ccr-5ea884b4-cxbcue">GitHub</a></b></div>
   </div>
