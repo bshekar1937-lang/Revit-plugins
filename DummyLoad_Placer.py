@@ -144,6 +144,7 @@ DEFAULT_SETTINGS = {
     "one_per_panel": "1",
     "remove_bulk": "1",
     "bulk_keyword": "Bulk Load",
+    "db_prefix": "DB-",
     "offset_mm": "0",
     "load_param": "Apparent Load",
     "load_value": "1000",
@@ -607,17 +608,23 @@ def panel_probe_points(panel, level):
     point = element_point(panel)
     if point is None:
         return []
-    points = [point]
+    plan_points = [point]
     facing = getattr(panel, "FacingOrientation", None)
     if facing is not None and facing.GetLength() > 1e-6:
         flat = DB.XYZ(facing.X, facing.Y, 0)
         if flat.GetLength() > 1e-6:
             flat = flat.Normalize()
             for distance in PANEL_PROBES_MM:
-                points.append(point + flat * mm_to_internal(distance))
-    if level is not None:
-        floor = level_z(level) + mm_to_internal(ROOM_PROBE_MM)
-        points += [DB.XYZ(p.X, p.Y, floor) for p in list(points)]
+                plan_points.append(point + flat * mm_to_internal(distance))
+    # Each position at its own height AND at floor height, the DB's own
+    # position first - only then the points in front of it.
+    points = []
+    floor = level_z(level) + mm_to_internal(ROOM_PROBE_MM) \
+        if level is not None else None
+    for p in plan_points:
+        points.append(p)
+        if floor is not None:
+            points.append(DB.XYZ(p.X, p.Y, floor))
     return points
 
 
@@ -963,8 +970,20 @@ def expand_targets(base_targets, values):
         kept.append(target)
     owners = {}
     if circuit == SAME_ROOM:
-        owners = assign_panels([t.area for t in kept if t.area is not None],
-                               values["panels"])
+        # ALL rooms on the levels compete for the DBs - so an SMDB in an
+        # electrical room (no Short Name) belongs to that room and is never
+        # handed to a neighbouring apartment.
+        rooms = areas_on_levels(area_category(values["mode"]),
+                                [l.Id for l in values["levels"]],
+                                values["source"])
+        known = set(a.key for a in rooms)
+        rooms += [t.area for t in kept
+                  if t.area is not None and t.area.key not in known]
+        prefixes = values.get("db_prefixes") or []
+        panels = [p for p in values["panels"]
+                  if not prefixes or any(normalise(panel_label(p))
+                                         .startswith(x) for x in prefixes)]
+        owners = assign_panels(rooms, panels)
     for target in kept:
         if circuit is None:
             result.append(target)
@@ -1550,6 +1569,10 @@ __HEADER__
               </DockPanel>
               <TextBlock Style="{StaticResource Label}" Text="Circuit to"/>
               <ComboBox x:Name="cbCircuit" SelectionChanged="circuit_changed"/>
+              <TextBlock Style="{StaticResource Label}" Text="Only DBs whose Panel Name starts with"/>
+              <TextBox x:Name="tbDbPrefix"/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Comma separated, e.g. 'DB-'. SMDB / PDB / EDB boards are then never used. Empty = every DB."/>
               <CheckBox x:Name="chkOnePerPanel"
                         Content="One dummy load per DB when a room has several DBs"/>
               <CheckBox x:Name="chkRemoveBulk"
@@ -1846,6 +1869,7 @@ class DummyLoadForm(forms.WPFWindow):
         self.chkOnePerPanel.IsChecked = settings["one_per_panel"] == "1"
         self.chkRemoveBulk.IsChecked = settings["remove_bulk"] == "1"
         self.tbBulkKeyword.Text = settings["bulk_keyword"]
+        self.tbDbPrefix.Text = settings["db_prefix"]
         self.tbOffset.Text = settings["offset_mm"]
         self.tbLoadParam.Text = settings["load_param"]
         self.tbLoad.Text = settings["load_value"]
@@ -1941,6 +1965,7 @@ class DummyLoadForm(forms.WPFWindow):
     def circuit_changed(self, sender, args):
         same_room = self.cbCircuit.SelectedItem == SAME_ROOM
         self.chkOnePerPanel.IsEnabled = same_room
+        self.tbDbPrefix.IsEnabled = same_room
         self.chkRemoveBulk.IsEnabled = \
             self.cbCircuit.SelectedItem != NO_PANEL
         self.tbBulkKeyword.IsEnabled = self.chkRemoveBulk.IsEnabled
@@ -2162,6 +2187,8 @@ class DummyLoadForm(forms.WPFWindow):
             "one_per_panel": bool(self.chkOnePerPanel.IsChecked),
             "remove_bulk": remove_bulk,
             "bulk_keyword": bulk_keyword,
+            "db_prefixes": [normalise(t) for t in
+                            self.tbDbPrefix.Text.split(",") if t.strip()],
             "offset_mm": parse_float(self.tbOffset.Text, "Offset",
                                      allow_negative=True),
             "load_param": self.tbLoadParam.Text.strip(),
@@ -2197,6 +2224,7 @@ class DummyLoadForm(forms.WPFWindow):
             "one_per_panel": "1" if self.chkOnePerPanel.IsChecked else "0",
             "remove_bulk": "1" if self.chkRemoveBulk.IsChecked else "0",
             "bulk_keyword": self.tbBulkKeyword.Text,
+            "db_prefix": self.tbDbPrefix.Text,
             "offset_mm": self.tbOffset.Text,
             "load_param": self.tbLoadParam.Text,
             "load_value": self.tbLoad.Text,
