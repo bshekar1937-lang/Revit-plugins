@@ -2329,13 +2329,43 @@ def create_instance(location, symbol, level):
 
 
 def set_offset(instance, offset):
+    """Set the offset from the level (always, also 0)."""
+    done = False
     for built_in in (DB.BuiltInParameter.INSTANCE_ELEVATION_PARAM,
                      DB.BuiltInParameter.INSTANCE_FREE_HOST_OFFSET_PARAM):
         parameter = instance.get_Parameter(built_in)
         if parameter is not None and not parameter.IsReadOnly:
-            parameter.Set(offset)
-            return True
-    return False
+            try:
+                parameter.Set(offset)
+                done = True
+            except Exception:
+                pass
+    return done
+
+
+def fix_elevation(instance, level, offset):
+    """Make sure the load really sits at level + offset. Work-plane based
+    families read the placement height as an offset, so check the actual
+    height and move the element if needed. Returns True when correct."""
+    location = instance.Location
+    if not isinstance(location, DB.LocationPoint):
+        return True
+    wanted = level_z(level) + offset
+    error = wanted - location.Point.Z
+    if abs(error) < mm_to_internal(1.0):
+        return True
+    set_offset(instance, offset)
+    doc.Regenerate()
+    error = wanted - instance.Location.Point.Z
+    if abs(error) < mm_to_internal(1.0):
+        return True
+    try:
+        DB.ElementTransformUtils.MoveElement(doc, instance.Id,
+                                             DB.XYZ(0, 0, error))
+        doc.Regenerate()
+    except Exception:
+        return False
+    return abs(wanted - instance.Location.Point.Z) < mm_to_internal(1.0)
 
 
 def set_load(instance, name, value):
@@ -2431,8 +2461,7 @@ def place_loads(targets, values, bulk):
                 report["failed"].append(error)
                 continue
             target.instance = instance
-            if offset and not set_offset(instance, offset):
-                report["offset"] += 1
+            set_offset(instance, offset)    # checked after the loop
             if values["mark_prefix"]:
                 target.mark = u"{}{:03d}".format(values["mark_prefix"], number)
                 set_text(instance, DB.BuiltInParameter.ALL_MODEL_MARK,
@@ -2448,6 +2477,12 @@ def place_loads(targets, values, bulk):
                                    target.load)
                 if problem:
                     report["load"].append(problem)
+        # Check every load really sits at level + offset (see fix_elevation).
+        doc.Regenerate()
+        for target in targets:
+            if target.instance is not None and not fix_elevation(
+                    target.instance, target.level, offset):
+                report["offset"] += 1
         status = transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
@@ -2765,8 +2800,8 @@ def build_summary(targets, values, report):
         lines.append("{} could not be placed: {}".format(
             len(report["failed"]), report["failed"][0]))
     if report["offset"]:
-        lines.append("{} load(s) have no writable offset.".format(
-            report["offset"]))
+        lines.append("{} load(s) could not be set to the level + offset "
+                     "height.".format(report["offset"]))
     if report["load"]:
         lines.append(u"Load parameter '{}' not set on {}: {}".format(
             values["load_param"], len(report["load"]), report["load"][0]))
