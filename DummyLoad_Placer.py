@@ -325,7 +325,7 @@ def placeable_symbols():
 
 def all_levels():
     levels = DB.FilteredElementCollector(doc).OfClass(DB.Level).ToElements()
-    return sorted(levels, key=lambda level: level.Elevation)
+    return sorted(levels, key=level_z)
 
 
 def all_panels():
@@ -424,11 +424,37 @@ def loaded_links():
     return links
 
 
-def host_level_near(elevation, levels):
-    """The host level whose elevation is closest to the given one."""
+def level_z(level):
+    """Level height in INTERNAL coordinates (the ones geometry uses).
+    Level.Elevation follows the 'Elevation Base' (project base point /
+    survey point), which differs between models - never compare that."""
+    try:
+        return level.ProjectElevation
+    except Exception:
+        return level.Elevation
+
+
+LEVEL_TOLERANCE_MM = 300.0
+
+
+def host_level_for(z, levels, name=None):
+    """The level of THIS model a linked room belongs to:
+    1. a level with the same name as the room's level in the link;
+    2. else the highest level at or below the room's real height z
+       (internal coordinates), with a small tolerance;
+    3. else the nearest level."""
     if not levels:
         return None
-    return min(levels, key=lambda level: abs(level.Elevation - elevation))
+    if name:
+        key = normalise(name)
+        for level in levels:
+            if normalise(level.Name) == key:
+                return level
+    tolerance = mm_to_internal(LEVEL_TOLERANCE_MM)
+    below = [l for l in levels if level_z(l) <= z + tolerance]
+    if below:
+        return max(below, key=level_z)
+    return min(levels, key=lambda level: abs(level_z(level) - z))
 
 
 def area_sources(source):
@@ -449,8 +475,12 @@ def make_area(element, link, levels):
     link_level = element.Document.GetElement(element.LevelId)
     if link_level is None:
         return None
-    elevation = link_level.Elevation + link.GetTotalTransform().Origin.Z
-    return AreaRef(element, host_level_near(elevation, levels), link)
+    # Real height of the room's level in THIS model's coordinates.
+    transform = link.GetTotalTransform()
+    origin = element.Location.Point
+    z = transform.OfPoint(DB.XYZ(origin.X, origin.Y,
+                                 level_z(link_level))).Z
+    return AreaRef(element, host_level_for(z, levels, link_level.Name), link)
 
 
 def all_areas(category, source):
@@ -580,7 +610,7 @@ def panels_in_area(area, panels):
             # Panel mounted above the room's height: test at floor level.
             inside = area.contains(DB.XYZ(
                 point.X, point.Y,
-                level.Elevation + mm_to_internal(ROOM_PROBE_MM)))
+                level_z(level) + mm_to_internal(ROOM_PROBE_MM)))
         if inside:
             found.append(panel)
     found.sort(key=lambda p: element_point(p).DistanceTo(
@@ -954,10 +984,10 @@ def ensure_preview_view():
 
 
 def level_band(levels):
-    bottom = min(level.Elevation for level in levels)
-    highest = max(level.Elevation for level in levels)
-    above = [level.Elevation for level in all_levels()
-             if level.Elevation > highest + 1e-6]
+    bottom = min(level_z(level) for level in levels)
+    highest = max(level_z(level) for level in levels)
+    above = [level_z(level) for level in all_levels()
+             if level_z(level) > highest + 1e-6]
     top = min(above) if above else highest + mm_to_internal(
         STOREY_FALLBACK_MM)
     return bottom - mm_to_internal(300), top
@@ -2204,7 +2234,7 @@ def create_instance(location, symbol, level):
         errors.append(str(error))
     try:
         plane = DB.Plane.CreateByNormalAndOrigin(
-            DB.XYZ.BasisZ, DB.XYZ(0, 0, level.Elevation))
+            DB.XYZ.BasisZ, DB.XYZ(0, 0, level_z(level)))
         sketch = DB.SketchPlane.Create(doc, plane)
         return doc.Create.NewFamilyInstance(
             sketch.GetPlaneReference(), location, DB.XYZ.BasisX,
@@ -2315,7 +2345,7 @@ def place_loads(targets, values, bulk):
         number = values["mark_start"]
         for target in targets:
             location = DB.XYZ(target.point.X, target.point.Y,
-                              target.level.Elevation)
+                              level_z(target.level))
             instance, error = create_instance(location, symbol, target.level)
             if instance is None:
                 target.place_error = error
