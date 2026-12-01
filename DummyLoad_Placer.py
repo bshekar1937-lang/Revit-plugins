@@ -60,6 +60,13 @@ __doc__ = (
 #      After placing, a results window shows the new loads (green =
 #      circuited, orange = not) and you choose KEEP or UNDO ALL.
 #   7. Everything - placing, circuiting and deleting - is ONE undo step.
+#      Inside it, placing, bulk-load removal and circuiting run as separate
+#      transactions, and Revit errors are resolved instead of rolling back,
+#      so a DB problem can never undo the placed loads. In a workshared
+#      model the DBs and spare circuits are borrowed first; anything owned
+#      by another user is skipped and named in the result.
+#      A per-room log (with clickable ids) is written to the pyRevit output
+#      window, and the placed loads are selected when you Keep them.
 #
 # Other placement modes (pick points / grid) are still available: each point
 # is checked against the room it falls in, so the same short-name filter,
@@ -883,6 +890,7 @@ class Target(object):
         self.mark = u""
         self.circuited = False
         self.circuit_error = ""
+        self.place_error = ""
         self.load = None
 
     @property
@@ -2346,15 +2354,98 @@ def grid_targets(level, spacing_x_mm, spacing_y_mm, source):
 # Placement
 # =============================================================================
 class WarningSwallower(DB.IFailuresPreprocessor):
+    """Dismisses warnings and RESOLVES errors (Revit's default fix) so one
+    bad element can never roll back the whole transaction silently."""
+
     def __init__(self):
         self.count = 0
+        self.errors = []
 
     def PreprocessFailures(self, failures_accessor):
+        resolved = False
         for message in list(failures_accessor.GetFailureMessages()):
-            if message.GetSeverity() == DB.FailureSeverity.Warning:
+            severity = message.GetSeverity()
+            if severity == DB.FailureSeverity.Warning:
                 failures_accessor.DeleteWarning(message)
                 self.count += 1
+            elif severity == DB.FailureSeverity.Error:
+                try:
+                    self.errors.append(message.GetDescriptionText())
+                except Exception:
+                    self.errors.append("Revit error")
+                if message.HasResolutions():
+                    failures_accessor.ResolveFailure(message)
+                    resolved = True
+        if resolved:
+            return DB.FailureProcessingResult.ProceedWithCommit
         return DB.FailureProcessingResult.Continue
+
+
+def borrow(elements):
+    """Workshared models: borrow the elements before editing them.
+    Returns (editable elements, [(element, reason)] not editable)."""
+    if not doc.IsWorkshared or not elements:
+        return elements, []
+    ids = List[DB.ElementId]()
+    for element in elements:
+        ids.Add(element.Id)
+    try:
+        DB.WorksharingUtils.CheckoutElements(doc, ids)
+    except Exception:
+        pass
+    editable, blocked = [], []
+    for element in elements:
+        try:
+            status = DB.WorksharingUtils.GetCheckoutStatus(doc, element.Id)
+        except Exception:
+            editable.append(element)
+            continue
+        if status == DB.CheckoutStatus.OwnedByOtherUser:
+            try:
+                owner = DB.WorksharingUtils.GetWorksharingTooltipInfo(
+                    doc, element.Id).Owner
+            except Exception:
+                owner = u"another user"
+            blocked.append((element, u"owned by {}".format(owner)))
+        else:
+            editable.append(element)
+    return editable, blocked
+
+
+def safe_transaction(name):
+    transaction = DB.Transaction(doc, name)
+    options = transaction.GetFailureHandlingOptions()
+    swallower = WarningSwallower()
+    options.SetFailuresPreprocessor(swallower)
+    options.SetClearAfterRollback(True)
+    transaction.SetFailureHandlingOptions(options)
+    return transaction, swallower
+
+
+def create_instance(location, symbol, level):
+    """Place the family, trying the ways Revit accepts for level-based and
+    work-plane-based families. Returns (instance, error text)."""
+    errors = []
+    try:
+        return doc.Create.NewFamilyInstance(
+            location, symbol, level, StructuralType.NonStructural), ""
+    except Exception as error:
+        errors.append(str(error))
+    try:
+        plane = DB.Plane.CreateByNormalAndOrigin(
+            DB.XYZ.BasisZ, DB.XYZ(0, 0, level.Elevation))
+        sketch = DB.SketchPlane.Create(doc, plane)
+        return doc.Create.NewFamilyInstance(
+            sketch.GetPlaneReference(), location, DB.XYZ.BasisX,
+            symbol), ""
+    except Exception as error:
+        errors.append(str(error))
+    try:
+        return doc.Create.NewFamilyInstance(
+            location, symbol, StructuralType.NonStructural), ""
+    except Exception as error:
+        errors.append(str(error))
+    return None, u" / ".join(e for e in errors if e) or u"unknown error"
 
 
 def set_offset(instance, offset):
@@ -2434,30 +2525,19 @@ def create_circuit(instance, panel):
 
 
 def place_loads(targets, values, bulk):
-    """Remove bulk loads, place and circuit the dummy loads. Runs inside the
-    caller's TransactionGroup."""
+    """Remove bulk loads and place the dummy loads (transaction 1), then
+    circuit them (transaction 2) - a circuit problem can never undo the
+    placement. Runs inside the caller's TransactionGroup."""
     symbol = values["symbol"]
     offset = mm_to_internal(values["offset_mm"])
     report = {"failed": [], "offset": 0, "load": [], "warnings": 0,
-              "removed": 0, "remove_error": ""}
+              "removed": 0, "remove_error": "", "errors": [],
+              "blocked": []}
 
-    transaction = DB.Transaction(doc, "Place dummy loads")
-    options = transaction.GetFailureHandlingOptions()
-    swallower = WarningSwallower()
-    options.SetFailuresPreprocessor(swallower)
-    transaction.SetFailureHandlingOptions(options)
+    # ---- 1. dummy loads in (nothing else, so nothing can undo it) ----------
+    transaction, swallower = safe_transaction("Place dummy loads")
     transaction.Start()
     try:
-        # 1. Bulk loads first, so the DB has its ways / capacity back.
-        if bulk:
-            try:
-                report["removed"], problems = remove_bulk_loads(bulk)
-                if problems:
-                    report["remove_error"] = u"; ".join(problems[:3])
-            except Exception as error:
-                report["remove_error"] = str(error)
-
-        # 2. Dummy loads.
         if not symbol.IsActive:
             symbol.Activate()
             doc.Regenerate()
@@ -2465,12 +2545,10 @@ def place_loads(targets, values, bulk):
         for target in targets:
             location = DB.XYZ(target.point.X, target.point.Y,
                               target.level.Elevation)
-            try:
-                instance = doc.Create.NewFamilyInstance(
-                    location, symbol, target.level,
-                    StructuralType.NonStructural)
-            except Exception as error:
-                report["failed"].append(str(error))
+            instance, error = create_instance(location, symbol, target.level)
+            if instance is None:
+                target.place_error = error
+                report["failed"].append(error)
                 continue
             target.instance = instance
             if offset and not set_offset(instance, offset):
@@ -2490,25 +2568,125 @@ def place_loads(targets, values, bulk):
                                    target.load)
                 if problem:
                     report["load"].append(problem)
-
-        # 3. Circuit each dummy load to its DB.
-        doc.Regenerate()
+        status = transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    report["warnings"] += swallower.count
+    report["errors"].extend(swallower.errors)
+    if status != DB.TransactionStatus.Committed:
         for target in targets:
-            if target.instance is None or target.panel is None:
-                continue
+            target.instance = None
+        report["failed"].append(u"Revit rolled the placement back: " +
+                                (u"; ".join(swallower.errors[:3]) or
+                                 str(status)))
+        return report
+    for target in targets:      # Revit may delete elements to fix errors
+        if target.instance is not None and (
+                not target.instance.IsValidObject or
+                doc.GetElement(target.instance.Id) is None):
+            target.instance = None
+            target.place_error = "deleted by Revit while fixing an error"
+            report["failed"].append(target.place_error)
+
+    # ---- 2. bulk loads out (own transaction) -------------------------------
+    if bulk:
+        bulk, blocked = borrow([b for b in bulk])
+        if blocked:
+            report["blocked"].extend(blocked)
+        if bulk:
+            transaction, swallower = safe_transaction("Remove bulk loads")
+            transaction.Start()
+            try:
+                report["removed"], problems = remove_bulk_loads(bulk)
+                if problems:
+                    report["remove_error"] = u"; ".join(problems[:3])
+                status = transaction.Commit()
+            except Exception as error:
+                if transaction.GetStatus() == DB.TransactionStatus.Started:
+                    transaction.RollBack()
+                report["remove_error"] = str(error)
+                status = None
+            report["warnings"] += swallower.count
+            report["errors"].extend(swallower.errors)
+            if status != DB.TransactionStatus.Committed:
+                report["removed"] = 0
+                report["remove_error"] = report["remove_error"] or \
+                    u"Revit rolled the removal back: " + u"; ".join(
+                        swallower.errors[:3])
+
+    # ---- 3. circuits ------------------------------------------------------
+    to_circuit = [t for t in targets
+                  if t.instance is not None and t.panel is not None]
+    panels = dict((element_id_value(t.panel.Id), t.panel)
+                  for t in to_circuit)
+    _, blocked = borrow(list(panels.values()))
+    if blocked:
+        report["blocked"].extend(blocked)
+        reasons = dict((element_id_value(e.Id), why) for e, why in blocked)
+        for target in to_circuit:
+            why = reasons.get(element_id_value(target.panel.Id))
+            if why:
+                target.circuit_error = u"DB is not editable: " + why
+        to_circuit = [t for t in to_circuit
+                      if element_id_value(t.panel.Id) not in reasons]
+    if not to_circuit:
+        return report
+    transaction, swallower = safe_transaction("Circuit dummy loads")
+    transaction.Start()
+    try:
+        for target in to_circuit:
             try:
                 create_circuit(target.instance, target.panel)
                 target.circuited = True
             except Exception as error:
                 target.circuit_error = str(error)
-
-        transaction.Commit()
+        status = transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
-    report["warnings"] = swallower.count
+    report["warnings"] += swallower.count
+    report["errors"].extend(swallower.errors)
+    if status != DB.TransactionStatus.Committed:
+        for target in to_circuit:
+            if target.circuited:
+                target.circuited = False
+                target.circuit_error = "circuit rolled back by Revit"
     return report
+
+
+def write_log(targets, values, report):
+    """Line-by-line record in the pyRevit output window, with clickable
+    element ids to zoom to each load."""
+    try:
+        output = script.get_output()
+    except Exception:
+        return
+    try:
+        output.print_md(u"## Dummy Load Placer - log")
+        rows = []
+        for target in targets:
+            if target.instance is not None:
+                load_id = output.linkify(target.instance.Id)
+                state = (u"connected to " + panel_label(target.panel)
+                         if target.circuited else
+                         u"NOT connected: " + (target.circuit_error or
+                                               target.reason or u"-"))
+            else:
+                load_id = u"-"
+                state = u"NOT placed: " + (target.place_error or u"-")
+            rows.append([target.level.Name, target.room_label,
+                         target.short or u"-", format_load(target.load),
+                         load_id, state])
+        output.print_table(table_data=rows, columns=[
+            "Level", "Room", "Short", "Load", "Dummy load", "Result"])
+        if report["errors"]:
+            output.print_md(u"**Revit errors resolved:** " +
+                            u"; ".join(sorted(set(report["errors"]))[:10]))
+    except Exception:
+        pass
 
 
 # =============================================================================
@@ -2693,6 +2871,16 @@ def build_summary(targets, values, report):
             sum(loaded) / 1000.0))
     if values["remove_bulk"]:
         lines.append("Bulk loads removed: {}.".format(report["removed"]))
+    if report.get("blocked"):
+        names = sorted(set(u"{} ({})".format(
+            panel_label(e.BaseEquipment) if isinstance(e, ElectricalSystem)
+            and e.BaseEquipment is not None else
+            (panel_label(e) if e.Category is not None and
+             element_id_value(e.Category.Id) == element_id_value(DB.ElementId(
+                 DB.BuiltInCategory.OST_ElectricalEquipment))
+             else bulk_label(e)), why) for e, why in report["blocked"]))
+        lines.append(u"Not editable (workshared - ask the owner to "
+                     u"relinquish): " + u", ".join(names[:6]))
     if report["remove_error"]:
         lines.append("Bulk load removal failed: {}".format(
             report["remove_error"]))
@@ -2798,13 +2986,31 @@ def main():
                            yes=True, no=True):
             return
 
-    view = ensure_preview_view()
+    try:
+        view = ensure_preview_view()
+    except Exception:
+        view = None
     group = DB.TransactionGroup(doc, "Place dummy loads")
     group.Start()
     try:
         report = place_loads(targets, values, bulk)
-        placed = [t for t in targets if t.instance is not None]
-        if view is not None and placed:
+    except Exception:
+        if group.GetStatus() == DB.TransactionStatus.Started:
+            group.RollBack()
+        raise
+    placed = [t for t in targets if t.instance is not None]
+    write_log(targets, values, report)
+    summary = build_summary(targets, values, report)
+    if not placed:
+        group.RollBack()
+        forms.alert(u"No dummy load could be placed.\n\n" + summary +
+                    u"\n\nSee the pyRevit output window for each room.",
+                    title=TITLE, warn_icon=True)
+        return
+
+    keep = True
+    try:
+        if view is not None:
             used_levels = []
             for target in placed:
                 if element_id_value(target.level.Id) not in [
@@ -2817,22 +3023,35 @@ def main():
             coloured += [(p, COLOR_PANEL) for p in panel_map.values()]
             points = [t.point for t in placed]
             points += [element_point(p) for p in panel_map.values()]
-            with revit.Transaction("Dummy load result preview"):
-                frame_view(view, used_levels, points)
-                paint(view, coloured, [])
+            try:
+                with revit.Transaction("Dummy load result preview"):
+                    frame_view(view, used_levels, points)
+                    paint(view, coloured, [])
+            except Exception:
+                pass                # colours are only a convenience
 
-        result = ResultWindow(view, targets,
-                              build_summary(targets, values, report),
+        result = ResultWindow(view, targets, summary,
                               values["room_type_param"], report)
         result.ShowDialog()
-        if result.keep:
-            group.Assimilate()
-        else:
-            group.RollBack()
-    except Exception:
-        if group.GetStatus() == DB.TransactionStatus.Started:
-            group.RollBack()
-        raise
+        keep = result.keep
+    except Exception as error:
+        # The result window failed - never lose the work because of it.
+        keep = forms.alert(
+            u"{}\n\n(The result preview could not be shown: {})\n\n"
+            u"Keep the dummy loads?".format(summary, error),
+            title=TITLE, yes=True, no=True)
+    if keep:
+        group.Assimilate()
+        try:
+            ids = List[DB.ElementId]()
+            for target in placed:
+                if target.instance.IsValidObject:
+                    ids.Add(target.instance.Id)
+            uidoc.Selection.SetElementIds(ids)   # show what was placed
+        except Exception:
+            pass
+    else:
+        group.RollBack()
 
 
 main()
