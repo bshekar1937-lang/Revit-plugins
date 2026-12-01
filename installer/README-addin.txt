@@ -9,10 +9,14 @@ Ribbon tab "MEP Tools" > Electrical panel:
   - Panel Name from Room    name DB panels from rooms, e.g. room 304 -> DB-A2-L03-04
   - Panel Dimensions        length x width x height + Panel Name; batch mode for many models
 
-Install - option A (MSI, recommended)
+Install - option A (Setup.exe, recommended)
   1. Close Revit.
-  2. Double-click MEPTools-Revit-2.1.0.msi (installs for your Windows user, no admin rights).
+  2. Double-click MEPTools-Revit-Setup-2.1.0.exe and follow the wizard
+     (installs for your Windows user, no admin rights).
+     If Windows says "Windows protected your PC": More info > Run anyway.
   3. Start Revit and click "Always Load" when Revit asks about the MEP Tools add-in.
+
+  The MSI (MEPTools-Revit-2.1.0.msi) installs the same files but shows no screens.
 
 Install - option B (ZIP)
   1. Unzip the whole package.

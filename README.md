@@ -12,7 +12,8 @@ It adds a **MEP Tools** ribbon tab with an **Electrical** panel:
 
 ## Install
 
-- **MSI**: run `dist/MEPTools-Revit-2.1.0.msi` (per-user, no admin rights), start Revit, click *Always Load*.
+- **Setup (recommended)**: run `dist/MEPTools-Revit-Setup-2.1.0.exe` - a wizard, per-user, no admin rights; start Revit, click *Always Load*.
+- **MSI**: `dist/MEPTools-Revit-2.1.0.msi` (silent - it shows no screens, only a short progress box).
 - **ZIP**: unzip `dist/MEPTools-Revit-2.1.0.zip`, right-click `install-addin.ps1` > *Run with PowerShell*.
 
 Files go to `%APPDATA%\Autodesk\Revit\Addins\<year>\MEPTools.addin` and `...\<year>\MEPTools\MEPTools.dll`.
@@ -34,7 +35,7 @@ The trial start date is kept in the registry and in `%LOCALAPPDATA%\MEPTools\lic
 
 ## Build
 
-Needs the .NET 8 and .NET 10 SDKs (the Revit API comes from NuGet), and `wixl` (msitools) for the MSI.
+Needs the .NET 8 and .NET 10 SDKs (the Revit API comes from NuGet), `wixl` (msitools) for the MSI and `makensis` (NSIS) for Setup.exe.
 
 ```
 dotnet build addin/MEPTools -c Release -p:RevitVersion=2025   # one Revit version

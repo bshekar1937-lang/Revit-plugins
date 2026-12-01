@@ -9,6 +9,7 @@
          %APPDATA%\\Autodesk\\Revit\\Addins\\<year>\\MEPTools.addin
          %APPDATA%\\Autodesk\\Revit\\Addins\\<year>\\MEPTools\\MEPTools.dll
      MEPTools-Revit-<version>.zip  same files + install-addin.ps1
+     MEPTools-Revit-Setup-<version>.exe  wizard installer (NSIS), per-user
 """
 import io
 import os
@@ -129,6 +130,13 @@ def build_msi():
     return msi
 
 
+def build_setup_exe():
+    exe = os.path.join(DIST, "MEPTools-Revit-Setup-%s.exe" % VERSION)
+    subprocess.check_call(["makensis", "-V2", "-DVERSION=" + VERSION, "-DSTAGE=" + STAGE,
+                           "-DOUTFILE=" + exe, os.path.join(HERE, "MEPTools.nsi")])
+    return exe
+
+
 def build_zip():
     path = os.path.join(DIST, "MEPTools-Revit-%s.zip" % VERSION)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -147,4 +155,5 @@ if __name__ == "__main__":
     stage()
     print("zip:", build_zip())
     print("msi:", build_msi())
+    print("exe:", build_setup_exe())
     shutil.rmtree(STAGE)
