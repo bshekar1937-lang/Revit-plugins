@@ -8,82 +8,42 @@ __doc__ = (
 )
 
 # =============================================================================
-# DUMMY LOAD PLACER
+# DUMMY LOAD PLACER  -  fully automatic, nothing to pick
 # -----------------------------------------------------------------------------
 # What it does
-#   1. ROOM FILTER - by default every room (or MEP space) whose
-#      "Short Name" parameter HAS A VALUE (e.g. "AK-B") is used; rooms with
-#      an empty Short Name are skipped. Optionally enter short names
-#      (e.g. "AK-B, AK-C") to use only rooms with those values.
-#      The parameter is editable, and other rules are available:
-#        Parameter has a value (default) - optional list = exact values
-#        Contains as a word  - "EDB" matches "EDB ROOM", "L2-EDB-01"
-#                              but "ER" does not match "OFFICER"
-#        Contains anywhere   - plain text search
-#        Equals              - the whole value is one of the short names
-#      For the three search rules, an empty list uses every room.
-#      ARCHITECTURAL MODEL - card 1 chooses the link the rooms come from:
-#      pick it in the list or press "Pick link in view" and click it. The
-#      link that looks architectural (AR / ARCH in its name, with rooms) is
-#      chosen the first time; "This model + all linked models" and "This
-#      model only" are also offered. The card shows how many rooms the link
-#      has and how many have a Short Name value.
-#   2. LEVELS - tick the levels to work on.
-#      PLACEMENT
-#        All rooms (default)  - every room with a Short Name on the ticked
-#                               levels, load on the room reference point.
-#        Select reference pts - select the rooms' reference points (X) of
-#                               the arch link (window-select works, only
-#                               rooms are taken), Finish; load placed
-#                               exactly on each reference point.
-#        Pick rooms           - open the floor plan and click inside each
-#                               room; the room of the ARCH LINK under the
-#                               click is used (no need for the linked
-#                               rooms to be visible or selectable). The
-#                               load goes to the room centre. Esc ends.
-#        All rooms / spaces   - every room on the ticked levels.
-#      LOAD PER APARTMENT TYPE - the preview panel lists every Short Name
-#      value found (= apartment type, e.g. AK-B) with its number of loads,
-#      an editable load value and the total. Each dummy load gets the load
-#      of its type; a type left empty uses the default load value. The
-#      values are remembered for the next run.
-#   3. PLACE - a dummy load is placed at the centre of every matching room.
-#   4. CONNECT - each dummy load is circuited to the DB (Electrical
-#      Equipment) that is already placed INSIDE THAT ROOM. With "one load
-#      per DB" ticked, a room with two DBs gets two loads, one per DB.
-#      (Or choose <No circuit> / a fixed panel instead.)
-#   5. REMOVE BULK LOADS - for every DB that receives a dummy load:
-#        - SPARE circuits in its panel schedule whose Load Name contains the
-#          keyword (default "Bulk Load", case ignored) are removed - this is
-#          how a bulk load such as "Bulk load  2880 VA" is usually entered;
-#        - load families circuited to it whose family / type name (or
-#          circuit Load Name) contains the keyword are deleted, together
-#          with circuits left empty.
-#      You confirm the list first.
-#   6. PREVIEW - the dialog shows a live 3D view cut to the ticked levels:
-#      DBs in blue, bulk loads to remove in red, plus a table
-#      Level | Room | Short name | DB | Bulk loads to remove.
-#      After placing, a results window shows the new loads (green =
-#      circuited, orange = not) and you choose KEEP or UNDO ALL.
-#   7. Everything - placing, circuiting and deleting - is ONE undo step.
-#      Inside it, placing, bulk-load removal and circuiting run as separate
-#      transactions, and Revit errors are resolved instead of rolling back,
-#      so a DB problem can never undo the placed loads. In a workshared
-#      model the DBs and spare circuits are borrowed first; anything owned
-#      by another user is skipped and named in the result.
-#      A per-room log (with clickable ids) is written to the pyRevit output
-#      window, and the placed loads are selected when you Keep them.
-#
-# Other placement modes (pick points / grid) are still available: each point
-# is checked against the room it falls in, so the same short-name filter,
-# DB connection and bulk-load removal apply.
-#
-# LINKED MODELS - rooms / spaces are read from this model AND from every
-# loaded Revit link (tick box, on by default). A linked room is mapped to
-# the level of this model nearest to its own level, and the DB inside it is
-# found through the link's position. "Only the selected rooms" works for
-# rooms in this model only. If nothing qualifies, the message says how many
-# rooms were found, on which levels, and how many have a Short Name value.
+#   1. ARCHITECTURAL MODEL - the rooms are read from the architectural link
+#      (detected automatically the first time: AR / ARCH in its name, with
+#      rooms; can be changed in the list or with "Pick link in view").
+#      "This model + all linked models" and "This model only" are offered
+#      too. Each linked room is mapped to the level of this model nearest
+#      to its own level; the DB inside it is found through the link's
+#      position.
+#   2. ROOM FILTER - every room on the ticked LEVELS whose "Short Name"
+#      parameter has a value (e.g. "AK-B") is used; rooms with an empty
+#      Short Name are skipped. Optionally list short names ("AK-B, AK-C")
+#      to use only those. Name-search rules are also available.
+#   3. LOAD PER APARTMENT TYPE - the preview lists every Short Name value
+#      (= apartment type) with its room type, number of loads, an editable
+#      load value and the total. Each dummy load gets the load of its type;
+#      empty = default load. Values are remembered.
+#   4. PLACE - press Place loads: a dummy load is placed on the REFERENCE
+#      POINT of every qualifying room. No picking or selecting.
+#   5. CONNECT - each dummy load is circuited to the DB (Electrical
+#      Equipment) standing inside that room ("one load per DB" when a room
+#      has several), or to <No circuit> / a fixed panel.
+#   6. REMOVE BULK LOADS - on every DB that receives a dummy load, spare
+#      circuits whose Load Name contains the keyword (default "Bulk Load")
+#      are removed from the panel schedule, and bulk-load families
+#      circuited to it are deleted. You confirm the list first.
+#   7. PREVIEW - live 3D view cut to the ticked levels (DBs blue, bulk loads
+#      red), summary tiles and tables. After placing, a result window shows
+#      the new loads (green = connected, orange = not): KEEP or UNDO ALL.
+#   8. SAFE - one undo step for everything. Placing, bulk-load removal and
+#      circuiting run as separate transactions with Revit errors resolved,
+#      so a DB problem can never undo the placed loads. Workshared: DBs and
+#      spares are borrowed first; anything owned by others is reported.
+#      A per-room log (clickable ids) goes to the pyRevit output window and
+#      the placed loads are selected and zoomed to when kept.
 #
 # Face-hosted and wall/ceiling-hosted dummy families are not listed: they
 # need a host face.
@@ -100,7 +60,7 @@ from Autodesk.Revit.DB.Electrical import (
 from Autodesk.Revit.DB.Structure import StructuralType
 from Autodesk.Revit.Exceptions import OperationCanceledException
 from Autodesk.Revit.UI import PreviewControl
-from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType, PickBoxStyle
+from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType
 from pyrevit import forms, revit, script
 
 import clr
@@ -146,17 +106,11 @@ FREE_PLACEMENT = (
 )
 
 MODES = (
-    "All rooms with a Short Name on the ticked levels (automatic)",
-    "All MEP spaces on the ticked levels (automatic)",
-    "Select room reference points (X) in the arch link - Finish when done",
-    "Pick rooms - click inside each room, Esc to finish",
-    "Pick points - click each location, Esc to finish",
-    "Grid inside a picked rectangle",
+    "Rooms (architectural model)",
+    "MEP spaces",
 )
-(MODE_ROOMS, MODE_SPACES, MODE_SELECT_REFS, MODE_PICK_ROOMS, MODE_POINTS,
- MODE_GRID) = range(6)
-ROOM_MODES = (MODE_SELECT_REFS, MODE_PICK_ROOMS, MODE_ROOMS, MODE_SPACES)
-PICK_MODES = (MODE_SELECT_REFS, MODE_PICK_ROOMS)
+MODE_ROOMS, MODE_SPACES = range(2)
+ROOM_MODES = (MODE_ROOMS, MODE_SPACES)
 
 SOURCE_ALL = "This model + all linked models"
 SOURCE_HOST = "This model only"
@@ -179,9 +133,8 @@ COLOR_LOAD_FREE = (234, 88, 12)     # orange - load not circuited
 
 DEFAULT_SETTINGS = {
     "family_name": "",
-    "placement": "0",
+    "read_from": "0",
     "levels": "",
-    "use_selection": "0",
     "short_param": "Short Name",
     "room_type_param": "Room Type",
     "arch_link": "",
@@ -198,8 +151,6 @@ DEFAULT_SETTINGS = {
     "mark_prefix": "DL-",
     "mark_start": "1",
     "comments": "Dummy load {short}",
-    "spacing_x": "3000",
-    "spacing_y": "3000",
 }
 
 COMMENT_TOKENS = "{room} {number} {short} {panel} {level} {mark}"
@@ -612,29 +563,6 @@ def area_diagnostics(category, levels, room_filter, source):
         lines.append(u"Links NOT loaded (reload them in Manage Links): "
                      + u", ".join(unloaded))
     return u"\n".join(lines)
-
-
-def area_at_point(point, level, source):
-    """The room / space under a point picked in a plan of `level`, from
-    this model or a link."""
-    probe = DB.XYZ(point.X, point.Y,
-                   level.Elevation + mm_to_internal(ROOM_PROBE_MM))
-    levels = all_levels()
-    for source_doc, link in area_sources(source):
-        if source_doc is None:
-            continue
-        local = link.GetTotalTransform().Inverse.OfPoint(probe) \
-            if link else probe
-        for getter in ("GetRoomAtPoint", "GetSpaceAtPoint"):
-            try:
-                found = getattr(source_doc, getter)(local)
-            except Exception:
-                found = None
-            if found is not None and is_placed_area(found):
-                area = make_area(found, link, levels)
-                if area is not None:
-                    return area
-    return None
 
 
 def panels_in_area(area, panels):
@@ -1448,26 +1376,10 @@ __HEADER__
                   <StackPanel x:Name="spLevels" Margin="8,4"/>
                 </ScrollViewer>
               </Border>
-              <TextBlock Style="{StaticResource Label}" Text="Placement"/>
+              <TextBlock Style="{StaticResource Label}" Text="Read"/>
               <ComboBox x:Name="cbMode" SelectionChanged="mode_changed"/>
-              <CheckBox x:Name="chkSelection" Content="Only the selected rooms (this model)"/>
-              <TextBlock x:Name="txtLevelHint" Style="{StaticResource Hint}"
-                         Text="Select / pick modes: after Place loads, select the room reference points (X) or click in the floor plan; the dummy load goes on each room's reference point."/>
-              <Grid x:Name="gridSpacing">
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="*"/>
-                  <ColumnDefinition Width="10"/>
-                  <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0">
-                  <TextBlock Style="{StaticResource Label}" Text="Grid spacing X (mm)"/>
-                  <TextBox x:Name="tbSpacingX"/>
-                </StackPanel>
-                <StackPanel Grid.Column="2">
-                  <TextBlock Style="{StaticResource Label}" Text="Grid spacing Y (mm)"/>
-                  <TextBox x:Name="tbSpacingY"/>
-                </StackPanel>
-              </Grid>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Fully automatic: every room on the ticked levels with a Short Name gets a dummy load on its reference point - nothing to pick."/>
             </StackPanel>
           </Border>
 
@@ -1782,7 +1694,7 @@ class DummyLoadForm(forms.WPFWindow):
             settings["family_name"])
         for mode in MODES:
             self.cbMode.Items.Add(mode)
-        self.cbMode.SelectedIndex = self._index(settings["placement"],
+        self.cbMode.SelectedIndex = self._index(settings["read_from"],
                                                 len(MODES))
         for mode in SHORT_MODES:
             self.cbShortMode.Items.Add(mode)
@@ -1811,7 +1723,6 @@ class DummyLoadForm(forms.WPFWindow):
 
         self.tbShorts.Text = settings["shorts"]
         self.tbRoomParam.Text = settings["short_param"]
-        self.chkSelection.IsChecked = settings["use_selection"] == "1"
         self.links = loaded_links()
         self.ready = False
         self.request = None
@@ -1827,8 +1738,6 @@ class DummyLoadForm(forms.WPFWindow):
         self.chkRemoveBulk.IsChecked = settings["remove_bulk"] == "1"
         self.tbBulkKeyword.Text = settings["bulk_keyword"]
         self.tbOffset.Text = settings["offset_mm"]
-        self.tbSpacingX.Text = settings["spacing_x"]
-        self.tbSpacingY.Text = settings["spacing_y"]
         self.tbLoadParam.Text = settings["load_param"]
         self.tbLoad.Text = settings["load_value"]
         self.tbMarkPrefix.Text = settings["mark_prefix"]
@@ -1917,14 +1826,8 @@ class DummyLoadForm(forms.WPFWindow):
         self.preview.dispose()
 
     def mode_changed(self, sender, args):
-        mode = self.cbMode.SelectedIndex
-        area_mode = mode in (MODE_ROOMS, MODE_SPACES)
-        self.gridSpacing.Visibility = (
-            Visibility.Visible if mode == MODE_GRID else Visibility.Collapsed)
-        self.chkSelection.Visibility = (
-            Visibility.Visible if area_mode else Visibility.Collapsed)
-        self.txtLevelHint.Visibility = (
-            Visibility.Collapsed if area_mode else Visibility.Visible)
+        if getattr(self, "ready", False):
+            self.refresh_clicked(None, None)
 
     def circuit_changed(self, sender, args):
         same_room = self.cbCircuit.SelectedItem == SAME_ROOM
@@ -2045,7 +1948,7 @@ class DummyLoadForm(forms.WPFWindow):
         targets, plan = [], {}
         if area_mode:
             targets = expand_targets(
-                collect_area_targets(values, interactive=False), values)
+                collect_area_targets(values), values)
             plan = bulk_plan(targets, values)
         for target in targets:
             target.load = (load_for(target, values)
@@ -2062,14 +1965,8 @@ class DummyLoadForm(forms.WPFWindow):
         bulk = bulk_elements(plan)
         if area_mode:
             rooms = len(set(t.area.key for t in targets))
-            if values["mode"] in PICK_MODES:
-                text = ("PICK MODE - {} room(s) with a Short Name are "
-                        "available on the ticked levels (you click the "
-                        "ones you want after Place loads); for all of "
-                        "them: {} dummy load(s)").format(rooms, len(targets))
-            else:
-                text = "{} room(s) found, {} dummy load(s) to place".format(
-                    rooms, len(targets))
+            text = "{} room(s) found, {} dummy load(s) to place".format(
+                rooms, len(targets))
             if values["circuit"] == SAME_ROOM:
                 no_db = len([t for t in targets if t.panel is None])
                 text += ", {} DB(s) to connect".format(len(plan))
@@ -2147,7 +2044,6 @@ class DummyLoadForm(forms.WPFWindow):
             "symbol": self.symbols[self.cbFamily.SelectedIndex],
             "mode": mode,
             "levels": levels,
-            "use_selection": bool(self.chkSelection.IsChecked),
             "source": self.selected_source(),
             "room_type_param": self.tbRoomTypeParam.Text.strip(),
             "room_filter": RoomFilter(room_param, self.tbShorts.Text,
@@ -2165,19 +2061,12 @@ class DummyLoadForm(forms.WPFWindow):
             "mark_start": parse_int(self.tbMarkStart.Text,
                                     "Mark start number"),
             "comments": self.tbComments.Text.strip(),
-            "spacing_x": None,
-            "spacing_y": None,
         }
         values["type_loads"] = {}
         if values["load_param"]:
             values["load_value"] = parse_float(self.tbLoad.Text,
                                                "Default load")
             values["type_loads"] = self.read_type_loads()
-        if mode == MODE_GRID:
-            values["spacing_x"] = parse_float(
-                self.tbSpacingX.Text, "Grid spacing X", minimum=100)
-            values["spacing_y"] = parse_float(
-                self.tbSpacingY.Text, "Grid spacing Y", minimum=100)
 
         values["settings"] = self.collect_settings()
         return values
@@ -2188,9 +2077,8 @@ class DummyLoadForm(forms.WPFWindow):
         mode = self.cbMode.SelectedIndex
         return {
             "family_name": self.cbFamily.SelectedItem or u"",
-            "placement": str(mode),
+            "read_from": str(mode),
             "levels": "|".join(level.Name for level in self.ticked_levels()),
-            "use_selection": "1" if self.chkSelection.IsChecked else "0",
             "arch_link": self.cbSource.SelectedItem or u"",
             "room_type_param": self.tbRoomTypeParam.Text,
             "short_param": self.tbRoomParam.Text.strip() or "Short Name",
@@ -2207,249 +2095,29 @@ class DummyLoadForm(forms.WPFWindow):
             "mark_prefix": self.tbMarkPrefix.Text,
             "mark_start": self.tbMarkStart.Text,
             "comments": self.tbComments.Text,
-            "spacing_x": self.tbSpacingX.Text,
-            "spacing_y": self.tbSpacingY.Text,
         }
 
 
 # =============================================================================
 # Collecting placement points
 # =============================================================================
-class CategoryFilter(ISelectionFilter):
-    def __init__(self, category):
-        self.category_id = element_id_value(DB.ElementId(category))
-
-    def AllowElement(self, element):
-        return (element.Category is not None and
-                element_id_value(element.Category.Id) == self.category_id)
-
-    def AllowReference(self, reference, point):
-        return False
-
-
 def area_category(mode):
     return (DB.BuiltInCategory.OST_MEPSpaces if mode == MODE_SPACES
             else DB.BuiltInCategory.OST_Rooms)
 
 
-def collect_area_targets(values, interactive=True):
-    """One target at the centre of every room / space on the ticked levels
-    (short-name filtering happens in expand_targets)."""
+def collect_area_targets(values):
+    """One target on the reference point of every room / space of the
+    chosen model on the ticked levels (short-name filtering happens in
+    expand_targets)."""
     category = area_category(values["mode"])
-    label = "rooms" if values["mode"] == MODE_ROOMS else "spaces"
     level_ids = [level.Id for level in values["levels"]]
-    if values["use_selection"]:
-        category_id = element_id_value(DB.ElementId(category))
-        elements = [doc.GetElement(i)
-                    for i in uidoc.Selection.GetElementIds()]
-        elements = [e for e in elements if e is not None and
-                    e.Category is not None and
-                    element_id_value(e.Category.Id) == category_id]
-        if not elements and interactive:
-            try:
-                references = uidoc.Selection.PickObjects(
-                    ObjectType.Element, CategoryFilter(category),
-                    "Select {} and press Finish".format(label))
-            except OperationCanceledException:
-                return []
-            elements = [doc.GetElement(r) for r in references]
-        wanted = set(element_id_value(i) for i in level_ids)
-        areas = [AreaRef(e, doc.GetElement(e.LevelId)) for e in elements
-                 if element_id_value(e.LevelId) in wanted and
-                 is_placed_area(e)]
-    else:
-        areas = areas_on_levels(category, level_ids,
-                                values["source"])
-
+    areas = areas_on_levels(category, level_ids, values["source"])
     targets = [Target(a.point, a.level, a) for a in areas]
     order = dict((element_id_value(l.Id), i)
                  for i, l in enumerate(values["levels"]))
     targets.sort(key=lambda t: (order.get(element_id_value(t.level.Id), 0),
                                 parameter_text(t.area, "Number")))
-    return targets
-
-
-def ensure_work_plane(view, level):
-    """PickPoint needs a work plane in the active view."""
-    if view.SketchPlane is not None:
-        return
-    with revit.Transaction("Set work plane for dummy loads"):
-        plane = DB.Plane.CreateByNormalAndOrigin(
-            DB.XYZ.BasisZ, DB.XYZ(0, 0, level.Elevation))
-        view.SketchPlane = DB.SketchPlane.Create(doc, plane)
-
-
-def pick_targets(level, source):
-    view = doc.ActiveView
-    if not isinstance(view, DB.ViewPlan):
-        raise ValueError("Open a floor / ceiling plan to pick points.")
-    ensure_work_plane(view, level)
-    targets = []
-    while True:
-        try:
-            point = uidoc.Selection.PickPoint(
-                "Pick dummy load location #{} (Esc to finish)".format(
-                    len(targets) + 1))
-        except OperationCanceledException:
-            break
-        targets.append(Target(point, level,
-                              area_at_point(point, level, source)))
-    return targets
-
-
-def plan_view_level(fallback):
-    view = doc.ActiveView
-    if not isinstance(view, DB.ViewPlan):
-        raise ValueError("Open the floor plan of the level and run again - "
-                         "rooms are picked by clicking in a plan view.")
-    return view.GenLevel or fallback
-
-
-class RoomReferenceFilter(ISelectionFilter):
-    """Lets only ROOMS be selected - in a link (all links, or the chosen
-    one) or in this model."""
-
-    def __init__(self, source):
-        self.source = source
-        self.room_category = element_id_value(
-            DB.ElementId(DB.BuiltInCategory.OST_Rooms))
-
-    def _is_room(self, element):
-        return (element is not None and element.Category is not None and
-                element_id_value(element.Category.Id) == self.room_category)
-
-    def _link_allowed(self, link):
-        if self.source == SOURCE_HOST:
-            return False
-        if self.source == SOURCE_ALL:
-            return True
-        return link.Id == self.source.Id
-
-    def AllowElement(self, element):
-        if isinstance(element, DB.RevitLinkInstance):
-            return self._link_allowed(element)
-        return self.source in (SOURCE_ALL, SOURCE_HOST) and \
-            self._is_room(element)
-
-    def AllowReference(self, reference, point):
-        element = doc.GetElement(reference.ElementId)
-        if isinstance(element, DB.RevitLinkInstance):
-            if not self._link_allowed(element):
-                return False
-            link_doc = element.GetLinkDocument()
-            if link_doc is None:
-                return False
-            return self._is_room(link_doc.GetElement(
-                reference.LinkedElementId))
-        return self._is_room(element)
-
-
-def select_room_targets(source):
-    """Select rooms by their reference point (the X) - linked or local.
-    The dummy load is placed exactly on each room's reference point."""
-    if not isinstance(doc.ActiveView, DB.ViewPlan):
-        raise ValueError("Open the floor plan of the level and run again - "
-                         "room reference points are selected in a plan.")
-    forms.alert(
-        u"Select the rooms by clicking their REFERENCE POINT (the X of "
-        u"each room) in '{}'.\n\n"
-        u"Tips:\n"
-        u" - Window-select works: only rooms are picked up.\n"
-        u" - If the X is not visible: Visibility/Graphics > Revit Links > "
-        u"your arch link > Custom > Model Categories > Rooms > tick "
-        u"Reference (and Interior).\n\n"
-        u"Click FINISH in the options bar (top left) when done.".format(
-            doc.ActiveView.Name), title=TITLE)
-    room_filter = RoomReferenceFilter(source)
-    references = []
-    if source != SOURCE_HOST:
-        try:
-            references = list(uidoc.Selection.PickObjects(
-                ObjectType.LinkedElement, room_filter,
-                "Select room reference points (X) - click Finish when done"))
-        except OperationCanceledException:
-            references = []
-    if not references and source in (SOURCE_ALL, SOURCE_HOST):
-        try:
-            references = list(uidoc.Selection.PickObjects(
-                ObjectType.Element, room_filter,
-                "Select rooms of this model - click Finish when done"))
-        except OperationCanceledException:
-            references = []
-
-    levels = all_levels()
-    targets, seen = [], set()
-    for reference in references:
-        element = doc.GetElement(reference.ElementId)
-        link = None
-        if isinstance(element, DB.RevitLinkInstance):
-            link = element
-            element = link.GetLinkDocument().GetElement(
-                reference.LinkedElementId)
-        if element is None or not is_placed_area(element):
-            continue
-        area = make_area(element, link, levels)
-        if area is None or area.key in seen or area.level is None:
-            continue
-        seen.add(area.key)
-        targets.append(Target(area.point, area.level, area))
-    return targets
-
-
-def pick_room_targets(fallback_level, source, room_filter):
-    """Click inside rooms (this model or the arch link); one target per
-    room at its centre. Esc finishes."""
-    level = plan_view_level(fallback_level)
-    ensure_work_plane(doc.ActiveView, level)
-    forms.alert(u"Click inside each room in the plan '{}'.\n\n"
-                u"Press Esc when you have finished.".format(
-                    doc.ActiveView.Name), title=TITLE)
-    targets, seen = [], set()
-    misses = 0
-    while True:
-        try:
-            point = uidoc.Selection.PickPoint(
-                "Click inside room #{} (Esc to finish)".format(
-                    len(targets) + 1))
-        except OperationCanceledException:
-            break
-        area = area_at_point(point, level, source)
-        if area is None:
-            misses += 1             # clicked outside every room
-            continue
-        if area.key in seen:
-            continue
-        seen.add(area.key)
-        if room_filter.active and not room_filter.short_of(area):
-            misses += 1             # room has no Short Name value
-        targets.append(Target(area.point, area.level or level, area))
-    return targets, misses
-
-
-def grid_targets(level, spacing_x_mm, spacing_y_mm, source):
-    view = doc.ActiveView
-    if not isinstance(view, DB.ViewPlan):
-        raise ValueError("Open a floor / ceiling plan to pick a rectangle.")
-    try:
-        box = uidoc.Selection.PickBox(
-            PickBoxStyle.Directional, "Drag a rectangle for the load grid")
-    except OperationCanceledException:
-        return []
-    min_x, max_x = sorted((box.Min.X, box.Max.X))
-    min_y, max_y = sorted((box.Min.Y, box.Max.Y))
-    step_x = mm_to_internal(spacing_x_mm)
-    step_y = mm_to_internal(spacing_y_mm)
-    count_x = max(1, int((max_x - min_x) / step_x))
-    count_y = max(1, int((max_y - min_y) / step_y))
-    start_x = min_x + ((max_x - min_x) - (count_x - 1) * step_x) / 2.0
-    start_y = min_y + ((max_y - min_y) - (count_y - 1) * step_y) / 2.0
-    targets = []
-    for row in range(count_y):
-        for column in range(count_x):
-            point = DB.XYZ(start_x + column * step_x,
-                           start_y + row * step_y, level.Elevation)
-            targets.append(Target(point, level,
-                                  area_at_point(point, level, source)))
     return targets
 
 
@@ -2965,9 +2633,6 @@ def build_summary(targets, values, report):
     if values["circuit"] is not None:
         lines.append("Connected to a DB: {} of {}.".format(
             len([t for t in placed if t.circuited]), len(placed)))
-    if values.get("pick_misses"):
-        lines.append("{} click(s) skipped: outside a room or room without "
-                     "a Short Name.".format(values["pick_misses"]))
     loaded = [t.load for t in placed if t.load is not None]
     if loaded:
         lines.append("Total dummy load: {:,.1f} kVA.".format(
@@ -3038,50 +2703,11 @@ def main():
     save_settings(config, values["settings"])
 
     mode = values["mode"]
-    first_level = values["levels"][0]
-    try:
-        if mode == MODE_SELECT_REFS:
-            base = select_room_targets(values["source"])
-            if not base:
-                forms.alert(
-                    u"No room was selected.\n\nMake the room reference "
-                    u"points (X) of the arch link visible in this plan "
-                    u"(Visibility/Graphics > Revit Links > Custom > Rooms > "
-                    u"Reference), check that 'Rooms from' is your arch "
-                    u"link, then run again and click Finish after "
-                    u"selecting.", title=TITLE, warn_icon=True)
-                return
-        elif mode == MODE_PICK_ROOMS:
-            base, values["pick_misses"] = pick_room_targets(
-                first_level, values["source"], values["room_filter"])
-            if not base:
-                forms.alert(
-                    u"No room was found under your clicks ({} click(s)).\n\n"
-                    u"Check that 'Rooms from' in card 1 is your "
-                    u"architectural link and that the plan shows the level "
-                    u"of the rooms.\n\n".format(values["pick_misses"]) +
-                    area_diagnostics(DB.BuiltInCategory.OST_Rooms,
-                                     values["levels"], values["room_filter"],
-                                     values["source"]),
-                    title=TITLE, warn_icon=True)
-                return
-        elif mode == MODE_POINTS:
-            base = pick_targets(first_level, values["source"])
-        elif mode == MODE_GRID:
-            base = grid_targets(first_level, values["spacing_x"],
-                                values["spacing_y"], values["source"])
-        else:
-            base = collect_area_targets(values, interactive=True)
-    except ValueError as error:
-        forms.alert(str(error), title=TITLE, warn_icon=True)
-        return
+    base = collect_area_targets(values)
 
     targets = expand_targets(base, values)
     if not targets:
         message = u"Nothing to place."
-        if mode in PICK_MODES:
-            message += (u"\n\nNone of the selected rooms has a value in "
-                        u"'{}'.".format(values["room_filter"].room_param))
         if mode in ROOM_MODES:
             message += u"\n\n" + area_diagnostics(
                 area_category(mode), values["levels"],
