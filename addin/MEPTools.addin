@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RevitAddIns>
+  <AddIn Type="Application">
+    <Name>MEP Tools</Name>
+    <Assembly>MEPTools\MEPTools.dll</Assembly>
+    <AddInId>8E3B6B1A-4C2D-4F7E-9A51-2D6C7B9E0F41</AddInId>
+    <FullClassName>MEPTools.App</FullClassName>
+    <VendorId>MEPT</VendorId>
+    <VendorDescription>MEP Tools for Revit</VendorDescription>
+  </AddIn>
+</RevitAddIns>

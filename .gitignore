@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 dist/*.wxs
+addin/MEPTools/bin/
+addin/MEPTools/obj/
+dist/stage/
