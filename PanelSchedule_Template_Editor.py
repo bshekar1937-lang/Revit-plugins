@@ -80,6 +80,13 @@ __doc__ = (
 #   Merging uses TableSectionData.MergeCells and reads the merge back to
 #   confirm it; merged cells are also compared / copied into the panel
 #   schedules. The window title shows the script version.
+#   Shading is read back from the template after every shading edit.
+#   DARK CANVAS (Revit 2024+): Revit changes how panel schedule shading
+#   looks on screen when the canvas theme is dark - light shades turn dark
+#   and look like no shading, although the colour is stored and prints.
+#   The editor detects this (UIThemeManager.CurrentCanvasTheme), shows a
+#   note under Cell shading with a "Show Light canvas in Revit" button,
+#   and adds the note to the Apply / Check schedules reports.
 #
 # How changes are kept safe
 #   The whole session runs inside one TransactionGroup:
@@ -150,7 +157,7 @@ doc = revit.doc
 uidoc = revit.uidoc
 
 TITLE = "Panel Schedule Template Editor"
-VERSION = "1.9"
+VERSION = "1.10"
 FEET_TO_MM = 304.8
 PX_PER_MM = 2.8              # preview drawing scale at 100 % zoom
 MAX_SUGGESTIONS = 10
@@ -425,6 +432,59 @@ def template_kind(template):
     kind = safe(lambda: str(template.GetPanelScheduleType()), "")
     return {"Branch": "Branch panel", "Switchboard": "Switchboard",
             "Data": "Data panel"}.get(kind, kind or "Panel schedule")
+
+
+def canvas_theme():
+    """'Dark' / 'Light' for Revit's canvas (where views and schedules are
+    drawn), None when this Revit has no canvas theme (before 2024).
+    On a DARK canvas Revit changes how panel schedule shading looks on
+    screen (light shades turn dark and look like no shading at all) -
+    the stored colour and printing are not affected."""
+    try:
+        from Autodesk.Revit.UI import UIThemeManager
+        return str(UIThemeManager.CurrentCanvasTheme)
+    except Exception:
+        return None
+
+
+def set_canvas_theme(dark):
+    """Switch Revit's canvas theme (same as View tab > Canvas Theme)."""
+    from Autodesk.Revit.UI import UIThemeManager, UITheme
+    UIThemeManager.CurrentCanvasTheme = UITheme.Dark if dark \
+        else UITheme.Light
+    return canvas_theme()
+
+
+DARK_CANVAS_NOTE = (
+    u"Revit's canvas is DARK. On a dark canvas Revit changes how panel "
+    u"schedule shading looks on screen - light shades turn dark and look "
+    u"like no shading at all. The colour IS stored and prints normally. "
+    u"To see it in Revit: View tab > Canvas Theme > Light (or the "
+    u"\u201CShow Light canvas\u201D button in the editor), or print / "
+    u"export the sheet to PDF.")
+
+
+def shaded_cells(signature):
+    """How many cells of a template_signature() have shading."""
+    return len([cell for cell in (signature or {}).values()
+                if isinstance(cell, dict)
+                and cell.get("background") is not None])
+
+
+def shading_not_kept(template, name, cells, rgb):
+    """Cells [(row, col)] whose shading in the template is NOT rgb after an
+    edit - read back from Revit, like merges are."""
+    section = template.GetTableData().GetSectionData(section_type(name))
+    lost = []
+    for row, col in cells:
+        try:
+            found = colour_rgb(section.GetTableCellStyle(
+                row, col).BackgroundColor)
+        except Exception:
+            found = None
+        if found != rgb and not (found is None and rgb == (255, 255, 255)):
+            lost.append((row, col))
+    return lost
 
 
 def is_real_schedule(view):
@@ -1425,6 +1485,18 @@ FORM_XAML = """
                             Margin="0,0,0,4"
                             ToolTip="Shade every second row of the selected cells with the last shading colour (whole section when one cell is selected)"/>
                   </WrapPanel>
+                  <Border x:Name="bd_canvas" Visibility="Collapsed"
+                          Background="#FFFBEB" BorderBrush="#FCD34D"
+                          BorderThickness="1" CornerRadius="6"
+                          Padding="8,6" Margin="0,4,0,0">
+                    <StackPanel>
+                      <TextBlock x:Name="lbl_canvas" TextWrapping="Wrap"
+                                 Foreground="#92400E" FontSize="11"/>
+                      <Button x:Name="btn_canvas" Click="on_canvas_theme"
+                              HorizontalAlignment="Left" Padding="8,3"
+                              Margin="0,6,0,0"/>
+                    </StackPanel>
+                  </Border>
                 </StackPanel>
               </Border>
               <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
@@ -1698,6 +1770,8 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.template = None
         self.applied = False
         self.save_check = []            # (template name, cells lost) on close
+        self.shaded = {}                # template name -> shaded cells
+        self.canvas_switched = False    # canvas theme changed by the editor
         self.loading = False
         self.sel = None                 # (section name, row, column)
         self.sel_end = None             # (row, column) other range corner
@@ -1747,6 +1821,7 @@ class PanelScheduleEditor(forms.WPFWindow):
             self.line_style_lookup[style["id"]] = style
             self.line_style_lookup.setdefault(style["category_id"], style)
         self.build_border_tools()
+        self.show_canvas_theme()
 
         for template in templates:
             self.cb_template.Items.Add(u"{}   \u00B7  {}".format(
@@ -1884,6 +1959,61 @@ class PanelScheduleEditor(forms.WPFWindow):
             swatch.Click += self.on_shade_pick
             self.wp_shades.Children.Add(swatch)
 
+    def show_canvas_theme(self):
+        """Warn when Revit's canvas is dark: Revit then shows panel schedule
+        shading darker on screen, so it looks like it did not arrive."""
+        theme = canvas_theme()
+        if theme == "Dark":
+            self.bd_canvas.Visibility = System.Windows.Visibility.Visible
+            self.lbl_canvas.Text = (
+                u"Your Revit canvas is DARK. Revit then shows panel "
+                u"schedule shading darker on screen - light shades look "
+                u"like no shading. The colour is still in the schedule and "
+                u"prints normally.")
+            self.btn_canvas.Content = "Show Light canvas in Revit"
+            self.btn_canvas.ToolTip = ("Same as View tab > Canvas Theme > "
+                                       "Light. Switch back there any time.")
+        elif theme == "Light" and getattr(self, "canvas_switched", False):
+            self.bd_canvas.Visibility = System.Windows.Visibility.Visible
+            self.lbl_canvas.Text = (
+                u"Revit's canvas is now Light - panel schedules show the real "
+                u"shading colours (you will see it after closing the "
+                u"editor).")
+            self.btn_canvas.Content = "Back to dark canvas"
+            self.btn_canvas.ToolTip = "Same as View tab > Canvas Theme > Dark."
+        else:
+            self.bd_canvas.Visibility = System.Windows.Visibility.Collapsed
+
+    def on_canvas_theme(self, sender, args):
+        dark = canvas_theme() != "Dark"
+        try:
+            set_canvas_theme(dark)
+        except Exception as error:
+            self.set_status(u"Revit did not switch the canvas ({}) - use "
+                            u"View tab > Canvas Theme.".format(error), "warn")
+            return
+        self.canvas_switched = True
+        self.show_canvas_theme()
+        self.set_status(u"Revit canvas switched to {}.".format(
+            canvas_theme() or ("Dark" if dark else "Light")), "ok")
+
+    def check_shading(self, name, cells, rgb):
+        """Read the shading back from the template after an edit and say so
+        when Revit did not keep it."""
+        try:
+            lost = shading_not_kept(self.template, name, cells, rgb)
+        except Exception:
+            return
+        if lost:
+            self.set_status(u"Revit did not keep the shading of {} of {} "
+                            u"cell(s) in the template.".format(
+                                len(lost), len(cells)), "err")
+        elif rgb != (255, 255, 255) and canvas_theme() == "Dark":
+            self.set_status(u"\u2714 Shading saved in the template. Your "
+                            u"Revit canvas is dark, so Revit shows it darker "
+                            u"on screen - see the note under Cell shading.",
+                            "ok")
+
     def on_shade_pick(self, sender, args):
         self.palette_mode = "fill"
         self.apply_colour(hex_to_revit(sender.Tag), sender.Tag)
@@ -2008,9 +2138,13 @@ class PanelScheduleEditor(forms.WPFWindow):
                                               else white)
                 cell_style.SetCellStyleOverrideOptions(options)
                 section.SetCellStyle(row, col, cell_style)
-        self.edit_table(u"Banded rows {} ({}{} cells)".format(
+        ok = self.edit_table(u"Banded rows {} ({}{} cells)".format(
             shade_hex, "whole section, " if whole else "", len(keys)),
             mutate, keep_selection=self.sel, cells=keys)
+        shaded = [(row, col) for _, row, col in keys if (row - top) % 2 == 1]
+        if ok and shaded:
+            self.check_shading(name, shaded, colour_rgb(
+                hex_to_revit(shade_hex)))
 
     def border_summary(self, info):
         edges = info["look"]["edges"]
@@ -2145,14 +2279,19 @@ class PanelScheduleEditor(forms.WPFWindow):
                         u"the template.".format(len(unchecked)),
                         expanded=u"\n".join(lines), title=TITLE)
             return
+        notes = shading_notes({self.template.Name: shaded_cells(safe(
+            lambda: template_signature(self.template)))})
+        dark_note = DARK_CANVAS_NOTE if notes and canvas_theme() == "Dark" \
+            else None
         if not bad:
             self.set_status(u"\u2714 {} panel schedule{} {} - all match the "
                             u"template".format(len(results), "" if len(
                                 results) == 1 else "s", verb), "ok")
-            if verb == "checked":
-                forms.alert(u"All {} panel schedule(s) match the template."
-                            .format(len(results)),
-                            expanded=u"\n".join(lines), title=TITLE)
+            if verb == "checked" or dark_note:
+                forms.alert(u"All {} panel schedule(s) match the template "
+                            u"(text, shading, fonts, borders, merges)."
+                            .format(len(results)), sub_msg=dark_note,
+                            expanded=u"\n".join(lines + notes), title=TITLE)
             return
         self.set_status(u"{} of {} panel schedule(s) differ from the "
                         u"template".format(len(bad), len(results)), "warn")
@@ -2163,7 +2302,7 @@ class PanelScheduleEditor(forms.WPFWindow):
                 u"Please send this list to the person supporting the tool.")
         forms.alert(u"{} of {} panel schedule(s) differ from the template."
                     .format(len(bad), len(results)), sub_msg=hint,
-                    expanded=u"\n".join(lines), title=TITLE)
+                    expanded=u"\n".join(lines + notes), title=TITLE)
 
     def on_assign_views(self, sender, args):
         template = self.template
@@ -2487,7 +2626,11 @@ class PanelScheduleEditor(forms.WPFWindow):
                 style.TextColor = text_colour
             style.SetCellStyleOverrideOptions(options)
             section.SetCellStyle(row, col, style)
-        self.edit_table(label, mutate, keep_selection=self.sel, cells=keys)
+        ok = self.edit_table(label, mutate, keep_selection=self.sel,
+                             cells=keys)
+        if ok and background is not None:
+            self.check_shading(name, [(row, col) for _, row, col in keys],
+                               colour_rgb(background))
 
     def on_bold(self, sender, args):
         self.toggle_style("bold")
@@ -4385,8 +4528,11 @@ class PanelScheduleEditor(forms.WPFWindow):
                 error), title=TITLE, warn_icon=True)
         # did the templates really keep what the editor showed?
         self.save_check = []
+        self.shaded = {}                # template name -> shaded cells
         for key, (template, signature) in before.items():
             after = safe(lambda: template_signature(template))
+            self.shaded[safe(lambda: template.Name, "?")] = shaded_cells(
+                after)
             if signature is None or after is None:
                 changed = None
             else:
@@ -4495,7 +4641,25 @@ def apply_report_lines(form, count):
         lines += schedule_report(session.report, form.line_style_lookup, 8)
         if [r for r in session.report if r["error"] or r["diffs"]]:
             problem = True
+    lines += shading_notes(getattr(form, "shaded", {}))
     return problem, lines
+
+
+def shading_notes(shaded):
+    """Report lines about cell shading: how many cells are shaded, and the
+    dark canvas warning when Revit hides it on screen."""
+    lines = []
+    if not any(shaded.values()):
+        return lines
+    lines.append(u"")
+    lines.append(u"SHADING")
+    for name, count in sorted(shaded.items()):
+        if count:
+            lines.append(u"\u2022 \u201C{}\u201D: {} shaded cell(s) saved "
+                         u"in the template".format(name, count))
+    if canvas_theme() == "Dark":
+        lines.append(u"\u26A0 " + DARK_CANVAS_NOTE)
+    return lines
 
 
 def show_apply_report(form, count):
@@ -4510,8 +4674,11 @@ def show_apply_report(form, count):
                u"details." if problem else
                u"Applied. {} panel schedule(s) updated.".format(
                    len(schedules)))
-    forms.alert(summary, sub_msg=u"Show details lists the template and "
-                u"every panel schedule.", expanded=u"\n".join(lines),
+    sub_msg = u"Show details lists the template and every panel schedule."
+    if any(getattr(form, "shaded", {}).values()) and \
+            canvas_theme() == "Dark":
+        sub_msg = DARK_CANVAS_NOTE + u"\n\n" + sub_msg
+    forms.alert(summary, sub_msg=sub_msg, expanded=u"\n".join(lines),
                 title=TITLE, warn_icon=problem)
 
 
