@@ -26,8 +26,11 @@ __doc__ = (
 #     Borders & shading  pick a Revit line style (Thin / Medium / Wide
 #                 Lines, <Invisible lines>...) and click All / Outside /
 #                 Inside / Top / Bottom / Left / Right for the selected
-#                 cells; Shading colour, No shading, Banded rows (every
-#                 second row shaded). Borders stay with the grid when cells
+#                 cells. Cell shading: one-click colour swatches, More
+#                 colours (palette + Custom...), No shading, Banded rows
+#                 (every second row shaded). Selected cells keep showing
+#                 their shading - a see-through blue box marks the
+#                 selection. Borders stay with the grid when cells
 #                 are moved or pasted, like merges.
 #     Rows & columns   insert / delete rows and columns, column width and
 #                 row height in mm, merge / unmerge cells.
@@ -104,7 +107,7 @@ from System.Windows import (
 )
 from System.Windows.Controls import (
     Border, Button, Canvas, CheckBox, ColumnDefinition, ComboBoxItem,
-    ContextMenu, StackPanel, Orientation,
+    ContextMenu, StackPanel, Orientation, Panel,
     Grid, ItemsControl, ListBoxItem, MenuItem, RowDefinition, Separator,
     TextBlock, TextBox,
 )
@@ -156,6 +159,12 @@ CONTEXT_SYNONYMS = {
     "notes": ["notes", "comments"], "neutral": ["neutral"],
     "ground": ["ground"], "classification": ["load classification"],
 }
+
+# one-click cell shading colours (light, so text stays readable)
+SHADES = [
+    "#F3F4F6", "#E5E7EB", "#D1D5DB", "#FEE2E2", "#FFEDD5", "#FEF9C3",
+    "#DCFCE7", "#CCFBF1", "#DBEAFE", "#EDE9FE", "#FCE7F3",
+]
 
 PALETTE = [
     "#FFFFFF", "#F3F4F6", "#D1D5DB", "#9CA3AF", "#4B5563", "#000000",
@@ -959,12 +968,16 @@ FORM_XAML = """
                   <WrapPanel x:Name="wp_borders" Margin="0,6,0,0"/>
                   <TextBlock x:Name="lbl_borders" Style="{StaticResource Caption}"
                              TextWrapping="Wrap" Margin="0,0,0,8"/>
+                  <TextBlock Text="Cell shading - one click colours the selected cells"
+                             Style="{StaticResource Caption}"
+                             Margin="0,0,0,4"/>
+                  <WrapPanel x:Name="wp_shades" Margin="0,0,0,4"/>
                   <WrapPanel>
                     <Button x:Name="btn_fill" Click="on_fill_colour"
                             Padding="6,3" Margin="0,0,4,4"
-                            ToolTip="Shading - background colour of the selected cells">
+                            ToolTip="All colours and Custom... for the shading of the selected cells">
                       <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="Shading" Margin="0,0,5,0"/>
+                        <TextBlock Text="More colours" Margin="0,0,5,0"/>
                         <Border x:Name="sw_fill" Width="14" Height="14"
                                 CornerRadius="3" BorderBrush="#94A3B8"
                                 BorderThickness="1" Background="White"/>
@@ -1252,6 +1265,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.painted = {}               # cell -> selection look drawn
         self.preview_keys = []          # cells showing the green drop hint
         self.hover_key = None           # cell under the mouse
+        self.sel_box = None             # see-through multi-selection box
         self.line_styles = []           # Revit line styles for borders
         self.line_style_lookup = {}     # style / category id -> style
         self.last_shade = "#E5E7EB"     # used by "Banded rows"
@@ -1412,6 +1426,22 @@ class PanelScheduleEditor(forms.WPFWindow):
             self.wp_borders.Children.Add(button)
         if not self.line_styles:
             self.lbl_borders.Text = "No line styles found in this model."
+        for hex_colour in SHADES:
+            swatch = Button()
+            swatch.Width = 22
+            swatch.Height = 22
+            swatch.Margin = Thickness(0, 0, 3, 3)
+            swatch.Padding = Thickness(0)
+            swatch.Background = brush(hex_colour)
+            swatch.BorderBrush = brush("#94A3B8")
+            swatch.Tag = hex_colour
+            swatch.ToolTip = u"Shade the selected cells {}".format(hex_colour)
+            swatch.Click += self.on_shade_pick
+            self.wp_shades.Children.Add(swatch)
+
+    def on_shade_pick(self, sender, args):
+        self.palette_mode = "fill"
+        self.apply_colour(hex_to_revit(sender.Tag), sender.Tag)
 
     def current_line_style(self):
         index = self.cb_line_style.SelectedIndex
@@ -2417,8 +2447,9 @@ class PanelScheduleEditor(forms.WPFWindow):
         border = Border()
         border.BorderBrush = brush("#374151")
         border.BorderThickness = THICK_GRID
-        base = (rgb_brush(look["background"]) if look["background"]
-                else brush("#FFFFFF"))
+        shaded = look["background"] not in (None, (255, 255, 255))
+        info["shaded"] = shaded
+        base = rgb_brush(look["background"]) if shaded else brush("#FFFFFF")
         info["base"] = base
         info["painted"] = base
         border.Background = base
@@ -2491,6 +2522,7 @@ class PanelScheduleEditor(forms.WPFWindow):
                 continue
             self.apply_paint(info, look)
         self.painted = state
+        self.place_selection_box(in_range)
 
     @staticmethod
     def apply_paint(info, look):
@@ -2501,16 +2533,43 @@ class PanelScheduleEditor(forms.WPFWindow):
         if kind == "active":
             border.BorderBrush = brush("#2563EB")
             border.BorderThickness = THICK_ACTIVE
-            info["painted"] = brush("#EFF6FF")
-        elif kind == "range":
-            border.BorderBrush = info.get("edge_brush") or brush("#374151")
-            border.BorderThickness = info.get("edge_thick", THICK_GRID)
-            info["painted"] = brush("#DBEAFE")
         else:
             border.BorderBrush = info.get("edge_brush") or brush("#374151")
             border.BorderThickness = info.get("edge_thick", THICK_GRID)
-            info["painted"] = info["base"]
-        border.Background = info["painted"]
+        # a selected cell keeps its real shading: the selection is shown by
+        # the blue frame / the see-through selection box drawn over it
+        info["painted"] = info["base"]
+        border.Background = info["base"]
+
+    def place_selection_box(self, keys):
+        """One see-through blue box over a multi-cell selection (like
+        Excel), so the cells' shading stays visible while selected."""
+        box = self.sel_box
+        if len(keys) < 2:
+            if box is not None and box.Parent is not None:
+                box.Parent.Children.Remove(box)
+            return
+        top, left, bottom, right = self.selection_bounds(keys)
+        info = self.cells[keys[0]]
+        grid = info["border"].Parent
+        if box is None:
+            box = Border()
+            box.Background = SolidColorBrush(WpfColor.FromArgb(
+                System.Byte(38), System.Byte(37), System.Byte(99),
+                System.Byte(235)))
+            box.BorderBrush = brush("#2563EB")
+            box.BorderThickness = Thickness(1.5)
+            box.IsHitTestVisible = False        # clicks go to the cells
+            Panel.SetZIndex(box, 50)
+            self.sel_box = box
+        if box.Parent is not grid:
+            if box.Parent is not None:
+                box.Parent.Children.Remove(box)
+            grid.Children.Add(box)
+        Grid.SetRow(box, top - info["row0"])
+        Grid.SetColumn(box, left - info["col0"])
+        Grid.SetRowSpan(box, bottom - top + 1)
+        Grid.SetColumnSpan(box, right - left + 1)
 
     # one set of mouse handlers for the whole schedule ---------------------
     def cell_key_from(self, element):
@@ -2582,8 +2641,9 @@ class PanelScheduleEditor(forms.WPFWindow):
             self.show_drop_preview()
             return
         info = self.cells.get(sender.Tag)
-        if info is not None and info["painted"] is info["base"]:
-            sender.Background = brush("#F1F5F9")
+        if info is not None and not info.get("shaded") \
+                and sender.Tag not in self.painted:
+            sender.Background = brush("#F1F5F9")    # hover on plain cells
 
     def on_cell_leave(self, sender, args):
         if self.drag_mode == "move":
