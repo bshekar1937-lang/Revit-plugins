@@ -19,6 +19,16 @@ changes first and is one Undo (Ctrl+Z).
 """
 
 import System
+import clr
+
+# .NET assemblies used by the windows (DataTable, WPF). IronPython does not
+# load System.Data by itself ("No module named Data" without this).
+for _assembly in ("System.Data", "PresentationFramework",
+                  "PresentationCore", "WindowsBase"):
+    try:
+        clr.AddReference(_assembly)
+    except Exception:
+        pass
 from pyrevit import forms, revit
 
 import os

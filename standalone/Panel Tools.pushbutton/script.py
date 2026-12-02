@@ -116,6 +116,16 @@ import os
 import re
 
 import System
+import clr
+
+# .NET assemblies used by the windows (DataTable, WPF). IronPython does not
+# load System.Data by itself ("No module named Data" without this).
+for _assembly in ("System.Data", "PresentationFramework",
+                  "PresentationCore", "WindowsBase"):
+    try:
+        clr.AddReference(_assembly)
+    except Exception:
+        pass
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
@@ -2770,6 +2780,15 @@ __doc__ = (
 
 import re
 
+import clr
+
+for _assembly in ("PresentationFramework", "PresentationCore",
+                  "WindowsBase"):
+    try:
+        clr.AddReference(_assembly)
+    except Exception:
+        pass
+
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import (
     ElectricalEquipment, PanelScheduleTemplate, PanelScheduleView
@@ -4398,6 +4417,16 @@ changes first and is one Undo (Ctrl+Z).
 """
 
 import System
+import clr
+
+# .NET assemblies used by the windows (DataTable, WPF). IronPython does not
+# load System.Data by itself ("No module named Data" without this).
+for _assembly in ("System.Data", "PresentationFramework",
+                  "PresentationCore", "WindowsBase"):
+    try:
+        clr.AddReference(_assembly)
+    except Exception:
+        pass
 from pyrevit import forms, revit
 
 import os

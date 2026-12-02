@@ -54,6 +54,15 @@ __doc__ = (
 
 import re
 
+import clr
+
+for _assembly in ("PresentationFramework", "PresentationCore",
+                  "WindowsBase"):
+    try:
+        clr.AddReference(_assembly)
+    except Exception:
+        pass
+
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import (
     ElectricalEquipment, PanelScheduleTemplate, PanelScheduleView
