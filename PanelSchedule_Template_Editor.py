@@ -79,7 +79,7 @@ from System.Windows.Controls import (
 from System.Windows.Documents import Run
 from System.Windows.Input import Key, Keyboard, ModifierKeys
 from System.Windows.Media import BrushConverter, Color as WpfColor
-from System.Windows.Media import SolidColorBrush
+from System.Windows.Media import ScaleTransform, SolidColorBrush
 
 
 doc = revit.doc
@@ -822,11 +822,7 @@ FORM_XAML = """
                 <DropShadowEffect BlurRadius="16" ShadowDepth="2"
                                   Opacity="0.2"/>
               </Border.Effect>
-              <StackPanel x:Name="sp_preview">
-                <StackPanel.LayoutTransform>
-                  <ScaleTransform x:Name="zoom" ScaleX="1" ScaleY="1"/>
-                </StackPanel.LayoutTransform>
-              </StackPanel>
+              <StackPanel x:Name="sp_preview"/>
             </Border>
           </ScrollViewer>
         </Grid>
@@ -2154,8 +2150,8 @@ class PanelScheduleEditor(forms.WPFWindow):
     # -------------------------------------------------------------- misc
     def on_zoom_changed(self, sender, args):
         try:
-            self.zoom.ScaleX = self.sl_zoom.Value
-            self.zoom.ScaleY = self.sl_zoom.Value
+            value = self.sl_zoom.Value
+            self.sp_preview.LayoutTransform = ScaleTransform(value, value)
             self.lbl_zoom.Text = "{:.0f} %".format(self.sl_zoom.Value * 100)
         except Exception:
             pass        # fires once while the window is still loading
