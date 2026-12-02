@@ -57,6 +57,18 @@ __doc__ = (
 #     Text copied from Excel / Notepad pastes as a grid of text cells, and
 #     copied cells go to the Windows clipboard as tab-separated text.
 #
+# Getting the changes into the panel schedules
+#   Editing a template does not change the panel schedules already made
+#   from it - Revit needs them re-generated (its "Apply template"). So:
+#     - "Update panel schedules on Apply" (footer, on by default) re-generates
+#       every schedule that uses an edited template when you press Apply.
+#     - "Update N panel schedules now" (Template card) does it right away,
+#       e.g. for template edits made earlier.
+#     - "Apply to other schedules..." switches other panel schedules of the
+#       same panel type to this template.
+#     - Previewing a real panel re-generates it first, so the preview shows
+#       what Revit will show. Cancel rolls all of it back.
+#
 # How changes are kept safe
 #   The whole session runs inside one TransactionGroup:
 #     Apply & Close -> one undo step in Revit (Ctrl+Z removes it again).
@@ -402,6 +414,37 @@ def template_kind(template):
             "Data": "Data panel"}.get(kind, kind or "Panel schedule")
 
 
+def schedules_using(document, template_keys):
+    """Panel schedule views (not templates) made from one of these
+    templates."""
+    found = []
+    for view in DB.FilteredElementCollector(document).OfClass(
+            PanelScheduleView):
+        try:
+            if view.IsTemplate:
+                continue
+            if element_id_value(view.GetTemplate()) in template_keys:
+                found.append(view)
+        except Exception:
+            continue
+    return found
+
+
+def regenerate_schedules(views):
+    """Re-apply each view's own template to it (Revit's "Apply template"):
+    template changes only show in a panel schedule after this.
+    Returns (updated names, [(name, error)])."""
+    updated, failed = [], []
+    for view in views:
+        name = safe(lambda: view.Name, "?")
+        try:
+            view.GenerateInstanceFromTemplate(view.GetTemplate())
+            updated.append(name)
+        except Exception as error:
+            failed.append((name, str(error)))
+    return updated, failed
+
+
 def panel_display_name(panel):
     parameter = panel.get_Parameter(DB.BuiltInParameter.RBS_ELEC_PANEL_NAME)
     name = parameter.AsString() if parameter is not None else None
@@ -608,6 +651,7 @@ class EditSession(object):
         self.history = []
         self.temp_views = []            # preview schedules to delete
         self.closed = False
+        self.report = None              # schedules updated on finish
 
     def run(self, name, action):
         transaction = DB.Transaction(self.doc, name)
@@ -654,9 +698,11 @@ class EditSession(object):
             raise
         return entry
 
-    def finish(self, keep):
+    def finish(self, keep, update_schedules=False):
         """Close the nested edit groups innermost first, then the session
-        group: Assimilate (keep, one undo step in Revit) or RollBack."""
+        group: Assimilate (keep, one undo step in Revit) or RollBack.
+        update_schedules: first re-generate the panel schedules that use an
+        edited template, so the changes show in them."""
         if self.closed:
             return
         self.closed = True
@@ -681,6 +727,16 @@ class EditSession(object):
                 self.run("Delete preview schedules", delete)
             except Exception:
                 pass
+        if update_schedules and self.history:
+            keys = set(entry["template_key"] for entry in self.history)
+            views = schedules_using(self.doc, keys)
+            if views:
+                try:
+                    self.report = self.run(
+                        "Update panel schedules from templates",
+                        lambda: regenerate_schedules(views))
+                except Exception as error:
+                    self.report = ([], [("all", str(error))])
         for entry in reversed(self.history):
             entry["group"].Assimilate()
         self.group.Assimilate()
@@ -879,6 +935,15 @@ FORM_XAML = """
               </Grid>
               <TextBlock x:Name="lbl_usage" Style="{StaticResource Caption}"
                          Margin="0,6,0,0"/>
+              <WrapPanel Margin="0,8,0,0">
+                <Button x:Name="btn_update_views" Click="on_update_views"
+                        Margin="0,0,6,4" Content="Update panel schedules now"
+                        ToolTip="Re-apply this template to every panel schedule that uses it, so they show the template's changes (same as Revit's Apply Template). Undo works."/>
+                <Button Content="Apply to other schedules..."
+                        Click="on_assign_views" Margin="0,0,0,4"
+                        Style="{StaticResource Ghost}"
+                        ToolTip="Switch other panel schedules (same panel type) to this template"/>
+              </WrapPanel>
             </StackPanel>
           </Border>
 
@@ -1195,6 +1260,10 @@ FORM_XAML = """
       <TextBlock x:Name="tb_status" VerticalAlignment="Center"
                  TextTrimming="CharacterEllipsis" Foreground="#475569"/>
       <StackPanel Grid.Column="1" Orientation="Horizontal">
+        <CheckBox x:Name="cb_update_views" IsChecked="True"
+                  VerticalAlignment="Center" Margin="0,0,14,0"
+                  Content="Update panel schedules on Apply"
+                  ToolTip="On Apply, every panel schedule that uses an edited template is re-generated from it (like Revit's Apply Template), so your changes show in Revit. Changes typed directly into those schedules are replaced by the template."/>
         <Button x:Name="btn_undo" Content="Undo  (Ctrl+Z)" Click="on_undo"
                 Margin="0,0,8,0"/>
         <Button Content="Cancel" Click="on_cancel" Margin="0,0,8,0"
@@ -1281,9 +1350,11 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.source_choice = {}         # template key -> source index
         self.temp_views = {}            # (template key, panel key) -> view
         self.temp_dirty = set()
-        self.render_count = 0
+        self.real_fresh = set()         # real schedules regenerated since
+        self.render_count = 0           # the last edit (preview)
 
         self.cb_autosuggest.IsChecked = settings.get("autosuggest", True)
+        self.cb_update_views.IsChecked = settings.get("update_views", True)
         self.parameters = {
             "equipment": collect_parameters(
                 DB.BuiltInCategory.OST_ElectricalEquipment),
@@ -1617,13 +1688,107 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.loading = True
         self.tb_name.Text = template.Name
         self.loading = False
-        uses = self.usage.get(element_id_value(template.Id), 0)
-        self.lbl_usage.Text = ("Used by {} panel schedule{}.".format(
-            uses, "" if uses == 1 else "s") if uses else
-            "Not used by any panel schedule yet.")
+        self.show_usage()
         self.sel = None
         self.fill_sources()
         self.build_options()
+
+    def show_usage(self):
+        uses = self.usage.get(element_id_value(self.template.Id), 0)
+        self.lbl_usage.Text = ("Used by {} panel schedule{}.".format(
+            uses, "" if uses == 1 else "s") if uses else
+            "Not used by any panel schedule yet.")
+        self.btn_update_views.IsEnabled = uses > 0
+        self.btn_update_views.Content = (
+            "Update {} panel schedule{} now".format(
+                uses, "" if uses == 1 else "s") if uses
+            else "Update panel schedules now")
+
+    def schedules_changed(self):
+        """After schedules were (re)generated or that was undone."""
+        self.collect_panels()
+        self.real_fresh = set()
+        self.show_usage()
+        self.fill_sources()
+
+    def on_update_views(self, sender, args):
+        template = self.template
+        views = schedules_using(doc, {element_id_value(template.Id)})
+        if not views:
+            self.set_status("No panel schedule uses this template.", "warn")
+            return
+        report = {}
+
+        def action():
+            report["result"] = regenerate_schedules(views)
+            if not report["result"][0]:
+                raise Exception(report["result"][1][0][1])
+        if self.do_edit("Update {} panel schedule{} from the template".format(
+                len(views), "" if len(views) == 1 else "s"), action):
+            self.report_regenerated(report["result"])
+        self.schedules_changed()
+
+    def on_assign_views(self, sender, args):
+        template = self.template
+        key = element_id_value(template.Id)
+        kind = template_kind(template)
+        choices = {}
+        for view in DB.FilteredElementCollector(doc).OfClass(
+                PanelScheduleView):
+            try:
+                if view.IsTemplate:
+                    continue
+                current = doc.GetElement(view.GetTemplate())
+                if current is not None and (
+                        element_id_value(current.Id) == key
+                        or template_kind(current) != kind):
+                    continue
+                label = u"{}   \u00B7  now: {}".format(
+                    view.Name, current.Name if current is not None
+                    else "no template")
+                choices[label] = view
+            except Exception:
+                continue
+        if not choices:
+            self.set_status("No other {} schedules to switch to this "
+                            "template.".format(kind.lower()), "warn")
+            return
+        picked = forms.SelectFromList.show(
+            [forms.TemplateListItem(label) for label in sorted(choices)],
+            title=u"Use \u201C{}\u201D for these panel schedules".format(
+                template.Name),
+            button_name="Apply template", multiselect=True)
+        if not picked:
+            return
+        views = [choices[label] for label in picked if label in choices]
+        template_id = template.Id
+        report = {}
+
+        def action():
+            updated, failed = [], []
+            for view in views:
+                name = safe(lambda: view.Name, "?")
+                try:
+                    view.GenerateInstanceFromTemplate(template_id)
+                    updated.append(name)
+                except Exception as error:
+                    failed.append((name, str(error)))
+            report["result"] = (updated, failed)
+            if not updated:
+                raise Exception(failed[0][1])
+        if self.do_edit(u"Apply template to {} panel schedule{}".format(
+                len(views), "" if len(views) == 1 else "s"), action):
+            self.report_regenerated(report["result"])
+        self.schedules_changed()
+
+    def report_regenerated(self, result):
+        updated, failed = result
+        text = u"\u2714 {} panel schedule{} updated".format(
+            len(updated), "" if len(updated) == 1 else "s")
+        if failed:
+            text += u" \u00B7 {} failed ({}: {})".format(
+                len(failed), failed[0][0], failed[0][1])
+        self.set_status(text, "warn" if failed else "ok")
 
     def commit_name(self):
         if self.template is None or self.loading:
@@ -1740,6 +1905,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.add_log(entry)
         self.update_footer()
         self.temp_dirty = set(self.temp_views.keys())
+        self.real_fresh = set()
         self.set_status(u"\u2714 " + label, "ok")
         return True
 
@@ -2090,6 +2256,13 @@ class PanelScheduleEditor(forms.WPFWindow):
             return None
         kind, obj, _ = self.sources[index]
         if kind == "view":
+            key = element_id_value(obj.Id)
+            if self.session.history and key not in self.real_fresh:
+                # show what Revit will show after Apply: the schedule
+                # re-generated from the edited template (undone with Cancel)
+                self.session.run("Refresh panel schedule",
+                                 lambda: regenerate_schedules([obj]))
+                self.real_fresh.add(key)
             return obj
         if kind == "temp":
             key = (element_id_value(self.template.Id),
@@ -3571,6 +3744,7 @@ class PanelScheduleEditor(forms.WPFWindow):
 
     def on_refresh(self, sender, args):
         self.temp_dirty = set(self.temp_views.keys())
+        self.real_fresh = set()
         self.render()
 
     def on_undo(self, sender, args):
@@ -3592,6 +3766,8 @@ class PanelScheduleEditor(forms.WPFWindow):
             if not safe(lambda: view.IsValidObject, False):
                 del self.temp_views[key]
         self.temp_dirty = set(self.temp_views.keys())
+        self.collect_panels()           # undone "apply template" changes
+        self.real_fresh = set()         # which schedules use which template
         target = None
         for template in self.templates:
             if element_id_value(template.Id) == entry["template_key"]:
@@ -3603,7 +3779,8 @@ class PanelScheduleEditor(forms.WPFWindow):
             self.tb_name.Text = self.template.Name
             self.loading = False
             self.build_options()
-            self.render()
+            self.show_usage()
+            self.fill_sources()
         index = self.templates.index(self.template)
         self.loading = True
         self.cb_template.Items[index] = u"{}   \u00B7  {}".format(
@@ -3712,7 +3889,9 @@ class PanelScheduleEditor(forms.WPFWindow):
                 args.Cancel = True
                 return
         try:
-            self.session.finish(keep=self.applied)
+            self.session.finish(
+                keep=self.applied,
+                update_schedules=bool(self.cb_update_views.IsChecked))
         except Exception as error:
             forms.alert("Could not finish the edit session:\n{}".format(
                 error), title=TITLE, warn_icon=True)
@@ -3722,11 +3901,14 @@ class PanelScheduleEditor(forms.WPFWindow):
 # Settings (remembered between runs)
 # =============================================================================
 def load_settings():
-    settings = {"autosuggest": True, "last_template": ""}
+    settings = {"autosuggest": True, "last_template": "",
+                "update_views": True}
     try:
         config = script.get_config()
         settings["autosuggest"] = config.get_option("autosuggest",
                                                     "1") == "1"
+        settings["update_views"] = config.get_option("update_views",
+                                                     "1") == "1"
         settings["last_template"] = config.get_option("last_template", "")
     except Exception:
         pass
@@ -3737,6 +3919,7 @@ def save_settings(form):
     try:
         config = script.get_config()
         config.autosuggest = "1" if form.cb_autosuggest.IsChecked else "0"
+        config.update_views = "1" if form.cb_update_views.IsChecked else "0"
         if form.template is not None:
             config.last_template = form.template.Name
         script.save_config()
@@ -3766,6 +3949,18 @@ def main():
         names = sorted(set(e["template_name"] for e in form.session.history))
         print("{} change(s) applied to: {}  (one Ctrl+Z in Revit undoes "
               "them all)".format(count, ", ".join(names)))
+    report = form.session.report
+    if form.applied and report:
+        updated, failed = report
+        if updated:
+            print("Updated {} panel schedule(s) from the template: {}".format(
+                len(updated), ", ".join(sorted(updated))))
+        for name, error in failed:
+            print("Could not update panel schedule {}: {}".format(name, error))
+        if failed:
+            forms.alert("{} panel schedule(s) could not be updated from the "
+                        "template - see the output window.".format(
+                            len(failed)), title=TITLE, warn_icon=True)
 
 
 main()
