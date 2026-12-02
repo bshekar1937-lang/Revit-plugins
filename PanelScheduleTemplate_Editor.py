@@ -10,7 +10,7 @@ __doc__ = (
 # =============================================================================
 # PANEL SCHEDULE TEMPLATE EDITOR
 # -----------------------------------------------------------------------------
-# One button, six tools (picked from a menu):
+# One button, seven tools (picked from a menu):
 #
 #   1. EXPORT TO EXCEL (CSV)
 #        Writes each chosen template as a grid, laid out like the Revit
@@ -76,6 +76,16 @@ __doc__ = (
 #        column widths in mm. "Apply" shows the list of changes to confirm.
 #        Cells are drawn with their Revit background colour, text colour,
 #        bold and italic; columns are sized like their Revit widths.
+#        The parameter list shows only parameters Revit accepts in the
+#        section you are viewing (untick to see all).
+#
+#   7. LIST AVAILABLE PARAMETERS
+#        Asks Revit which parameters each section of a template accepts
+#        (Body = circuit parameters, Header / Footer = panel parameters,
+#        Summary = load summary) and prints them with their kind (built-in,
+#        shared, project), category and whether a template already uses
+#        them. Also lists shared-file parameters not yet in the project.
+#        Can be saved as CSV.
 #
 # MODIFIES THE MODEL - every tool works in one undoable step (Ctrl+Z).
 # Panel schedules using an edited template are updated by Revit.
@@ -555,27 +565,42 @@ class ParamCatalog(object):
             pass
         return names
 
-    def choices_for(self, section, section_name, row, include_builtins):
-        """Readable names that are acceptable in the given row."""
+    def kind_of(self, entry):
+        """'Built-in', 'Shared' or 'Project'."""
+        if entry["pid_value"] < 0:
+            return u"Built-in"
+        element = doc.GetElement(entry["pid"])
+        if isinstance(element, DB.SharedParameterElement):
+            return u"Shared"
+        return u"Project"
+
+    def usable_entries(self, section, section_name, row, include_builtins):
+        """[(entry, category id)] acceptable in the given row - asked from
+        Revit itself (TableSectionData.IsAcceptableParamIdAndCategoryId)."""
         if include_builtins:
             self.add_builtin_parameters()
-        names = []
+        result = []
         for key in sorted(self.entries):
             for entry in self.entries[key]:
-                ok = False
+                fit = None
                 for cid in self.category_candidates(entry, section_name,
                                                     None):
                     try:
                         if section.IsAcceptableParamIdAndCategoryId(
                                 row, entry["pid"], cid):
-                            ok = True
+                            fit = cid
                             break
                     except Exception:
                         pass
-                if ok:
-                    names.append(entry["name"])
+                if fit is not None:
+                    result.append((entry, fit))
                     break
-        return names
+        return result
+
+    def choices_for(self, section, section_name, row, include_builtins):
+        """Readable names that are acceptable in the given row."""
+        return [entry["name"] for entry, _ in self.usable_entries(
+            section, section_name, row, include_builtins)]
 
 
 # =============================================================================
@@ -713,6 +738,16 @@ def write_combined(section, section_name, r, c, inner, catalog):
     except Exception:
         pass
     section.SetCellCombinedParameters(r, c, parts)
+
+
+def sample_row(section, section_name):
+    """A representative row to test parameters against: the first circuit
+    row in the Body, the first row elsewhere."""
+    if section_name == "Body":
+        rows = body_parameter_rows(section)
+        if rows:
+            return rows[0]
+    return section.FirstRowNumber
 
 
 def body_parameter_rows(section):
@@ -1572,6 +1607,9 @@ GRID_XAML = """
                  Margin="0,0,0,4"/>
       <TextBox DockPanel.Dock="Top" x:Name="search_box"
                TextChanged="search_changed" Margin="0,0,0,4"/>
+      <CheckBox DockPanel.Dock="Top" x:Name="usable_check"
+                Content="Only parameters usable in this section"
+                IsChecked="True" Click="search_changed" Margin="0,0,0,4"/>
       <CheckBox DockPanel.Dock="Top" x:Name="builtin_check"
                 Content="Include all Revit built-in parameters"
                 Click="search_changed" Margin="0,0,0,4"/>
@@ -1669,9 +1707,11 @@ def _brush(rgb, default):
 
 
 class GridEditor(forms.WPFWindow):
-    def __init__(self, template_name, sections, catalog):
+    def __init__(self, template_name, sections, catalog, usable=None):
         forms.WPFWindow.__init__(self, GRID_XAML, literal_string=True)
         from System.Data import DataTable
+        self._usable = usable          # (section, builtins) -> names
+        self._usable_cache = {}
         from System.Windows import FontStyles, FontWeights
         from System.Windows.Media import Brushes
         self.Title = u"Grid Editor - " + template_name
@@ -1781,6 +1821,8 @@ class GridEditor(forms.WPFWindow):
                     pass
             self.grid.ItemsSource = None
             self.grid.ItemsSource = self.tables[name].DefaultView
+            if hasattr(self, "_base_names"):
+                self.search_changed(None, None)
 
     def auto_column(self, sender, args):
         """Hide the look columns and give every C column a cell style
@@ -1819,7 +1861,22 @@ class GridEditor(forms.WPFWindow):
                 max(55.0, min(320.0, width_mm * 4.0)))
 
     def search_changed(self, sender, args):
-        if self.builtin_check.IsChecked:
+        builtins = bool(self.builtin_check.IsChecked)
+        section_name = self.section_box.SelectedItem
+        if self.usable_check.IsChecked and self._usable and section_name:
+            key = (section_name, builtins)
+            if key not in self._usable_cache:
+                usable = set(self._usable(section_name, builtins))
+                # shared-file parameters not in the project yet are added
+                # to the right category on Apply, so keep them listed
+                in_project = set(e["name"] for lst in
+                                 self.catalog.entries.values() for e in lst)
+                usable |= set(n for n in self._base_names
+                              if n not in in_project)
+                self._usable_cache[key] = sorted(usable,
+                                                 key=lambda n: n.lower())
+            names = self._usable_cache[key]
+        elif builtins:
             self.catalog.add_builtin_parameters()
             names = sorted(set(self._base_names) | set(
                 e["name"] for lst in self.catalog.entries.values()
@@ -1903,7 +1960,15 @@ def run_grid_editor():
         catalog.harvest_templates([i.template for i in project_templates()])
         catalog.add_project_parameters()
         sections = read_grid(item.template, catalog)
-        editor = GridEditor(item.name, sections, catalog)
+        data = get_data(item.template)
+
+        def usable(section_name, builtins):
+            section = data.GetSectionData(SECTION_BY_NAME[section_name])
+            return catalog.choices_for(section, section_name,
+                                       sample_row(section, section_name),
+                                       builtins)
+
+        editor = GridEditor(item.name, sections, catalog, usable)
         editor.ShowDialog()
         if not editor.applied:
             transaction.RollBack()
@@ -1921,6 +1986,89 @@ def run_grid_editor():
 
 
 # =============================================================================
+# 7. LIST AVAILABLE PARAMETERS
+# =============================================================================
+def run_list_parameters():
+    item = pick_templates("Template to check (parameters depend on its type)",
+                          multiselect=False, button="List parameters")
+    if not item:
+        return
+    answer = forms.alert(
+        "Which parameters should be checked?", title=TITLE,
+        options=["Project + shared (fast)",
+                 "Also every Revit built-in parameter (slower)"])
+    if not answer:
+        return
+    include_builtins = answer.startswith("Also")
+    rows_out = []
+    transaction = DB.Transaction(doc, "Read panel template parameters")
+    transaction.Start()
+    try:
+        catalog = ParamCatalog()
+        catalog.harvest_templates([i.template for i in project_templates()])
+        catalog.add_project_parameters()
+        data = get_data(item.template)
+        for section_name, section_type in SECTIONS:
+            section = data.GetSectionData(section_type)
+            if section is None or section.NumberOfRows == 0:
+                continue
+            found = catalog.usable_entries(
+                section, section_name, sample_row(section, section_name),
+                include_builtins)
+            for entry, cid in found:
+                category = doc.GetElement(cid) if is_valid_id(cid) else None
+                try:
+                    category_name = DB.Category.GetCategory(doc, cid).Name
+                except Exception:
+                    category_name = element_name(category) if category \
+                        else u""
+                rows_out.append([section_name, entry["name"],
+                                 catalog.kind_of(entry), category_name,
+                                 u"yes" if entry["used"] else u""])
+    finally:
+        transaction.RollBack()      # reading only
+
+    shared_missing = [n for n in catalog.shared_file_names()
+                      if n.lower() not in catalog.entries]
+    output.print_md(u"## Parameters usable in '{}' ({})".format(
+        item.name, item.type_label))
+    output.print_md(
+        "Checked by Revit itself. **Body** = circuit table (circuit "
+        "parameters), **Header / Footer** = panel parameters, **Summary** = "
+        "load summary. *Used* = already in a template.")
+    for section_name, _ in SECTIONS:
+        section_rows_out = [r[1:] for r in rows_out if r[0] == section_name]
+        if not section_rows_out:
+            continue
+        output.print_md(u"### {} ({})".format(section_name,
+                                              len(section_rows_out)))
+        output.print_table(section_rows_out,
+                           columns=["Parameter", "Kind", "Category", "Used"])
+    if shared_missing:
+        output.print_md(
+            u"### In the shared parameter file but not in this project ({})"
+            .format(len(shared_missing)))
+        output.print_md(
+            "These can still be typed as {Name}: Import / Grid editor offer "
+            "to add them (Electrical Circuits for the Body, Electrical "
+            "Equipment for other sections).")
+        output.print_md(u", ".join(sorted(shared_missing,
+                                          key=lambda n: n.lower())))
+    if rows_out and forms.alert("Save this list as a CSV for Excel?",
+                                title=TITLE, yes=True, no=True):
+        path = forms.save_file(file_ext="csv",
+                               default_name=safe_file_name(
+                                   item.name + u" - parameters"))
+        if path:
+            lines = [csv_line(["Section", "Parameter", "Kind", "Category",
+                               "Used in a template"])]
+            lines += [csv_line(r) for r in rows_out]
+            with io.open(path, "w", encoding="utf-8-sig") as handle:
+                handle.write(u"\n".join(lines) + u"\n")
+            output.print_md(u"Saved: `{}`".format(path))
+
+
+# =============================================================================
 # Menu
 # =============================================================================
 if doc.IsFamilyDocument:
@@ -1934,6 +2082,7 @@ TOOLS = [
     ("4. Copy layout to many templates", run_copy_layout),
     ("5. Bulk formatting", run_bulk_formatting),
     ("6. Edit in grid (inside Revit, no export)", run_grid_editor),
+    ("7. List available parameters", run_list_parameters),
 ]
 choice = forms.CommandSwitchWindow.show(
     [name for name, _ in TOOLS], message="Panel schedule templates:")
