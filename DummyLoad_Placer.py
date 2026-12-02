@@ -702,26 +702,38 @@ def area_diagnostics(category, levels, room_filter, source):
     return u"\n".join(lines)
 
 
-PANEL_PROBES_MM = (300.0, 600.0)        # in front of a wall-mounted DB
+PANEL_RINGS_MM = (150.0, 300.0, 600.0)  # search rings around a DB
 PANEL_LOCATION_PARAMS = ("Location", "Room", "Room Name")
 
 
-def panel_plan_points(panel):
-    """The DB's insertion point, then 300 / 600 mm in front of it (a
-    wall-mounted DB sits IN the wall; its front faces the room it
-    serves)."""
+def panel_probe_rings(panel):
+    """[(distance mm, [points])] around the DB: its insertion point, then
+    rings of 150 / 300 / 600 mm in 8 directions. In each ring the point in
+    FRONT of the DB comes first (a wall-mounted board faces the room it
+    serves), then the point behind it, then the others - so the front
+    direction only decides between rooms reached at the same distance,
+    and a family whose 'front' points into the wall still works."""
     point = element_point(panel)
     if point is None:
         return []
-    points = [point]
+    front = None
     facing = getattr(panel, "FacingOrientation", None)
-    if facing is not None and facing.GetLength() > 1e-6:
+    if facing is not None:
         flat = DB.XYZ(facing.X, facing.Y, 0)
         if flat.GetLength() > 1e-6:
-            flat = flat.Normalize()
-            for distance in PANEL_PROBES_MM:
-                points.append(point + flat * mm_to_internal(distance))
-    return points
+            front = flat.Normalize()
+    if front is None:
+        front = DB.XYZ.BasisX
+    side = DB.XYZ(-front.Y, front.X, 0)
+    directions = [front, front.Negate(), side, side.Negate(),
+                  (front + side).Normalize(), (front - side).Normalize(),
+                  (side - front).Normalize(), (front + side).Negate()
+                  .Normalize()]
+    rings = [(0.0, [point])]
+    for distance in PANEL_RINGS_MM:
+        step = mm_to_internal(distance)
+        rings.append((distance, [point + d * step for d in directions]))
+    return rings
 
 
 def panel_floor_z(panel, levels):
@@ -764,7 +776,8 @@ def assign_panels(areas, panels):
       1. the room whose outline contains the DB (tested at the DB's height
          and at the room's floor height - so a DB anywhere inside the room
          region is taken, whatever its mounting height);
-      2. else the room 300 / 600 mm in front of it (wall-mounted DBs);
+      2. else the room reached first at 150 / 300 / 600 mm around it
+         (wall-mounted DBs sit in the wall, on the room outline);
       3. else the room named in its Location parameter."""
     levels = all_levels()
     tolerance = mm_to_internal(LEVEL_TOLERANCE_MM)
@@ -779,12 +792,15 @@ def assign_panels(areas, panels):
         if not candidates:
             continue                    # no target room on this floor
         owner = None
-        for point in panel_plan_points(panel):
-            for area in candidates:
-                floor = level_z(area.level) + probe
-                if area.contains(point) or area.contains(
-                        DB.XYZ(point.X, point.Y, floor)):
-                    owner = area
+        for _, points in panel_probe_rings(panel):
+            for point in points:        # front first, then behind, sides
+                for area in candidates:
+                    floor = level_z(area.level) + probe
+                    if area.contains(point) or area.contains(
+                            DB.XYZ(point.X, point.Y, floor)):
+                        owner = area
+                        break
+                if owner is not None:
                     break
             if owner is not None:
                 break
