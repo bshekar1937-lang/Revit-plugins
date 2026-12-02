@@ -8,7 +8,15 @@ Panel schedule tools for Revit 2024 (also 2023 - 2027).
    e.g. `C:\pyRevit-extensions\PanelTools.extension`.
 2. pyRevit tab -> Settings -> Custom Extension Directories -> add the folder
    that *contains* `PanelTools.extension` (here `C:\pyRevit-extensions`).
-3. Save settings and Reload. A **PanelTools** tab appears.
+3. Save settings and **restart Revit** (after an earlier failed load a
+   Reload is not enough). A **Panel Schedules** panel appears on the
+   existing **pyRevit** tab.
+
+The panel goes on the pyRevit tab on purpose: Revit allows only about 20
+add-in tabs, and when that limit is reached a new tab cannot be created
+(pyRevit then reports "UI build error ... Unexpected tab"). If you have room
+and prefer an own tab, rename the folder `pyRevit.tab` to e.g.
+`Panel Tools.tab`.
 
 ## Buttons
 
