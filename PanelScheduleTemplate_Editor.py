@@ -74,6 +74,8 @@ __doc__ = (
 #        optionally, built-in parameters) to put it in, add it to a
 #        combined cell, place a formula or clear cells. The first row holds
 #        column widths in mm. "Apply" shows the list of changes to confirm.
+#        Cells are drawn with their Revit background colour, text colour,
+#        bold and italic; columns are sized like their Revit widths.
 #
 # MODIFIES THE MODEL - every tool works in one undoable step (Ctrl+Z).
 # Panel schedules using an edited template are updated by Revit.
@@ -1591,7 +1593,8 @@ GRID_XAML = """
               SelectionUnit="Cell" SelectionMode="Extended"
               FrozenColumnCount="1" HeadersVisibility="Column"
               GridLinesVisibility="All" RowHeight="24"
-              EnableRowVirtualization="True"/>
+              EnableRowVirtualization="True"
+              AutoGeneratingColumn="auto_column"/>
   </DockPanel>
 </Window>
 """
@@ -1624,29 +1627,92 @@ def read_grid(template, catalog):
             "rows": dict((r, [cell_token(section, r, c, catalog)
                               for c in cols])
                          for r in section_rows(section)),
+            "styles": dict((r, [cell_look(section, r, c) for c in cols])
+                           for r in section_rows(section)),
         }
     return sections
+
+
+def _rgb(color):
+    try:
+        if color is not None and color.IsValid:
+            return (color.Red, color.Green, color.Blue)
+    except Exception:
+        pass
+    return None
+
+
+def cell_look(section, r, c):
+    """(background rgb, text rgb, bold, italic) of a cell, as Revit draws
+    it. A merged child takes the look of the merged cell's top-left."""
+    try:
+        merged = section.GetMergedCell(r, c)
+        style = section.GetTableCellStyle(merged.Top, merged.Left)
+        return (_rgb(style.BackgroundColor), _rgb(style.TextColor),
+                bool(style.IsFontBold), bool(style.IsFontItalic))
+    except Exception:
+        return (None, None, False, False)
+
+
+# Hidden DataTable columns that carry each cell's look; the visible cell
+# binds its Background / Foreground / FontWeight / FontStyle to them.
+LOOK_SUFFIXES = ("__bg", "__fg", "__fw", "__fs")
+
+
+def _brush(rgb, default):
+    from System.Windows.Media import Color, SolidColorBrush
+    if rgb is None:
+        return default
+    brush = SolidColorBrush(Color.FromRgb(rgb[0], rgb[1], rgb[2]))
+    brush.Freeze()
+    return brush
 
 
 class GridEditor(forms.WPFWindow):
     def __init__(self, template_name, sections, catalog):
         forms.WPFWindow.__init__(self, GRID_XAML, literal_string=True)
         from System.Data import DataTable
+        from System.Windows import FontStyles, FontWeights
+        from System.Windows.Media import Brushes
         self.Title = u"Grid Editor - " + template_name
         self.sections = sections
         self.catalog = catalog
         self.applied = False
         self.tables = {}
+        self.widths = {}      # column name -> width in mm (current section)
+        object_type = System.Type.GetType("System.Object")
+        grey = _brush((235, 235, 235), Brushes.LightGray)
+        merged_fg = _brush((150, 150, 150), Brushes.Gray)
         for section_name, block in sections.items():
             table = DataTable(section_name)
             table.Columns.Add("Row")
             for c in block["columns"]:
                 table.Columns.Add(u"C{}".format(c))
-            table.Rows.Add(System.Array[System.Object](
-                [WIDTH_ROW] + list(block["widths"])))
+                for suffix in LOOK_SUFFIXES:
+                    table.Columns.Add(u"C{}{}".format(c, suffix), object_type)
+            # width row: plain grey
+            values = [WIDTH_ROW]
+            for width in block["widths"]:
+                values += [width, grey, Brushes.Black, FontWeights.Normal,
+                           FontStyles.Italic]
+            table.Rows.Add(System.Array[System.Object](values))
             for r in sorted(block["rows"]):
-                table.Rows.Add(System.Array[System.Object](
-                    [u"R{}".format(r)] + list(block["rows"][r])))
+                looks = block.get("styles", {}).get(r) or \
+                    [(None, None, False, False)] * len(block["rows"][r])
+                values = [u"R{}".format(r)]
+                for token, look in zip(block["rows"][r], looks):
+                    background, text, bold, italic = look
+                    foreground = merged_fg if token == MERGED \
+                        else _brush(text, Brushes.Black)
+                    values += [
+                        token,
+                        _brush(background, Brushes.White),
+                        foreground,
+                        FontWeights.Bold if bold else FontWeights.Normal,
+                        FontStyles.Italic if (italic or token == MERGED)
+                        else FontStyles.Normal,
+                    ]
+                table.Rows.Add(System.Array[System.Object](values))
             table.Columns["Row"].ReadOnly = True
             self.tables[section_name] = table
         names = [n for n, _ in SECTIONS if n in self.tables]
@@ -1706,7 +1772,51 @@ class GridEditor(forms.WPFWindow):
         self._commit()
         name = self.section_box.SelectedItem
         if name in self.tables:
+            block = self.sections[name]
+            self.widths = {}
+            for c, width in zip(block["columns"], block["widths"]):
+                try:
+                    self.widths[u"C{}".format(c)] = float(width)
+                except ValueError:
+                    pass
+            self.grid.ItemsSource = None
             self.grid.ItemsSource = self.tables[name].DefaultView
+
+    def auto_column(self, sender, args):
+        """Hide the look columns and give every C column a cell style
+        bound to its look columns, plus a width like Revit's."""
+        from System.Windows import Setter, SystemColors, Trigger
+        from System.Windows import Style as WpfStyle
+        from System.Windows.Controls import DataGridCell, DataGridLength
+        from System.Windows.Data import Binding
+        name = u"{}".format(args.PropertyName)
+        if any(name.endswith(suffix) for suffix in LOOK_SUFFIXES):
+            args.Cancel = True
+            return
+        if name == u"Row":
+            args.Column.Width = DataGridLength(70)
+            return
+        style = WpfStyle(DataGridCell)
+        for prop, suffix in ((DataGridCell.BackgroundProperty, "__bg"),
+                             (DataGridCell.ForegroundProperty, "__fg"),
+                             (DataGridCell.FontWeightProperty, "__fw"),
+                             (DataGridCell.FontStyleProperty, "__fs")):
+            style.Setters.Add(Setter(prop, Binding(u"[{}{}]".format(
+                name, suffix))))
+        selected = Trigger()
+        selected.Property = DataGridCell.IsSelectedProperty
+        selected.Value = True
+        selected.Setters.Add(Setter(DataGridCell.BackgroundProperty,
+                                    SystemColors.HighlightBrush))
+        selected.Setters.Add(Setter(DataGridCell.ForegroundProperty,
+                                    SystemColors.HighlightTextBrush))
+        style.Triggers.Add(selected)
+        args.Column.CellStyle = style
+        width_mm = self.widths.get(name)
+        if width_mm:
+            # about 4 px per mm, kept readable
+            args.Column.Width = DataGridLength(
+                max(55.0, min(320.0, width_mm * 4.0)))
 
     def search_changed(self, sender, args):
         if self.builtin_check.IsChecked:
@@ -1766,7 +1876,8 @@ class GridEditor(forms.WPFWindow):
             block = self.sections[section_name]
             rows = {}
             for data_row in table.Rows:
-                values = [cell_text(v) for v in list(data_row.ItemArray)[1:]]
+                values = [cell_text(data_row[u"C{}".format(c)])
+                          for c in block["columns"]]
                 key = cell_text(data_row["Row"])
                 if key == WIDTH_ROW:
                     block["widths"] = values
