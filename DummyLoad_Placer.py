@@ -597,11 +597,24 @@ def all_areas(category, source):
     return areas
 
 
+def same_height(level_a, level_b):
+    """Two levels at the same height count as the same floor - a model can
+    have e.g. 'L02' (electrical) and 'H L02' (copied from the arch link)."""
+    if level_a is None or level_b is None:
+        return False
+    return abs(level_z(level_a) - level_z(level_b)) <= \
+        mm_to_internal(LEVEL_TOLERANCE_MM)
+
+
+def on_ticked_level(area, levels):
+    return area.level is not None and any(
+        same_height(area.level, level) for level in levels)
+
+
 def areas_on_levels(category, level_ids, source):
-    wanted = set(element_id_value(i) for i in level_ids)
+    levels = [doc.GetElement(i) for i in level_ids]
     return [a for a in all_areas(category, source)
-            if a.level is not None and
-            element_id_value(a.level.Id) in wanted]
+            if on_ticked_level(a, levels)]
 
 
 def unloaded_link_names():
@@ -661,7 +674,6 @@ def area_diagnostics(category, levels, room_filter, source):
     qualifies, so the reason is visible."""
     label = "rooms" if category == DB.BuiltInCategory.OST_Rooms \
         else "spaces"
-    wanted = set(element_id_value(l.Id) for l in levels)
     lines = []
     areas = all_areas(category, source)
     groups = {}
@@ -672,8 +684,7 @@ def area_diagnostics(category, levels, room_filter, source):
         groups.setdefault(name, [])
     for name in sorted(groups):
         items = groups[name]
-        on_levels = [a for a in items if a.level is not None and
-                     element_id_value(a.level.Id) in wanted]
+        on_levels = [a for a in items if on_ticked_level(a, levels)]
         with_param = [a for a in on_levels
                       if a.LookupParameter(room_filter.room_param)
                       is not None]
@@ -695,32 +706,35 @@ PANEL_PROBES_MM = (300.0, 600.0)        # in front of a wall-mounted DB
 PANEL_LOCATION_PARAMS = ("Location", "Room", "Room Name")
 
 
-def panel_probe_points(panel, level):
-    """Points to test for the room a DB serves: its insertion point, then
-    300 / 600 mm in front of it (a wall-mounted DB sits IN the wall, its
-    front faces the room it serves). Each also at floor height in case
-    the DB is mounted above the room's height."""
+def panel_plan_points(panel):
+    """The DB's insertion point, then 300 / 600 mm in front of it (a
+    wall-mounted DB sits IN the wall; its front faces the room it
+    serves)."""
     point = element_point(panel)
     if point is None:
         return []
-    plan_points = [point]
+    points = [point]
     facing = getattr(panel, "FacingOrientation", None)
     if facing is not None and facing.GetLength() > 1e-6:
         flat = DB.XYZ(facing.X, facing.Y, 0)
         if flat.GetLength() > 1e-6:
             flat = flat.Normalize()
             for distance in PANEL_PROBES_MM:
-                plan_points.append(point + flat * mm_to_internal(distance))
-    # Each position at its own height AND at floor height, the DB's own
-    # position first - only then the points in front of it.
-    points = []
-    floor = level_z(level) + mm_to_internal(ROOM_PROBE_MM) \
-        if level is not None else None
-    for p in plan_points:
-        points.append(p)
-        if floor is not None:
-            points.append(DB.XYZ(p.X, p.Y, floor))
+                points.append(point + flat * mm_to_internal(distance))
     return points
+
+
+def panel_floor_z(panel, levels):
+    """Height of the floor the DB stands on (its level, else the level
+    under its insertion point)."""
+    level = doc.GetElement(element_level_id(panel))
+    if isinstance(level, DB.Level):
+        return level_z(level)
+    point = element_point(panel)
+    if point is None:
+        return None
+    level = host_level_for(point.Z, levels)
+    return level_z(level) if level is not None else None
 
 
 def panel_location_text(panel):
@@ -745,33 +759,31 @@ def area_matches_text(area, text):
 
 
 def assign_panels(areas, panels):
-    """{area key: [DBs]} - each DB goes to ONE room on ITS OWN level:
-    the room containing its insertion point, else the room in front of it
-    (wall-mounted DBs), else the room named in its Location parameter."""
-    by_level = {}
-    for area in areas:
-        if area.level is not None:
-            by_level.setdefault(element_id_value(area.level.Id),
-                                []).append(area)
-    result = {}
+    """{area key: [DBs]} - each DB goes to ONE room on its own FLOOR
+    (compared by height, so 'L02' and 'H L02' are the same floor):
+      1. the room whose outline contains the DB (tested at the DB's height
+         and at the room's floor height - so a DB anywhere inside the room
+         region is taken, whatever its mounting height);
+      2. else the room 300 / 600 mm in front of it (wall-mounted DBs);
+      3. else the room named in its Location parameter."""
     levels = all_levels()
+    tolerance = mm_to_internal(LEVEL_TOLERANCE_MM)
+    probe = mm_to_internal(ROOM_PROBE_MM)
+    result = {}
     for panel in panels:
-        level_id = element_id_value(element_level_id(panel))
-        if level_id not in by_level:
-            # Wall-hosted DBs may report no level: use their real height.
-            point = element_point(panel)
-            if point is not None:
-                level = host_level_for(point.Z, levels)
-                if level is not None:
-                    level_id = element_id_value(level.Id)
-        candidates = by_level.get(level_id)
-        if candidates is None:
-            continue                    # DB on a level with no target room
-        level = candidates[0].level
+        floor_z = panel_floor_z(panel, levels)
+        if floor_z is None:
+            continue
+        candidates = [a for a in areas if a.level is not None and
+                      abs(level_z(a.level) - floor_z) <= tolerance]
+        if not candidates:
+            continue                    # no target room on this floor
         owner = None
-        for point in panel_probe_points(panel, level):
+        for point in panel_plan_points(panel):
             for area in candidates:
-                if area.contains(point):
+                floor = level_z(area.level) + probe
+                if area.contains(point) or area.contains(
+                        DB.XYZ(point.X, point.Y, floor)):
                     owner = area
                     break
             if owner is not None:
@@ -1102,7 +1114,12 @@ def expand_targets(base_targets, values):
             point = target.point
             if index:
                 point = DB.XYZ(point.X + index * step, point.Y, point.Z)
-            copy = Target(point, target.level, target.area, target.short)
+            level = target.level
+            panel_level = doc.GetElement(element_level_id(panel))
+            if isinstance(panel_level, DB.Level) and \
+                    same_height(panel_level, level):
+                level = panel_level     # keep the load on the DB's level
+            copy = Target(point, level, target.area, target.short)
             copy.panel = panel
             result.append(copy)
     return result
