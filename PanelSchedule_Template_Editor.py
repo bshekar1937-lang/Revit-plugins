@@ -28,7 +28,10 @@ __doc__ = (
 #                 Inside / Top / Bottom / Left / Right for the selected
 #                 cells. Cell shading: one-click colour swatches, More
 #                 colours (palette + Custom...), No shading, Banded rows
-#                 (every second row shaded). Selected cells keep showing
+#                 (every second row shaded). The preview draws ONLY the
+#                 border lines Revit draws (panel schedules have no
+#                 automatic grid); cells without a border show a faint
+#                 grey guide. Selected cells keep showing
 #                 their shading - a see-through blue box marks the
 #                 selection. Borders stay with the grid when cells
 #                 are moved or pasted, like merges.
@@ -145,7 +148,7 @@ doc = revit.doc
 uidoc = revit.uidoc
 
 TITLE = "Panel Schedule Template Editor"
-VERSION = "1.7"
+VERSION = "1.8"
 FEET_TO_MM = 304.8
 PX_PER_MM = 2.8              # preview drawing scale at 100 % zoom
 MAX_SUGGESTIONS = 10
@@ -422,6 +425,41 @@ def template_kind(template):
             "Data": "Data panel"}.get(kind, kind or "Panel schedule")
 
 
+def is_real_schedule(view):
+    """A panel schedule of a panel - not a view template and not the view
+    Revit uses while a panel schedule template is being edited."""
+    if safe(lambda: view.IsTemplate, False):
+        return False
+    return not safe(lambda: view.IsPanelScheduleTemplate(), False)
+
+
+def templates_in_use(document):
+    """{template name: number of panel schedules made from it}."""
+    used = {}
+    for view in DB.FilteredElementCollector(document).OfClass(
+            PanelScheduleView):
+        if not is_real_schedule(view):
+            continue
+        template = safe(lambda: document.GetElement(view.GetTemplate()))
+        name = template.Name if template is not None else "no template"
+        used[name] = used.get(name, 0) + 1
+    return used
+
+
+def template_signature(template):
+    """{(section, row, col): what the cell looks like} for a whole template
+    - plain values, used to confirm the template really kept the edits."""
+    found = {}
+    data = template.GetTableData()
+    for name in SECTION_NAMES:
+        section = safe(lambda: data.GetSectionData(section_type(name)))
+        if section is None:
+            continue
+        for row, col in section_anchors(section):
+            found[(name, row, col)] = cell_signature(section, row, col)
+    return found
+
+
 def schedules_using(document, template_keys):
     """Panel schedule views (not templates) made from one of these
     templates."""
@@ -429,7 +467,7 @@ def schedules_using(document, template_keys):
     for view in DB.FilteredElementCollector(document).OfClass(
             PanelScheduleView):
         try:
-            if view.IsTemplate:
+            if not is_real_schedule(view):
                 continue
             if element_id_value(view.GetTemplate()) in template_keys:
                 found.append(view)
@@ -877,6 +915,7 @@ class EditSession(object):
         self.temp_views = []            # preview schedules to delete
         self.closed = False
         self.report = None              # schedules updated on finish
+        self.update_requested = False
 
     def run(self, name, action):
         transaction = DB.Transaction(self.doc, name)
@@ -952,6 +991,7 @@ class EditSession(object):
                 self.run("Delete preview schedules", delete)
             except Exception:
                 pass
+        self.update_requested = bool(update_views)
         if update_views and self.history:
             keys = set(entry["template_key"] for entry in self.history)
             views = schedules_using(self.doc, keys)
@@ -1263,7 +1303,11 @@ FORM_XAML = """
                   </Grid>
                   <WrapPanel x:Name="wp_borders" Margin="0,6,0,0"/>
                   <TextBlock x:Name="lbl_borders" Style="{StaticResource Caption}"
-                             TextWrapping="Wrap" Margin="0,0,0,8"/>
+                             TextWrapping="Wrap" Margin="0,0,0,2"/>
+                  <TextBlock Style="{StaticResource Caption}"
+                             TextWrapping="Wrap" Margin="0,0,0,8"
+                             Foreground="#94A3B8"
+                             Text="In the schedule: dark lines = lines Revit draws; faint grey = no line in Revit (only a guide). To get lines in Revit, select the cells, pick a line style and click a border button."/>
                   <TextBlock Text="Cell shading - one click colours the selected cells"
                              Style="{StaticResource Caption}"
                              Margin="0,0,0,4"/>
@@ -1497,10 +1541,12 @@ FORM_XAML = """
                   ToolTip="On Apply, every panel schedule that uses an edited template is re-generated from it (like Revit's Apply Template), so your changes show in Revit. Changes typed directly into those schedules are replaced by the template."/>
         <Button x:Name="btn_undo" Content="Undo  (Ctrl+Z)" Click="on_undo"
                 Margin="0,0,8,0"/>
-        <Button Content="Cancel" Click="on_cancel" Margin="0,0,8,0"
-                MinWidth="90"/>
-        <Button Content="Apply &amp; Close" Click="on_apply"
-                Style="{StaticResource Primary}" MinWidth="130"/>
+        <Button Content="Discard" Click="on_cancel" Margin="0,0,8,0"
+                MinWidth="90"
+                ToolTip="Close and throw all changes away (asks first)"/>
+        <Button Content="Apply to Revit &amp; Close" Click="on_apply"
+                Style="{StaticResource Primary}" MinWidth="150"
+                ToolTip="Keep the changes in the template and update the panel schedules (Ctrl+S)"/>
       </StackPanel>
     </Grid>
 
@@ -1556,6 +1602,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.session = EditSession(doc)
         self.template = None
         self.applied = False
+        self.save_check = []            # (template name, cells lost) on close
         self.loading = False
         self.sel = None                 # (section name, row, column)
         self.sel_end = None             # (row, column) other range corner
@@ -1625,7 +1672,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         for view in DB.FilteredElementCollector(doc).OfClass(
                 PanelScheduleView):
             try:
-                if view.IsTemplate:
+                if not is_real_schedule(view):
                     continue
                 panel_id = view.GetPanel()
                 template_key = element_id_value(view.GetTemplate())
@@ -1879,7 +1926,8 @@ class PanelScheduleEditor(forms.WPFWindow):
             if style is not None:
                 parts.append(u"{} {}".format(side.lower(), style["name"]))
         if not parts:
-            return "This cell: default grid lines."
+            return ("This cell: no border lines - Revit draws no line "
+                    "around it (faint grey in the preview).")
         return u"This cell: " + u" \u00B7 ".join(parts)
 
     # ------------------------------------------------------- status/log
@@ -1964,13 +2012,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         template = self.template
         views = schedules_using(doc, {element_id_value(template.Id)})
         if not views:
-            used = {}
-            for view in DB.FilteredElementCollector(doc).OfClass(
-                    PanelScheduleView):
-                current = safe(lambda: doc.GetElement(view.GetTemplate()))
-                if current is not None and not safe(
-                        lambda: view.IsTemplate, False):
-                    used[current.Name] = used.get(current.Name, 0) + 1
+            used = templates_in_use(doc)
             forms.alert(
                 u"No panel schedule uses \u201C{}\u201D.".format(
                     template.Name),
@@ -2036,7 +2078,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         for view in DB.FilteredElementCollector(doc).OfClass(
                 PanelScheduleView):
             try:
-                if view.IsTemplate:
+                if not is_real_schedule(view):
                     continue
                 current = doc.GetElement(view.GetTemplate())
                 if current is not None and (
@@ -2665,6 +2707,9 @@ class PanelScheduleEditor(forms.WPFWindow):
             for field in ("editable", "row0", "col0", "width_mm",
                           "height_mm", "last_row", "last_col"):
                 info[field] = old[field]
+            stale = old.get("overlay")
+            if stale is not None and stale.Parent is not None:
+                stale.Parent.Children.Remove(stale)
             self.replace_border(info, old["border"])
             replaced[anchor] = (old, info)
         if replaced:
@@ -2696,11 +2741,14 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.apply_edges(info)
 
     def edge_look(self, style_id):
-        """(thickness px, rgb, invisible) of a border line style id."""
-        style = self.line_style_lookup.get(style_id) \
-            if style_id is not None else None
+        """(thickness px, rgb, no line) of a border line style id.
+        No line style (None) = Revit draws NO line there - panel schedules
+        have no default grid, only the borders set in the template."""
+        if style_id is None:
+            return (0.0, FAINT_RGB, True)
+        style = self.line_style_lookup.get(style_id)
         if style is None:
-            return (1.0, GRID_RGB, False)       # default grid line
+            return (1.0, GRID_RGB, False)       # a style we could not name
         return (line_px(style["weight"]), style["rgb"], style["invisible"])
 
     def shared_edge(self, own, other):
@@ -2730,27 +2778,62 @@ class PanelScheduleEditor(forms.WPFWindow):
             "Top": (self.edge_look(edges["Top"])
                     if info["row"] == info["row0"] else None),
         }
-        visible = [look for look in sides.values()
-                   if look is not None and not look[2]]
-        px = {}
-        for side, look in sides.items():
-            if look is None:
-                px[side] = 0
-            elif look[2]:
-                px[side] = 0 if visible else 1     # faint if nothing else
-            else:
-                px[side] = look[0]
-        rgb = (max(visible, key=lambda look: look[0])[1] if visible
-               else FAINT_RGB)
-        info["edge_thick"] = Thickness(px["Left"], px["Top"], px["Right"],
-                                       px["Bottom"])
-        info["edge_brush"] = rgb_brush(rgb)
+        # sides this cell draws, and which of them Revit really draws
+        mine = [side for side, look in sides.items() if look is not None]
+        real = dict((side, look) for side, look in sides.items()
+                    if look is not None and not look[2])
+
+        def thickness(values):
+            return Thickness(values.get("Left", 0), values.get("Top", 0),
+                             values.get("Right", 0), values.get("Bottom", 0))
+        guide = thickness(dict((side, 1) for side in mine))
+        overlay_thick = None
+        if not real:                    # no line in Revit: faint guide only
+            info["edge_thick"], info["edge_brush"] = guide, rgb_brush(
+                FAINT_RGB)
+        else:
+            rgb = max(real.values(), key=lambda look: look[0])[1]
+            lines = thickness(dict((side, look[0])
+                                   for side, look in real.items()))
+            if len(real) == len(mine):  # every side is a real line
+                info["edge_thick"], info["edge_brush"] = lines, rgb_brush(rgb)
+            else:                       # mixed: guide below, lines on top
+                info["edge_thick"], info["edge_brush"] = guide, rgb_brush(
+                    FAINT_RGB)
+                overlay_thick = (lines, rgb_brush(rgb))
+        self.place_line_overlay(info, overlay_thick)
         # the active cell keeps its blue frame (repainted when deselected)
         anchor = (name, info["row"], info["col"])
         if self.painted.get(anchor, ("none",))[0] != "active":
             border = info["border"]
             border.BorderThickness = info["edge_thick"]
             border.BorderBrush = info["edge_brush"]
+
+    def place_line_overlay(self, info, lines):
+        """Real border lines drawn over a cell whose other sides have no
+        line (a Border has one brush, so a guide and a line need two)."""
+        overlay = info.get("overlay")
+        grid = info["border"].Parent
+        if lines is None:
+            if overlay is not None and overlay.Parent is not None:
+                overlay.Parent.Children.Remove(overlay)
+            info["overlay"] = None
+            return
+        if overlay is None:
+            overlay = Border()
+            overlay.IsHitTestVisible = False
+            Panel.SetZIndex(overlay, 20)        # under the selection box
+            info["overlay"] = overlay
+        overlay.BorderThickness, overlay.BorderBrush = lines
+        if overlay.Parent is not grid:
+            if overlay.Parent is not None:
+                overlay.Parent.Children.Remove(overlay)
+            grid.Children.Add(overlay)
+        old = info["border"]
+        Grid.SetRow(overlay, Grid.GetRow(old))
+        Grid.SetColumn(overlay, Grid.GetColumn(old))
+        Grid.SetRowSpan(overlay, Grid.GetRowSpan(old))
+        Grid.SetColumnSpan(overlay, Grid.GetColumnSpan(old))
 
     def close_inline_cell(self, key, box):
         """Put a cell's normal drawing back after the text box closed
@@ -4175,13 +4258,29 @@ class PanelScheduleEditor(forms.WPFWindow):
     def on_closing(self, sender, args):
         if (not self.applied and self.session.history
                 and not self.session.closed):
-            discard = forms.alert(
-                "Discard {} change(s) and close?".format(
+            # NOT a Yes / No question: "Yes" used to mean "discard", and
+            # pressing it threw every change away.
+            choice = forms.alert(
+                u"You have {} change(s) that are not in Revit yet.".format(
                     len(self.session.history)),
-                title=TITLE, yes=True, no=True)
-            if not discard:
+                sub_msg=u"Apply keeps them in the template and updates the "
+                        u"panel schedules. Discard throws them away.",
+                title=TITLE, ok=False,
+                options=["Apply changes to Revit", "Discard all changes",
+                         "Keep editing"])
+            if choice == "Apply changes to Revit":
+                self.commit_name()
+                self.applied = True
+            elif choice != "Discard all changes":
                 args.Cancel = True
                 return
+        before = {}
+        if self.applied and not self.session.closed:
+            for key in set(e["template_key"] for e in self.session.history):
+                for template in self.templates:
+                    if element_id_value(template.Id) == key:
+                        before[key] = (template, safe(
+                            lambda: template_signature(template)))
         try:
             self.session.finish(
                 keep=self.applied,
@@ -4189,6 +4288,17 @@ class PanelScheduleEditor(forms.WPFWindow):
         except Exception as error:
             forms.alert("Could not finish the edit session:\n{}".format(
                 error), title=TITLE, warn_icon=True)
+        # did the templates really keep what the editor showed?
+        self.save_check = []
+        for key, (template, signature) in before.items():
+            after = safe(lambda: template_signature(template))
+            if signature is None or after is None:
+                changed = None
+            else:
+                changed = len([cell for cell in set(signature) | set(after)
+                               if signature.get(cell) != after.get(cell)])
+            self.save_check.append((safe(lambda: template.Name, "?"),
+                                    changed))
 
 
 # =============================================================================
@@ -4243,19 +4353,71 @@ def main():
         names = sorted(set(e["template_name"] for e in form.session.history))
         print("{} change(s) applied to: {}  (one Ctrl+Z in Revit undoes "
               "them all)".format(count, ", ".join(names)))
-    report = form.session.report
-    if form.applied and report:
-        print(u"Panel Schedule Template Editor v{} - panel schedules "
-              u"updated from the template and checked cell by cell:"
-              .format(VERSION))
-        for line in schedule_report(report, form.line_style_lookup, 8):
-            print(line)
-        bad = [r for r in report if r["error"] or r["diffs"]]
-        if bad:
-            forms.alert(u"{} panel schedule(s) still differ from the "
-                        u"template.".format(len(bad)),
-                        sub_msg="The output window lists the cells.",
-                        title=TITLE, warn_icon=True)
+    if count:
+        show_apply_report(form, count)
+
+
+def apply_report_lines(form, count):
+    """What happened on close: template saved? schedules updated?"""
+    session = form.session
+    if not form.applied:
+        return False, [u"{} change(s) were DISCARDED - nothing was changed "
+                       u"in Revit.".format(count)]
+    lines, problem = [u"TEMPLATE"], False
+    for name, changed in form.save_check:
+        if changed is None:
+            lines.append(u"\u2022 \u201C{}\u201D: saved (could not be "
+                         u"double-checked)".format(name))
+        elif changed:
+            problem = True
+            lines.append(u"\u2716 \u201C{}\u201D: {} cell(s) are different "
+                         u"after saving - Revit did not keep the changes"
+                         .format(name, changed))
+        else:
+            lines.append(u"\u2714 \u201C{}\u201D: saved - it looks exactly "
+                         u"as in the editor".format(name))
+    lines.append(u"")
+    lines.append(u"PANEL SCHEDULES")
+    names = [name for name, _ in form.save_check]
+    if not session.update_requested:
+        lines.append(u"\u2022 Not updated: \u201CUpdate panel schedules on "
+                     u"Apply\u201D was switched off. Run the editor again and "
+                     u"press \u201CUpdate panel schedules now\u201D.")
+    elif not session.report:
+        problem = True
+        lines.append(u"\u2716 No panel schedule uses {}, so no panel "
+                     u"schedule could change.".format(u", ".join(
+                         u"\u201C{}\u201D".format(n) for n in names)))
+        used = safe(lambda: templates_in_use(doc), {})
+        if used:
+            lines.append(u"   The panel schedules in this model use: " +
+                         u", ".join(u"{} ({})".format(n, c) for n, c in
+                                    sorted(used.items())))
+            lines.append(u"   Edit one of those templates, or open the "
+                         u"editor and use \u201CApply to other schedules..."
+                         u"\u201D to switch the panels to your template.")
+    else:
+        lines += schedule_report(session.report, form.line_style_lookup, 8)
+        if [r for r in session.report if r["error"] or r["diffs"]]:
+            problem = True
+    return problem, lines
+
+
+def show_apply_report(form, count):
+    problem, lines = apply_report_lines(form, count)
+    print(u"Panel Schedule Template Editor v{}".format(VERSION))
+    for line in lines:
+        print(line)
+    if not form.applied:
+        return
+    schedules = [r for r in (form.session.report or []) if not r["error"]]
+    summary = (u"Something did not reach the panel schedules - see the "
+               u"details." if problem else
+               u"Applied. {} panel schedule(s) updated.".format(
+                   len(schedules)))
+    forms.alert(summary, sub_msg=u"Show details lists the template and "
+                u"every panel schedule.", expanded=u"\n".join(lines),
+                title=TITLE, warn_icon=problem)
 
 
 main()
