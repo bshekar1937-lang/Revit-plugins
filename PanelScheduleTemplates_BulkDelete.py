@@ -21,10 +21,12 @@ __doc__ = (
 #      you choose to:
 #        - Skip them (default, nothing touches the schedules), or
 #        - Reassign: pick a replacement template of the same type for each
-#          type involved. Each affected schedule is rebuilt from the
-#          replacement for the same panel, keeps its view name and is put
-#          back on every sheet at the same position. Then the old template
-#          is deleted.
+#          type involved. Each affected schedule is switched to the
+#          replacement with Revit's own GenerateInstanceFromTemplate (like
+#          the 'Change Template' button: same view, name and sheets). If that
+#          fails it is recreated for the same panel, keeps its view name and
+#          is put back on every sheet at the same position. Then the old
+#          template is deleted.
 #          NOTE: manual edits made inside the old schedule (cell overrides,
 #          merged cells, text typed into cells) are NOT carried over - the
 #          new schedule shows the replacement template's layout.
@@ -115,9 +117,21 @@ def user_names(item, limit=5):
 
 
 def reassign_schedule(view, new_template_id, placements):
-    """Rebuild one panel schedule from new_template_id for the same panel.
-    Keeps the view name and puts it back on every sheet it was placed on.
-    Must run inside an open (sub)transaction. Returns the new view."""
+    """Switch one panel schedule to new_template_id.
+    First tries Revit's own in-place switch
+    (PanelScheduleView.GenerateInstanceFromTemplate - the same as the
+    'Change Template' button), which keeps the view, its name and its sheet
+    placements. If that fails, the schedule is recreated for the same panel
+    with PanelScheduleView.CreateInstanceView, renamed and put back on every
+    sheet at the same position. Must run inside an open (sub)transaction."""
+    try:
+        view.GenerateInstanceFromTemplate(new_template_id)
+        if element_id_value(view.GetTemplate()) == \
+                element_id_value(new_template_id):
+            return view
+    except Exception:
+        pass
+
     panel_id = view.GetPanel()
     if panel_id is None or panel_id == DB.ElementId.InvalidElementId:
         raise Exception("schedule '{}' has no panel".format(
@@ -126,7 +140,7 @@ def reassign_schedule(view, new_template_id, placements):
     # Only one panel schedule per panel is allowed, so the old one goes
     # first. Its sheet instances are removed with it.
     doc.Delete(view.Id)
-    new_view = PanelScheduleView.GenerateInstanceFromTemplate(
+    new_view = PanelScheduleView.CreateInstanceView(
         doc, new_template_id, panel_id)
     if new_view is None:
         raise Exception("Revit could not create a schedule for panel of "
@@ -290,7 +304,7 @@ if not to_delete:
 reassign_count = sum(len(i.users) for i in to_delete)
 message = "Delete {} panel schedule template(s)?".format(len(to_delete))
 if reassign_count:
-    message += "\n\n{} panel schedule(s) will be rebuilt from:".format(
+    message += "\n\n{} panel schedule(s) will be switched to:".format(
         reassign_count)
     for type_label, replacement in sorted(replacement_by_type.items()):
         message += "\n  - {}: {}".format(type_label, replacement.name)

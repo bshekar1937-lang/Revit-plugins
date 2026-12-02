@@ -1,0 +1,1249 @@
+# -*- coding: utf-8 -*-
+__title__ = "Panel Template\nEditor"
+__doc__ = (
+    "Edit panel schedule templates quickly: export a template to an "
+    "Excel-ready CSV grid and import your edits back, edit circuit-table "
+    "columns (parameter, width, insert, remove, move), copy one template's "
+    "layout to many templates, and apply fonts / alignment / colours in bulk."
+)
+
+# =============================================================================
+# PANEL SCHEDULE TEMPLATE EDITOR
+# -----------------------------------------------------------------------------
+# One button, five tools (picked from a menu):
+#
+#   1. EXPORT TO EXCEL (CSV)
+#        Writes each chosen template as a grid, laid out like the Revit
+#        template editor: one block per section (Header, Body = circuit
+#        table, Summary, Footer), one CSV row per table row, one CSV column
+#        per table column, plus a row of column widths in mm.
+#        Cell values:
+#            plain text          -> text cell
+#            {Parameter Name}    -> parameter cell, e.g. {Load Name}
+#            <merged>            -> covered by a merged cell (ignored)
+#            <keep:...>          -> combined / calculated / image cell -
+#                                   shown for reference, never changed
+#            (empty)             -> empty cell
+#
+#   2. IMPORT FROM EXCEL (CSV)
+#        Reads files written by Export (edit them in Excel, save as CSV).
+#        Only cells and widths you CHANGED are written back. A summary of
+#        every change is shown and must be confirmed before it is kept.
+#        To change a parameter, type its name in braces: {Wire Size}.
+#        Rows/columns are not added or removed by import - use tool 3.
+#
+#   3. COLUMN EDITOR (circuit table)
+#        Lists the Body columns (number, width, parameter) and lets you:
+#        set parameter, set width, insert column, remove columns, move a
+#        column left/right. Repeat as often as you like; at the end you
+#        keep or discard everything.
+#
+#   4. COPY LAYOUT TO MANY
+#        Copies a finished template (from this project or any other open
+#        project) onto many templates of the same type - Revit's own
+#        PanelScheduleTemplate.CopyFrom. Target names are kept.
+#
+#   5. BULK FORMATTING
+#        Font, text size, bold / italic / underline, horizontal and vertical
+#        alignment, text and background colour for chosen sections, chosen
+#        columns and all / parameter / text cells, in many templates at once.
+#
+# MODIFIES THE MODEL - every tool works in one undoable step (Ctrl+Z).
+# Panel schedules using an edited template are updated by Revit.
+# Revit 2024 (also 2023 - 2027), pyRevit, IronPython or CPython engine.
+# Every Revit API call used here is checked against the Revit 2024 API.
+# =============================================================================
+
+import io
+import os
+import re
+
+import System
+from Autodesk.Revit import DB
+from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
+from pyrevit import forms, revit, script
+
+doc = revit.doc
+output = script.get_output()
+
+TITLE = "Panel Schedule Template Editor"
+FT_TO_MM = 304.8
+
+SECTIONS = [
+    ("Header", DB.SectionType.Header),
+    ("Body", DB.SectionType.Body),
+    ("Summary", DB.SectionType.Summary),
+    ("Footer", DB.SectionType.Footer),
+]
+SECTION_BY_NAME = dict(SECTIONS)
+
+TYPE_LABELS = {
+    "Branch": "Branch Panel",
+    "BranchPanel": "Branch Panel",
+    "Switchboard": "Switchboard",
+    "Data": "Data Panel",
+    "DataPanel": "Data Panel",
+}
+
+MERGED = "<merged>"
+KEEP_PREFIX = "<keep:"
+PARAM_RE = re.compile(r"^\{(.+)\}$")
+
+CELL_TEXT = DB.CellType.Text
+CELL_PARAM = DB.CellType.Parameter
+CELL_INHERITED = DB.CellType.Inherited
+
+
+# =============================================================================
+# General helpers
+# =============================================================================
+def element_id_value(element_id):
+    """ElementId -> integer (Revit 2024+ .Value, 2023 .IntegerValue)."""
+    try:
+        return element_id.Value
+    except AttributeError:
+        return element_id.IntegerValue
+
+
+def is_valid_id(element_id):
+    return (element_id is not None
+            and element_id != DB.ElementId.InvalidElementId)
+
+
+def element_name(element):
+    try:
+        return element.Name
+    except Exception:
+        return DB.Element.Name.GetValue(element)
+
+
+def template_type_label(template):
+    try:
+        key = str(template.GetPanelScheduleType())
+    except Exception:
+        return "Unknown"
+    return TYPE_LABELS.get(key, key)
+
+
+def safe_file_name(text):
+    return re.sub(r'[\\/:*?"<>|]+', "_", text).strip() or "template"
+
+
+def section_rows(section):
+    return range(section.FirstRowNumber, section.LastRowNumber + 1)
+
+
+def section_cols(section):
+    return range(section.FirstColumnNumber, section.LastColumnNumber + 1)
+
+
+def parse_column_list(text, valid_columns):
+    """'1-3, 7' -> [1, 2, 3, 7] (only columns that exist). Blank -> all."""
+    text = (text or "").strip()
+    if not text:
+        return list(valid_columns)
+    result = []
+    for part in text.replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start, end = part.split("-", 1)
+            result.extend(range(int(start), int(end) + 1))
+        else:
+            result.append(int(part))
+    valid = set(valid_columns)
+    return sorted(set(c for c in result if c in valid))
+
+
+def parse_hex_color(text):
+    """'#RRGGBB' or 'R,G,B' -> DB.Color. Blank -> None."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if "," in text:
+        r, g, b = [int(v) for v in text.split(",")]
+    else:
+        text = text.lstrip("#")
+        if len(text) != 6:
+            raise ValueError("colour must be #RRGGBB or R,G,B")
+        r, g, b = int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16)
+    for v in (r, g, b):
+        if not 0 <= v <= 255:
+            raise ValueError("colour values must be 0 - 255")
+    return DB.Color(r, g, b)
+
+
+# ---- CSV (written by hand so it behaves the same on IronPython & CPython) --
+def csv_line(values):
+    out = []
+    for value in values:
+        text = u"" if value is None else u"{}".format(value)
+        out.append(u'"' + text.replace(u'"', u'""') + u'"')
+    return u",".join(out)
+
+
+def csv_parse(text):
+    """Return a list of rows (lists of strings). Handles quotes and
+    newlines inside quoted fields, comma or semicolon separators."""
+    separator = u","
+    first_line = text.split(u"\n", 1)[0]
+    if first_line.count(u";") > first_line.count(u","):
+        separator = u";"   # Excel in many locales saves with ';'
+    rows, row, field = [], [], []
+    in_quotes = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_quotes:
+            if ch == u'"':
+                if i + 1 < n and text[i + 1] == u'"':
+                    field.append(u'"')
+                    i += 1
+                else:
+                    in_quotes = False
+            else:
+                field.append(ch)
+        else:
+            if ch == u'"':
+                in_quotes = True
+            elif ch == separator:
+                row.append(u"".join(field))
+                field = []
+            elif ch == u"\n":
+                row.append(u"".join(field))
+                rows.append(row)
+                row, field = [], []
+            elif ch == u"\r":
+                pass
+            else:
+                field.append(ch)
+        i += 1
+    if field or row:
+        row.append(u"".join(field))
+        rows.append(row)
+    return rows
+
+
+# =============================================================================
+# Templates
+# =============================================================================
+class TemplateItem(object):
+    def __init__(self, template, source_doc=None):
+        self.template = template
+        self.doc = source_doc or doc
+        self.name = element_name(template)
+        self.type_label = template_type_label(template)
+
+    @property
+    def display(self):
+        text = u"[{}]  {}".format(self.type_label, self.name)
+        if self.doc is not doc:
+            text += u"   ({})".format(self.doc.Title)
+        return text
+
+
+def project_templates(source_doc=None):
+    source_doc = source_doc or doc
+    items = [TemplateItem(t, source_doc) for t in
+             DB.FilteredElementCollector(source_doc)
+             .OfClass(PanelScheduleTemplate)]
+    items.sort(key=lambda i: (i.type_label, i.name.lower()))
+    return items
+
+
+def pick_templates(title, multiselect=True, items=None, button="Select"):
+    items = items if items is not None else project_templates()
+    if not items:
+        forms.alert("No panel schedule templates found in this project.",
+                    title=TITLE, exitscript=True)
+    return forms.SelectFromList.show(
+        items, title=title, name_attr="display", multiselect=multiselect,
+        button_name=button, width=650, height=550)
+
+
+def get_data(template):
+    """Writable PanelScheduleData - needs an open transaction."""
+    return template.GetTableData()
+
+
+# =============================================================================
+# Parameter catalogue: id <-> readable name
+# =============================================================================
+COMMON_CATEGORIES = []
+for _bic_name in ("OST_ElectricalCircuit", "OST_ElectricalEquipment",
+                  "OST_ElectricalLoadClassifications"):
+    try:
+        COMMON_CATEGORIES.append(
+            DB.ElementId(getattr(DB.BuiltInCategory, _bic_name)))
+    except Exception:
+        pass
+
+
+class ParamCatalog(object):
+    """Collects parameters that can go into panel schedule cells and
+    translates between ElementIds and the names shown in the CSV."""
+
+    def __init__(self):
+        self._names = {}          # param id value -> name
+        self.entries = {}         # name.lower() -> list of entries
+        self._seen = set()        # (param id value, category id value)
+        self.used_categories = {}  # section name -> [category ElementId]
+        self._builtins_loaded = False
+
+    # ---- names -------------------------------------------------------------
+    def name_of(self, param_id):
+        key = element_id_value(param_id)
+        if key in self._names:
+            return self._names[key]
+        name = None
+        if key < 0:
+            try:
+                bip = System.Enum.ToObject(DB.BuiltInParameter, int(key))
+                name = DB.LabelUtils.GetLabelFor(bip)
+            except Exception:
+                name = None
+        else:
+            element = doc.GetElement(param_id)
+            if element is not None:
+                name = element_name(element)
+        if not name:
+            name = u"#{}".format(key)
+        self._names[key] = name
+        return name
+
+    # ---- collecting --------------------------------------------------------
+    def add(self, param_id, category_id, used=False, section_name=None):
+        if not is_valid_id(param_id):
+            return
+        key = (element_id_value(param_id),
+               element_id_value(category_id) if is_valid_id(category_id)
+               else None)
+        if section_name and is_valid_id(category_id):
+            cats = self.used_categories.setdefault(section_name, [])
+            if all(element_id_value(c) != key[1] for c in cats):
+                cats.append(category_id)
+        if key in self._seen:
+            if used:
+                for entry in self.entries.get(
+                        self.name_of(param_id).lower(), []):
+                    if (entry["pid_value"], entry["cid_value"]) == key:
+                        entry["used"] = True
+            return
+        self._seen.add(key)
+        name = self.name_of(param_id)
+        self.entries.setdefault(name.lower(), []).append({
+            "name": name,
+            "pid": param_id,
+            "cid": category_id if is_valid_id(category_id) else None,
+            "pid_value": key[0],
+            "cid_value": key[1],
+            "used": used,
+        })
+
+    def harvest_templates(self, templates):
+        """Read every parameter cell of the given templates (inside an open
+        transaction)."""
+        for template in templates:
+            data = get_data(template)
+            for section_name, section_type in SECTIONS:
+                section = data.GetSectionData(section_type)
+                if section is None:
+                    continue
+                for r in section_rows(section):
+                    for c in section_cols(section):
+                        try:
+                            pid = section.GetCellParamId(r, c)
+                            if is_valid_id(pid):
+                                self.add(pid, section.GetCellCategoryId(r, c),
+                                         used=True,
+                                         section_name=section_name)
+                        except Exception:
+                            pass
+
+    def add_project_parameters(self):
+        for element in DB.FilteredElementCollector(doc).OfClass(
+                DB.ParameterElement):
+            self.add(element.Id, None)
+
+    def add_builtin_parameters(self):
+        if self._builtins_loaded:
+            return
+        self._builtins_loaded = True
+        for bip in System.Enum.GetValues(DB.BuiltInParameter):
+            try:
+                if bip == DB.BuiltInParameter.INVALID:
+                    continue
+                label = DB.LabelUtils.GetLabelFor(bip)
+                if not label:
+                    continue
+                param_id = DB.ElementId(bip)
+                key = element_id_value(param_id)
+                self._names.setdefault(key, label)
+                self.add(param_id, None)
+            except Exception:
+                pass
+
+    # ---- resolving ---------------------------------------------------------
+    def category_candidates(self, entry, section_name, current_cid):
+        candidates = []
+        for cid in ([current_cid] if is_valid_id(current_cid) else []) + \
+                ([entry["cid"]] if entry["cid"] is not None else []) + \
+                self.used_categories.get(section_name, []) + \
+                COMMON_CATEGORIES:
+            if cid is not None and all(
+                    element_id_value(cid) != element_id_value(x)
+                    for x in candidates):
+                candidates.append(cid)
+        return candidates
+
+    def resolve(self, name, section, section_name, row, current_cid=None):
+        """Name -> (param id, category id) acceptable for this row."""
+        name = name.strip()
+        if name.startswith(u"#"):          # {#-1140128} id form
+            try:
+                pid = DB.ElementId(System.Int64(int(name[1:])))
+            except Exception:
+                pid = DB.ElementId(int(name[1:]))
+            self.add(pid, None)
+            name = self.name_of(pid)
+        found = self.entries.get(name.lower())
+        if not found:
+            self.add_builtin_parameters()
+            found = self.entries.get(name.lower())
+        if not found:
+            raise ValueError(u"parameter '{}' not found".format(name))
+        # prefer parameters already used in templates
+        found = sorted(found, key=lambda e: not e["used"])
+        for entry in found:
+            for cid in self.category_candidates(entry, section_name,
+                                                current_cid):
+                try:
+                    if section.IsAcceptableParamIdAndCategoryId(
+                            row, entry["pid"], cid):
+                        return entry["pid"], cid
+                except Exception:
+                    pass
+        raise ValueError(
+            u"parameter '{}' cannot be used in this cell".format(name))
+
+    def choices_for(self, section, section_name, row, include_builtins):
+        """Readable names that are acceptable in the given row."""
+        if include_builtins:
+            self.add_builtin_parameters()
+        names = []
+        for key in sorted(self.entries):
+            for entry in self.entries[key]:
+                ok = False
+                for cid in self.category_candidates(entry, section_name,
+                                                    None):
+                    try:
+                        if section.IsAcceptableParamIdAndCategoryId(
+                                row, entry["pid"], cid):
+                            ok = True
+                            break
+                    except Exception:
+                        pass
+                if ok:
+                    names.append(entry["name"])
+                    break
+        return names
+
+
+# =============================================================================
+# Cell read / write
+# =============================================================================
+def is_merged_child(section, r, c):
+    try:
+        merged = section.GetMergedCell(r, c)
+        return merged.Top != r or merged.Left != c
+    except Exception:
+        return False
+
+
+def cell_token(section, r, c, catalog):
+    """The text that represents one cell in the CSV."""
+    if is_merged_child(section, r, c):
+        return MERGED
+    try:
+        cell_type = section.GetCellType(r, c)
+    except Exception:
+        return KEEP_PREFIX + "unknown>"
+    if cell_type == CELL_TEXT:
+        return section.GetCellText(r, c) or u""
+    if cell_type in (CELL_PARAM, CELL_INHERITED):
+        pid = section.GetCellParamId(r, c)
+        if is_valid_id(pid):
+            return u"{" + catalog.name_of(pid) + u"}"
+        return section.GetCellText(r, c) or u""
+    return KEEP_PREFIX + str(cell_type) + ">"
+
+
+def cell_snapshot(section, r, c):
+    """Everything needed to rewrite a cell elsewhere (used for moves)."""
+    cell_type = section.GetCellType(r, c)
+    if cell_type in (CELL_PARAM, CELL_INHERITED):
+        pid = section.GetCellParamId(r, c)
+        if is_valid_id(pid):
+            return ("param", pid, section.GetCellCategoryId(r, c))
+    if cell_type == CELL_TEXT:
+        return ("text", section.GetCellText(r, c) or u"", None)
+    if cell_type in (CELL_PARAM, CELL_INHERITED):
+        return ("empty", None, None)
+    return ("keep", None, None)
+
+
+def write_snapshot(section, r, c, snapshot):
+    kind, value, extra = snapshot
+    if kind == "param":
+        section.SetCellParamIdAndCategoryId(r, c, value, extra)
+    elif kind == "text":
+        if value:
+            section.SetCellText(r, c, value)
+        else:
+            section.ClearCell(r, c)
+    elif kind == "empty":
+        section.ClearCell(r, c)
+
+
+def write_token(section, section_name, r, c, token, catalog):
+    """Write one CSV value into a cell."""
+    if token == u"":
+        section.ClearCell(r, c)
+        return
+    match = PARAM_RE.match(token)
+    if match:
+        current_cid = None
+        try:
+            current_cid = section.GetCellCategoryId(r, c)
+        except Exception:
+            pass
+        pid, cid = catalog.resolve(match.group(1), section, section_name, r,
+                                   current_cid)
+        section.SetCellParamIdAndCategoryId(r, c, pid, cid)
+    else:
+        section.SetCellText(r, c, token)
+
+
+def body_parameter_rows(section):
+    """Body rows that hold at least one parameter (the circuit rows)."""
+    rows = []
+    for r in section_rows(section):
+        for c in section_cols(section):
+            try:
+                if (section.GetCellType(r, c) in (CELL_PARAM, CELL_INHERITED)
+                        and is_valid_id(section.GetCellParamId(r, c))):
+                    rows.append(r)
+                    break
+            except Exception:
+                pass
+    return rows
+
+
+# =============================================================================
+# 1. EXPORT
+# =============================================================================
+def export_template(template, folder, catalog):
+    data = get_data(template)
+    name = element_name(template)
+    lines = [csv_line([u"#TEMPLATE", name, template_type_label(template)]),
+             csv_line([u"# Edit cells, keep the # lines. {Name} = parameter, "
+                       u"<merged>/<keep:..> are ignored on import."])]
+    for section_name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        cols = list(section_cols(section))
+        lines.append(u"")
+        lines.append(csv_line([u"#SECTION", section_name]))
+        lines.append(csv_line([u"#COLUMN"] + [u"C{}".format(c)
+                                             for c in cols]))
+        lines.append(csv_line(
+            [u"#WIDTH_MM"] +
+            [round(section.GetColumnWidth(c) * FT_TO_MM, 1) for c in cols]))
+        for r in section_rows(section):
+            lines.append(csv_line(
+                [u"R{}".format(r)] +
+                [cell_token(section, r, c, catalog) for c in cols]))
+    path = os.path.join(folder, safe_file_name(name) + u".csv")
+    with io.open(path, "w", encoding="utf-8-sig") as handle:
+        handle.write(u"\n".join(lines) + u"\n")
+    return path
+
+
+def run_export():
+    chosen = pick_templates("Export templates to CSV (Excel)",
+                            button="Export")
+    if not chosen:
+        return
+    folder = forms.pick_folder(title="Folder for the CSV files")
+    if not folder:
+        return
+    catalog = ParamCatalog()
+    paths = []
+    transaction = DB.Transaction(doc, "Read panel schedule templates")
+    transaction.Start()
+    try:
+        for item in chosen:
+            paths.append(export_template(item.template, folder, catalog))
+    finally:
+        transaction.RollBack()   # reading only - nothing is changed
+    output.print_md("## Exported {} template(s)".format(len(paths)))
+    for path in paths:
+        output.print_md(u"- `{}`".format(path))
+    output.print_md(
+        "Open in Excel, edit, **save as CSV (UTF-8)**, then use "
+        "*Import from Excel (CSV)*. Type parameters as `{Parameter Name}`.")
+    try:
+        os.startfile(folder)
+    except Exception:
+        pass
+
+
+# =============================================================================
+# 2. IMPORT
+# =============================================================================
+def parse_export_file(path):
+    with io.open(path, "r", encoding="utf-8-sig") as handle:
+        rows = csv_parse(handle.read())
+    result = {"template": None, "sections": {}}
+    current = None
+    for row in rows:
+        if not row or all(not v.strip() for v in row):
+            continue
+        key = row[0].strip()
+        if key == u"#TEMPLATE":
+            result["template"] = row[1].strip() if len(row) > 1 else None
+        elif key == u"#SECTION":
+            current = {"columns": [], "widths": [], "rows": {}}
+            result["sections"][row[1].strip()] = current
+        elif current is None:
+            continue
+        elif key == u"#COLUMN":
+            current["columns"] = [int(v.strip()[1:]) for v in row[1:]
+                                  if v.strip().upper().startswith(u"C")]
+        elif key == u"#WIDTH_MM":
+            current["widths"] = row[1:]
+        elif re.match(r"^R-?\d+$", key):
+            current["rows"][int(key[1:])] = row[1:]
+    return result
+
+
+def import_into_template(template, parsed, catalog, changes, problems):
+    data = get_data(template)
+    name = element_name(template)
+    for section_name, block in parsed["sections"].items():
+        section_type = SECTION_BY_NAME.get(section_name)
+        if section_type is None:
+            problems.append(u"{}: unknown section '{}'".format(
+                name, section_name))
+            continue
+        section = data.GetSectionData(section_type)
+        cols = list(section_cols(section))
+        file_cols = block["columns"] or cols
+        if file_cols != cols:
+            problems.append(
+                u"{} / {}: file has {} columns, template has {} - only "
+                u"matching columns are used".format(
+                    name, section_name, len(file_cols), len(cols)))
+        col_set = set(cols)
+        # widths
+        for index, value in enumerate(block["widths"]):
+            if index >= len(file_cols) or file_cols[index] not in col_set:
+                continue
+            c = file_cols[index]
+            try:
+                new_mm = float(value.replace(u",", u"."))
+            except ValueError:
+                continue
+            old_mm = section.GetColumnWidth(c) * FT_TO_MM
+            if abs(new_mm - old_mm) > 0.05:
+                try:
+                    section.SetColumnWidth(c, new_mm / FT_TO_MM)
+                    changes.append(u"{} / {} C{} width {:.1f} -> {:.1f} mm"
+                                   .format(name, section_name, c, old_mm,
+                                           new_mm))
+                except Exception as error:
+                    problems.append(u"{} / {} C{} width: {}".format(
+                        name, section_name, c, error))
+        # cells
+        valid_rows = set(section_rows(section))
+        for r, values in sorted(block["rows"].items()):
+            if r not in valid_rows:
+                problems.append(u"{} / {}: row R{} does not exist - "
+                                u"skipped".format(name, section_name, r))
+                continue
+            for index, new in enumerate(values):
+                if index >= len(file_cols) or file_cols[index] not in col_set:
+                    continue
+                c = file_cols[index]
+                new = new.strip()
+                old = cell_token(section, r, c, catalog)
+                if new == old or old == MERGED or new == MERGED \
+                        or new.startswith(KEEP_PREFIX) \
+                        or old.startswith(KEEP_PREFIX):
+                    continue
+                try:
+                    write_token(section, section_name, r, c, new, catalog)
+                    changes.append(u"{} / {} R{} C{}: '{}' -> '{}'".format(
+                        name, section_name, r, c, old, new))
+                except Exception as error:
+                    problems.append(u"{} / {} R{} C{} '{}': {}".format(
+                        name, section_name, r, c, new, error))
+    template.SetTableData(data)
+
+
+def run_import():
+    paths = forms.pick_file(file_ext="csv", multi_file=True,
+                            title="CSV files exported by this tool")
+    if not paths:
+        return
+    if isinstance(paths, str):
+        paths = [paths]
+    by_name = {}
+    for item in project_templates():
+        by_name.setdefault(item.name, []).append(item)
+
+    changes, problems = [], []
+    transaction = DB.Transaction(doc, "Import panel schedule templates")
+    transaction.Start()
+    try:
+        catalog = ParamCatalog()
+        catalog.harvest_templates([i.template for i in project_templates()])
+        catalog.add_project_parameters()
+        for path in paths:
+            try:
+                parsed = parse_export_file(path)
+            except Exception as error:
+                problems.append(u"{}: cannot read ({})".format(path, error))
+                continue
+            name = parsed["template"]
+            targets = by_name.get(name or u"", [])
+            if len(targets) != 1:
+                chosen = pick_templates(
+                    u"Template for '{}'".format(os.path.basename(path)),
+                    multiselect=False, button="Import into this")
+                if not chosen:
+                    problems.append(u"{}: skipped".format(path))
+                    continue
+                targets = [chosen]
+            import_into_template(targets[0].template, parsed, catalog,
+                                 changes, problems)
+
+        if not changes:
+            transaction.RollBack()
+            message = "No changes found in the CSV file(s)."
+            if problems:
+                message += "\n\nProblems:\n" + "\n".join(problems[:20])
+            forms.alert(message, title=TITLE)
+            return
+        summary = u"{} change(s):\n".format(len(changes)) + \
+            u"\n".join(changes[:25])
+        if len(changes) > 25:
+            summary += u"\n... and {} more (see output)".format(
+                len(changes) - 25)
+        if problems:
+            summary += u"\n\n{} problem(s) - see output.".format(
+                len(problems))
+        summary += u"\n\nKeep these changes?"
+        if forms.alert(summary, title=TITLE, yes=True, no=True):
+            transaction.Commit()
+            kept = True
+        else:
+            transaction.RollBack()
+            kept = False
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    output.print_md("## Import {}".format("done" if kept else "discarded"))
+    for line in changes:
+        output.print_md(u"- " + line)
+    if problems:
+        output.print_md("### Problems")
+        for line in problems:
+            output.print_md(u"- " + line)
+
+
+# =============================================================================
+# 3. COLUMN EDITOR (Body section)
+# =============================================================================
+class ColumnItem(object):
+    def __init__(self, column, width_mm, parameter):
+        self.column = column
+        self.width_mm = width_mm
+        self.parameter = parameter
+
+    @property
+    def display(self):
+        return u"C{:<3}  {:>6.1f} mm   {}".format(
+            self.column, self.width_mm, self.parameter or u"-")
+
+
+def describe_columns(section, catalog):
+    param_rows = body_parameter_rows(section)
+    items = []
+    for c in section_cols(section):
+        counts = {}
+        for r in param_rows:
+            try:
+                pid = section.GetCellParamId(r, c)
+            except Exception:
+                continue
+            if is_valid_id(pid):
+                name = catalog.name_of(pid)
+                counts[name] = counts.get(name, 0) + 1
+        parameter = max(counts, key=counts.get) if counts else u""
+        if len(counts) > 1:
+            parameter += u"  (+{} other)".format(len(counts) - 1)
+        items.append(ColumnItem(c, section.GetColumnWidth(c) * FT_TO_MM,
+                                parameter))
+    return items, param_rows
+
+
+ACTION_PARAM = "Set parameter"
+ACTION_WIDTH = "Set width"
+ACTION_INSERT_RIGHT = "Insert column to the right"
+ACTION_INSERT_LEFT = "Insert column to the left"
+ACTION_REMOVE = "Remove columns"
+ACTION_MOVE_LEFT = "Move column left"
+ACTION_MOVE_RIGHT = "Move column right"
+ACTION_DONE = "Finish"
+
+
+def swap_columns(section, a, b):
+    for r in section_rows(section):
+        if is_merged_child(section, r, a) or is_merged_child(section, r, b):
+            continue
+        snap_a = cell_snapshot(section, r, a)
+        snap_b = cell_snapshot(section, r, b)
+        if snap_a[0] == "keep" or snap_b[0] == "keep":
+            continue
+        write_snapshot(section, r, a, snap_b)
+        write_snapshot(section, r, b, snap_a)
+    width_a, width_b = section.GetColumnWidth(a), section.GetColumnWidth(b)
+    section.SetColumnWidth(a, width_b)
+    section.SetColumnWidth(b, width_a)
+
+
+def column_action(template, catalog, log):
+    """One round of the column editor. Returns False when finished."""
+    data = get_data(template)
+    section = data.GetSectionData(DB.SectionType.Body)
+    items, param_rows = describe_columns(section, catalog)
+    chosen = forms.SelectFromList.show(
+        items, name_attr="display", multiselect=True,
+        title=u"{} - circuit table columns (select, then pick an action)"
+        .format(element_name(template)),
+        button_name="Choose action", width=650, height=600)
+    if not chosen:
+        return False
+    action = forms.CommandSwitchWindow.show(
+        [ACTION_PARAM, ACTION_WIDTH, ACTION_INSERT_RIGHT, ACTION_INSERT_LEFT,
+         ACTION_REMOVE, ACTION_MOVE_LEFT, ACTION_MOVE_RIGHT, ACTION_DONE],
+        message=u"Columns: {}".format(
+            u", ".join(u"C{}".format(i.column) for i in chosen)))
+    if not action or action == ACTION_DONE:
+        return False
+    columns = sorted(i.column for i in chosen)
+    first_col, last_col = section.FirstColumnNumber, section.LastColumnNumber
+
+    if action == ACTION_PARAM:
+        if not param_rows:
+            forms.alert("No circuit rows with parameters were found in the "
+                        "Body section.", title=TITLE)
+            return True
+        include_builtins = forms.alert(
+            "List only parameters already used in templates and project "
+            "parameters, or also every Revit built-in parameter (slower)?",
+            title=TITLE, options=["Used + project", "Include built-in"]) \
+            == "Include built-in"
+        names = catalog.choices_for(section, "Body", param_rows[0],
+                                    include_builtins)
+        name = forms.SelectFromList.show(
+            names, title="Parameter for C" + ", C".join(
+                str(c) for c in columns),
+            multiselect=False, button_name="Use parameter",
+            width=500, height=600)
+        if not name:
+            return True
+        for c in columns:
+            for r in param_rows:
+                if is_merged_child(section, r, c):
+                    continue
+                pid, cid = catalog.resolve(name, section, "Body", r)
+                section.SetCellParamIdAndCategoryId(r, c, pid, cid)
+            log.append(u"{}: C{} parameter -> {}".format(
+                element_name(template), c, name))
+
+    elif action == ACTION_WIDTH:
+        value = forms.ask_for_string(
+            default=u"{:.1f}".format(chosen[0].width_mm),
+            prompt="Width in mm for C" + ", C".join(str(c) for c in columns),
+            title=TITLE)
+        if not value:
+            return True
+        width_mm = float(value.replace(",", "."))
+        for c in columns:
+            section.SetColumnWidth(c, width_mm / FT_TO_MM)
+            log.append(u"{}: C{} width -> {} mm".format(
+                element_name(template), c, width_mm))
+
+    elif action in (ACTION_INSERT_RIGHT, ACTION_INSERT_LEFT):
+        index = columns[-1] + 1 if action == ACTION_INSERT_RIGHT \
+            else columns[0]
+        if not section.CanInsertColumn(index):
+            forms.alert("Revit does not allow a column there.", title=TITLE)
+            return True
+        section.InsertColumn(index)
+        log.append(u"{}: column inserted at C{}".format(
+            element_name(template), index))
+
+    elif action == ACTION_REMOVE:
+        if len(columns) >= section.NumberOfColumns:
+            forms.alert("At least one column must remain.", title=TITLE)
+            return True
+        if not forms.alert("Remove column(s) C{}?".format(
+                ", C".join(str(c) for c in columns)),
+                title=TITLE, yes=True, no=True):
+            return True
+        for c in reversed(columns):
+            if section.CanRemoveColumn(c):
+                section.RemoveColumn(c)
+                log.append(u"{}: C{} removed".format(
+                    element_name(template), c))
+            else:
+                log.append(u"{}: C{} cannot be removed".format(
+                    element_name(template), c))
+
+    elif action in (ACTION_MOVE_LEFT, ACTION_MOVE_RIGHT):
+        if len(columns) != 1:
+            forms.alert("Select exactly one column to move.", title=TITLE)
+            return True
+        c = columns[0]
+        other = c - 1 if action == ACTION_MOVE_LEFT else c + 1
+        if other < first_col or other > last_col:
+            return True
+        swap_columns(section, c, other)
+        log.append(u"{}: C{} moved to C{}".format(
+            element_name(template), c, other))
+
+    template.SetTableData(data)
+    return True
+
+
+def run_column_editor():
+    item = pick_templates("Template whose circuit table columns to edit",
+                          multiselect=False, button="Edit columns")
+    if not item:
+        return
+    log = []
+    group = DB.TransactionGroup(doc, "Panel template column editor")
+    group.Start()
+    try:
+        catalog = None
+        while True:
+            transaction = DB.Transaction(doc, "Edit panel template columns")
+            transaction.Start()
+            try:
+                if catalog is None:
+                    catalog = ParamCatalog()
+                    catalog.harvest_templates(
+                        [i.template for i in project_templates()])
+                    catalog.add_project_parameters()
+                carry_on = column_action(item.template, catalog, log)
+                transaction.Commit()
+            except Exception as error:
+                if transaction.GetStatus() == DB.TransactionStatus.Started:
+                    transaction.RollBack()
+                forms.alert(u"That change failed and was undone:\n{}"
+                            .format(error), title=TITLE, warn_icon=True)
+                carry_on = True
+            if not carry_on:
+                break
+        if log and forms.alert(
+                u"{} change(s) made:\n{}\n\nKeep them?".format(
+                    len(log), u"\n".join(log[-25:])),
+                title=TITLE, yes=True, no=True):
+            group.Assimilate()
+            output.print_md("## Column editor - changes kept")
+            for line in log:
+                output.print_md(u"- " + line)
+        else:
+            group.RollBack()
+    except Exception:
+        if group.GetStatus() == DB.TransactionStatus.Started:
+            group.RollBack()
+        raise
+
+
+# =============================================================================
+# 4. COPY LAYOUT TO MANY
+# =============================================================================
+def run_copy_layout():
+    sources = []
+    for open_doc in revit.docs:
+        if open_doc.IsFamilyDocument or open_doc.IsLinked:
+            continue
+        sources.extend(project_templates(open_doc))
+    source = pick_templates("SOURCE template (from any open project)",
+                            multiselect=False, items=sources,
+                            button="Use as source")
+    if not source:
+        return
+    targets = [i for i in project_templates()
+               if i.template.Id != source.template.Id or source.doc is not doc]
+    targets = [i for i in targets
+               if i.template.GetPanelScheduleType()
+               == source.template.GetPanelScheduleType()]
+    if not targets:
+        forms.alert(u"No other {} templates in this project.".format(
+            source.type_label), title=TITLE)
+        return
+    chosen = pick_templates(
+        u"Copy layout of '{}' onto (same type only)".format(source.name),
+        items=targets, button="Copy layout")
+    if not chosen:
+        return
+    if not forms.alert(
+            u"Replace the complete layout (sections, columns, parameters, "
+            u"widths, formatting, options) of {} template(s) with "
+            u"'{}'?\nTemplate names are kept. Panel schedules using them "
+            u"will update.".format(len(chosen), source.name),
+            title=TITLE, yes=True, no=True):
+        return
+    done, failed = [], []
+    transaction = DB.Transaction(doc, "Copy panel template layout")
+    transaction.Start()
+    try:
+        for item in chosen:
+            sub = DB.SubTransaction(doc)
+            sub.Start()
+            try:
+                name = item.name
+                item.template.CopyFrom(source.doc, source.template)
+                if element_name(item.template) != name:
+                    item.template.Name = name
+                sub.Commit()
+                done.append(name)
+            except Exception as error:
+                if sub.GetStatus() == DB.TransactionStatus.Started:
+                    sub.RollBack()
+                failed.append(u"{}: {}".format(item.name, error))
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    output.print_md(u"## Layout of '{}' copied to {} template(s)".format(
+        source.name, len(done)))
+    for name in done:
+        output.print_md(u"- " + name)
+    if failed:
+        output.print_md("### Failed")
+        for line in failed:
+            output.print_md(u"- " + line)
+
+
+# =============================================================================
+# 5. BULK FORMATTING
+# =============================================================================
+KEEP = "(keep)"
+
+
+def current_style_hint(template):
+    """Font name / size of the first Body cell, shown as a hint."""
+    transaction = DB.Transaction(doc, "Read template style")
+    transaction.Start()
+    try:
+        section = get_data(template).GetSectionData(DB.SectionType.Body)
+        style = section.GetTableCellStyle(section.FirstRowNumber,
+                                          section.FirstColumnNumber)
+        return style.FontName, style.TextSize
+    except Exception:
+        return u"?", u"?"
+    finally:
+        transaction.RollBack()
+
+
+def ask_formatting(font_hint, size_hint):
+    from pyrevit.forms import FlexForm, Label, ComboBox, TextBox, CheckBox, \
+        Button, Separator
+    on_off = [KEEP, "On", "Off"]
+    components = [
+        Label("Sections:"),
+        CheckBox("sec_Header", "Header"),
+        CheckBox("sec_Body", "Body (circuit table)", default=True),
+        CheckBox("sec_Summary", "Summary"),
+        CheckBox("sec_Footer", "Footer"),
+        Label("Cells:"),
+        ComboBox("cells", ["All cells", "Parameter cells only",
+                           "Text cells only"], default="All cells"),
+        Label("Columns (e.g. 1-3, 7; blank = all):"),
+        TextBox("columns", Text=""),
+        Separator(),
+        Label(u"Font name (blank = keep; now: {}):".format(font_hint)),
+        TextBox("font", Text=""),
+        Label(u"Text size (blank = keep; same units as now: {}):".format(
+            size_hint)),
+        TextBox("size", Text=""),
+        Label("Bold:"), ComboBox("bold", on_off, default=KEEP),
+        Label("Italic:"), ComboBox("italic", on_off, default=KEEP),
+        Label("Underline:"), ComboBox("underline", on_off, default=KEEP),
+        Label("Horizontal alignment:"),
+        ComboBox("halign", [KEEP, "Left", "Center", "Right"], default=KEEP),
+        Label("Vertical alignment:"),
+        ComboBox("valign", [KEEP, "Top", "Middle", "Bottom"], default=KEEP),
+        Label("Text colour (#RRGGBB or R,G,B; blank = keep):"),
+        TextBox("text_color", Text=""),
+        Label("Background colour (#RRGGBB or R,G,B; blank = keep):"),
+        TextBox("back_color", Text=""),
+        Separator(),
+        Button("Apply"),
+    ]
+    form = FlexForm(TITLE + " - bulk formatting", components)
+    form.show()
+    return form.values
+
+
+def apply_style(section, r, c, settings):
+    if is_merged_child(section, r, c):
+        return False
+    try:
+        if not section.AllowOverrideCellStyle(r, c):
+            return False
+    except Exception:
+        pass
+    style = section.GetTableCellStyle(r, c)
+    options = style.GetCellStyleOverrideOptions()
+    if settings["font"]:
+        style.FontName = settings["font"]
+        options.Font = True
+    if settings["size"] is not None:
+        style.TextSize = settings["size"]
+        options.FontSize = True
+    for key, attr, option in (("bold", "IsFontBold", "Bold"),
+                              ("italic", "IsFontItalic", "Italics"),
+                              ("underline", "IsFontUnderline", "Underline")):
+        if settings[key] is not None:
+            setattr(style, attr, settings[key])
+            setattr(options, option, True)
+    if settings["halign"] is not None:
+        style.FontHorizontalAlignment = settings["halign"]
+        options.HorizontalAlignment = True
+    if settings["valign"] is not None:
+        style.FontVerticalAlignment = settings["valign"]
+        options.VerticalAlignment = True
+    if settings["text_color"] is not None:
+        style.TextColor = settings["text_color"]
+        options.FontColor = True
+    if settings["back_color"] is not None:
+        style.BackgroundColor = settings["back_color"]
+        options.BackgroundColor = True
+    style.SetCellStyleOverrideOptions(options)
+    section.SetCellStyle(r, c, style)
+    return True
+
+
+def run_bulk_formatting():
+    chosen = pick_templates("Templates to format", button="Next")
+    if not chosen:
+        return
+    font_hint, size_hint = current_style_hint(chosen[0].template)
+    values = ask_formatting(font_hint, size_hint)
+    if not values:
+        return
+
+    def on_off(value):
+        return None if value == KEEP else (value == "On")
+
+    try:
+        settings = {
+            "font": (values.get("font") or u"").strip(),
+            "size": float(values["size"].replace(",", "."))
+            if (values.get("size") or u"").strip() else None,
+            "bold": on_off(values.get("bold")),
+            "italic": on_off(values.get("italic")),
+            "underline": on_off(values.get("underline")),
+            "halign": None if values.get("halign") in (None, KEEP) else
+            getattr(DB.HorizontalAlignmentStyle, values["halign"]),
+            "valign": None if values.get("valign") in (None, KEEP) else
+            getattr(DB.VerticalAlignmentStyle, values["valign"]),
+            "text_color": parse_hex_color(values.get("text_color")),
+            "back_color": parse_hex_color(values.get("back_color")),
+        }
+    except Exception as error:
+        forms.alert(u"Invalid value: {}".format(error), title=TITLE)
+        return
+    if all(v in (None, u"") for v in settings.values()):
+        forms.alert("Nothing to change - every option is '(keep)'.",
+                    title=TITLE)
+        return
+    section_names = [name for name, _ in SECTIONS
+                     if values.get("sec_" + name)]
+    if not section_names:
+        forms.alert("Tick at least one section.", title=TITLE)
+        return
+    cells_mode = values.get("cells", "All cells")
+
+    count, failed = 0, []
+    transaction = DB.Transaction(doc, "Bulk format panel templates")
+    transaction.Start()
+    try:
+        for item in chosen:
+            data = get_data(item.template)
+            for section_name in section_names:
+                section = data.GetSectionData(SECTION_BY_NAME[section_name])
+                if section is None:
+                    continue
+                columns = parse_column_list(values.get("columns"),
+                                            section_cols(section))
+                for r in section_rows(section):
+                    for c in columns:
+                        try:
+                            cell_type = section.GetCellType(r, c)
+                            if cells_mode == "Parameter cells only" and \
+                                    cell_type not in (CELL_PARAM,
+                                                      CELL_INHERITED):
+                                continue
+                            if cells_mode == "Text cells only" and \
+                                    cell_type != CELL_TEXT:
+                                continue
+                            if apply_style(section, r, c, settings):
+                                count += 1
+                        except Exception as error:
+                            failed.append(u"{} / {} R{} C{}: {}".format(
+                                item.name, section_name, r, c, error))
+            item.template.SetTableData(data)
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    output.print_md(u"## Formatted {} cell(s) in {} template(s)".format(
+        count, len(chosen)))
+    if failed:
+        output.print_md(u"### {} cell(s) could not be formatted".format(
+            len(failed)))
+        for line in failed[:200]:
+            output.print_md(u"- " + line)
+
+
+# =============================================================================
+# Menu
+# =============================================================================
+if doc.IsFamilyDocument:
+    forms.alert("Panel schedule templates exist only in project documents.",
+                title=TITLE, exitscript=True)
+
+TOOLS = [
+    ("1. Export to Excel (CSV)", run_export),
+    ("2. Import from Excel (CSV)", run_import),
+    ("3. Column editor (circuit table)", run_column_editor),
+    ("4. Copy layout to many templates", run_copy_layout),
+    ("5. Bulk formatting", run_bulk_formatting),
+]
+choice = forms.CommandSwitchWindow.show(
+    [name for name, _ in TOOLS], message="Panel schedule templates:")
+if choice:
+    dict(TOOLS)[choice]()
