@@ -47,6 +47,10 @@ __doc__ = (
 #        Font, text size, bold / italic / underline, horizontal and vertical
 #        alignment, text and background colour for chosen sections, chosen
 #        columns and all / parameter / text cells, in many templates at once.
+#        Border line styles (the project's Line Styles) on every side of each
+#        cell, only the outline of the chosen area, only the lines inside it,
+#        or just horizontal / vertical / one side - plus the borders around
+#        the whole schedule and around each section.
 #
 # MODIFIES THE MODEL - every tool works in one undoable step (Ctrl+Z).
 # Panel schedules using an edited template are updated by Revit.
@@ -1049,6 +1053,72 @@ def run_copy_layout():
 # 5. BULK FORMATTING
 # =============================================================================
 KEEP = "(keep)"
+NO_LINE = "(no line)"
+
+SIDES_ALL = "Every cell - all four sides"
+SIDES_OUTLINE = "Outline of the area only"
+SIDES_INSIDE = "Inside lines only (between cells)"
+SIDES_H = "Every cell - top + bottom (horizontal lines)"
+SIDES_V = "Every cell - left + right (vertical lines)"
+SIDES_TOP = "Every cell - top"
+SIDES_BOTTOM = "Every cell - bottom"
+SIDES_LEFT = "Every cell - left"
+SIDES_RIGHT = "Every cell - right"
+SIDE_CHOICES = [SIDES_ALL, SIDES_OUTLINE, SIDES_INSIDE, SIDES_H, SIDES_V,
+                SIDES_TOP, SIDES_BOTTOM, SIDES_LEFT, SIDES_RIGHT]
+FIXED_SIDES = {
+    SIDES_ALL: ("top", "bottom", "left", "right"),
+    SIDES_H: ("top", "bottom"),
+    SIDES_V: ("left", "right"),
+    SIDES_TOP: ("top",),
+    SIDES_BOTTOM: ("bottom",),
+    SIDES_LEFT: ("left",),
+    SIDES_RIGHT: ("right",),
+}
+BORDER_PROPS = {   # side -> (TableCellStyle property, override option)
+    "top": ("BorderTopLineStyle", "BorderTopLineStyle"),
+    "bottom": ("BorderBottomLineStyle", "BorderBottomLineStyle"),
+    "left": ("BorderLeftLineStyle", "BorderLeftLineStyle"),
+    "right": ("BorderRightLineStyle", "BorderRightLineStyle"),
+}
+
+
+def line_styles():
+    """Line style name -> GraphicsStyle id (the project's Lines
+    subcategories, the same list as Manage > Additional Settings > Line
+    Styles). Cell borders take GraphicsStyle element ids."""
+    result = {}
+    lines = DB.Category.GetCategory(doc, DB.BuiltInCategory.OST_Lines)
+    for sub in lines.SubCategories:
+        try:
+            style = sub.GetGraphicsStyle(DB.GraphicsStyleType.Projection)
+            if style is not None:
+                result[sub.Name] = style.Id
+        except Exception:
+            pass
+    return result
+
+
+def border_sides(section, r, c, mode, area_rows, area_cols):
+    """Which sides of cell (r, c) get the border line for this mode.
+    The area is all rows of the section x the chosen columns; a merged cell
+    counts with its full extent."""
+    if mode in FIXED_SIDES:
+        return FIXED_SIDES[mode]
+    try:
+        merged = section.GetMergedCell(r, c)
+        bottom, right = merged.Bottom, merged.Right
+    except Exception:
+        bottom, right = r, c
+    on_edge = {
+        "top": r == area_rows[0],
+        "bottom": bottom >= area_rows[-1],
+        "left": (c - 1) not in area_cols,
+        "right": (right + 1) not in area_cols,
+    }
+    if mode == SIDES_OUTLINE:
+        return tuple(side for side, edge in on_edge.items() if edge)
+    return tuple(side for side, edge in on_edge.items() if not edge)
 
 
 def current_style_hint(template):
@@ -1066,7 +1136,7 @@ def current_style_hint(template):
         transaction.RollBack()
 
 
-def ask_formatting(font_hint, size_hint):
+def ask_formatting(font_hint, size_hint, style_names):
     from pyrevit.forms import FlexForm, Label, ComboBox, TextBox, CheckBox, \
         Button, Separator
     on_off = [KEEP, "On", "Off"]
@@ -1099,6 +1169,15 @@ def ask_formatting(font_hint, size_hint):
         Label("Background colour (#RRGGBB or R,G,B; blank = keep):"),
         TextBox("back_color", Text=""),
         Separator(),
+        Label("Cell border line style:"),
+        ComboBox("border", [KEEP, NO_LINE] + style_names, default=KEEP),
+        Label("Border on:"),
+        ComboBox("border_sides", SIDE_CHOICES, default=SIDES_ALL),
+        Label("Border around the whole schedule (instances / sheets):"),
+        ComboBox("border_schedule", [KEEP] + style_names, default=KEEP),
+        Label("Border around each section (instances / sheets):"),
+        ComboBox("border_sections", [KEEP] + style_names, default=KEEP),
+        Separator(),
         Button("Apply"),
     ]
     form = FlexForm(TITLE + " - bulk formatting", components)
@@ -1106,7 +1185,7 @@ def ask_formatting(font_hint, size_hint):
     return form.values
 
 
-def apply_style(section, r, c, settings):
+def apply_style(section, r, c, settings, sides=()):
     if is_merged_child(section, r, c):
         return False
     try:
@@ -1140,6 +1219,11 @@ def apply_style(section, r, c, settings):
     if settings["back_color"] is not None:
         style.BackgroundColor = settings["back_color"]
         options.BackgroundColor = True
+    if settings["border"] is not None:
+        for side in sides:
+            prop, option = BORDER_PROPS[side]
+            setattr(style, prop, settings["border"])
+            setattr(options, option, True)
     style.SetCellStyleOverrideOptions(options)
     section.SetCellStyle(r, c, style)
     return True
@@ -1150,7 +1234,9 @@ def run_bulk_formatting():
     if not chosen:
         return
     font_hint, size_hint = current_style_hint(chosen[0].template)
-    values = ask_formatting(font_hint, size_hint)
+    styles = line_styles()
+    values = ask_formatting(font_hint, size_hint,
+                            sorted(styles, key=lambda n: n.lower()))
     if not values:
         return
 
@@ -1172,10 +1258,23 @@ def run_bulk_formatting():
             "text_color": parse_hex_color(values.get("text_color")),
             "back_color": parse_hex_color(values.get("back_color")),
         }
+        border = values.get("border") or KEEP
+        settings["border"] = None if border == KEEP else (
+            DB.ElementId.InvalidElementId if border == NO_LINE
+            else styles[border])
+        schedule_border = values.get("border_schedule") or KEEP
+        sections_border = values.get("border_sections") or KEEP
+        schedule_border = None if schedule_border == KEEP \
+            else styles[schedule_border]
+        sections_border = None if sections_border == KEEP \
+            else styles[sections_border]
     except Exception as error:
         forms.alert(u"Invalid value: {}".format(error), title=TITLE)
         return
-    if all(v in (None, u"") for v in settings.values()):
+    border_mode = values.get("border_sides") or SIDES_ALL
+    cell_changes = any(v not in (None, u"") for v in settings.values())
+    if not cell_changes and schedule_border is None \
+            and sections_border is None:
         forms.alert("Nothing to change - every option is '(keep)'.",
                     title=TITLE)
         return
@@ -1192,13 +1291,23 @@ def run_bulk_formatting():
     try:
         for item in chosen:
             data = get_data(item.template)
-            for section_name in section_names:
+            try:
+                if schedule_border is not None:
+                    data.SetBorderAroundSchedule(schedule_border)
+                if sections_border is not None:
+                    data.SetBorderAroundSections(sections_border)
+            except Exception as error:
+                failed.append(u"{}: schedule / section border: {}".format(
+                    item.name, error))
+            for section_name in section_names if cell_changes else []:
                 section = data.GetSectionData(SECTION_BY_NAME[section_name])
-                if section is None:
+                if section is None or section.NumberOfRows == 0:
                     continue
                 columns = parse_column_list(values.get("columns"),
                                             section_cols(section))
-                for r in section_rows(section):
+                area_rows = list(section_rows(section))
+                area_cols = set(columns)
+                for r in area_rows:
                     for c in columns:
                         try:
                             cell_type = section.GetCellType(r, c)
@@ -1209,7 +1318,10 @@ def run_bulk_formatting():
                             if cells_mode == "Text cells only" and \
                                     cell_type != CELL_TEXT:
                                 continue
-                            if apply_style(section, r, c, settings):
+                            sides = border_sides(section, r, c, border_mode,
+                                                 area_rows, area_cols) \
+                                if settings["border"] is not None else ()
+                            if apply_style(section, r, c, settings, sides):
                                 count += 1
                         except Exception as error:
                             failed.append(u"{} / {} R{} C{}: {}".format(
