@@ -18,6 +18,7 @@ Panel schedule tools for Revit 2024 (also 2023 - 2027).
 | Template Editor | Template tools from a menu |
 | Schedule Manager | Switch / create schedules, auto by panel name |
 | Bulk Delete Templates | Delete templates, skip or reassign used ones |
+| Load Calcs | Your formulas from an Excel sheet, written to panel / circuit parameters |
 
 All buttons share the code in `lib/panelsched/`:
 
@@ -25,7 +26,34 @@ All buttons share the code in `lib/panelsched/`:
   formatting (incl. borders), grid editor, list available parameters
 - `manager.py` - switch schedules, create missing, auto by panel name
 - `delete.py` - bulk delete with reassign
+- `calc.py` - load calculations from a formula sheet
 - `hub.py` - the tabbed Panel Tools window
+
+## Load calculations (diversified load etc.)
+
+Revit cannot create formulas in panel schedules from a script, so Panel
+Tools calculates them itself. Start from
+`Panel load formulas (starter).csv` (or *New starter sheet* in the
+Calculations tab), edit it in Excel and save as CSV UTF-8:
+
+| Enabled | Applies to | Target parameter | Formula | Unit | Decimals |
+|---|---|---|---|---|---|
+| Yes | Panel | JAC_EL_TCL_kVA | `{Total Connected:kVA}` | kVA | 2 |
+| Yes | Panel | JAC_EL_TDL_kVA | `{JAC_EL_MDL_kVA} * {JAC_EL_OverallDiversityFactor}` | kVA | 2 |
+| Yes | Circuit | JAC_EL_DesignCurrent_A | `if({Number of Poles} = 3, {Apparent Load:VA} / (sqrt(3) * 400), {Apparent Load:VA} / 230)` | A | 1 |
+
+- `{Parameter}` or `{Parameter:kVA}` (units VA kVA W kW A kA V mm m);
+  `{@RBS_ELEC_PANEL_TOTALLOAD_PARAM}` for a built-in parameter in any
+  Revit language.
+- `+ - * / ^ ( )`, comparisons, `sqrt abs round min max ceil floor`,
+  `if(condition, yes, no)`, and for panel rows `sum_circuits(...)`,
+  `max_circuits(...)`, `count_circuits()`.
+- Rows run top to bottom and can use earlier targets; circuit rows run
+  before panel rows.
+- Target parameters must exist: add them as shared parameters to
+  Electrical Equipment (panel rows) or Electrical Circuits (circuit rows),
+  then show them in templates as `{Target parameter}`.
+- Never start a formula with `=` in Excel.
 
 Every action shows its changes first and is a single Undo (Ctrl+Z).
 Test on a copy of a project first.

@@ -9,6 +9,9 @@ Tabs:
     Format      bulk formatting of selected, copy a layout onto selected
     Schedules   auto by panel name with rules, preview and apply inside the
                 window; switch schedules; create missing schedules
+    Calculations  your formulas from an Excel sheet (diversified load,
+                currents...) calculated per panel / circuit and written to
+                parameters the schedules show
     Clean up    delete selected templates (skip or reassign used ones)
     Help        the recommended workflow
 Each action opens the same dialogs as the separate buttons, shows its
@@ -18,7 +21,9 @@ changes first and is one Undo (Ctrl+Z).
 import System
 from pyrevit import forms, revit
 
-from panelsched import delete, editor, manager
+import os
+
+from panelsched import calc, delete, editor, manager
 
 TITLE = "Panel Tools"
 
@@ -180,6 +185,43 @@ XAML = """
             </Grid>
           </DockPanel>
         </TabItem>
+        <TabItem Header="  Calculations  ">
+          <DockPanel Margin="14">
+            <StackPanel DockPanel.Dock="Top">
+              <TextBlock Style="{StaticResource Head}"
+                         Text="Your formulas from Excel (diversified load, currents, ...)"/>
+              <TextBlock Style="{StaticResource Note}"
+                         Text="One row per requirement in the formula sheet: Enabled, Applies to (Panel / Circuit), Target parameter, Formula, Unit, Decimals. Example: {JAC_EL_MDL_kVA} * {JAC_EL_OverallDiversityFactor}. The values are written to the target parameters; show them in templates as {Target parameter}. Run again whenever loads change."/>
+              <DockPanel Margin="0,0,0,6">
+                <Button DockPanel.Dock="Right" Content="Open in Excel"
+                        Click="calc_open_click" Margin="8,0,0,0"/>
+                <Button DockPanel.Dock="Right" Content="New starter sheet..."
+                        Click="calc_new_click" Margin="8,0,0,0"/>
+                <Button DockPanel.Dock="Right" Content="Browse..."
+                        Click="calc_browse_click" Margin="8,0,0,0"/>
+                <TextBox x:Name="calc_path" IsReadOnly="True"
+                         VerticalContentAlignment="Center"/>
+              </DockPanel>
+              <WrapPanel Margin="0,0,0,6">
+                <TextBlock Text="Panels whose name contains (blank = all):"
+                           VerticalAlignment="Center" Margin="0,0,6,8"/>
+                <TextBox x:Name="calc_filter" Width="160" Margin="0,0,12,8"
+                         VerticalContentAlignment="Center"/>
+                <Button Content="Preview" Click="calc_preview_click"
+                        FontWeight="Bold"/>
+                <Button x:Name="calc_apply_button" Content="Write values"
+                        Click="calc_apply_click" IsEnabled="False"/>
+              </WrapPanel>
+              <TextBlock x:Name="calc_text" TextWrapping="Wrap"
+                         Margin="0,0,0,6"
+                         Text="Pick or create a formula sheet, then Preview."/>
+            </StackPanel>
+            <DataGrid x:Name="calc_grid" AutoGenerateColumns="True"
+                      IsReadOnly="True" CanUserAddRows="False"
+                      HeadersVisibility="Column"
+                      GridLinesVisibility="Horizontal"/>
+          </DockPanel>
+        </TabItem>
         <TabItem Header="  Clean up  ">
           <StackPanel Margin="14">
             <TextBlock Style="{StaticResource Head}"
@@ -252,11 +294,14 @@ class PanelToolsWindow(forms.WPFWindow):
         self.rules_box.Text = manager.get_saved_rules()
         self._loading_rules = False
         self.title_text.Text = u"Panel Tools - {}".format(revit.doc.Title)
+        calc.bind()
+        self.calc_rows = None
+        self.calc_path.Text = calc.get_sheet_path() or u""
         self.refresh()
 
     # ---- data ---------------------------------------------------------------
     def refresh(self, keep_ids=None):
-        for module in (editor, manager, delete):
+        for module in (editor, manager, delete, calc):
             module.bind()
         keep_ids = keep_ids if keep_ids is not None else self.selected_ids()
         templates, with_schedule, without_schedule = manager.collect()
@@ -451,6 +496,102 @@ class PanelToolsWindow(forms.WPFWindow):
     def create_click(self, sender, args):
         self.run_tool("Create schedules", manager.run_create)
 
+    # ---- Calculations ------------------------------------------------------
+    def _calc_sheet(self):
+        path = (self.calc_path.Text or u"").strip()
+        if not path or not os.path.exists(path):
+            forms.alert("Pick a formula sheet (Browse) or create one (New "
+                        "starter sheet) first.", title=TITLE)
+            return None
+        return path
+
+    def _calc_reset(self):
+        self.calc_rows = None
+        self.calc_apply_button.IsEnabled = False
+
+    def calc_browse_click(self, sender, args):
+        path = forms.pick_file(file_ext="csv", title="Formula sheet (CSV)")
+        if path:
+            calc.save_sheet_path(path)
+            self.calc_path.Text = path
+            self._calc_reset()
+
+    def calc_new_click(self, sender, args):
+        path = forms.save_file(file_ext="csv",
+                               default_name="Panel load formulas")
+        if not path:
+            return
+        calc.write_starter(path)
+        calc.save_sheet_path(path)
+        self.calc_path.Text = path
+        self._calc_reset()
+        self.calc_text.Text = (
+            u"Starter sheet created with examples (TCL, MDL, demand factor, "
+            u"diversified load and current, circuit design current). Rename "
+            u"the JAC_EL_ parameters to yours in Excel, save as CSV UTF-8, "
+            u"then Preview.")
+        self.calc_open_click(None, None)
+
+    def calc_open_click(self, sender, args):
+        path = self._calc_sheet()
+        if path:
+            try:
+                os.startfile(path)
+            except Exception as error:
+                forms.alert(u"Cannot open: {}".format(error), title=TITLE)
+
+    def _show_calc(self, results):
+        from System.Data import DataTable
+        table = DataTable("calc")
+        for column in ("Panel", "Circuit", "Target", "Value", "Status"):
+            table.Columns.Add(column)
+        for r in results:
+            table.Rows.Add(System.Array[System.Object](
+                [r["panel"], r["circuit"], r["target"], r["value"],
+                 r["status"]]))
+        self.calc_grid.ItemsSource = table.DefaultView
+
+    def calc_preview_click(self, sender, args):
+        path = self._calc_sheet()
+        if not path:
+            return
+        calc.bind()
+        try:
+            rows = calc.read_sheet(path)
+            results = calc.calculate(rows, self.calc_filter.Text or u"")
+        except Exception as error:
+            forms.alert(u"Cannot read the formula sheet:\n{}".format(error),
+                        title=TITLE, warn_icon=True)
+            return
+        self._show_calc(results)
+        ok = len([r for r in results if r["status"] == u"ok"])
+        self.calc_rows = rows if ok else None
+        self.calc_apply_button.IsEnabled = bool(ok)
+        self.calc_text.Text = (
+            u"{} value(s) ready to write, {} row(s) with a problem (see "
+            u"Status). Nothing is written until you click Write values."
+            .format(ok, len(results) - ok))
+
+    def calc_apply_click(self, sender, args):
+        if not self.calc_rows:
+            return
+        if not forms.alert("Write the calculated values to the panels and "
+                           "circuits?", title=TITLE, yes=True, no=True):
+            return
+        try:
+            results = calc.apply(self.calc_rows, self.calc_filter.Text or u"")
+            calc.report(results, "Load calculations written")
+            self._show_calc(results)
+            ok = len([r for r in results if r["status"] == u"ok"])
+            self.calc_text.Text = (
+                u"Written: {} value(s). {} problem(s). One Ctrl+Z undoes "
+                u"it.".format(ok, len(results) - ok))
+            self.status(u"Load calculations written: {} value(s).".format(ok))
+        except Exception as error:
+            forms.alert(u"Failed, nothing written:\n{}".format(error),
+                        title=TITLE, warn_icon=True)
+        self._calc_reset()
+
     # ---- Clean up ----------------------------------------------------------
     def delete_selected_click(self, sender, args):
         ids = self.selected_ids()
@@ -464,7 +605,7 @@ class PanelToolsWindow(forms.WPFWindow):
 
 
 def show():
-    for module in (editor, manager, delete):
+    for module in (editor, manager, delete, calc):
         module.bind()
     if revit.doc.IsFamilyDocument:
         forms.alert("Panel schedules exist only in project documents.",
