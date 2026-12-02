@@ -68,6 +68,13 @@ __doc__ = (
 #       same panel type to this template.
 #     - Previewing a real panel re-generates it first, so the preview shows
 #       what Revit will show. Cancel rolls all of it back.
+#     - Every update is CHECKED cell by cell against the template (text,
+#       parameter, shading, font, alignment, borders). Anything the
+#       re-generation did not bring across is copied straight into the
+#       schedule cells and checked again; what still differs is listed
+#       (status bar / dialog / output window). "Check schedules" runs the
+#       same comparison without changing anything.
+#   The window title shows the script version (v1.7).
 #
 # How changes are kept safe
 #   The whole session runs inside one TransactionGroup:
@@ -138,6 +145,7 @@ doc = revit.doc
 uidoc = revit.uidoc
 
 TITLE = "Panel Schedule Template Editor"
+VERSION = "1.7"
 FEET_TO_MM = 304.8
 PX_PER_MM = 2.8              # preview drawing scale at 100 % zoom
 MAX_SUGGESTIONS = 10
@@ -430,6 +438,223 @@ def schedules_using(document, template_keys):
     return found
 
 
+_LOOK_FIELDS = ("background", "text_colour", "bold", "italic", "underline",
+                "align")
+FIELD_NAMES = {"text": "text", "param": "parameter", "background": "shading",
+               "text_colour": "text colour", "bold": "bold",
+               "italic": "italic", "underline": "underline",
+               "align": "alignment"}
+
+
+def cell_signature(section, row, col):
+    """What a person sees in one cell: text or parameter, shading, font,
+    alignment and border line styles."""
+    sig = {}
+    try:
+        cell_type = str(section.GetCellType(row, col))
+    except Exception:
+        cell_type = ""
+    if "Parameter" in cell_type:
+        try:
+            sig["param"] = element_id_value(section.GetCellParamId(row, col))
+        except Exception:
+            pass
+    else:
+        try:
+            sig["text"] = section.GetCellText(row, col) or ""
+        except Exception:
+            pass
+    try:
+        style = section.GetTableCellStyle(row, col)
+    except Exception:
+        style = None
+    look = style_look(style)
+    background = look["background"]
+    sig["background"] = None if background == (255, 255, 255) else background
+    sig["text_colour"] = look["text"]
+    for key in ("bold", "italic", "underline", "align"):
+        sig[key] = look[key]
+    sig["edges"] = look["edges"]
+    return sig
+
+
+def section_anchors(section):
+    """(row, col) of every cell, merged cells once (their top-left)."""
+    try:
+        rows = range(section.FirstRowNumber, section.LastRowNumber + 1)
+        cols = range(section.FirstColumnNumber,
+                     section.LastColumnNumber + 1)
+    except Exception:
+        return []
+    covered, found = set(), []
+    for row in rows:
+        for col in cols:
+            if (row, col) in covered:
+                continue
+            found.append((row, col))
+            try:
+                merged = section.GetMergedCell(row, col)
+                if merged.Top == row and merged.Left == col and (
+                        merged.Bottom != row or merged.Right != col):
+                    for r in range(row, merged.Bottom + 1):
+                        for c in range(col, merged.Right + 1):
+                            covered.add((r, c))
+            except Exception:
+                pass
+    return found
+
+
+def compare_schedule(template, view):
+    """Cells where the panel schedule does not look like its template:
+    ([(section, row, col, field, template value, schedule value, address)],
+     [sections not compared, with the reason])."""
+    diffs, skipped = [], []
+    template_data, view_data = template.GetTableData(), view.GetTableData()
+    for name in SECTION_NAMES:
+        st = section_type(name)
+        ours = safe(lambda: template_data.GetSectionData(st))
+        theirs = safe(lambda: view_data.GetSectionData(st))
+        if ours is None or theirs is None:
+            continue
+        size = (safe(lambda: ours.NumberOfRows, 0),
+                safe(lambda: ours.NumberOfColumns, 0))
+        their_size = (safe(lambda: theirs.NumberOfRows, 0),
+                      safe(lambda: theirs.NumberOfColumns, 0))
+        if size[0] <= 0:
+            continue
+        if size != their_size:
+            skipped.append(u"{}: {} x {} cells in the template, {} x {} in "
+                           u"the schedule".format(name, size[0], size[1],
+                                                  their_size[0],
+                                                  their_size[1]))
+            continue
+        row0, col0 = ours.FirstRowNumber, ours.FirstColumnNumber
+        for row, col in section_anchors(ours):
+            a = cell_signature(ours, row, col)
+            b = cell_signature(theirs, row, col)
+            address = u"{} {}{}".format(name, column_letter(col - col0),
+                                        row - row0 + 1)
+            for field in ("text", "param") + _LOOK_FIELDS:
+                if field in ("text", "param") and field not in a:
+                    continue
+                if a.get(field) != b.get(field):
+                    diffs.append((name, row, col, field, a.get(field),
+                                  b.get(field), address))
+            for side in BORDER_SIDES:
+                mine = a["edges"][side]
+                if mine is not None and mine != b["edges"][side]:
+                    diffs.append((name, row, col, "edge:" + side, mine,
+                                  b["edges"][side], address))
+    return diffs, skipped
+
+
+def sync_cells(template, view, diffs):
+    """Copy formatting / text the re-generation did not bring across
+    straight from the template cells into the schedule cells."""
+    template_data, view_data = template.GetTableData(), view.GetTableData()
+    cells, sections, done = {}, {}, 0
+    for name, row, col, field, _, _, _ in diffs:
+        cells.setdefault((name, row, col), set()).add(field)
+    for (name, row, col), fields in sorted(cells.items()):
+        if name not in sections:
+            st = section_type(name)
+            target = safe(lambda: view.GetSectionData(st)) or \
+                view_data.GetSectionData(st)
+            sections[name] = (template_data.GetSectionData(st), target)
+        ours, theirs = sections[name]
+        try:
+            if fields - set(["text", "param"]):
+                theirs.SetCellStyle(row, col, ours.GetTableCellStyle(row, col))
+            if "text" in fields:
+                theirs.SetCellText(row, col, ours.GetCellText(row, col) or "")
+            done += 1
+        except Exception:
+            pass
+    return done
+
+
+def update_schedules(document, views, sync=True):
+    """Re-generate each panel schedule from its template, then CHECK that
+    it really looks like the template; what did not come across is copied
+    into the schedule cells and checked again. Returns one result each."""
+    results = []
+    for view in views:
+        result = {"name": safe(lambda: view.Name, "?"), "error": None,
+                  "before": 0, "synced": 0, "diffs": [], "skipped": []}
+        results.append(result)
+        try:
+            view.GenerateInstanceFromTemplate(view.GetTemplate())
+        except Exception as error:
+            result["error"] = str(error)
+            continue
+        try:
+            document.Regenerate()
+            template = document.GetElement(view.GetTemplate())
+            diffs, result["skipped"] = compare_schedule(template, view)
+            result["checked"] = True
+            result["before"] = len(diffs)
+            if diffs and sync:
+                result["synced"] = sync_cells(template, view, diffs)
+                document.Regenerate()
+                diffs, _ = compare_schedule(template, view)
+            result["diffs"] = diffs
+        except Exception as error:
+            result["skipped"].append(u"could not compare: {}".format(error))
+    return results
+
+
+def describe_value(field, value, styles):
+    if field in ("background", "text_colour"):
+        return ("#{:02X}{:02X}{:02X}".format(*value) if value
+                else "none")
+    if field.startswith("edge:"):
+        style = styles.get(value) if value is not None else None
+        return style["name"] if style else (
+            "default" if value is None else "line style {}".format(value))
+    if field in ("bold", "italic", "underline"):
+        return "on" if value else "off"
+    if field == "text":
+        return u"\u201C{}\u201D".format(value or "")
+    if field == "param":
+        return "none" if value is None else u"parameter {}".format(value)
+    return u"{}".format(value)
+
+
+def schedule_report(results, styles, limit=4):
+    """Readable lines: one per panel schedule, plus example differences."""
+    lines = []
+    for result in results:
+        name = result["name"]
+        if result["error"]:
+            lines.append(u"\u2716 {}: could not re-generate it from the "
+                         u"template - {}".format(name, result["error"]))
+            continue
+        diffs = result["diffs"]
+        if not result.get("checked"):
+            lines.append(u"\u2022 {}: re-generated from the template, but "
+                         u"it could not be checked".format(name))
+        elif not diffs:
+            text = u"\u2714 {}: matches the template".format(name)
+            if result["synced"]:
+                text += (u" (formatting of {} cell(s) copied in directly - "
+                         u"re-generating alone did not update them)"
+                         .format(result["synced"]))
+            lines.append(text)
+        else:
+            lines.append(u"\u2716 {}: {} difference(s) with the template "
+                         u"remain".format(name, len(diffs)))
+            for _, _, _, field, mine, theirs, address in diffs[:limit]:
+                label = (u"{} border".format(field[5:].lower())
+                         if field.startswith("edge:")
+                         else FIELD_NAMES.get(field, field))
+                lines.append(u"      {} {}: template {}, schedule {}".format(
+                    address, label, describe_value(field, mine, styles),
+                    describe_value(field, theirs, styles)))
+        for note in result["skipped"]:
+            lines.append(u"      not compared - {}".format(note))
+    return lines
+
+
 def regenerate_schedules(views):
     """Re-apply each view's own template to it (Revit's "Apply template"):
     template changes only show in a panel schedule after this.
@@ -698,11 +923,11 @@ class EditSession(object):
             raise
         return entry
 
-    def finish(self, keep, update_schedules=False):
+    def finish(self, keep, update_views=False):
         """Close the nested edit groups innermost first, then the session
         group: Assimilate (keep, one undo step in Revit) or RollBack.
-        update_schedules: first re-generate the panel schedules that use an
-        edited template, so the changes show in them."""
+        update_views: first re-generate the panel schedules that use an
+        edited template (and check them), so the changes show in them."""
         if self.closed:
             return
         self.closed = True
@@ -727,16 +952,19 @@ class EditSession(object):
                 self.run("Delete preview schedules", delete)
             except Exception:
                 pass
-        if update_schedules and self.history:
+        if update_views and self.history:
             keys = set(entry["template_key"] for entry in self.history)
             views = schedules_using(self.doc, keys)
             if views:
                 try:
                     self.report = self.run(
                         "Update panel schedules from templates",
-                        lambda: regenerate_schedules(views))
+                        lambda: update_schedules(self.doc, views))
                 except Exception as error:
-                    self.report = ([], [("all", str(error))])
+                    self.report = [{"name": "panel schedules",
+                                    "error": str(error), "before": 0,
+                                    "synced": 0, "diffs": [],
+                                    "skipped": []}]
         for entry in reversed(self.history):
             entry["group"].Assimilate()
         self.group.Assimilate()
@@ -939,6 +1167,9 @@ FORM_XAML = """
                 <Button x:Name="btn_update_views" Click="on_update_views"
                         Margin="0,0,6,4" Content="Update panel schedules now"
                         ToolTip="Re-apply this template to every panel schedule that uses it, so they show the template's changes (same as Revit's Apply Template). Undo works."/>
+                <Button Content="Check schedules" Click="on_check_views"
+                        Margin="0,0,6,4"
+                        ToolTip="Compare the panel schedules that use this template with it, cell by cell, and list what is different"/>
                 <Button Content="Apply to other schedules..."
                         Click="on_assign_views" Margin="0,0,0,4"
                         Style="{StaticResource Ghost}"
@@ -1320,6 +1551,7 @@ class PanelScheduleEditor(forms.WPFWindow):
     def __init__(self, templates, settings):
         forms.WPFWindow.__init__(self, FORM_XAML, literal_string=True,
                                  handle_esc=False)
+        self.Title = u"{}  \u00B7  v{}".format(TITLE, VERSION)
         self.templates = templates
         self.session = EditSession(doc)
         self.template = None
@@ -1720,13 +1952,81 @@ class PanelScheduleEditor(forms.WPFWindow):
         report = {}
 
         def action():
-            report["result"] = regenerate_schedules(views)
-            if not report["result"][0]:
-                raise Exception(report["result"][1][0][1])
+            report["result"] = update_schedules(doc, views)
+            if all(result["error"] for result in report["result"]):
+                raise Exception(report["result"][0]["error"])
         if self.do_edit("Update {} panel schedule{} from the template".format(
                 len(views), "" if len(views) == 1 else "s"), action):
-            self.report_regenerated(report["result"])
+            self.show_schedule_report(report["result"], "updated")
         self.schedules_changed()
+
+    def on_check_views(self, sender, args):
+        template = self.template
+        views = schedules_using(doc, {element_id_value(template.Id)})
+        if not views:
+            used = {}
+            for view in DB.FilteredElementCollector(doc).OfClass(
+                    PanelScheduleView):
+                current = safe(lambda: doc.GetElement(view.GetTemplate()))
+                if current is not None and not safe(
+                        lambda: view.IsTemplate, False):
+                    used[current.Name] = used.get(current.Name, 0) + 1
+            forms.alert(
+                u"No panel schedule uses \u201C{}\u201D.".format(
+                    template.Name),
+                sub_msg=(u"Panel schedules in this model use: " + u", ".join(
+                    u"{} ({})".format(name, count) for name, count in
+                    sorted(used.items())) + u".\nUse \u201CApply to other "
+                    u"schedules...\u201D to switch them to this template.")
+                if used else "This model has no panel schedules yet.",
+                title=TITLE)
+            return
+        results = []
+        for view in views:
+            result = {"name": safe(lambda: view.Name, "?"), "error": None,
+                      "before": 0, "synced": 0, "diffs": [], "skipped": []}
+            try:
+                result["diffs"], result["skipped"] = compare_schedule(
+                    template, view)
+                result["checked"] = True
+            except Exception as error:
+                result["skipped"].append(u"could not compare: {}".format(
+                    error))
+            results.append(result)
+        self.show_schedule_report(results, "checked")
+
+    def show_schedule_report(self, results, verb):
+        lines = schedule_report(results, self.line_style_lookup)
+        bad = [r for r in results if r["error"] or r["diffs"]]
+        unchecked = [r for r in results if not r["error"]
+                     and not r.get("checked")]
+        if not bad and unchecked:
+            self.set_status(u"{} panel schedule(s) {}, {} could not be "
+                            u"checked".format(len(results), verb,
+                                              len(unchecked)), "warn")
+            forms.alert(u"{} panel schedule(s) could not be checked against "
+                        u"the template.".format(len(unchecked)),
+                        expanded=u"\n".join(lines), title=TITLE)
+            return
+        if not bad:
+            self.set_status(u"\u2714 {} panel schedule{} {} - all match the "
+                            u"template".format(len(results), "" if len(
+                                results) == 1 else "s", verb), "ok")
+            if verb == "checked":
+                forms.alert(u"All {} panel schedule(s) match the template."
+                            .format(len(results)),
+                            expanded=u"\n".join(lines), title=TITLE)
+            return
+        self.set_status(u"{} of {} panel schedule(s) differ from the "
+                        u"template".format(len(bad), len(results)), "warn")
+        hint = (u"Press \u201CUpdate panel schedules now\u201D (or Apply "
+                u"with \u201CUpdate panel schedules on Apply\u201D ticked) to "
+                u"push the template into them." if verb == "checked" else
+                u"Revit did not take these changes into the schedules. "
+                u"Please send this list to the person supporting the tool.")
+        forms.alert(u"{} of {} panel schedule(s) differ from the template."
+                    .format(len(bad), len(results)), sub_msg=hint,
+                    expanded=u"\n".join(lines), title=TITLE)
 
     def on_assign_views(self, sender, args):
         template = self.template
@@ -1765,30 +2065,24 @@ class PanelScheduleEditor(forms.WPFWindow):
         report = {}
 
         def action():
-            updated, failed = [], []
+            switched, failed = [], []
             for view in views:
-                name = safe(lambda: view.Name, "?")
                 try:
                     view.GenerateInstanceFromTemplate(template_id)
-                    updated.append(name)
+                    switched.append(view)
                 except Exception as error:
-                    failed.append((name, str(error)))
-            report["result"] = (updated, failed)
-            if not updated:
-                raise Exception(failed[0][1])
+                    failed.append({"name": safe(lambda: view.Name, "?"),
+                                   "error": str(error), "before": 0,
+                                   "synced": 0, "diffs": [], "skipped": []})
+            if not switched:
+                raise Exception(failed[0]["error"])
+            # same re-generate + cell-by-cell check as "Update now"
+            report["result"] = update_schedules(doc, switched) + failed
         if self.do_edit(u"Apply template to {} panel schedule{}".format(
                 len(views), "" if len(views) == 1 else "s"), action):
-            self.report_regenerated(report["result"])
+            self.show_schedule_report(report["result"],
+                                      "switched to this template")
         self.schedules_changed()
-
-    def report_regenerated(self, result):
-        updated, failed = result
-        text = u"\u2714 {} panel schedule{} updated".format(
-            len(updated), "" if len(updated) == 1 else "s")
-        if failed:
-            text += u" \u00B7 {} failed ({}: {})".format(
-                len(failed), failed[0][0], failed[0][1])
-        self.set_status(text, "warn" if failed else "ok")
 
     def commit_name(self):
         if self.template is None or self.loading:
@@ -3891,7 +4185,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         try:
             self.session.finish(
                 keep=self.applied,
-                update_schedules=bool(self.cb_update_views.IsChecked))
+                update_views=bool(self.cb_update_views.IsChecked))
         except Exception as error:
             forms.alert("Could not finish the edit session:\n{}".format(
                 error), title=TITLE, warn_icon=True)
@@ -3951,16 +4245,17 @@ def main():
               "them all)".format(count, ", ".join(names)))
     report = form.session.report
     if form.applied and report:
-        updated, failed = report
-        if updated:
-            print("Updated {} panel schedule(s) from the template: {}".format(
-                len(updated), ", ".join(sorted(updated))))
-        for name, error in failed:
-            print("Could not update panel schedule {}: {}".format(name, error))
-        if failed:
-            forms.alert("{} panel schedule(s) could not be updated from the "
-                        "template - see the output window.".format(
-                            len(failed)), title=TITLE, warn_icon=True)
+        print(u"Panel Schedule Template Editor v{} - panel schedules "
+              u"updated from the template and checked cell by cell:"
+              .format(VERSION))
+        for line in schedule_report(report, form.line_style_lookup, 8):
+            print(line)
+        bad = [r for r in report if r["error"] or r["diffs"]]
+        if bad:
+            forms.alert(u"{} panel schedule(s) still differ from the "
+                        u"template.".format(len(bad)),
+                        sub_msg="The output window lists the cells.",
+                        title=TITLE, warn_icon=True)
 
 
 main()
