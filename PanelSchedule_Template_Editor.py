@@ -77,7 +77,9 @@ __doc__ = (
 #       schedule cells and checked again; what still differs is listed
 #       (status bar / dialog / output window). "Check schedules" runs the
 #       same comparison without changing anything.
-#   The window title shows the script version (v1.7).
+#   Merging uses TableSectionData.MergeCells and reads the merge back to
+#   confirm it; merged cells are also compared / copied into the panel
+#   schedules. The window title shows the script version.
 #
 # How changes are kept safe
 #   The whole session runs inside one TransactionGroup:
@@ -148,7 +150,7 @@ doc = revit.doc
 uidoc = revit.uidoc
 
 TITLE = "Panel Schedule Template Editor"
-VERSION = "1.8"
+VERSION = "1.9"
 FEET_TO_MM = 304.8
 PX_PER_MM = 2.8              # preview drawing scale at 100 % zoom
 MAX_SUGGESTIONS = 10
@@ -476,12 +478,80 @@ def schedules_using(document, template_keys):
     return found
 
 
+def merged_area(section, row, col):
+    """(top, left, bottom, right) of the merged cell (row, col) is part of
+    - the cell itself when it is not merged."""
+    try:
+        merged = section.GetMergedCell(row, col)
+        return (merged.Top, merged.Left, merged.Bottom, merged.Right)
+    except Exception:
+        return (row, col, row, col)
+
+
+def merge_area(section, top, left, bottom, right):
+    """Merge a block of cells. TableSectionData.MergeCells does the merge
+    (SetMergedCell on the top-left cell alone does not); every attempt is
+    CHECKED by reading the merge back, so a merge Revit ignored is reported
+    instead of silently doing nothing."""
+    wanted = (top, left, bottom, right)
+    errors = []
+
+    def with_merge_cells():
+        section.MergeCells(DB.TableMergedCell(top, left, bottom, right))
+
+    def cell_by_cell():
+        for r in range(top, bottom + 1):
+            for c in range(left, right + 1):
+                section.SetMergedCell(r, c, DB.TableMergedCell(
+                    top, left, bottom, right))
+    for attempt in (with_merge_cells, cell_by_cell):
+        try:
+            attempt()
+        except Exception as error:
+            errors.append(str(error))
+            continue
+        if merged_area(section, top, left) == wanted:
+            return
+    raise Exception(u"Revit did not merge the cells{}".format(
+        u" ({})".format(errors[0]) if errors else u""))
+
+
+def unmerge_area(section, row, col):
+    """Split the merged cell (row, col) is in back into single cells,
+    checked afterwards. False when the cell was not merged."""
+    top, left, bottom, right = merged_area(section, row, col)
+    if (top, left) == (bottom, right):
+        return False
+    errors = []
+    attempts = []
+    unmerge = getattr(section, "UnmergeCells", None)
+    if unmerge is not None:
+        attempts.append(lambda: unmerge(DB.TableMergedCell(
+            top, left, bottom, right)))
+
+    def cell_by_cell():
+        for r in range(top, bottom + 1):
+            for c in range(left, right + 1):
+                section.SetMergedCell(r, c, DB.TableMergedCell(r, c, r, c))
+    attempts.append(cell_by_cell)
+    for attempt in attempts:
+        try:
+            attempt()
+        except Exception as error:
+            errors.append(str(error))
+            continue
+        if merged_area(section, top, left) == (top, left, top, left):
+            return True
+    raise Exception(u"Revit did not unmerge the cells{}".format(
+        u" ({})".format(errors[0]) if errors else u""))
+
+
 _LOOK_FIELDS = ("background", "text_colour", "bold", "italic", "underline",
                 "align")
 FIELD_NAMES = {"text": "text", "param": "parameter", "background": "shading",
                "text_colour": "text colour", "bold": "bold",
                "italic": "italic", "underline": "underline",
-               "align": "alignment"}
+               "align": "alignment", "merge": "merge"}
 
 
 def cell_signature(section, row, col):
@@ -583,6 +653,19 @@ def compare_schedule(template, view):
                 if mine is not None and mine != b["edges"][side]:
                     diffs.append((name, row, col, "edge:" + side, mine,
                                   b["edges"][side], address))
+        # merged cells: merged in one and not (or differently) in the other
+        seen = set()
+        for row, col in section_anchors(ours) + section_anchors(theirs):
+            mine = merged_area(ours, row, col)
+            other = merged_area(theirs, row, col)
+            if mine == other or (mine[0], mine[1]) in seen:
+                continue
+            if mine == (row, col, row, col) and other[:2] != (row, col):
+                continue            # inside a merge reported from its corner
+            seen.add((mine[0], mine[1]))
+            diffs.append((name, mine[0], mine[1], "merge", mine, other,
+                          u"{} {}{}".format(name, column_letter(
+                              mine[1] - col0), mine[0] - row0 + 1)))
     return diffs, skipped
 
 
@@ -601,6 +684,13 @@ def sync_cells(template, view, diffs):
             sections[name] = (template_data.GetSectionData(st), target)
         ours, theirs = sections[name]
         try:
+            if "merge" in fields:
+                area = merged_area(ours, row, col)
+                if area[:2] == area[2:]:
+                    unmerge_area(theirs, row, col)
+                else:
+                    merge_area(theirs, *area)
+                fields = fields - set(["merge"])
             if fields - set(["text", "param"]):
                 theirs.SetCellStyle(row, col, ours.GetTableCellStyle(row, col))
             if "text" in fields:
@@ -655,6 +745,11 @@ def describe_value(field, value, styles):
         return u"\u201C{}\u201D".format(value or "")
     if field == "param":
         return "none" if value is None else u"parameter {}".format(value)
+    if field == "merge":
+        top, left, bottom, right = value
+        return (u"not merged" if (top, left) == (bottom, right) else
+                u"merged {} x {} cells".format(bottom - top + 1,
+                                               right - left + 1))
     return u"{}".format(value)
 
 
@@ -2520,16 +2615,22 @@ class PanelScheduleEditor(forms.WPFWindow):
 
     def merge(self, label, grow_right, grow_down):
         def operation(section, row, col):
-            current = section.GetMergedCell(row, col)
-            top, left = current.Top, current.Left
-            bottom = current.Bottom + (1 if grow_down else 0)
-            right = current.Right + (1 if grow_right else 0)
+            top, left, bottom, right = merged_area(section, row, col)
+            bottom += 1 if grow_down else 0
+            right += 1 if grow_right else 0
             if (bottom > section.LastRowNumber
                     or right > section.LastColumnNumber):
                 raise Exception("there is no cell to merge with")
-            section.SetMergedCell(top, left,
-                                  DB.TableMergedCell(top, left, bottom,
-                                                     right))
+            # a merge the new block only partly covers would block it
+            for r in range(top, bottom + 1):
+                for c in range(left, right + 1):
+                    area = merged_area(section, r, c)
+                    if area[0] < top or area[1] < left or \
+                            area[2] > bottom or area[3] > right:
+                        top, left = min(top, area[0]), min(left, area[1])
+                        bottom = max(bottom, area[2])
+                        right = max(right, area[3])
+            merge_area(section, top, left, bottom, right)
         self.structure_edit(label, operation)
 
     def on_merge_right(self, sender, args):
@@ -2540,12 +2641,8 @@ class PanelScheduleEditor(forms.WPFWindow):
 
     def on_unmerge(self, sender, args):
         def operation(section, row, col):
-            current = section.GetMergedCell(row, col)
-            section.SetMergedCell(current.Top, current.Left,
-                                  DB.TableMergedCell(current.Top,
-                                                     current.Left,
-                                                     current.Top,
-                                                     current.Left))
+            if not unmerge_area(section, row, col):
+                raise Exception("this cell is not merged")
         self.structure_edit("Unmerge", operation)
 
     # ------------------------------------------------------------ sources
@@ -3716,9 +3813,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         top, left, bottom, right = self.selection_bounds(keys)
 
         def mutate(data):
-            section = self.section_of(data, name)
-            section.SetMergedCell(top, left, DB.TableMergedCell(
-                top, left, bottom, right))
+            merge_area(self.section_of(data, name), top, left, bottom, right)
         self.sel_end = None
         self.edit_table("Merge {} cells".format(len(keys)), mutate,
                         keep_selection=(name, top, left))
