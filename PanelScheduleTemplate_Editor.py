@@ -10,7 +10,7 @@ __doc__ = (
 # =============================================================================
 # PANEL SCHEDULE TEMPLATE EDITOR
 # -----------------------------------------------------------------------------
-# One button, five tools (picked from a menu):
+# One button, six tools (picked from a menu):
 #
 #   1. EXPORT TO EXCEL (CSV)
 #        Writes each chosen template as a grid, laid out like the Revit
@@ -66,6 +66,14 @@ __doc__ = (
 #        cell, only the outline of the chosen area, only the lines inside it,
 #        or just horizontal / vertical / one side - plus the borders around
 #        the whole schedule and around each section.
+#
+#   6. EDIT IN GRID (inside Revit, no export)
+#        The same grid as the CSV, shown in a window inside Revit: pick a
+#        section, double-click cells to type, or select cells and click a
+#        parameter in the searchable list (project, shared-file and,
+#        optionally, built-in parameters) to put it in, add it to a
+#        combined cell, place a formula or clear cells. The first row holds
+#        column widths in mm. "Apply" shows the list of changes to confirm.
 #
 # MODIFIES THE MODEL - every tool works in one undoable step (Ctrl+Z).
 # Panel schedules using an edited template are updated by Revit.
@@ -533,6 +541,18 @@ class ParamCatalog(object):
             self.add(existing.Id, None)
         return name.lower() in self.entries
 
+    def shared_file_names(self):
+        """Names in the shared parameter file (may not be in the project)."""
+        names = []
+        try:
+            sp_file = doc.Application.OpenSharedParameterFile()
+            for group in sp_file.Groups:
+                for definition in group.Definitions:
+                    names.append(definition.Name)
+        except Exception:
+            pass
+        return names
+
     def choices_for(self, section, section_name, row, include_builtins):
         """Readable names that are acceptable in the given row."""
         if include_builtins:
@@ -899,36 +919,43 @@ def run_import():
             import_into_template(targets[0].template, parsed, catalog,
                                  changes, problems)
 
-        if not changes:
-            transaction.RollBack()
-            message = "No changes found in the CSV file(s)."
-            if problems:
-                message += "\n\nProblems:\n" + "\n".join(problems[:20])
-            forms.alert(message, title=TITLE)
-            return
-        summary = u"{} change(s):\n".format(len(changes)) + \
-            u"\n".join(changes[:25])
-        if catalog.added_shared:
-            summary = u"Shared parameters added to the project: {}\n\n" \
-                .format(u", ".join(catalog.added_shared)) + summary
-        if len(changes) > 25:
-            summary += u"\n... and {} more (see output)".format(
-                len(changes) - 25)
-        if problems:
-            summary += u"\n\n{} problem(s) - see output.".format(
-                len(problems))
-        summary += u"\n\nKeep these changes?"
-        if forms.alert(summary, title=TITLE, yes=True, no=True):
-            transaction.Commit()
-            kept = True
-        else:
-            transaction.RollBack()
-            kept = False
+        finish_changes(transaction, changes, problems, catalog,
+                       "Import", "No changes found in the CSV file(s).")
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
-    output.print_md("## Import {}".format("done" if kept else "discarded"))
+
+
+def finish_changes(transaction, changes, problems, catalog, label,
+                   nothing_message):
+    """Show the change summary, then commit or roll back the open
+    transaction, and print the report."""
+    if not changes:
+        transaction.RollBack()
+        message = nothing_message
+        if problems:
+            message += "\n\nProblems:\n" + "\n".join(problems[:20])
+        forms.alert(message, title=TITLE)
+        return False
+    summary = u"{} change(s):\n".format(len(changes)) + \
+        u"\n".join(changes[:25])
+    if catalog.added_shared:
+        summary = u"Shared parameters added to the project: {}\n\n" \
+            .format(u", ".join(catalog.added_shared)) + summary
+    if len(changes) > 25:
+        summary += u"\n... and {} more (see output)".format(
+            len(changes) - 25)
+    if problems:
+        summary += u"\n\n{} problem(s) - see output.".format(len(problems))
+    summary += u"\n\nKeep these changes?"
+    kept = bool(forms.alert(summary, title=TITLE, yes=True, no=True))
+    if kept:
+        transaction.Commit()
+    else:
+        transaction.RollBack()
+    output.print_md(u"## {} {}".format(label, "done" if kept
+                                       else "discarded"))
     if catalog.added_shared:
         output.print_md(u"**Shared parameters added{}:** {}".format(
             u"" if kept else u" (undone)", u", ".join(catalog.added_shared)))
@@ -938,6 +965,7 @@ def run_import():
         output.print_md("### Problems")
         for line in problems:
             output.print_md(u"- " + line)
+    return kept
 
 
 # =============================================================================
@@ -1513,6 +1541,275 @@ def run_bulk_formatting():
 
 
 # =============================================================================
+# 6. EDIT IN GRID (inside Revit, no export)
+# =============================================================================
+GRID_XAML = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Panel Schedule Template - Grid Editor"
+        Width="1300" Height="800" WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False" ResizeMode="CanResizeWithGrip">
+  <DockPanel Margin="8">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+      <TextBlock Text="Section:" VerticalAlignment="Center" Margin="0,0,6,0"/>
+      <ComboBox x:Name="section_box" Width="200"
+                SelectionChanged="section_changed"/>
+      <TextBlock x:Name="info_text" VerticalAlignment="Center"
+                 Margin="12,0,0,0" TextWrapping="Wrap"
+                 Text="Double-click a cell to type. {Name} = parameter,  [[{A} x {B}]] = combined,  &lt;calc:Name&gt; = formula. First row = column widths in mm."/>
+    </DockPanel>
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal"
+                HorizontalAlignment="Right" Margin="0,8,0,0">
+      <Button Content="Apply to template" Width="150" Height="30"
+              Margin="0,0,8,0" Click="apply_click" IsDefault="False"/>
+      <Button Content="Cancel" Width="100" Height="30"
+              Click="cancel_click" IsCancel="True"/>
+    </StackPanel>
+    <DockPanel DockPanel.Dock="Right" Width="290" Margin="8,0,0,0">
+      <TextBlock DockPanel.Dock="Top" Text="Parameters (search):"
+                 Margin="0,0,0,4"/>
+      <TextBox DockPanel.Dock="Top" x:Name="search_box"
+               TextChanged="search_changed" Margin="0,0,0,4"/>
+      <CheckBox DockPanel.Dock="Top" x:Name="builtin_check"
+                Content="Include all Revit built-in parameters"
+                Click="search_changed" Margin="0,0,0,4"/>
+      <StackPanel DockPanel.Dock="Bottom" Margin="0,6,0,0">
+        <Button Content="Put parameter in selected cells" Height="28"
+                Margin="0,0,0,4" Click="put_param_click"/>
+        <Button Content="Add parameter to combined cell" Height="28"
+                Margin="0,0,0,4" Click="add_combined_click"/>
+        <Button Content="Put formula in selected cells" Height="28"
+                Margin="0,0,0,4" Click="put_calc_click"/>
+        <Button Content="Clear selected cells" Height="28"
+                Click="clear_click"/>
+      </StackPanel>
+      <ListBox x:Name="param_list" MouseDoubleClick="put_param_click"/>
+    </DockPanel>
+    <DataGrid x:Name="grid" AutoGenerateColumns="True"
+              CanUserAddRows="False" CanUserDeleteRows="False"
+              CanUserSortColumns="False" CanUserReorderColumns="False"
+              SelectionUnit="Cell" SelectionMode="Extended"
+              FrozenColumnCount="1" HeadersVisibility="Column"
+              GridLinesVisibility="All" RowHeight="24"
+              EnableRowVirtualization="True"/>
+  </DockPanel>
+</Window>
+"""
+
+WIDTH_ROW = u"Width mm"
+
+
+def cell_text(value):
+    """DataTable value -> text (DBNull / None -> '')."""
+    if value is None or value is System.DBNull.Value:
+        return u""
+    return u"{}".format(value)
+
+
+def read_grid(template, catalog):
+    """Template -> {section: {"columns", "widths", "rows"}} in the same
+    shape parse_export_file() returns, so import_into_template() can apply
+    the edited grid."""
+    data = get_data(template)
+    sections = {}
+    for section_name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        cols = list(section_cols(section))
+        sections[section_name] = {
+            "columns": cols,
+            "widths": [u"{:.1f}".format(section.GetColumnWidth(c) * FT_TO_MM)
+                       for c in cols],
+            "rows": dict((r, [cell_token(section, r, c, catalog)
+                              for c in cols])
+                         for r in section_rows(section)),
+        }
+    return sections
+
+
+class GridEditor(forms.WPFWindow):
+    def __init__(self, template_name, sections, catalog):
+        forms.WPFWindow.__init__(self, GRID_XAML, literal_string=True)
+        from System.Data import DataTable
+        self.Title = u"Grid Editor - " + template_name
+        self.sections = sections
+        self.catalog = catalog
+        self.applied = False
+        self.tables = {}
+        for section_name, block in sections.items():
+            table = DataTable(section_name)
+            table.Columns.Add("Row")
+            for c in block["columns"]:
+                table.Columns.Add(u"C{}".format(c))
+            table.Rows.Add(System.Array[System.Object](
+                [WIDTH_ROW] + list(block["widths"])))
+            for r in sorted(block["rows"]):
+                table.Rows.Add(System.Array[System.Object](
+                    [u"R{}".format(r)] + list(block["rows"][r])))
+            table.Columns["Row"].ReadOnly = True
+            self.tables[section_name] = table
+        names = [n for n, _ in SECTIONS if n in self.tables]
+        self.section_box.ItemsSource = names
+        self.section_box.SelectedItem = "Body" if "Body" in names \
+            else names[0]
+        self._base_names = sorted(
+            set(e["name"] for lst in catalog.entries.values() for e in lst) |
+            set(catalog.shared_file_names()), key=lambda n: n.lower())
+        self._calc_names = sorted(
+            set(c.GetName() for c in catalog.calcs.values()),
+            key=lambda n: n.lower())
+        self.search_changed(None, None)
+
+    # ---- helpers -----------------------------------------------------------
+    def _commit(self):
+        try:
+            self.grid.CommitEdit()
+            self.grid.CommitEdit()
+        except Exception:
+            pass
+
+    def _selected_cells(self):
+        """(DataRowView, column name) of every selected cell, skipping the
+        Row column and the width row."""
+        cells = []
+        for info in self.grid.SelectedCells:
+            column = info.Column
+            row = info.Item
+            if column is None or row is None:
+                continue
+            name = u"{}".format(column.Header)
+            if name == u"Row" or cell_text(row["Row"]) == WIDTH_ROW:
+                continue
+            cells.append((row, name))
+        return cells
+
+    def _set_selected(self, func):
+        self._commit()
+        cells = self._selected_cells()
+        if not cells:
+            forms.alert("Select one or more cells in the grid first.",
+                        title=TITLE)
+            return
+        for row, name in cells:
+            row[name] = func(cell_text(row[name]))
+        self.grid.Items.Refresh()
+
+    def _picked_param(self):
+        name = self.param_list.SelectedItem
+        if not name:
+            forms.alert("Pick a parameter in the list first.", title=TITLE)
+        return name
+
+    # ---- events ------------------------------------------------------------
+    def section_changed(self, sender, args):
+        self._commit()
+        name = self.section_box.SelectedItem
+        if name in self.tables:
+            self.grid.ItemsSource = self.tables[name].DefaultView
+
+    def search_changed(self, sender, args):
+        if self.builtin_check.IsChecked:
+            self.catalog.add_builtin_parameters()
+            names = sorted(set(self._base_names) | set(
+                e["name"] for lst in self.catalog.entries.values()
+                for e in lst), key=lambda n: n.lower())
+        else:
+            names = self._base_names
+        text = (self.search_box.Text or u"").strip().lower()
+        if text:
+            names = [n for n in names if text in n.lower()]
+        self.param_list.ItemsSource = names
+
+    def put_param_click(self, sender, args):
+        name = self._picked_param()
+        if name:
+            self._set_selected(lambda old: u"{" + name + u"}")
+
+    def add_combined_click(self, sender, args):
+        name = self._picked_param()
+        if not name:
+            return
+
+        def combine(old):
+            inner = old
+            match = COMBINED_RE.match(old)
+            if match:
+                inner = match.group(1)
+            elif PARAM_RE.match(old):
+                inner = old
+            elif old:
+                inner = old          # existing text becomes a prefix
+            separator = u" " if inner else u""
+            return u"[[" + inner + separator + u"{" + name + u"}]]"
+        self._set_selected(combine)
+
+    def put_calc_click(self, sender, args):
+        if not self._calc_names:
+            forms.alert("No calculated values (formulas) exist in any "
+                        "template yet. Create one once in Revit's template "
+                        "editor, then it can be placed from here.",
+                        title=TITLE)
+            return
+        name = forms.SelectFromList.show(
+            self._calc_names, title="Formula (calculated value)",
+            multiselect=False, button_name="Use formula")
+        if name:
+            self._set_selected(lambda old: CALC_PREFIX + name + u">")
+
+    def clear_click(self, sender, args):
+        self._set_selected(lambda old: old if old == MERGED else u"")
+
+    def apply_click(self, sender, args):
+        self._commit()
+        for section_name, table in self.tables.items():
+            block = self.sections[section_name]
+            rows = {}
+            for data_row in table.Rows:
+                values = [cell_text(v) for v in list(data_row.ItemArray)[1:]]
+                key = cell_text(data_row["Row"])
+                if key == WIDTH_ROW:
+                    block["widths"] = values
+                else:
+                    rows[int(key[1:])] = values
+            block["rows"] = rows
+        self.applied = True
+        self.Close()
+
+    def cancel_click(self, sender, args):
+        self.Close()
+
+
+def run_grid_editor():
+    item = pick_templates("Template to edit in the grid", multiselect=False,
+                          button="Open grid")
+    if not item:
+        return
+    transaction = DB.Transaction(doc, "Edit panel schedule template (grid)")
+    transaction.Start()
+    try:
+        catalog = ParamCatalog()
+        catalog.harvest_templates([i.template for i in project_templates()])
+        catalog.add_project_parameters()
+        sections = read_grid(item.template, catalog)
+        editor = GridEditor(item.name, sections, catalog)
+        editor.ShowDialog()
+        if not editor.applied:
+            transaction.RollBack()
+            return
+        changes, problems = [], []
+        import_into_template(item.template,
+                             {"template": item.name, "sections": sections},
+                             catalog, changes, problems)
+        finish_changes(transaction, changes, problems, catalog,
+                       "Grid editor", "No cells were changed.")
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+
+
+# =============================================================================
 # Menu
 # =============================================================================
 if doc.IsFamilyDocument:
@@ -1525,6 +1822,7 @@ TOOLS = [
     ("3. Column editor (circuit table)", run_column_editor),
     ("4. Copy layout to many templates", run_copy_layout),
     ("5. Bulk formatting", run_bulk_formatting),
+    ("6. Edit in grid (inside Revit, no export)", run_grid_editor),
 ]
 choice = forms.CommandSwitchWindow.show(
     [name for name, _ in TOOLS], message="Panel schedule templates:")
