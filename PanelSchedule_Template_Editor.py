@@ -38,6 +38,10 @@ __doc__ = (
 #     Click = select, double-click / F2 / typing = edit in place, arrows move,
 #     Delete clears, Ctrl+B / I / U style, Ctrl+wheel zooms.
 #     Several cells: Shift+click, drag, Shift+arrows, Ctrl+A (whole section).
+#     DRAG & DROP: drag a multi-cell selection (or the blue frame of one
+#     selected cell) to another place to MOVE it - hold Ctrl when letting go
+#     to COPY. Target cells show green while dragging; Esc cancels. Content
+#     and format move; merges and column sizes stay where they are.
 #     COPY / PASTE: Ctrl+C, Ctrl+X, Ctrl+V (content + format),
 #     Ctrl+Shift+V (content only), "Paste format" (format only) - also as
 #     buttons on the left and on the right-click menu. One copied cell
@@ -87,7 +91,7 @@ from System.Windows.Controls import (
 )
 from System.Windows.Documents import Run
 from System.Windows.Input import (
-    Key, Keyboard, ModifierKeys, Mouse, MouseButtonState,
+    Cursors, Key, Keyboard, ModifierKeys, Mouse, MouseButtonState,
 )
 from System.Windows.Media import BrushConverter, Color as WpfColor
 from System.Windows.Media import ScaleTransform, SolidColorBrush
@@ -792,7 +796,8 @@ FORM_XAML = """
                             ToolTip="Paste only bold, italic, alignment, colours, font"/>
                   </WrapPanel>
                   <TextBlock x:Name="lbl_clip" Style="{StaticResource Caption}"
-                             Text="Select several cells: Shift+click, drag or Shift+arrows. Right-click a cell for more."/>
+                             TextWrapping="Wrap"
+                             Text="Select several cells: Shift+click, drag or Shift+arrows. Drag a selection (or the blue frame of one cell) to move it - hold Ctrl when you let go to copy. Right-click a cell for more."/>
                 </StackPanel>
               </Border>
             </StackPanel>
@@ -1024,7 +1029,10 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.loading = False
         self.sel = None                 # (section name, row, column)
         self.sel_end = None             # (row, column) other range corner
-        self.dragging = False
+        self.drag_mode = None           # None / "select" / "move"
+        self.drag_origin = None         # cell the move drag started on
+        self.drag_target = None         # cell under the mouse while moving
+        self.drag_source = []           # cells being moved
         self.clip = None                # last copied cells (plain values)
         self.layout = []                # sections as drawn
         self.cells = {}                 # (section, row, col) -> cell info
@@ -1887,17 +1895,22 @@ class PanelScheduleEditor(forms.WPFWindow):
         border.MouseLeftButtonDown += self.on_cell_mouse
         border.MouseRightButtonUp += self.on_cell_right
         border.MouseEnter += self.on_cell_enter
+        border.MouseMove += self.on_cell_move
         border.MouseLeave += self.on_cell_leave
         return border
 
     # selection painting -----------------------------------------------
     def paint_selection(self):
         in_range = set(self.selection_cells())
+        multi = len(in_range) > 1
         active = self.cells.get(self.sel) if self.sel else None
         for key, info in self.cells.items():
             if key != (info["section"], info["row"], info["col"]):
                 continue        # covered part of a merge
             border = info["border"]
+            # a multi-cell selection can be dragged: show the move cursor
+            border.Cursor = (Cursors.SizeAll if multi and key in in_range
+                             else Cursors.Hand)
             if info is active:
                 border.BorderBrush = brush("#2563EB")
                 border.BorderThickness = Thickness(2)
@@ -1913,34 +1926,205 @@ class PanelScheduleEditor(forms.WPFWindow):
             border.Background = info["painted"]
 
     def on_cell_enter(self, sender, args):
-        if self.dragging and Mouse.LeftButton == MouseButtonState.Pressed:
+        if self.drag_mode and Mouse.LeftButton != MouseButtonState.Pressed:
+            self.cancel_drag()              # button released outside
+        if self.drag_mode == "select":
             self.extend_to(sender.Tag)      # drag to select a range
+            return
+        if self.drag_mode == "move":
+            self.drag_target = sender.Tag
+            self.show_drop_preview()
             return
         info = self.cells.get(sender.Tag)
         if info is not None and info["painted"] is info["base"]:
             sender.Background = brush("#F1F5F9")
 
     def on_cell_leave(self, sender, args):
+        if self.drag_mode == "move":
+            return                          # keep the green drop preview
         info = self.cells.get(sender.Tag)
         if info is not None:
             sender.Background = info["painted"]
 
+    def on_cell_move(self, sender, args):
+        """Move cursor on the blue frame of a single selected cell."""
+        if self.drag_mode is not None or self.sel is None:
+            return
+        info = self.cells.get(sender.Tag)
+        if info is None or info is not self.cells.get(self.sel) \
+                or self.sel_end is not None:
+            return
+        sender.Cursor = (Cursors.SizeAll if self.near_edge(sender, args)
+                         else Cursors.Hand)
+
+    @staticmethod
+    def near_edge(border, args):
+        point = args.GetPosition(border)
+        width, height = border.ActualWidth, border.ActualHeight
+        zone = max(3.0, min(7.0, width / 4.0, height / 4.0))
+        return (point.X < zone or point.Y < zone
+                or point.X > width - zone or point.Y > height - zone)
+
     def on_cell_mouse(self, sender, args):
         shift = (Keyboard.Modifiers & ModifierKeys.Shift) == \
             ModifierKeys.Shift
+        if args.ClickCount == 2 and not shift:
+            self.drag_mode = None
+            self.select(sender.Tag)
+            self.sv_preview.Focus()
+            self.start_inline()
+            args.Handled = True
+            return
         if shift and self.sel is not None:
             self.extend_to(sender.Tag)
         else:
-            self.select(sender.Tag)
-            self.dragging = True
+            keys = self.selection_cells()
+            movable = sender.Tag in keys and (
+                len(keys) > 1
+                or (sender.Tag == self.sel and self.near_edge(sender, args)))
+            if movable:
+                # pressed inside the selection: dragging will MOVE it
+                self.drag_mode = "move"
+                self.drag_origin = sender.Tag
+                self.drag_target = None
+                self.drag_source = list(keys)
+            else:
+                self.select(sender.Tag)
+                self.drag_mode = "select"
         self.sv_preview.Focus()
-        if args.ClickCount == 2 and not shift:
-            self.dragging = False
-            self.start_inline()
         args.Handled = True
 
     def on_mouse_up(self, sender, args):
-        self.dragging = False
+        mode, self.drag_mode = self.drag_mode, None
+        Mouse.OverrideCursor = None
+        if mode != "move":
+            return
+        target = self.drag_target
+        if target is None or target == self.drag_origin:
+            # a plain click inside a selection selects just that cell
+            if len(self.drag_source) > 1:
+                self.select(self.drag_origin)
+            else:
+                self.paint_selection()
+            return
+        copy = (Keyboard.Modifiers & ModifierKeys.Control) == \
+            ModifierKeys.Control
+        self.finish_move(target, copy)
+
+    def cancel_drag(self, message=None):
+        was_moving = self.drag_mode == "move"
+        self.drag_mode = None
+        Mouse.OverrideCursor = None
+        if was_moving:
+            self.paint_selection()
+            self.set_status(message or "Move cancelled.")
+
+    def drop_cells(self, target):
+        """[(source key, destination row, destination col)] for a drop on
+        target, plus how many cells do not fit there."""
+        origin = self.drag_origin
+        d_row, d_col = target[1] - origin[1], target[2] - origin[2]
+        name = target[0]
+        fits, skipped = [], 0
+        for key in self.drag_source:
+            row, col = key[1] + d_row, key[2] + d_col
+            info = self.cells.get((name, row, col))
+            if (info is None or (info["row"], info["col"]) != (row, col)
+                    or not info["editable"]):
+                skipped += 1        # outside the section / inside a merge
+                continue
+            fits.append((key, row, col))
+        return fits, skipped
+
+    def show_drop_preview(self):
+        self.paint_selection()
+        target = self.drag_target
+        if target is None or target == self.drag_origin:
+            return
+        Mouse.OverrideCursor = Cursors.SizeAll
+        fits, skipped = self.drop_cells(target)
+        for _, row, col in fits:
+            self.cells[(target[0], row, col)]["border"].Background = \
+                brush("#BBF7D0")
+        info = self.cells[target]
+        message = (u"Let go to move {} cell{} to {} {}{}  \u00B7  hold Ctrl "
+                   u"to copy  \u00B7  Esc cancels".format(
+                       len(fits), "" if len(fits) == 1 else "s", target[0],
+                       column_letter(target[2] - info["col0"]),
+                       target[1] - info["row0"] + 1))
+        if skipped:
+            message += u"  \u00B7  {} will not fit".format(skipped)
+        self.set_status(message, "warn" if skipped else "info")
+
+    def finish_move(self, target, copy):
+        fits, skipped = self.drop_cells(target)
+        if not fits:
+            self.paint_selection()
+            self.set_status("The cells do not fit there.", "warn")
+            return
+        source_name, target_name = self.drag_origin[0], target[0]
+        if not all(self.cells[key]["editable"] for key in self.drag_source):
+            copy = True     # view-only cells cannot be cleared
+        template_section = safe(lambda: self.template.GetTableData()
+                                .GetSectionData(section_type(source_name)))
+        # plain-value copies taken BEFORE anything changes
+        moves = [(row, col, self.cell_payload(self.cells[key],
+                                              template_section))
+                 for key, row, col in fits]
+        destination = set((target_name, row, col) for row, col, _ in moves)
+        to_clear = [] if copy else [
+            key for key in self.drag_source if key not in destination]
+        failed = [0]
+        reset_format = dict((option, (False, None))
+                            for option, _, _ in STYLE_FIELDS)
+
+        def mutate(data):
+            source = self.section_of(data, source_name)
+            target_section = (source if target_name == source_name
+                              else self.section_of(data, target_name))
+            for _, row, col in to_clear:
+                try:
+                    source.SetCellType(row, col, DB.CellType.Text)
+                except Exception:
+                    pass
+                source.SetCellText(row, col, "")
+                try:
+                    write_style_values(source, row, col, reset_format)
+                except Exception:
+                    pass
+            for row, col, payload in moves:
+                try:
+                    self.write_payload(target_section, row, col, payload,
+                                       "all")
+                except Exception:
+                    failed[0] += 1
+
+        info = self.cells[target]
+        where = u"{} {}{}".format(target_name,
+                                  column_letter(target[2] - info["col0"]),
+                                  target[1] - info["row0"] + 1)
+        label = u"{} {} cell{} to {}".format(
+            "Copy" if copy else "Move", len(moves),
+            "" if len(moves) == 1 else "s", where)
+        top = min(row for row, _, _ in moves)
+        left = min(col for _, col, _ in moves)
+        if not self.edit_table(label, mutate,
+                               keep_selection=(target_name, top, left)):
+            return
+        bottom = max(row for row, _, _ in moves)
+        right = max(col for _, col, _ in moves)
+        self.sel = (target_name, top, left)
+        self.sel_end = None if (bottom, right) == (top, left) else (
+            bottom, right)
+        self.paint_selection()
+        self.refresh_inspector()
+        if skipped or failed[0]:
+            self.set_status(
+                u"\u2714 {} - {} cell{} did not fit (outside the section, "
+                u"inside a merged cell, or a parameter that does not belong "
+                u"there).".format(label, skipped + failed[0],
+                                  "" if skipped + failed[0] == 1 else "s"),
+                "warn")
 
     def on_cell_right(self, sender, args):
         if sender.Tag not in set(self.selection_cells()):
@@ -2686,6 +2870,10 @@ class PanelScheduleEditor(forms.WPFWindow):
         key = args.Key
         if ctrl and key == Key.S:
             self.on_apply(None, None)
+            args.Handled = True
+            return
+        if key == Key.Escape and self.drag_mode == "move":
+            self.cancel_drag()
             args.Handled = True
             return
         if key == Key.Escape and not in_text:
