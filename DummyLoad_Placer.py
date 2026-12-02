@@ -897,6 +897,25 @@ def match_by_position(panel, floor_rooms):
     return None
 
 
+STOREY_MAX_MM = 6000.0         # a DB is never more than this above floor
+
+
+def same_floor(panel, area):
+    """Final check: the DB's level number agrees with the room's (when
+    both are known) and the DB stands between the room's floor and one
+    storey above it."""
+    number = panel_level_number(panel)
+    numbers = area_level_numbers(area)
+    if number is not None and numbers and number not in numbers:
+        return False
+    point = element_point(panel)
+    if point is None or area.floor_z is None:
+        return True
+    height = point.Z - area.floor_z
+    return -mm_to_internal(ABOVE_FLOOR_MM) <= height <= \
+        mm_to_internal(STOREY_MAX_MM)
+
+
 def assign_panels(areas, panels):
     """{area key: [DBs]} - each DB goes to ONE room:
       1. LOCATION + LEVEL: the room named in the DB's Location parameter,
@@ -911,11 +930,19 @@ def assign_panels(areas, panels):
     floors = room_floors(areas)
     for panel in panels:
         floor_rooms = rooms_on_floor_of(panel, floors)
+        number = panel_level_number(panel)
+        if number is not None:
+            # Hard rule: a DB on level 7 never serves a level 6 room.
+            floor_rooms = [a for a in floor_rooms
+                           if not area_level_numbers(a) or
+                           number in area_level_numbers(a)]
         owner = match_by_location(panel, areas, floor_rooms)
         method = u"Location"
         if owner is None and floor_rooms:
             owner = match_by_position(panel, floor_rooms)
             method = u"position"
+        if owner is not None and not same_floor(panel, owner):
+            owner = None                # safety net - wrong floor
         if owner is not None:
             result.setdefault(owner.key, []).append(panel)
             methods[element_id_value(panel.Id)] = method
@@ -1209,9 +1236,10 @@ def expand_targets(base_targets, values):
         # ALL rooms on the levels compete for the DBs - so an SMDB in an
         # electrical room (no Short Name) belongs to that room and is never
         # handed to a neighbouring apartment.
-        rooms = areas_on_levels(area_category(values["mode"]),
-                                [l.Id for l in values["levels"]],
-                                values["source"])
+        # ALL rooms of the model (every level): the floors must be complete,
+        # else a DB on L09 would fall onto the only known floor (e.g. L06)
+        # and be handed to the apartment stacked below it.
+        rooms = all_areas(area_category(values["mode"]), values["source"])
         known = set(a.key for a in rooms)
         rooms += [t.area for t in kept
                   if t.area is not None and t.area.key not in known]
