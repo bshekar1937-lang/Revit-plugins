@@ -37,6 +37,13 @@ __doc__ = (
 #     panels get a temporary schedule that is deleted again on close.
 #     Click = select, double-click / F2 / typing = edit in place, arrows move,
 #     Delete clears, Ctrl+B / I / U style, Ctrl+wheel zooms.
+#     Several cells: Shift+click, drag, Shift+arrows, Ctrl+A (whole section).
+#     COPY / PASTE: Ctrl+C, Ctrl+X, Ctrl+V (content + format),
+#     Ctrl+Shift+V (content only), "Paste format" (format only) - also as
+#     buttons on the left and on the right-click menu. One copied cell
+#     pastes into every selected cell; a block pastes from the top-left.
+#     Text copied from Excel / Notepad pastes as a grid of text cells, and
+#     copied cells go to the Windows clipboard as tab-separated text.
 #
 # How changes are kept safe
 #   The whole session runs inside one TransactionGroup:
@@ -69,17 +76,19 @@ clr.AddReference("System.Windows.Forms")
 clr.AddReference("System.Drawing")
 import System
 from System.Windows import (
-    CornerRadius, FontStyles, FontWeights, GridLength, GridUnitType,
+    Clipboard, CornerRadius, FontStyles, FontWeights, GridLength, GridUnitType,
     HorizontalAlignment, TextDecorations, TextTrimming, TextWrapping,
     Thickness, VerticalAlignment,
 )
 from System.Windows.Controls import (
-    Border, Button, CheckBox, ColumnDefinition, ComboBoxItem, Grid,
-    ItemsControl, ListBoxItem, RowDefinition, StackPanel, TextBlock, TextBox,
-    Orientation,
+    Border, Button, CheckBox, ColumnDefinition, ComboBoxItem, ContextMenu,
+    Grid, ItemsControl, ListBoxItem, MenuItem, RowDefinition, Separator,
+    TextBlock, TextBox,
 )
 from System.Windows.Documents import Run
-from System.Windows.Input import Key, Keyboard, ModifierKeys
+from System.Windows.Input import (
+    Key, Keyboard, ModifierKeys, Mouse, MouseButtonState,
+)
 from System.Windows.Media import BrushConverter, Color as WpfColor
 from System.Windows.Media import ScaleTransform, SolidColorBrush
 
@@ -275,6 +284,79 @@ def _run(text, bold):
 
 
 # =============================================================================
+# Copy / paste helpers. Everything copied is stored as PLAIN values - Revit
+# objects (styles, table data) become invalid once the template changes.
+# =============================================================================
+# (override option name, TableCellStyle property, kind)
+STYLE_FIELDS = [
+    ("Bold", "IsFontBold", None),
+    ("Italics", "IsFontItalic", None),
+    ("Underline", "IsFontUnderline", None),
+    ("HorizontalAlignment", "FontHorizontalAlignment", None),
+    ("BackgroundColor", "BackgroundColor", "colour"),
+    ("FontColor", "TextColor", "colour"),
+    ("FontSize", "TextSize", None),
+    ("Font", "FontName", None),
+]
+
+
+def read_style_values(style):
+    """TableCellStyle -> {option: (overridden, plain value)}."""
+    if style is None:
+        return None
+    options = safe(lambda: style.GetCellStyleOverrideOptions())
+    if options is None:
+        return None
+    values = {}
+    for option, prop, kind in STYLE_FIELDS:
+        flag = safe(lambda: getattr(options, option))
+        if flag is None:
+            continue
+        value = safe(lambda: getattr(style, prop))
+        if kind == "colour":
+            value = ((value.Red, value.Green, value.Blue)
+                     if colour_is_valid(value) else None)
+        values[option] = (bool(flag), value)
+    return values
+
+
+def write_style_values(section, row, col, values):
+    """Give a cell exactly the copied format (overrides on / off)."""
+    style = section.GetTableCellStyle(row, col)
+    options = style.GetCellStyleOverrideOptions()
+    for option, prop, kind in STYLE_FIELDS:
+        if option not in values:
+            continue
+        flag, value = values[option]
+        try:
+            setattr(options, option, flag)
+            if flag and value is not None:
+                setattr(style, prop, DB.Color(*value) if kind == "colour"
+                        else value)
+        except Exception:
+            pass
+    style.SetCellStyleOverrideOptions(options)
+    section.SetCellStyle(row, col, style)
+
+
+def parse_clipboard_text(text):
+    """Tab / newline separated text (Excel, Notepad) -> clip of text cells."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if len(lines) > 1 and lines[-1] == "":
+        lines.pop()
+    lines = lines[:200]
+    cells, width = {}, 0
+    for row, line in enumerate(lines):
+        parts = line.split("\t")[:50]
+        width = max(width, len(parts))
+        for col, part in enumerate(parts):
+            cells[(row, col)] = {"kind": "text", "text": part,
+                                 "display": part, "style": None}
+    return {"cells": cells, "rows": len(lines), "cols": width, "text": text,
+            "external": True, "section": None}
+
+
+# =============================================================================
 # Parameters available for schedule cells
 # =============================================================================
 def parameter_name(parameter_id):
@@ -424,7 +506,7 @@ FORM_XAML = """
         FontFamily="Segoe UI" FontSize="12" Foreground="#1F2937"
         UseLayoutRounding="True"
         PreviewKeyDown="on_window_key" PreviewTextInput="on_text_input"
-        Closing="on_closing">
+        PreviewMouseLeftButtonUp="on_mouse_up" Closing="on_closing">
   <Window.Resources>
     <Style x:Key="Card" TargetType="Border">
       <Setter Property="Background" Value="White"/>
@@ -684,12 +766,35 @@ FORM_XAML = """
                 </Button>
               </WrapPanel>
               <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                <Button Content="Clear cell" Click="on_clear_cell"
-                        Margin="0,0,6,0"/>
+                <Button Content="Clear" Click="on_clear_cell"
+                        Margin="0,0,6,0" ToolTip="Clear the selected cells (Del)"/>
                 <Button Content="Suggest for this cell"
                         Click="on_suggest_for_cell"
                         Style="{StaticResource Ghost}"/>
               </StackPanel>
+              <Border Background="#F8FAFC" BorderBrush="#E2E8F0"
+                      BorderThickness="1" CornerRadius="8" Padding="8,8,8,6"
+                      Margin="0,10,0,0">
+                <StackPanel>
+                  <WrapPanel>
+                    <Button Content="Copy" Click="on_copy" Margin="0,0,4,4"
+                            ToolTip="Copy the selected cells (Ctrl+C)"/>
+                    <Button Content="Cut" Click="on_cut" Margin="0,0,4,4"
+                            ToolTip="Copy, then clear the selected cells (Ctrl+X)"/>
+                    <Button Content="Paste" Click="on_paste" Margin="0,0,4,4"
+                            Style="{StaticResource Primary}"
+                            ToolTip="Paste content and format (Ctrl+V)"/>
+                    <Button Content="Paste content" Click="on_paste_content"
+                            Margin="0,0,4,4"
+                            ToolTip="Paste text / parameters only, keep the cells' format (Ctrl+Shift+V)"/>
+                    <Button Content="Paste format" Click="on_paste_format"
+                            Margin="0,0,0,4"
+                            ToolTip="Paste only bold, italic, alignment, colours, font"/>
+                  </WrapPanel>
+                  <TextBlock x:Name="lbl_clip" Style="{StaticResource Caption}"
+                             Text="Select several cells: Shift+click, drag or Shift+arrows. Right-click a cell for more."/>
+                </StackPanel>
+              </Border>
             </StackPanel>
           </Border>
 
@@ -762,6 +867,9 @@ FORM_XAML = """
                           Margin="0,0,4,0"/>
                   <Button Content="Merge &#x2193;" Click="on_merge_down"
                           Margin="0,0,4,0"/>
+                  <Button Content="Merge selected" Click="on_merge_selection"
+                          Margin="0,0,4,0"
+                          ToolTip="Merge all selected cells into one"/>
                   <Button Content="Unmerge" Click="on_unmerge"/>
                 </WrapPanel>
               </Grid>
@@ -915,6 +1023,9 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.applied = False
         self.loading = False
         self.sel = None                 # (section name, row, column)
+        self.sel_end = None             # (row, column) other range corner
+        self.dragging = False
+        self.clip = None                # last copied cells (plain values)
         self.layout = []                # sections as drawn
         self.cells = {}                 # (section, row, col) -> cell info
         self.inline_box = None
@@ -941,6 +1052,7 @@ class PanelScheduleEditor(forms.WPFWindow):
                 self.parameter_names[element_id_value(parameter_id)] = name
         self.collect_panels()
         self.build_palette()
+        self.build_context_menu()
 
         for template in templates:
             self.cb_template.Items.Add(u"{}   \u00B7  {}".format(
@@ -1266,17 +1378,44 @@ class PanelScheduleEditor(forms.WPFWindow):
             row - info["row0"] + 1), mutate, keep_selection=self.sel)
 
     def on_clear_cell(self, sender, args):
-        self.apply_text("")
+        self.clear_selection()
+
+    def clear_selection(self, label=None):
+        if not self.require_cell():
+            return False
+        name = self.sel[0]
+        keys = [k for k in self.selection_cells()
+                if self.cells[k]["editable"]]
+
+        def mutate(data):
+            section = self.section_of(data, name)
+            for _, row, col in keys:
+                try:
+                    section.SetCellType(row, col, DB.CellType.Text)
+                except Exception:
+                    pass
+                section.SetCellText(row, col, "")
+        return self.edit_table(label or "Clear {} cell{}".format(
+            len(keys), "" if len(keys) == 1 else "s"), mutate,
+            keep_selection=self.sel)
 
     # cell style -------------------------------------------------------
     def edit_style(self, label, bold=None, italic=None, underline=None,
                    align=None, background=None, text_colour=None):
         if not self.require_cell():
             return
-        name, row, col = self.sel
+        name = self.sel[0]
+        keys = [k for k in self.selection_cells()
+                if self.cells[k]["editable"]]
+        if len(keys) > 1:
+            label += " ({} cells)".format(len(keys))
 
         def mutate(data):
             section = self.section_of(data, name)
+            for _, row, col in keys:
+                style_one(section, row, col)
+
+        def style_one(section, row, col):
             style = section.GetTableCellStyle(row, col)
             options = style.GetCellStyleOverrideOptions()
             if bold is not None:
@@ -1564,6 +1703,11 @@ class PanelScheduleEditor(forms.WPFWindow):
             self.draw_section(name, section, view, editable)
         if self.sel not in self.cells:
             self.sel = self.first_cell()
+            self.sel_end = None
+        elif self.sel_end is not None and (
+                self.sel[0], self.sel_end[0], self.sel_end[1]) \
+                not in self.cells:
+            self.sel_end = None
         self.paint_selection()
         self.refresh_inspector()
 
@@ -1693,6 +1837,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         else:
             base = brush("#FFFFFF")
         info["base"] = base
+        info["painted"] = base
         border.Background = base
         border.Padding = Thickness(3, 1, 3, 1)
         border.Cursor = System.Windows.Input.Cursors.Hand
@@ -1740,48 +1885,365 @@ class PanelScheduleEditor(forms.WPFWindow):
                     info["shown"], info["param_label"])
         border.Tag = (info["section"], info["row"], info["col"])
         border.MouseLeftButtonDown += self.on_cell_mouse
+        border.MouseRightButtonUp += self.on_cell_right
         border.MouseEnter += self.on_cell_enter
         border.MouseLeave += self.on_cell_leave
         return border
 
     # selection painting -----------------------------------------------
     def paint_selection(self):
+        in_range = set(self.selection_cells())
+        active = self.cells.get(self.sel) if self.sel else None
         for key, info in self.cells.items():
             if key != (info["section"], info["row"], info["col"]):
                 continue        # covered part of a merge
             border = info["border"]
-            selected = (self.sel is not None
-                        and self.cells.get(self.sel) is info)
-            if selected:
+            if info is active:
                 border.BorderBrush = brush("#2563EB")
                 border.BorderThickness = Thickness(2)
-                border.Background = brush("#EFF6FF")
+                info["painted"] = brush("#EFF6FF")
+            elif key in in_range:
+                border.BorderBrush = brush("#374151")
+                border.BorderThickness = Thickness(0, 0, 1, 1)
+                info["painted"] = brush("#DBEAFE")
             else:
                 border.BorderBrush = brush("#374151")
                 border.BorderThickness = Thickness(0, 0, 1, 1)
-                border.Background = info["base"]
+                info["painted"] = info["base"]
+            border.Background = info["painted"]
 
     def on_cell_enter(self, sender, args):
+        if self.dragging and Mouse.LeftButton == MouseButtonState.Pressed:
+            self.extend_to(sender.Tag)      # drag to select a range
+            return
         info = self.cells.get(sender.Tag)
-        if info is not None and self.cells.get(self.sel) is not info:
+        if info is not None and info["painted"] is info["base"]:
             sender.Background = brush("#F1F5F9")
 
     def on_cell_leave(self, sender, args):
         info = self.cells.get(sender.Tag)
-        if info is not None and self.cells.get(self.sel) is not info:
-            sender.Background = info["base"]
+        if info is not None:
+            sender.Background = info["painted"]
 
     def on_cell_mouse(self, sender, args):
-        self.select(sender.Tag)
+        shift = (Keyboard.Modifiers & ModifierKeys.Shift) == \
+            ModifierKeys.Shift
+        if shift and self.sel is not None:
+            self.extend_to(sender.Tag)
+        else:
+            self.select(sender.Tag)
+            self.dragging = True
         self.sv_preview.Focus()
-        if args.ClickCount == 2:
+        if args.ClickCount == 2 and not shift:
+            self.dragging = False
             self.start_inline()
         args.Handled = True
+
+    def on_mouse_up(self, sender, args):
+        self.dragging = False
+
+    def on_cell_right(self, sender, args):
+        if sender.Tag not in set(self.selection_cells()):
+            self.select(sender.Tag)
+        self.sv_preview.Focus()
+        self.cell_menu.PlacementTarget = sender
+        self.cell_menu.IsOpen = True
+        args.Handled = True
+
+    def build_context_menu(self):
+        menu = ContextMenu()
+        entries = [
+            ("Copy", "Ctrl+C", self.on_copy),
+            ("Cut", "Ctrl+X", self.on_cut),
+            ("Paste", "Ctrl+V", self.on_paste),
+            ("Paste content only", "Ctrl+Shift+V", self.on_paste_content),
+            ("Paste format only", "", self.on_paste_format),
+            None,
+            ("Clear contents", "Del", self.on_clear_cell),
+            ("Merge selected cells", "", self.on_merge_selection),
+            ("Select whole section", "Ctrl+A", self.on_select_section),
+        ]
+        for entry in entries:
+            if entry is None:
+                menu.Items.Add(Separator())
+                continue
+            item = MenuItem()
+            item.Header = entry[0]
+            item.InputGestureText = entry[1]
+            item.Click += entry[2]
+            menu.Items.Add(item)
+        self.cell_menu = menu
+
+    # range selection ----------------------------------------------------
+    def selection_cells(self):
+        """Anchor keys of every cell in the selected rectangle."""
+        if self.sel is None:
+            return []
+        name, row, col = self.sel
+        end_row, end_col = self.sel_end or (row, col)
+        found, seen = [], set()
+        for r in range(min(row, end_row), max(row, end_row) + 1):
+            for c in range(min(col, end_col), max(col, end_col) + 1):
+                info = self.cells.get((name, r, c))
+                if info is None:
+                    continue
+                anchor = (info["section"], info["row"], info["col"])
+                if anchor not in seen:
+                    seen.add(anchor)
+                    found.append(anchor)
+        return found
+
+    def selection_bounds(self, keys):
+        """(top, left, bottom, right) covering the keys, merges included."""
+        top = min(k[1] for k in keys)
+        left = min(k[2] for k in keys)
+        bottom = max(k[1] + Grid.GetRowSpan(self.cells[k]["border"]) - 1
+                     for k in keys)
+        right = max(k[2] + Grid.GetColumnSpan(self.cells[k]["border"]) - 1
+                    for k in keys)
+        return top, left, bottom, right
+
+    def extend_to(self, key):
+        if (self.sel is None or key not in self.cells
+                or key[0] != self.sel[0]):
+            return      # a range stays inside one section
+        end = (key[1], key[2])
+        self.sel_end = None if end == (self.sel[1], self.sel[2]) else end
+        self.paint_selection()
+        self.refresh_inspector()
+
+    def on_select_section(self, sender, args):
+        self.select_section()
+
+    def select_section(self):
+        if self.sel is None:
+            return
+        for name, rows, cols in self.layout:
+            if name == self.sel[0]:
+                info = self.cells.get((name, rows[0], cols[0]))
+                if info is None:
+                    return
+                self.sel = (name, info["row"], info["col"])
+                self.sel_end = (rows[-1], cols[-1])
+                self.paint_selection()
+                self.refresh_inspector()
+                return
+
+    # copy / paste -------------------------------------------------------
+    def on_copy(self, sender, args):
+        self.copy_selection()
+
+    def on_cut(self, sender, args):
+        self.copy_selection(cut=True)
+
+    def on_paste(self, sender, args):
+        self.paste("all")
+
+    def on_paste_content(self, sender, args):
+        self.paste("content")
+
+    def on_paste_format(self, sender, args):
+        self.paste("style")
+
+    def cell_payload(self, info, template_section):
+        """Plain-value copy of one cell (no Revit objects kept)."""
+        row, col, name = info["row"], info["col"], info["section"]
+        if info["live"]:
+            display = info["shown"]
+        elif info["param"]:
+            display = u"[{}]".format(info["param_label"])
+        else:
+            display = info["raw"]
+        payload = {"kind": "text", "text": display, "display": display,
+                   "style": read_style_values(info["style"]),
+                   "param_id": None, "category_id": None,
+                   "param_label": info["param_label"]}
+        if info["editable"] and template_section is not None:
+            # copy what the TEMPLATE holds (parameter, not its live value)
+            payload["style"] = read_style_values(safe(
+                lambda: template_section.GetTableCellStyle(row, col))) \
+                or payload["style"]
+            if info["param"]:
+                param_id = safe(lambda: template_section.GetCellParamId(
+                    row, col)) or info["param_id"]
+                category_id = safe(lambda: template_section.GetCellCategoryId(
+                    row, col))
+                if category_id is None or element_id_value(category_id) == -1:
+                    category_id = DB.ElementId(
+                        DB.BuiltInCategory.OST_ElectricalCircuit
+                        if name == "Body" else
+                        DB.BuiltInCategory.OST_ElectricalEquipment)
+                payload.update({"kind": "param", "param_id": param_id,
+                                "category_id": category_id})
+            else:
+                payload["text"] = info["raw"]
+        return payload
+
+    def copy_selection(self, cut=False):
+        if not self.require_cell(editable=cut):
+            return
+        keys = self.selection_cells()
+        name = self.sel[0]
+        top, left, bottom, right = self.selection_bounds(keys)
+        template_section = safe(lambda: self.template.GetTableData()
+                                .GetSectionData(section_type(name)))
+        cells = {}
+        grid = [[u"" for _ in range(right - left + 1)]
+                for _ in range(bottom - top + 1)]
+        for key in keys:
+            payload = self.cell_payload(self.cells[key], template_section)
+            cells[(key[1] - top, key[2] - left)] = payload
+            grid[key[1] - top][key[2] - left] = payload["display"] or u""
+        text = u"\r\n".join(u"\t".join(line) for line in grid)
+        if text.strip():
+            try:
+                Clipboard.SetText(text)     # for Excel / Notepad too
+            except Exception:
+                pass
+        # Remember what the Windows clipboard holds now: if it changes later
+        # (copied elsewhere), Ctrl+V pastes that text instead.
+        self.clip = {"cells": cells, "rows": bottom - top + 1,
+                     "cols": right - left + 1, "section": name,
+                     "text": self.clipboard_text(), "external": False}
+        info = self.cells[self.sel]
+        area = u"{}{}".format(column_letter(left - info["col0"]),
+                              top - info["row0"] + 1)
+        if len(keys) > 1:
+            area += u":{}{}".format(column_letter(right - info["col0"]),
+                                    bottom - info["row0"] + 1)
+        count = u"{} cell{}".format(len(keys), "" if len(keys) == 1 else "s")
+        self.lbl_clip.Text = u"Clipboard: {} from {} {}".format(
+            count, name, area)
+        if cut:
+            self.clear_selection(u"Cut {}".format(count))
+        else:
+            self.set_status(u"Copied {} - select a cell and press Ctrl+V."
+                            .format(count), "ok")
+        self.sv_preview.Focus()
+
+    @staticmethod
+    def clipboard_text():
+        try:
+            if Clipboard.ContainsText():
+                return Clipboard.GetText()
+        except Exception:
+            pass
+        return None
+
+    def read_clipboard(self):
+        text = self.clipboard_text()
+        if self.clip is not None and (text is None
+                                      or text == self.clip["text"]):
+            return self.clip
+        if text:
+            return parse_clipboard_text(text)
+        return self.clip
+
+    def write_payload(self, section, row, col, payload, mode):
+        if mode in ("all", "content"):
+            if payload["kind"] == "param" and payload["param_id"] is not None:
+                section.SetCellParamIdAndCategoryId(
+                    row, col, payload["param_id"], payload["category_id"])
+            else:
+                try:
+                    section.SetCellType(row, col, DB.CellType.Text)
+                except Exception:
+                    pass
+                section.SetCellText(row, col, payload["text"] or "")
+        if mode in ("all", "style") and payload.get("style"):
+            write_style_values(section, row, col, payload["style"])
+
+    def paste(self, mode="all"):
+        if not self.require_cell():
+            return
+        clip = self.read_clipboard()
+        if not clip or not clip["cells"]:
+            self.set_status("Nothing to paste - copy cells first (Ctrl+C).",
+                            "warn")
+            return
+        if mode == "style" and clip.get("external"):
+            self.set_status("Text copied outside the editor has no format "
+                            "to paste.", "warn")
+            return
+        name = self.sel[0]
+        keys = self.selection_cells()
+        top, left, _, _ = self.selection_bounds(keys)
+        single = clip["rows"] == 1 and clip["cols"] == 1
+        targets, skipped = [], [0]
+        if single and len(keys) > 1:
+            # one copied cell fills every selected cell
+            payload = list(clip["cells"].values())[0]
+            targets = [(k[1], k[2], payload) for k in keys
+                       if self.cells[k]["editable"]]
+        else:
+            for (d_row, d_col), payload in sorted(clip["cells"].items()):
+                row, col = top + d_row, left + d_col
+                info = self.cells.get((name, row, col))
+                if (info is None or (info["row"], info["col"]) != (row, col)
+                        or not info["editable"]):
+                    skipped[0] += 1     # outside the section / merged
+                    continue
+                targets.append((row, col, payload))
+        if not targets:
+            self.set_status("The copied cells do not fit here.", "warn")
+            return
+
+        def mutate(data):
+            section = self.section_of(data, name)
+            for row, col, payload in targets:
+                try:
+                    self.write_payload(section, row, col, payload, mode)
+                except Exception:
+                    skipped[0] += 1     # e.g. parameter not valid here
+        label = {"all": "Paste", "content": "Paste content",
+                 "style": "Paste format"}[mode]
+        label += u" ({} cell{})".format(len(targets),
+                                        "" if len(targets) == 1 else "s")
+        if not self.edit_table(label, mutate, keep_selection=self.sel):
+            return
+        if not (single and len(keys) > 1):
+            # select what was pasted
+            end = (top + clip["rows"] - 1, left + clip["cols"] - 1)
+            for section_name, rows, cols in self.layout:
+                if section_name == name:
+                    end = (min(end[0], rows[-1]), min(end[1], cols[-1]))
+            anchor = self.cells.get((name, top, left))
+            if anchor is not None:
+                self.sel = (name, anchor["row"], anchor["col"])
+            self.sel_end = end if end != (top, left) else None
+            self.paint_selection()
+            self.refresh_inspector()
+        if skipped[0]:
+            self.set_status(
+                u"\u2714 {} - {} cell{} skipped (outside the section, inside "
+                u"a merged cell, or a parameter that does not belong in the "
+                u"{}).".format(label, skipped[0],
+                               "" if skipped[0] == 1 else "s", name), "warn")
+
+    def on_merge_selection(self, sender, args):
+        if not self.require_cell():
+            return
+        keys = self.selection_cells()
+        if len(keys) < 2:
+            self.set_status("Select two or more cells first (Shift+click or "
+                            "drag).", "warn")
+            return
+        name = self.sel[0]
+        top, left, bottom, right = self.selection_bounds(keys)
+
+        def mutate(data):
+            section = self.section_of(data, name)
+            section.SetMergedCell(top, left, DB.TableMergedCell(
+                top, left, bottom, right))
+        self.sel_end = None
+        self.edit_table("Merge {} cells".format(len(keys)), mutate,
+                        keep_selection=(name, top, left))
 
     def select(self, key):
         if key not in self.cells:
             return
         info = self.cells[key]
+        self.sel_end = None
         self.sel = (info["section"], info["row"], info["col"])
         self.paint_selection()
         self.refresh_inspector()
@@ -1790,10 +2252,22 @@ class PanelScheduleEditor(forms.WPFWindow):
         except Exception:
             pass
 
-    def move_selection(self, d_row, d_col):
+    def move_selection(self, d_row, d_col, extend=False):
         if self.sel is None:
             self.sel = self.first_cell()
             self.select(self.sel)
+            return
+        if extend:
+            name = self.sel[0]
+            for section_name, rows, cols in self.layout:
+                if section_name == name:
+                    row, col = self.sel_end or (self.sel[1], self.sel[2])
+                    row = max(rows[0], min(rows[-1], row + d_row))
+                    col = max(cols[0], min(cols[-1], col + d_col))
+                    self.extend_to((name, row, col))
+                    target = self.cells.get((name, row, col))
+                    if target is not None:
+                        safe(lambda: target["border"].BringIntoView())
             return
         name, row, col = self.sel
         info = self.cells[self.sel]
@@ -1835,6 +2309,15 @@ class PanelScheduleEditor(forms.WPFWindow):
             self.lbl_cell_loc.Text = u"{}  \u00B7  {}{}".format(
                 info["section"], column_letter(info["col"] - info["col0"]),
                 info["row"] - info["row0"] + 1)
+            keys = self.selection_cells()
+            if len(keys) > 1:
+                top, left, bottom, right = self.selection_bounds(keys)
+                self.lbl_cell_loc.Text = u"{}  \u00B7  {}{}:{}{}  ({} cells)" \
+                    .format(info["section"],
+                            column_letter(left - info["col0"]),
+                            top - info["row0"] + 1,
+                            column_letter(right - info["col0"]),
+                            bottom - info["row0"] + 1, len(keys))
             if info["param"]:
                 kind = u"Parameter: {}".format(info["param_label"])
                 if info["live"] and info["shown"]:
@@ -2219,27 +2702,37 @@ class PanelScheduleEditor(forms.WPFWindow):
             self.undo_last()
             args.Handled = True
             return
-        if focused is not self.sv_preview:
+        if not self.sv_preview.IsKeyboardFocusWithin:
             return      # arrows etc. keep working in lists and combos
+        shift = (Keyboard.Modifiers & ModifierKeys.Shift) == \
+            ModifierKeys.Shift
         handled = True
-        if ctrl and key == Key.B:
+        if ctrl and key == Key.C:
+            self.copy_selection()
+        elif ctrl and key == Key.X:
+            self.copy_selection(cut=True)
+        elif ctrl and key == Key.V:
+            self.paste("content" if shift else "all")
+        elif ctrl and key == Key.A:
+            self.select_section()
+        elif ctrl and key == Key.B:
             self.toggle_style("bold")
         elif ctrl and key == Key.I:
             self.toggle_style("italic")
         elif ctrl and key == Key.U:
             self.toggle_style("underline")
         elif key == Key.Up:
-            self.move_selection(-1, 0)
+            self.move_selection(-1, 0, shift)
         elif key == Key.Down:
-            self.move_selection(1, 0)
+            self.move_selection(1, 0, shift)
         elif key == Key.Left:
-            self.move_selection(0, -1)
+            self.move_selection(0, -1, shift)
         elif key == Key.Right:
-            self.move_selection(0, 1)
+            self.move_selection(0, 1, shift)
         elif key in (Key.F2, Key.Enter):
             self.start_inline()
         elif key in (Key.Delete, Key.Back):
-            self.apply_text("")
+            self.clear_selection()
         else:
             handled = False
         args.Handled = handled
@@ -2247,7 +2740,12 @@ class PanelScheduleEditor(forms.WPFWindow):
     def on_text_input(self, sender, args):
         """Typing on a selected cell starts editing it in place, like a
         spreadsheet."""
-        if Keyboard.FocusedElement is not self.sv_preview or not args.Text:
+        if (not self.sv_preview.IsKeyboardFocusWithin
+                or isinstance(Keyboard.FocusedElement, TextBox)
+                or not args.Text):
+            return
+        if (Keyboard.Modifiers & ModifierKeys.Control) == \
+                ModifierKeys.Control:
             return
         if args.Text.isspace() or ord(args.Text[0]) < 32:
             return
