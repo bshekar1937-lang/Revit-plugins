@@ -20,9 +20,15 @@ __doc__ = (
 #        Cell values:
 #            plain text          -> text cell
 #            {Parameter Name}    -> parameter cell, e.g. {Load Name}
+#                                   (project, shared or built-in parameter)
+#            [[...]]             -> combined parameters in one cell, e.g.
+#                                   [[{No. Cables} x {Cores}C x {Wire Size}]]
+#                                   text before the first {} = prefix,
+#                                   text between two {} = separator,
+#                                   text after the last {} = suffix
+#            <calc:Name>         -> calculated value (formula) cell
 #            <merged>            -> covered by a merged cell (ignored)
-#            <keep:...>          -> combined / calculated / image cell -
-#                                   shown for reference, never changed
+#            <keep:...>          -> image / other cell - never changed
 #            (empty)             -> empty cell
 #
 #   2. IMPORT FROM EXCEL (CSV)
@@ -30,6 +36,15 @@ __doc__ = (
 #        Only cells and widths you CHANGED are written back. A summary of
 #        every change is shown and must be confirmed before it is kept.
 #        To change a parameter, type its name in braces: {Wire Size}.
+#        SHARED PARAMETERS: any shared parameter already in the project works
+#        by name. If it is only in the shared parameter file (Manage >
+#        Shared Parameters), you are asked to add it to the project as an
+#        instance parameter (Electrical Circuits for the circuit table,
+#        Electrical Equipment for the other sections), then it is used.
+#        FORMULAS: the Revit API cannot create or edit calculated values.
+#        Make the formula once in Revit's template editor (Calculated
+#        Value), then place it anywhere from Excel with <calc:Its Name> -
+#        it is copied from a cell that already has it, in any template.
 #        Rows/columns are not added or removed by import - use tool 3.
 #
 #   3. COLUMN EDITOR (circuit table)
@@ -91,11 +106,17 @@ TYPE_LABELS = {
 
 MERGED = "<merged>"
 KEEP_PREFIX = "<keep:"
-PARAM_RE = re.compile(r"^\{(.+)\}$")
+CALC_PREFIX = "<calc:"
+PARAM_RE = re.compile(r"^\{([^{}]+)\}$")
+CALC_RE = re.compile(r"^<calc:(.+)>$")
+COMBINED_RE = re.compile(r"^\[\[(.*)\]\]$")
+BRACE_RE = re.compile(r"\{([^{}]+)\}")
 
 CELL_TEXT = DB.CellType.Text
 CELL_PARAM = DB.CellType.Parameter
 CELL_INHERITED = DB.CellType.Inherited
+CELL_COMBINED = DB.CellType.CombinedParameter
+CELL_CALC = DB.CellType.CalculatedValue
 
 
 # =============================================================================
@@ -294,6 +315,9 @@ class ParamCatalog(object):
         self._seen = set()        # (param id value, category id value)
         self.used_categories = {}  # section name -> [category ElementId]
         self._builtins_loaded = False
+        self.calcs = {}           # calculated value name.lower() -> data
+        self.allow_shared = None  # None = ask, True / False = decided
+        self.added_shared = []    # names bound to the project this run
 
     # ---- names -------------------------------------------------------------
     def name_of(self, param_id):
@@ -357,6 +381,20 @@ class ParamCatalog(object):
                 for r in section_rows(section):
                     for c in section_cols(section):
                         try:
+                            cell_type = section.GetCellType(r, c)
+                            if cell_type == CELL_CALC:
+                                calc = section.GetCellCalculatedValue(r, c)
+                                if calc is not None:
+                                    self.calcs.setdefault(
+                                        calc.GetName().lower(), calc)
+                                continue
+                            if cell_type == CELL_COMBINED:
+                                for part in section.GetCellCombinedParameters(
+                                        r, c):
+                                    self.add(part.ParamId, part.CategoryId,
+                                             used=True,
+                                             section_name=section_name)
+                                continue
                             pid = section.GetCellParamId(r, c)
                             if is_valid_id(pid):
                                 self.add(pid, section.GetCellCategoryId(r, c),
@@ -415,8 +453,12 @@ class ParamCatalog(object):
         if not found:
             self.add_builtin_parameters()
             found = self.entries.get(name.lower())
+        if not found and self.bind_shared_parameter(name, section_name):
+            found = self.entries.get(name.lower())
         if not found:
-            raise ValueError(u"parameter '{}' not found".format(name))
+            raise ValueError(
+                u"parameter '{}' not found in the project or the shared "
+                u"parameter file".format(name))
         # prefer parameters already used in templates
         found = sorted(found, key=lambda e: not e["used"])
         for entry in found:
@@ -430,6 +472,66 @@ class ParamCatalog(object):
                     pass
         raise ValueError(
             u"parameter '{}' cannot be used in this cell".format(name))
+
+    def bind_shared_parameter(self, name, section_name):
+        """Find `name` in the shared parameter file and, after asking, add
+        it to the project as an instance parameter. Must run inside an open
+        transaction. Returns True when the parameter is now available."""
+        try:
+            sp_file = doc.Application.OpenSharedParameterFile()
+        except Exception:
+            sp_file = None
+        if sp_file is None:
+            return False
+        definition = None
+        for group in sp_file.Groups:
+            for candidate in group.Definitions:
+                if candidate.Name.lower() == name.lower():
+                    definition = candidate
+                    break
+            if definition is not None:
+                break
+        if definition is None:
+            return False
+        existing = DB.SharedParameterElement.Lookup(doc, definition.GUID)
+        if existing is None:
+            bic = DB.BuiltInCategory.OST_ElectricalCircuit \
+                if section_name == "Body" \
+                else DB.BuiltInCategory.OST_ElectricalEquipment
+            category = DB.Category.GetCategory(doc, bic)
+            if self.allow_shared is None:
+                answer = forms.alert(
+                    u"'{}' is in the shared parameter file but not in this "
+                    u"project.\n\nAdd it as an instance parameter of {}?"
+                    .format(definition.Name, category.Name),
+                    title=TITLE,
+                    options=["Add", "Add all without asking", "Don't add"])
+                if answer == "Add all without asking":
+                    self.allow_shared = True
+                elif answer != "Add":
+                    self.allow_shared = False if answer else None
+                    return False
+            elif self.allow_shared is False:
+                return False
+            categories = doc.Application.Create.NewCategorySet()
+            categories.Insert(category)
+            binding = DB.InstanceBinding(categories)
+            try:
+                inserted = doc.ParameterBindings.Insert(
+                    definition, binding, DB.GroupTypeId.Electrical)
+            except Exception:
+                inserted = doc.ParameterBindings.Insert(definition, binding)
+            if not inserted:
+                return False
+            existing = DB.SharedParameterElement.Lookup(doc, definition.GUID)
+            if existing is None:
+                return False
+            self.added_shared.append(u"{} ({})".format(definition.Name,
+                                                       category.Name))
+            self.add(existing.Id, category.Id, section_name=section_name)
+        else:
+            self.add(existing.Id, None)
+        return name.lower() in self.entries
 
     def choices_for(self, section, section_name, row, include_builtins):
         """Readable names that are acceptable in the given row."""
@@ -480,6 +582,25 @@ def cell_token(section, r, c, catalog):
         if is_valid_id(pid):
             return u"{" + catalog.name_of(pid) + u"}"
         return section.GetCellText(r, c) or u""
+    if cell_type == CELL_COMBINED:
+        try:
+            parts = list(section.GetCellCombinedParameters(r, c))
+            text = u""
+            for index, part in enumerate(parts):
+                text += (part.Prefix or u"") + u"{" + \
+                    catalog.name_of(part.ParamId) + u"}" + \
+                    (part.Suffix or u"")
+                if index < len(parts) - 1:
+                    text += part.Separator or u""
+            return u"[[" + text + u"]]"
+        except Exception:
+            return KEEP_PREFIX + "CombinedParameter>"
+    if cell_type == CELL_CALC:
+        try:
+            return CALC_PREFIX + section.GetCellCalculatedValue(
+                r, c).GetName() + u">"
+        except Exception:
+            return KEEP_PREFIX + "CalculatedValue>"
     return KEEP_PREFIX + str(cell_type) + ">"
 
 
@@ -515,6 +636,20 @@ def write_token(section, section_name, r, c, token, catalog):
     if token == u"":
         section.ClearCell(r, c)
         return
+    match = COMBINED_RE.match(token)
+    if match:
+        write_combined(section, section_name, r, c, match.group(1), catalog)
+        return
+    match = CALC_RE.match(token)
+    if match:
+        calc = catalog.calcs.get(match.group(1).strip().lower())
+        if calc is None:
+            raise ValueError(
+                u"no calculated value '{}' found in any template - create "
+                u"it once in Revit's template editor first".format(
+                    match.group(1)))
+        section.SetCellCalculatedValue(r, c, calc)
+        return
     match = PARAM_RE.match(token)
     if match:
         current_cid = None
@@ -527,6 +662,35 @@ def write_token(section, section_name, r, c, token, catalog):
         section.SetCellParamIdAndCategoryId(r, c, pid, cid)
     else:
         section.SetCellText(r, c, token)
+
+
+def write_combined(section, section_name, r, c, inner, catalog):
+    """'{A} x {B}C' -> combined parameter cell.
+    Text before the first {} is the prefix, text between two {} the
+    separator, text after the last {} the suffix."""
+    from System.Collections.Generic import List
+    pieces = BRACE_RE.split(inner)   # [text, name, text, name, ..., text]
+    names = pieces[1::2]
+    texts = pieces[0::2]
+    if not names:
+        raise ValueError(u"[[...]] needs at least one {Parameter}")
+    parts = List[DB.TableCellCombinedParameterData]()
+    for index, name in enumerate(names):
+        pid, cid = catalog.resolve(name, section, section_name, r)
+        part = DB.TableCellCombinedParameterData.Create()
+        part.ParamId = pid
+        part.CategoryId = cid
+        part.Prefix = texts[0] if index == 0 else u""
+        last = index == len(names) - 1
+        part.Separator = u"" if last else texts[index + 1]
+        part.Suffix = texts[-1] if last else u""
+        part.SampleValue = u""
+        parts.Add(part)
+    try:
+        section.SetCellType(r, c, CELL_COMBINED)
+    except Exception:
+        pass
+    section.SetCellCombinedParameters(r, c, parts)
 
 
 def body_parameter_rows(section):
@@ -552,7 +716,8 @@ def export_template(template, folder, catalog):
     name = element_name(template)
     lines = [csv_line([u"#TEMPLATE", name, template_type_label(template)]),
              csv_line([u"# Edit cells, keep the # lines. {Name} = parameter, "
-                       u"<merged>/<keep:..> are ignored on import."])]
+                       u"[[{A} x {B}]] = combined parameters, <calc:Name> = "
+                       u"formula, <merged>/<keep:..> are ignored on import."])]
     for section_name, section_type in SECTIONS:
         section = data.GetSectionData(section_type)
         if section is None or section.NumberOfRows == 0:
@@ -743,6 +908,9 @@ def run_import():
             return
         summary = u"{} change(s):\n".format(len(changes)) + \
             u"\n".join(changes[:25])
+        if catalog.added_shared:
+            summary = u"Shared parameters added to the project: {}\n\n" \
+                .format(u", ".join(catalog.added_shared)) + summary
         if len(changes) > 25:
             summary += u"\n... and {} more (see output)".format(
                 len(changes) - 25)
@@ -761,6 +929,9 @@ def run_import():
             transaction.RollBack()
         raise
     output.print_md("## Import {}".format("done" if kept else "discarded"))
+    if catalog.added_shared:
+        output.print_md(u"**Shared parameters added{}:** {}".format(
+            u"" if kept else u" (undone)", u", ".join(catalog.added_shared)))
     for line in changes:
         output.print_md(u"- " + line)
     if problems:
