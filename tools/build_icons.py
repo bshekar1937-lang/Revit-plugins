@@ -1,0 +1,159 @@
+"""Draw the button icons (icon.png + icon.dark.png, 96 px) for every
+panel schedule pushbutton, in both the extension and the stand-alone
+folders. Run from the repository root: python tools/build_icons.py"""
+import os
+from PIL import Image, ImageDraw
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+S = 4                      # supersampling
+N = 96                     # final size
+
+THEMES = {
+    "icon.png": {"ink": (32, 36, 44), "paper": (255, 255, 255),
+                 "line": (150, 158, 170)},
+    "icon.dark.png": {"ink": (225, 230, 238), "paper": (52, 58, 68),
+                      "line": (130, 140, 155)},
+}
+BLUE = (10, 92, 255)
+ORANGE = (196, 98, 45)
+RED = (224, 40, 34)
+GREEN = (0, 150, 85)
+AMBER = (255, 180, 0)
+
+
+def px(v):
+    return int(round(v * S))
+
+
+def box(d, x0, y0, x1, y1, fill=None, outline=None, w=0, r=0):
+    d.rounded_rectangle([px(x0), px(y0), px(x1), px(y1)], radius=px(r),
+                        fill=fill, outline=outline, width=px(w))
+
+
+def line(d, pts, color, w):
+    d.line([(px(x), px(y)) for x, y in pts], fill=color, width=px(w),
+           joint="curve")
+    for x, y in (pts[0], pts[-1]):
+        rr = w / 2.0
+        d.ellipse([px(x - rr), px(y - rr), px(x + rr), px(y + rr)],
+                  fill=color)
+
+
+def sheet(d, t, x0, y0, x1, y1, cols, rows, orange_col=None, header=True):
+    """A small panel schedule: header bar, grid, optional orange column."""
+    box(d, x0, y0, x1, y1, fill=t["paper"], outline=t["ink"], w=3, r=3)
+    if header:
+        box(d, x0, y0, x1, y0 + 12, fill=BLUE, r=3)
+        d.rectangle([px(x0), px(y0 + 8), px(x1), px(y0 + 12)], fill=BLUE)
+    top = y0 + (12 if header else 0)
+    cw = (x1 - x0) / float(cols)
+    rh = (y1 - top) / float(rows)
+    if orange_col is not None:
+        cx = x0 + cw * orange_col
+        d.rectangle([px(cx + 1.5), px(top + 1.5), px(cx + cw - 1.5),
+                     px(y1 - 1.5)], fill=ORANGE)
+    for i in range(1, cols):
+        x = x0 + cw * i
+        d.line([px(x), px(top), px(x), px(y1)], fill=t["line"], width=px(1.5))
+    for j in range(1, rows):
+        y = top + rh * j
+        d.line([px(x0), px(y), px(x1), px(y)], fill=t["line"], width=px(1.5))
+    box(d, x0, y0, x1, y1, outline=t["ink"], w=3, r=3)
+
+
+def icon_panel_tools(d, t):
+    # window with three tabs, schedule inside
+    box(d, 14, 14, 36, 26, fill=BLUE, r=3)
+    box(d, 38, 16, 58, 26, fill=t["line"], r=3)
+    box(d, 60, 16, 80, 26, fill=t["line"], r=3)
+    sheet(d, t, 8, 24, 88, 86, cols=4, rows=4, orange_col=2, header=False)
+    box(d, 8, 24, 88, 34, fill=BLUE)
+    box(d, 8, 24, 88, 86, outline=t["ink"], w=3, r=3)
+
+
+def icon_template_editor(d, t):
+    sheet(d, t, 8, 10, 70, 80, cols=3, rows=5, orange_col=1)
+    # pencil
+    line(d, [(46, 84), (84, 46)], t["ink"], 13)
+    line(d, [(47, 83), (83, 47)], AMBER, 8)
+    d.polygon([(px(38), px(92)), (px(42), px(78)), (px(52), px(88))],
+              fill=t["ink"])
+    line(d, [(78, 40), (90, 52)], RED, 9)
+
+
+def icon_schedule_manager(d, t):
+    # panel board with breakers, arrow to a schedule
+    box(d, 6, 10, 40, 86, fill=t["paper"], outline=t["ink"], w=3, r=4)
+    for k in range(5):
+        y = 20 + k * 13
+        box(d, 12, y, 34, y + 8, fill=ORANGE if k % 2 == 0 else t["line"],
+            r=2)
+    line(d, [(44, 48), (58, 48)], GREEN, 5)
+    d.polygon([(px(56), px(40)), (px(66), px(48)), (px(56), px(56))],
+              fill=GREEN)
+    sheet(d, t, 62, 22, 92, 74, cols=2, rows=4, orange_col=1)
+
+
+def icon_bulk_delete(d, t):
+    sheet(d, t, 6, 6, 56, 62, cols=3, rows=4, orange_col=None)
+    sheet(d, t, 16, 16, 66, 72, cols=3, rows=4, orange_col=1)
+    # red circle with X
+    d.ellipse([px(52), px(52), px(92), px(92)], fill=RED)
+    line(d, [(63, 63), (81, 81)], (255, 255, 255), 6)
+    line(d, [(81, 63), (63, 81)], (255, 255, 255), 6)
+
+
+def icon_load_calcs(d, t):
+    # calculator body
+    box(d, 12, 6, 76, 90, fill=t["paper"], outline=t["ink"], w=3, r=6)
+    box(d, 20, 14, 68, 32, fill=BLUE, r=3)
+    # keypad
+    for r_ in range(3):
+        for c in range(3):
+            x, y = 20 + c * 17, 40 + r_ * 16
+            box(d, x, y, x + 12, y + 11,
+                fill=ORANGE if (r_, c) == (2, 2) else t["line"], r=2)
+    # lightning bolt
+    d.polygon([(px(p[0]), px(p[1])) for p in
+               [(74, 40), (60, 66), (70, 66), (62, 92), (90, 58), (78, 58),
+                (88, 40)]], fill=AMBER, outline=t["ink"])
+
+
+ICONS = {
+    "Panel Tools": icon_panel_tools,
+    "Template Editor": icon_template_editor,
+    "Schedule Manager": icon_schedule_manager,
+    "Bulk Delete": icon_bulk_delete,
+    "Bulk Delete Templates": icon_bulk_delete,
+    "Load Calcs": icon_load_calcs,
+}
+
+FOLDERS = [
+    os.path.join(ROOT, "PanelTools.extension", "pyRevit.tab",
+                 "Panel Schedules.panel"),
+    os.path.join(ROOT, "standalone"),
+]
+
+
+def render(func, theme):
+    image = Image.new("RGBA", (N * S, N * S), (0, 0, 0, 0))
+    func(ImageDraw.Draw(image), theme)
+    return image.resize((N, N), Image.LANCZOS)
+
+
+def main():
+    for folder in FOLDERS:
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith(".pushbutton"):
+                continue
+            func = ICONS.get(name[:-len(".pushbutton")])
+            if func is None:
+                continue
+            for file_name, theme in THEMES.items():
+                path = os.path.join(folder, name, file_name)
+                render(func, theme).save(path)
+                print(path)
+
+
+if __name__ == "__main__":
+    main()
