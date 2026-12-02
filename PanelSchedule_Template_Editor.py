@@ -22,8 +22,13 @@ __doc__ = (
 #                     panel schedule labels (grey T); Up / Down, Enter / Tab
 #                   - an empty cell suggests parameters from the label to its
 #                     left or above it ("VOLTS:" -> Voltage, "TRIP" -> Rating)
-#                 Bold / Italic / Underline, alignment, background and text
-#                 colour.
+#                 Bold / Italic / Underline, alignment, text colour.
+#     Borders & shading  pick a Revit line style (Thin / Medium / Wide
+#                 Lines, <Invisible lines>...) and click All / Outside /
+#                 Inside / Top / Bottom / Left / Right for the selected
+#                 cells; Shading colour, No shading, Banded rows (every
+#                 second row shaded). Borders stay with the grid when cells
+#                 are moved or pasted, like merges.
 #     Rows & columns   insert / delete rows and columns, column width and
 #                 row height in mm, merge / unmerge cells.
 #     Template options every on/off and number setting of the template's
@@ -98,11 +103,13 @@ from System.Windows import (
     Thickness, VerticalAlignment,
 )
 from System.Windows.Controls import (
-    Border, Button, CheckBox, ColumnDefinition, ComboBoxItem, ContextMenu,
+    Border, Button, Canvas, CheckBox, ColumnDefinition, ComboBoxItem,
+    ContextMenu, StackPanel, Orientation,
     Grid, ItemsControl, ListBoxItem, MenuItem, RowDefinition, Separator,
     TextBlock, TextBox,
 )
 from System.Windows.Documents import Run
+from System.Windows.Shapes import Line
 from System.Windows.Input import (
     Cursors, Key, Keyboard, ModifierKeys, Mouse, MouseButtonState,
 )
@@ -222,7 +229,8 @@ def style_look(style):
     """The few style values the drawing needs, read ONCE per cell as plain
     Python values (faster than asking Revit again on every click)."""
     look = {"bold": False, "italic": False, "underline": False,
-            "align": "Left", "background": None, "text": None}
+            "align": "Left", "background": None, "text": None,
+            "edges": dict((side, None) for side in BORDER_SIDES)}
     if style is None:
         return look
     for key, prop in (("bold", "IsFontBold"), ("italic", "IsFontItalic"),
@@ -243,11 +251,112 @@ def style_look(style):
         look["text"] = colour_rgb(style.TextColor)
     except Exception:
         pass
+    for side in BORDER_SIDES:       # line style element id, None = default
+        try:
+            value = element_id_value(
+                getattr(style, "Border{}LineStyle".format(side)))
+            look["edges"][side] = value if value != -1 else None
+        except Exception:
+            pass
     return look
 
 
 THICK_ACTIVE = Thickness(2)
 THICK_GRID = Thickness(0, 0, 1, 1)
+GRID_RGB = (55, 65, 81)                 # default grid line colour
+FAINT_RGB = (209, 213, 219)             # <Invisible lines>, shown faintly
+
+# ---------------------------------------------------------------- borders
+BORDER_SIDES = ("Top", "Bottom", "Left", "Right")
+BORDER_PRESETS = [
+    ("all", "All borders - every line of the selected cells"),
+    ("outside", "Outside borders - the frame around the selection"),
+    ("inside", "Inside borders - the lines between the selected cells"),
+    ("top", "Top border"),
+    ("bottom", "Bottom border"),
+    ("left", "Left border"),
+    ("right", "Right border"),
+]
+_ICON_LINES = {"top": (2, 2, 16, 2), "bottom": (2, 16, 16, 16),
+               "left": (2, 2, 2, 16), "right": (16, 2, 16, 16),
+               "hmid": (2, 9, 16, 9), "vmid": (9, 2, 9, 16)}
+_ICON_DARK = {"all": set(_ICON_LINES),
+              "outside": {"top", "bottom", "left", "right"},
+              "inside": {"hmid", "vmid"}}
+
+
+def border_icon(preset):
+    """Small Excel-style picture of a border preset."""
+    canvas = Canvas()
+    canvas.Width = 18
+    canvas.Height = 18
+    dark = _ICON_DARK.get(preset, {preset})
+    for name in sorted(_ICON_LINES, key=lambda n: n in dark):
+        x1, y1, x2, y2 = _ICON_LINES[name]
+        segment = Line()
+        segment.X1, segment.Y1, segment.X2, segment.Y2 = x1, y1, x2, y2
+        segment.Stroke = brush("#0F172A" if name in dark else "#CBD5E1")
+        segment.StrokeThickness = 2 if name in dark else 1
+        canvas.Children.Add(segment)
+    return canvas
+
+
+def line_px(weight):
+    """Revit line weight number -> drawn thickness in the preview."""
+    return min(5.0, 1.0 + (max(1, weight or 1) - 1) * 0.5)
+
+
+def collect_line_styles(document):
+    """Revit line styles (Manage > Additional Settings > Line Styles), the
+    same list Revit's own Borders dialog offers."""
+    styles = []
+    try:
+        lines = document.Settings.Categories.get_Item(
+            DB.BuiltInCategory.OST_Lines)
+        categories = list(lines.SubCategories)
+    except Exception:
+        return styles
+    try:
+        invisible_id = int(DB.BuiltInCategory.OST_InvisibleLines)
+    except Exception:
+        invisible_id = None
+    for category in categories:
+        try:
+            graphics = category.GetGraphicsStyle(
+                DB.GraphicsStyleType.Projection)
+            if graphics is None:
+                continue
+            name = category.Name
+        except Exception:
+            continue
+        try:
+            weight = category.GetLineWeight(
+                DB.GraphicsStyleType.Projection) or 1
+        except Exception:
+            weight = 1
+        try:
+            rgb = colour_rgb(category.LineColor) or (0, 0, 0)
+        except Exception:
+            rgb = (0, 0, 0)
+        invisible = ("invisible" in name.lower()
+                     or element_id_value(category.Id) == invisible_id)
+        styles.append({
+            "name": name, "id": element_id_value(graphics.Id),
+            "category_id": element_id_value(category.Id),
+            "element_id": graphics.Id, "weight": int(weight), "rgb": rgb,
+            "invisible": invisible,
+        })
+    first = ["thin lines", "medium lines", "wide lines"]
+
+    def order(style):
+        lower = style["name"].lower()
+        if lower in first:
+            return (0, first.index(lower), lower)
+        if style["invisible"]:
+            return (1, 0, lower)
+        return (3 if lower.startswith("<") else 2, 0, lower)
+    styles.sort(key=order)
+    return styles
 
 
 def safe(getter, default=None):
@@ -820,15 +929,6 @@ FORM_XAML = """
                   <TextBlock Text="&#x2261;" FontSize="14"
                              HorizontalAlignment="Right"/>
                 </ToggleButton>
-                <Button x:Name="btn_fill" Click="on_fill_colour" Padding="6,3"
-                        Margin="0,0,4,0" ToolTip="Background colour">
-                  <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="Fill" Margin="0,0,5,0"/>
-                    <Border x:Name="sw_fill" Width="14" Height="14"
-                            CornerRadius="3" BorderBrush="#94A3B8"
-                            BorderThickness="1" Background="White"/>
-                  </StackPanel>
-                </Button>
                 <Button x:Name="btn_text_colour" Click="on_text_colour"
                         Padding="6,3" ToolTip="Text colour">
                   <StackPanel Orientation="Horizontal">
@@ -839,6 +939,46 @@ FORM_XAML = """
                   </StackPanel>
                 </Button>
               </WrapPanel>
+              <!-- borders & shading (Revit: Appearance > Borders / Shading) -->
+              <Border Background="#F8FAFC" BorderBrush="#E2E8F0"
+                      BorderThickness="1" CornerRadius="8" Padding="8,8,8,6"
+                      Margin="0,10,0,0">
+                <StackPanel>
+                  <TextBlock Text="Borders &amp; shading" FontWeight="SemiBold"
+                             Foreground="#334155" Margin="0,0,0,6"/>
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="Line style" Style="{StaticResource Caption}"
+                               VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <ComboBox x:Name="cb_line_style" Grid.Column="1"
+                              ToolTip="Revit line style for the border buttons below. Pick &lt;Invisible lines&gt; to hide lines."/>
+                  </Grid>
+                  <WrapPanel x:Name="wp_borders" Margin="0,6,0,0"/>
+                  <TextBlock x:Name="lbl_borders" Style="{StaticResource Caption}"
+                             TextWrapping="Wrap" Margin="0,0,0,8"/>
+                  <WrapPanel>
+                    <Button x:Name="btn_fill" Click="on_fill_colour"
+                            Padding="6,3" Margin="0,0,4,4"
+                            ToolTip="Shading - background colour of the selected cells">
+                      <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="Shading" Margin="0,0,5,0"/>
+                        <Border x:Name="sw_fill" Width="14" Height="14"
+                                CornerRadius="3" BorderBrush="#94A3B8"
+                                BorderThickness="1" Background="White"/>
+                      </StackPanel>
+                    </Button>
+                    <Button Content="No shading" Click="on_no_shading"
+                            Margin="0,0,4,4"
+                            ToolTip="Remove the shading of the selected cells (white)"/>
+                    <Button Content="Banded rows" Click="on_band_rows"
+                            Margin="0,0,0,4"
+                            ToolTip="Shade every second row of the selected cells with the last shading colour (whole section when one cell is selected)"/>
+                  </WrapPanel>
+                </StackPanel>
+              </Border>
               <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                 <Button Content="Clear" Click="on_clear_cell"
                         Margin="0,0,6,0" ToolTip="Clear the selected cells (Del)"/>
@@ -1112,6 +1252,9 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.painted = {}               # cell -> selection look drawn
         self.preview_keys = []          # cells showing the green drop hint
         self.hover_key = None           # cell under the mouse
+        self.line_styles = []           # Revit line styles for borders
+        self.line_style_lookup = {}     # style / category id -> style
+        self.last_shade = "#E5E7EB"     # used by "Banded rows"
         self.clip = None                # last copied cells (plain values)
         self.layout = []                # sections as drawn
         self.cells = {}                 # (section, row, col) -> cell info
@@ -1140,6 +1283,11 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.collect_panels()
         self.build_palette()
         self.build_context_menu()
+        self.line_styles = collect_line_styles(doc)
+        for style in self.line_styles:
+            self.line_style_lookup[style["id"]] = style
+            self.line_style_lookup.setdefault(style["category_id"], style)
+        self.build_border_tools()
 
         for template in templates:
             self.cb_template.Items.Add(u"{}   \u00B7  {}".format(
@@ -1221,9 +1369,185 @@ class PanelScheduleEditor(forms.WPFWindow):
 
     def apply_colour(self, colour, label):
         if self.palette_mode == "fill":
-            self.edit_style("Fill " + label, background=colour)
+            if label.startswith("#"):
+                self.last_shade = label
+            self.edit_style("Shading " + label, background=colour)
         else:
             self.edit_style("Text colour " + label, text_colour=colour)
+
+    # ------------------------------------------------ borders & shading
+    def build_border_tools(self):
+        for style in self.line_styles:
+            sample = Border()
+            sample.Width = 30
+            sample.Height = max(1.0, line_px(style["weight"]))
+            sample.Background = rgb_brush(FAINT_RGB if style["invisible"]
+                                          else style["rgb"])
+            sample.VerticalAlignment = VerticalAlignment.Center
+            sample.Margin = Thickness(0, 0, 8, 0)
+            label = TextBlock()
+            label.Text = style["name"]
+            row = StackPanel()
+            row.Orientation = Orientation.Horizontal
+            row.Children.Add(sample)
+            row.Children.Add(label)
+            item = ComboBoxItem()
+            item.Content = row
+            self.cb_line_style.Items.Add(item)
+        names = [style["name"].lower() for style in self.line_styles]
+        if "medium lines" in names:
+            self.cb_line_style.SelectedIndex = names.index("medium lines")
+        elif self.line_styles:
+            self.cb_line_style.SelectedIndex = 0
+        for preset, tip in BORDER_PRESETS:
+            button = Button()
+            button.Content = border_icon(preset)
+            button.Width = 30
+            button.Height = 26
+            button.Padding = Thickness(0)
+            button.Margin = Thickness(0, 0, 4, 4)
+            button.Tag = preset
+            button.ToolTip = tip
+            button.Click += self.on_border_preset
+            self.wp_borders.Children.Add(button)
+        if not self.line_styles:
+            self.lbl_borders.Text = "No line styles found in this model."
+
+    def current_line_style(self):
+        index = self.cb_line_style.SelectedIndex
+        if 0 <= index < len(self.line_styles):
+            return self.line_styles[index]
+        return None
+
+    def on_border_preset(self, sender, args):
+        self.apply_borders(sender.Tag)
+
+    def border_plan(self, preset, keys):
+        """{(row, col) anchor: sides} for a preset on the selected cells.
+        Lines on the selection's outside are shared with the neighbouring
+        cells, so those get the same style (Revit and the preview agree)."""
+        name = self.sel[0]
+        top, left, bottom, right = self.selection_bounds(keys)
+        plan = {}
+
+        def add(row, col, side):
+            info = self.cells.get((name, row, col))
+            if info is not None and info["editable"]:
+                plan.setdefault((info["row"], info["col"]), set()).add(side)
+        for key in keys:
+            info = self.cells[key]
+            outer = {"Top": info["row"] == top,
+                     "Bottom": info["last_row"] == bottom,
+                     "Left": info["col"] == left,
+                     "Right": info["last_col"] == right}
+            for side in BORDER_SIDES:
+                if preset == "all":
+                    wanted = True
+                elif preset == "outside":
+                    wanted = outer[side]
+                elif preset == "inside":
+                    wanted = not outer[side]
+                else:
+                    wanted = outer[side] and side.lower() == preset
+                if wanted:
+                    add(info["row"], info["col"], side)
+        if preset in ("all", "outside", "top"):
+            for col in range(left, right + 1):
+                add(top - 1, col, "Bottom")
+        if preset in ("all", "outside", "bottom"):
+            for col in range(left, right + 1):
+                add(bottom + 1, col, "Top")
+        if preset in ("all", "outside", "left"):
+            for row in range(top, bottom + 1):
+                add(row, left - 1, "Right")
+        if preset in ("all", "outside", "right"):
+            for row in range(top, bottom + 1):
+                add(row, right + 1, "Left")
+        return plan
+
+    def apply_borders(self, preset):
+        if not self.require_cell():
+            return
+        style = self.current_line_style()
+        if style is None:
+            self.set_status("No line styles found in this model.", "warn")
+            return
+        keys = [k for k in self.selection_cells()
+                if self.cells[k]["editable"]]
+        if not keys:
+            return
+        name = self.sel[0]
+        plan = self.border_plan(preset, keys)
+        element_id = style["element_id"]
+
+        def mutate(data):
+            section = self.section_of(data, name)
+            for (row, col), sides in plan.items():
+                cell_style = section.GetTableCellStyle(row, col)
+                options = cell_style.GetCellStyleOverrideOptions()
+                for side in sides:
+                    prop = "Border{}LineStyle".format(side)
+                    setattr(options, prop, True)
+                    setattr(cell_style, prop, element_id)
+                cell_style.SetCellStyleOverrideOptions(options)
+                section.SetCellStyle(row, col, cell_style)
+        label = dict(BORDER_PRESETS)[preset].split(" - ")[0]
+        label = u"{}: {}".format(label, style["name"])
+        if len(keys) > 1:
+            label += " ({} cells)".format(len(keys))
+        # borders change the neighbours' lines too -> full redraw
+        self.edit_table(label, mutate, keep_selection=self.sel)
+
+    def on_no_shading(self, sender, args):
+        self.edit_style("No shading", background=revit_colour(255, 255, 255))
+
+    def on_band_rows(self, sender, args):
+        if not self.require_cell():
+            return
+        name = self.sel[0]
+        keys = [k for k in self.selection_cells()
+                if self.cells[k]["editable"]]
+        whole = len(keys) <= 1
+        if whole:
+            keys, seen = [], set()
+            for key, info in sorted(self.cells.items()):
+                anchor = (info["section"], info["row"], info["col"])
+                if key[0] == name and info["editable"] \
+                        and anchor not in seen:
+                    seen.add(anchor)
+                    keys.append(anchor)
+        if not keys:
+            return
+        top = min(key[1] for key in keys)
+        shade_hex = self.last_shade
+
+        def mutate(data):
+            section = self.section_of(data, name)
+            shade = hex_to_revit(shade_hex)
+            white = revit_colour(255, 255, 255)
+            for _, row, col in keys:
+                cell_style = section.GetTableCellStyle(row, col)
+                options = cell_style.GetCellStyleOverrideOptions()
+                options.BackgroundColor = True
+                cell_style.BackgroundColor = (shade if (row - top) % 2 == 1
+                                              else white)
+                cell_style.SetCellStyleOverrideOptions(options)
+                section.SetCellStyle(row, col, cell_style)
+        self.edit_table(u"Banded rows {} ({}{} cells)".format(
+            shade_hex, "whole section, " if whole else "", len(keys)),
+            mutate, keep_selection=self.sel, cells=keys)
+
+    def border_summary(self, info):
+        edges = info["look"]["edges"]
+        parts = []
+        for side in BORDER_SIDES:
+            style = self.line_style_lookup.get(edges[side]) \
+                if edges[side] is not None else None
+            if style is not None:
+                parts.append(u"{} {}".format(side.lower(), style["name"]))
+        if not parts:
+            return "This cell: default grid lines."
+        return u"This cell: " + u" \u00B7 ".join(parts)
 
     # ------------------------------------------------------- status/log
     def set_status(self, text, kind="info"):
@@ -1842,7 +2166,7 @@ class PanelScheduleEditor(forms.WPFWindow):
             info = self.read_cell(name, section_type(name), sections[name],
                                   None, anchor[1], anchor[2])
             for field in ("editable", "row0", "col0", "width_mm",
-                          "height_mm"):
+                          "height_mm", "last_row", "last_col"):
                 info[field] = old[field]
             self.replace_border(info, old["border"])
             replaced[anchor] = (old, info)
@@ -1872,6 +2196,64 @@ class PanelScheduleEditor(forms.WPFWindow):
         grid.Children.RemoveAt(index)
         grid.Children.Insert(index, border)
         info["border"] = border
+        self.apply_edges(info)
+
+    def edge_look(self, style_id):
+        """(thickness px, rgb, invisible) of a border line style id."""
+        style = self.line_style_lookup.get(style_id) \
+            if style_id is not None else None
+        if style is None:
+            return (1.0, GRID_RGB, False)       # default grid line
+        return (line_px(style["weight"]), style["rgb"], style["invisible"])
+
+    def shared_edge(self, own, other):
+        """Line between two cells: a set style beats the default, a visible
+        line beats an invisible one, then the heavier line wins."""
+        if own is None or other is None:
+            return self.edge_look(own if other is None else other)
+        a, b = self.edge_look(own), self.edge_look(other)
+        if a[2] != b[2]:
+            return b if a[2] else a
+        return a if a[0] >= b[0] else b
+
+    def apply_edges(self, info):
+        """Each cell draws its right and bottom line (shared with the
+        neighbour) and, on the first row / column, its top / left line."""
+        edges = info["look"]["edges"]
+        name = info["section"]
+        right_cell = self.cells.get((name, info["row"], info["last_col"] + 1))
+        below_cell = self.cells.get((name, info["last_row"] + 1, info["col"]))
+        sides = {
+            "Right": self.shared_edge(edges["Right"], right_cell["look"][
+                "edges"]["Left"] if right_cell else None),
+            "Bottom": self.shared_edge(edges["Bottom"], below_cell["look"][
+                "edges"]["Top"] if below_cell else None),
+            "Left": (self.edge_look(edges["Left"])
+                     if info["col"] == info["col0"] else None),
+            "Top": (self.edge_look(edges["Top"])
+                    if info["row"] == info["row0"] else None),
+        }
+        visible = [look for look in sides.values()
+                   if look is not None and not look[2]]
+        px = {}
+        for side, look in sides.items():
+            if look is None:
+                px[side] = 0
+            elif look[2]:
+                px[side] = 0 if visible else 1     # faint if nothing else
+            else:
+                px[side] = look[0]
+        rgb = (max(visible, key=lambda look: look[0])[1] if visible
+               else FAINT_RGB)
+        info["edge_thick"] = Thickness(px["Left"], px["Top"], px["Right"],
+                                       px["Bottom"])
+        info["edge_brush"] = rgb_brush(rgb)
+        # the active cell keeps its blue frame (repainted when deselected)
+        anchor = (name, info["row"], info["col"])
+        if self.painted.get(anchor, ("none",))[0] != "active":
+            border = info["border"]
+            border.BorderThickness = info["edge_thick"]
+            border.BorderBrush = info["edge_brush"]
 
     def close_inline_cell(self, key, box):
         """Put a cell's normal drawing back after the text box closed
@@ -1958,6 +2340,7 @@ class PanelScheduleEditor(forms.WPFWindow):
                 info.update({
                     "editable": editable, "row0": rows[0], "col0": cols[0],
                     "width_mm": widths[col], "height_mm": heights[row],
+                    "last_row": bottom, "last_col": right,
                 })
                 border = self.cell_visual(info)
                 Grid.SetRow(border, row - rows[0])
@@ -1974,9 +2357,14 @@ class PanelScheduleEditor(forms.WPFWindow):
                         if (r, c) != (row, col):
                             self.cells.setdefault((name, r, c), info)
 
+        # grid lines from the border line styles (needs all neighbours)
+        drawn = set()
+        for key, info in self.cells.items():
+            if key[0] == name and id(info) not in drawn:
+                drawn.add(id(info))
+                self.apply_edges(info)
+
         frame = Border()
-        frame.BorderBrush = brush("#374151")
-        frame.BorderThickness = Thickness(1, 1, 0, 0)
         frame.HorizontalAlignment = HorizontalAlignment.Left
         frame.Child = grid
         self.sp_preview.Children.Add(frame)
@@ -2115,12 +2503,12 @@ class PanelScheduleEditor(forms.WPFWindow):
             border.BorderThickness = THICK_ACTIVE
             info["painted"] = brush("#EFF6FF")
         elif kind == "range":
-            border.BorderBrush = brush("#374151")
-            border.BorderThickness = THICK_GRID
+            border.BorderBrush = info.get("edge_brush") or brush("#374151")
+            border.BorderThickness = info.get("edge_thick", THICK_GRID)
             info["painted"] = brush("#DBEAFE")
         else:
-            border.BorderBrush = brush("#374151")
-            border.BorderThickness = THICK_GRID
+            border.BorderBrush = info.get("edge_brush") or brush("#374151")
+            border.BorderThickness = info.get("edge_thick", THICK_GRID)
             info["painted"] = info["base"]
         border.Background = info["painted"]
 
@@ -2415,6 +2803,9 @@ class PanelScheduleEditor(forms.WPFWindow):
             None,
             ("Clear contents", "Del", self.on_clear_cell),
             ("Merge selected cells", "", self.on_merge_selection),
+            None,
+            ("Select whole row", "", self.on_select_row),
+            ("Select whole column", "", self.on_select_column),
             ("Select whole section", "Ctrl+A", self.on_select_section),
         ]
         for entry in entries:
@@ -2468,6 +2859,33 @@ class PanelScheduleEditor(forms.WPFWindow):
 
     def on_select_section(self, sender, args):
         self.select_section()
+
+    def on_select_row(self, sender, args):
+        self.select_line(whole_row=True)
+
+    def on_select_column(self, sender, args):
+        self.select_line(whole_row=False)
+
+    def select_line(self, whole_row):
+        if self.sel is None:
+            return
+        name, row, col = self.sel
+        for section_name, rows, cols in self.layout:
+            if section_name != name:
+                continue
+            if whole_row:
+                start, end = self.cells.get((name, row, cols[0])), \
+                    (row, cols[-1])
+            else:
+                start, end = self.cells.get((name, rows[0], col)), \
+                    (rows[-1], col)
+            if start is None:
+                return
+            self.sel = (name, start["row"], start["col"])
+            self.sel_end = None if end == self.sel[1:] else end
+            self.paint_selection()
+            self.refresh_inspector()
+            return
 
     def select_section(self):
         if self.sel is None:
@@ -2761,6 +3179,8 @@ class PanelScheduleEditor(forms.WPFWindow):
                                self.tg_underline, self.tg_left,
                                self.tg_center, self.tg_right):
                     toggle.IsChecked = False
+                if self.line_styles:
+                    self.lbl_borders.Text = ""
                 return
             self.lbl_cell_loc.Text = u"{}  \u00B7  {}{}".format(
                 info["section"], column_letter(info["col"] - info["col0"]),
@@ -2797,6 +3217,8 @@ class PanelScheduleEditor(forms.WPFWindow):
                                        else brush("#FFFFFF"))
             self.sw_text.Background = (rgb_brush(look["text"])
                                        if look["text"] else brush("#000000"))
+            if self.line_styles:
+                self.lbl_borders.Text = self.border_summary(info)
             self.tb_width.Text = "{:.1f}".format(info["width_mm"])
             self.tb_height.Text = "{:.1f}".format(info["height_mm"])
         finally:
