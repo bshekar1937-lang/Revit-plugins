@@ -32,9 +32,12 @@ __doc__ = (
 #      family, on an SPN board the single-phase one (TPN / SPN read from
 #      the board's family / type name, else its distribution system).
 #      Rooms without a DB fall back to room-name words (e.g. APARTMENT).
-#   5. CONNECT - each dummy load is circuited to the DB (Electrical
-#      Equipment) standing inside that room ("one load per DB" when a room
-#      has several), or to <No circuit> / a fixed panel.
+#   5. CONNECT - each dummy load is circuited to the room's DB:
+#        1. the DB whose LOCATION parameter names the room (e.g.
+#           "STANDARD KING ROOM 422") on the same LEVEL (L04 = H L04);
+#        2. else the DB standing inside / on the outline of the room.
+#      ("one load per DB" when a room has several; or <No circuit> / a
+#      fixed panel.) The preview shows "(by Location)" / "(by position)".
 #   6. REMOVE BULK LOADS - on every DB that receives a dummy load, spare
 #      circuits whose Load Name contains the keyword (default "Bulk Load")
 #      are removed from the panel schedule, and bulk-load families
@@ -831,49 +834,102 @@ def nearest_panel_text(area, panels):
         panel_label(best[1]), best[0] * to_m, best[2] * to_m)
 
 
-def assign_panels(areas, panels):
-    """{area key: [DBs]} - each DB goes to ONE room on its own FLOOR
-    (compared by height, so 'L02' and 'H L02' are the same floor):
-      1. the room whose outline contains the DB (tested at the DB's height
-         and at the room's floor height - so a DB anywhere inside the room
-         region is taken, whatever its mounting height);
-      2. else the room reached first at 150 / 300 / 600 mm around it
-         (wall-mounted DBs sit in the wall, on the room outline);
-      3. else the room named in its Location parameter."""
+LEVEL_NUMBER = re.compile(r"(\d+)(?!.*\d)")
+
+
+def level_number(name):
+    """'L04' / 'H L04' / 'Level 4' -> 4; None when the name has no number."""
+    match = LEVEL_NUMBER.search(name or u"")
+    return int(match.group(1)) if match else None
+
+
+def area_level_numbers(area):
+    """Level numbers of a room: of its level in this model and of its own
+    level in the link."""
+    numbers = set()
+    if area.level is not None:
+        numbers.add(level_number(area.level.Name))
+    try:
+        own = area.element.Document.GetElement(area.element.LevelId)
+        numbers.add(level_number(own.Name))
+    except Exception:
+        pass
+    numbers.discard(None)
+    return numbers
+
+
+def panel_level_number(panel):
+    level = doc.GetElement(element_level_id(panel))
+    return level_number(level.Name) if isinstance(level, DB.Level) else None
+
+
+def match_by_location(panel, areas, floor_rooms):
+    """Room named in the DB's Location (e.g. 'STANDARD KING ROOM 422')
+    ON THE DB'S LEVEL: first among the rooms of the floor the DB stands
+    on, else among rooms whose level has the same number (L04 = H L04)."""
+    text = panel_location_text(panel)
+    if not text:
+        return None
+    for area in floor_rooms:
+        if area_matches_text(area, text):
+            return area
+    number = panel_level_number(panel)
+    if number is None:
+        return None
+    for area in areas:
+        if number in area_level_numbers(area) and \
+                area_matches_text(area, text):
+            return area
+    return None
+
+
+def match_by_position(panel, floor_rooms):
+    """Room whose outline contains the DB (at the DB's height and at the
+    room's floor height), else the room reached first at 150 / 300 /
+    600 mm around it (wall-mounted DBs sit in the wall)."""
     probe = mm_to_internal(ROOM_PROBE_MM)
+    for _, points in panel_probe_rings(panel):
+        for point in points:            # front first, then behind, sides
+            for area in floor_rooms:
+                if area.contains(point) or area.contains(
+                        DB.XYZ(point.X, point.Y, area.floor_z + probe)):
+                    return area
+    return None
+
+
+def assign_panels(areas, panels):
+    """{area key: [DBs]} - each DB goes to ONE room:
+      1. LOCATION + LEVEL: the room named in the DB's Location parameter,
+         on the DB's level (the floor it stands on, or the level with the
+         same number - L04 = H L04);
+      2. POSITION: else the room on its floor whose outline contains it,
+         or that is reached first around it (wall-mounted DBs).
+    All rooms on the levels compete, so a DB of a corridor / electrical
+    room is never handed to an apartment."""
     result = {}
+    methods = {}
     floors = room_floors(areas)
     for panel in panels:
-        candidates = rooms_on_floor_of(panel, floors)
-        if not candidates:
-            continue                    # no target room on this floor
-        owner = None
-        for _, points in panel_probe_rings(panel):
-            for point in points:        # front first, then behind, sides
-                for area in candidates:
-                    floor = area.floor_z + probe
-                    if area.contains(point) or area.contains(
-                            DB.XYZ(point.X, point.Y, floor)):
-                        owner = area
-                        break
-                if owner is not None:
-                    break
-            if owner is not None:
-                break
-        if owner is None:
-            text = panel_location_text(panel)
-            for area in candidates:
-                if area_matches_text(area, text):
-                    owner = area
-                    break
+        floor_rooms = rooms_on_floor_of(panel, floors)
+        owner = match_by_location(panel, areas, floor_rooms)
+        method = u"Location"
+        if owner is None and floor_rooms:
+            owner = match_by_position(panel, floor_rooms)
+            method = u"position"
         if owner is not None:
             result.setdefault(owner.key, []).append(panel)
+            methods[element_id_value(panel.Id)] = method
     for key, items in result.items():   # nearest to the room point first
         area = [a for a in areas if a.key == key][0]
         centre = area.point
         items.sort(key=lambda p: element_point(p).DistanceTo(
             DB.XYZ(centre.X, centre.Y, element_point(p).Z)))
+    PANEL_MATCH_METHOD.clear()
+    PANEL_MATCH_METHOD.update(methods)
     return result
+
+
+PANEL_MATCH_METHOD = {}     # DB id -> 'Location' / 'position' (for tables)
 
 
 # =============================================================================
@@ -1966,6 +2022,11 @@ def type_row(short, room_type, count, text, on_change, index=0):
     return border, box, total
 
 
+def matched_by(panel):
+    method = PANEL_MATCH_METHOD.get(element_id_value(panel.Id))
+    return u"  (by {})".format(method) if method else u""
+
+
 def describe_bulk(items):
     if not items:
         return u"none"
@@ -2001,7 +2062,8 @@ def plan_rows(targets, plan, room_type_param, values):
                       target.room_type(room_type_param),
                       target.short or "-", format_load(target.load),
                       phase_label(target, values),
-                      panel_label(target.panel), bulk_text), accent, False))
+                      panel_label(target.panel) + matched_by(target.panel),
+                      bulk_text), accent, False))
     return rows
 
 
