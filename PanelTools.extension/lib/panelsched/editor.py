@@ -953,13 +953,16 @@ def cell_xlsx_style(section, r, c):
         font_name = style.FontName or u"Arial"
     except Exception:
         font_name = u"Arial"
+    background, text = usable_colors(style)
+    if background is None and text is not None and sum(text) > 3 * 200:
+        text = None              # white text on no fill would be invisible
     return (
         (font_name, _text_size_pt(getattr(style, "TextSize", 9)),
          bool(getattr(style, "IsFontBold", False)),
          bool(getattr(style, "IsFontItalic", False)),
          bool(getattr(style, "IsFontUnderline", False)),
-         _hex(_rgb(getattr(style, "TextColor", None)))),
-        _hex(_rgb(getattr(style, "BackgroundColor", None))),
+         _hex(text)),
+        _hex(background),
         tuple(borders),
         (halign.get(str(getattr(style, "FontHorizontalAlignment", "")),
                     u"center"),
@@ -970,7 +973,7 @@ def cell_xlsx_style(section, r, c):
 
 WIDTH_ROW_STYLE = ((u"Arial", 8.0, False, True, False, u"FF555555"),
                    u"FFEDEDED", (None, None, None, u"thin"),
-                   (u"center", u"center"))
+                   (u"center", u"center", False, u"number"))
 DEFAULT_STYLE = ((u"Arial", 9.0, False, False, False, None), None,
                  (u"thin", u"thin", u"thin", u"thin"), (u"center", u"center"))
 PLAIN_STYLE = ((u"Arial", 9.0, False, False, False, None), None,
@@ -1044,13 +1047,14 @@ class StyleSheet(object):
         for font_id, fill_id, border_id, align in self.xfs:
             h, v = align[0], align[1]
             wrap = align[2] if len(align) > 2 else True
+            number = len(align) > 3 and align[3] == u"number"
             out.append(
-                u'<xf numFmtId="49" fontId="{}" fillId="{}" borderId="{}" '
+                u'<xf numFmtId="{}" fontId="{}" fillId="{}" borderId="{}" '
                 u'xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1"'
                 u' applyBorder="1" applyAlignment="1"><alignment '
                 u'horizontal="{}" vertical="{}"{}/></xf>'.format(
-                    font_id, fill_id + 2, border_id, h, v,
-                    u' wrapText="1"' if wrap else u""))
+                    0 if number else 49, font_id, fill_id + 2, border_id,
+                    h, v, u' wrapText="1"' if wrap else u""))
         out.append(u'</cellXfs><cellStyles count="1"><cellStyle '
                    u'name="Normal" xfId="0" builtinId="0"/></cellStyles>'
                    u'</styleSheet>')
@@ -1128,7 +1132,7 @@ def export_template_xlsx(template, folder, catalog):
         cells[(row, 1)] = (u"{}|{}".format(section_name, WIDTH_KEY), 0)
         for index, c in enumerate(cols):
             first, last = 2 + marks[index], 1 + marks[index + 1]
-            cells[(row, first)] = (u"{:.1f}".format(widths[index]), width_xf)
+            cells[(row, first)] = (round(widths[index], 1), width_xf)
             for extra in range(first + 1, last + 1):
                 cells[(row, extra)] = (u"", width_xf)
             if last > first:
@@ -1207,7 +1211,10 @@ def _sheet_xml(cells, merges=(), heights=None, widths=None, hide_a=False,
         for c, (text, xf) in sorted(rows[r]):
             ref = u"{}{}".format(col_letter(c), r)
             style = u' s="{}"'.format(xf) if xf else u""
-            if text == u"":
+            if isinstance(text, (int, float)):
+                out.append(u'<c r="{}"{}><v>{}</v></c>'.format(ref, style,
+                                                             text))
+            elif text == u"":
                 out.append(u'<c r="{}"{}/>'.format(ref, style))
             else:
                 out.append(u'<c r="{}"{} t="inlineStr"><is><t xml:space='
@@ -2265,13 +2272,36 @@ def _rgb(color):
     return None
 
 
+def usable_colors(style):
+    """(background rgb or None, text rgb or None) as Revit really draws
+    them. A cell without a colour reports black (0,0,0) as background; that
+    is treated as 'no fill' unless the text is light (white text on a
+    deliberately dark cell)."""
+    background = _rgb(getattr(style, "BackgroundColor", None))
+    text = _rgb(getattr(style, "TextColor", None))
+    overridden = None
+    try:
+        overridden = bool(style.GetCellStyleOverrideOptions().BackgroundColor)
+    except Exception:
+        pass
+    if background is not None:
+        dark = sum(background) < 60
+        light_text = text is not None and sum(text) > 3 * 160
+        if dark and not light_text:
+            background = None
+        elif overridden is False and not light_text and dark:
+            background = None
+    return background, text
+
+
 def cell_look(section, r, c):
     """(background rgb, text rgb, bold, italic) of a cell, as Revit draws
     it. A merged child takes the look of the merged cell's top-left."""
     try:
         merged = section.GetMergedCell(r, c)
         style = section.GetTableCellStyle(merged.Top, merged.Left)
-        return (_rgb(style.BackgroundColor), _rgb(style.TextColor),
+        background, text = usable_colors(style)
+        return (background, text,
                 bool(style.IsFontBold), bool(style.IsFontItalic))
     except Exception:
         return (None, None, False, False)
