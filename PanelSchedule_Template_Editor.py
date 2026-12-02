@@ -57,6 +57,18 @@ __doc__ = (
 #   so Undo (Ctrl+Z in the window) rolls back exactly the last edit.
 #   Temporary preview schedules are always deleted.
 #
+# Speed (big templates stay responsive)
+#   - Text / parameter / format / paste / move edits redraw only the cells
+#     they touched; only row / column / merge changes and Undo redraw the
+#     whole schedule. The time of the last redraw is shown next to Zoom.
+#   - Clicking or drag-selecting repaints only the cells whose selection
+#     look changed, not every cell.
+#   - Each cell's style is read from Revit once, while drawing, and kept as
+#     plain values for the inspector and repaints.
+#   - One set of mouse handlers on the schedule instead of five per cell,
+#     and no shadow effect on the schedule sheet (effects make WPF redraw
+#     the whole sheet on every hover).
+#
 # MODIFIES THE MODEL - only the panel schedule templates you edit.
 # Revit versions: 2023, 2024, 2025, 2026, 2027 (pyRevit, IronPython engine).
 #   - Element ids are read through element_id_value(): ElementId.IntegerValue
@@ -67,6 +79,7 @@ __doc__ = (
 
 import datetime
 import re
+import time
 
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
@@ -94,7 +107,9 @@ from System.Windows.Input import (
     Cursors, Key, Keyboard, ModifierKeys, Mouse, MouseButtonState,
 )
 from System.Windows.Media import BrushConverter, Color as WpfColor
-from System.Windows.Media import ScaleTransform, SolidColorBrush
+from System.Windows.Media import (
+    ScaleTransform, SolidColorBrush, VisualTreeHelper,
+)
 
 
 doc = revit.doc
@@ -175,9 +190,64 @@ def revit_colour_brush(colour):
                                             colour.Blue))
 
 
+def revit_colour(red, green, blue):
+    return DB.Color(System.Byte(red), System.Byte(green), System.Byte(blue))
+
+
 def hex_to_revit(hex_colour):
-    return DB.Color(int(hex_colour[1:3], 16), int(hex_colour[3:5], 16),
-                    int(hex_colour[5:7], 16))
+    return revit_colour(int(hex_colour[1:3], 16), int(hex_colour[3:5], 16),
+                        int(hex_colour[5:7], 16))
+
+
+_RGB_BRUSHES = {}
+
+
+def rgb_brush(rgb):
+    if rgb not in _RGB_BRUSHES:
+        _RGB_BRUSHES[rgb] = SolidColorBrush(WpfColor.FromRgb(
+            System.Byte(rgb[0]), System.Byte(rgb[1]), System.Byte(rgb[2])))
+    return _RGB_BRUSHES[rgb]
+
+
+def colour_rgb(colour):
+    try:
+        if colour is not None and colour.IsValid:
+            return (int(colour.Red), int(colour.Green), int(colour.Blue))
+    except Exception:
+        pass
+    return None
+
+
+def style_look(style):
+    """The few style values the drawing needs, read ONCE per cell as plain
+    Python values (faster than asking Revit again on every click)."""
+    look = {"bold": False, "italic": False, "underline": False,
+            "align": "Left", "background": None, "text": None}
+    if style is None:
+        return look
+    for key, prop in (("bold", "IsFontBold"), ("italic", "IsFontItalic"),
+                      ("underline", "IsFontUnderline")):
+        try:
+            look[key] = bool(getattr(style, prop))
+        except Exception:
+            pass
+    try:
+        look["align"] = str(style.FontHorizontalAlignment)
+    except Exception:
+        pass
+    try:
+        look["background"] = colour_rgb(style.BackgroundColor)
+    except Exception:
+        pass
+    try:
+        look["text"] = colour_rgb(style.TextColor)
+    except Exception:
+        pass
+    return look
+
+
+THICK_ACTIVE = Thickness(2)
+THICK_GRID = Thickness(0, 0, 1, 1)
 
 
 def safe(getter, default=None):
@@ -335,7 +405,7 @@ def write_style_values(section, row, col, values):
         try:
             setattr(options, option, flag)
             if flag and value is not None:
-                setattr(style, prop, DB.Color(*value) if kind == "colour"
+                setattr(style, prop, revit_colour(*value) if kind == "colour"
                         else value)
         except Exception:
             pass
@@ -928,6 +998,8 @@ FORM_XAML = """
                       SelectionChanged="on_source_changed"
                       ToolTip="Show the template layout, or the schedule of a real panel"/>
             <StackPanel Grid.Column="2" Orientation="Horizontal">
+              <TextBlock x:Name="lbl_render" Style="{StaticResource Caption}"
+                         Foreground="#94A3B8" Margin="10,0,4,0"/>
               <TextBlock Text="Zoom" Style="{StaticResource Caption}"
                          Margin="10,0,6,0"/>
               <Slider x:Name="sl_zoom" Width="120" Minimum="0.5"
@@ -945,12 +1017,16 @@ FORM_XAML = """
                         Background="#E5E7EB" Focusable="True"
                         PreviewMouseWheel="on_preview_wheel">
             <Border Background="White" Margin="24" Padding="22"
+                    BorderBrush="#CBD5E1" BorderThickness="1"
+                    CornerRadius="2"
                     HorizontalAlignment="Center" VerticalAlignment="Top">
-              <Border.Effect>
-                <DropShadowEffect BlurRadius="16" ShadowDepth="2"
-                                  Opacity="0.2"/>
-              </Border.Effect>
-              <StackPanel x:Name="sp_preview"/>
+              <!-- no DropShadowEffect here: an effect on a big panel makes
+                   WPF redraw the whole schedule on every hover / click -->
+              <StackPanel x:Name="sp_preview"
+                          MouseLeftButtonDown="on_preview_down"
+                          MouseRightButtonUp="on_preview_right"
+                          MouseMove="on_preview_move"
+                          MouseLeave="on_preview_leave"/>
             </Border>
           </ScrollViewer>
         </Grid>
@@ -1033,6 +1109,9 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.drag_origin = None         # cell the move drag started on
         self.drag_target = None         # cell under the mouse while moving
         self.drag_source = []           # cells being moved
+        self.painted = {}               # cell -> selection look drawn
+        self.preview_keys = []          # cells showing the green drop hint
+        self.hover_key = None           # cell under the mouse
         self.clip = None                # last copied cells (plain values)
         self.layout = []                # sections as drawn
         self.cells = {}                 # (section, row, col) -> cell info
@@ -1310,9 +1389,11 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.set_status(u"\u2714 " + label, "ok")
         return True
 
-    def edit_table(self, label, mutate, keep_selection=None):
+    def edit_table(self, label, mutate, keep_selection=None, cells=None):
         """mutate(data) changes the template's table data, which is then
-        written back - all inside one undoable edit."""
+        written back - all inside one undoable edit. cells: the cells whose
+        content / format changed - only those are redrawn (much faster than
+        rebuilding the whole schedule). Structure changes pass None."""
         template = self.template
 
         def action():
@@ -1322,7 +1403,13 @@ class PanelScheduleEditor(forms.WPFWindow):
         ok = self.do_edit(label, action)
         if ok and keep_selection is not None:
             self.sel = keep_selection
-        self.render()
+        if cells is not None and self.source_kind() == "template":
+            try:
+                self.refresh_cells(cells)
+            except Exception:
+                self.render()
+        else:
+            self.render()
         if not isinstance(Keyboard.FocusedElement, TextBox):
             self.sv_preview.Focus()     # arrows keep moving the selection
         return ok
@@ -1366,7 +1453,8 @@ class PanelScheduleEditor(forms.WPFWindow):
             text, name, column_letter(col - info["col0"]), row - info["row0"]
             + 1) if text else u"Clear {} {}{}".format(
             name, column_letter(col - info["col0"]), row - info["row0"] + 1))
-        self.edit_table(label, mutate, keep_selection=self.sel)
+        self.edit_table(label, mutate, keep_selection=self.sel,
+                        cells=[(name, row, col)])
 
     def apply_parameter(self, parameter_id, parameter_label):
         if not self.require_cell():
@@ -1383,7 +1471,8 @@ class PanelScheduleEditor(forms.WPFWindow):
         info = self.cells[self.sel]
         self.edit_table(u"Parameter \u201C{}\u201D in {} {}{}".format(
             parameter_label, name, column_letter(col - info["col0"]),
-            row - info["row0"] + 1), mutate, keep_selection=self.sel)
+            row - info["row0"] + 1), mutate, keep_selection=self.sel,
+            cells=[(name, row, col)])
 
     def on_clear_cell(self, sender, args):
         self.clear_selection()
@@ -1405,7 +1494,7 @@ class PanelScheduleEditor(forms.WPFWindow):
                 section.SetCellText(row, col, "")
         return self.edit_table(label or "Clear {} cell{}".format(
             len(keys), "" if len(keys) == 1 else "s"), mutate,
-            keep_selection=self.sel)
+            keep_selection=self.sel, cells=keys)
 
     # cell style -------------------------------------------------------
     def edit_style(self, label, bold=None, italic=None, underline=None,
@@ -1447,7 +1536,7 @@ class PanelScheduleEditor(forms.WPFWindow):
                 style.TextColor = text_colour
             style.SetCellStyleOverrideOptions(options)
             section.SetCellStyle(row, col, style)
-        self.edit_table(label, mutate, keep_selection=self.sel)
+        self.edit_table(label, mutate, keep_selection=self.sel, cells=keys)
 
     def on_bold(self, sender, args):
         self.toggle_style("bold")
@@ -1675,12 +1764,22 @@ class PanelScheduleEditor(forms.WPFWindow):
         return None
 
     # ------------------------------------------------------------- RENDER
+    def source_kind(self):
+        index = self.cb_source.SelectedIndex
+        if 0 <= index < len(self.sources):
+            return self.sources[index][0]
+        return "template"
+
     def render(self):
+        started = time.time()
         self.render_count += 1
         self.sp_preview.Children.Clear()
         self.cells = {}
         self.layout = []
         self.inline_box = None
+        self.painted = {}
+        self.preview_keys = []
+        self.hover_key = None
         view = None
         try:
             view = self.current_view()
@@ -1718,6 +1817,72 @@ class PanelScheduleEditor(forms.WPFWindow):
             self.sel_end = None
         self.paint_selection()
         self.refresh_inspector()
+        count = len(set(id(info) for info in self.cells.values()))
+        self.lbl_render.Text = u"{} cells \u00B7 {:.0f} ms".format(
+            count, (time.time() - started) * 1000.0)
+
+    def refresh_cells(self, keys):
+        """Redraw just these cells after a content / format edit (template
+        layout only - structure is unchanged, so they keep their place)."""
+        started = time.time()
+        self.render_count += 1
+        self.inline_box = None
+        data = self.template.GetTableData()
+        sections, replaced = {}, {}
+        for key in keys:
+            old = self.cells.get(key)
+            if old is None:
+                continue
+            anchor = (old["section"], old["row"], old["col"])
+            if anchor in replaced:
+                continue
+            name = anchor[0]
+            if name not in sections:
+                sections[name] = data.GetSectionData(section_type(name))
+            info = self.read_cell(name, section_type(name), sections[name],
+                                  None, anchor[1], anchor[2])
+            for field in ("editable", "row0", "col0", "width_mm",
+                          "height_mm"):
+                info[field] = old[field]
+            self.replace_border(info, old["border"])
+            replaced[anchor] = (old, info)
+        if replaced:
+            new_for_old = dict((id(old), new) for old, new in replaced.values())
+            for key, value in list(self.cells.items()):
+                new = new_for_old.get(id(value))
+                if new is not None:
+                    self.cells[key] = new
+            for anchor in replaced:
+                self.painted.pop(anchor, None)
+        self.paint_selection()
+        self.refresh_inspector()
+        self.lbl_render.Text = u"{} cell{} updated \u00B7 {:.0f} ms".format(
+            len(replaced), "" if len(replaced) == 1 else "s",
+            (time.time() - started) * 1000.0)
+
+    def replace_border(self, info, old_border):
+        """Draw info as a new cell in exactly old_border's grid slot."""
+        border = self.cell_visual(info)
+        Grid.SetRow(border, Grid.GetRow(old_border))
+        Grid.SetColumn(border, Grid.GetColumn(old_border))
+        Grid.SetRowSpan(border, Grid.GetRowSpan(old_border))
+        Grid.SetColumnSpan(border, Grid.GetColumnSpan(old_border))
+        grid = old_border.Parent
+        index = grid.Children.IndexOf(old_border)
+        grid.Children.RemoveAt(index)
+        grid.Children.Insert(index, border)
+        info["border"] = border
+
+    def close_inline_cell(self, key, box):
+        """Put a cell's normal drawing back after the text box closed
+        without a change - no need to rebuild the whole schedule."""
+        info = self.cells.get(key) if key else None
+        if info is None or info["border"].Child is not box:
+            self.render()
+            return
+        self.replace_border(info, info["border"])
+        self.painted.pop((info["section"], info["row"], info["col"]), None)
+        self.paint_selection()
 
     def message(self, text):
         block = TextBlock()
@@ -1753,16 +1918,20 @@ class PanelScheduleEditor(forms.WPFWindow):
         grid.HorizontalAlignment = HorizontalAlignment.Left
         widths = {}
         for col in cols:
-            width_mm = safe(lambda: section.GetColumnWidth(col), 0.08) \
-                * FEET_TO_MM
+            try:
+                width_mm = section.GetColumnWidth(col) * FEET_TO_MM
+            except Exception:
+                width_mm = 0.08 * FEET_TO_MM
             widths[col] = width_mm
             column = ColumnDefinition()
             column.Width = GridLength(max(22.0, width_mm * PX_PER_MM))
             grid.ColumnDefinitions.Add(column)
         heights = {}
         for row in rows:
-            height_mm = safe(lambda: section.GetRowHeight(row), 0.02) \
-                * FEET_TO_MM
+            try:
+                height_mm = section.GetRowHeight(row) * FEET_TO_MM
+            except Exception:
+                height_mm = 0.02 * FEET_TO_MM
             heights[row] = height_mm
             definition = RowDefinition()
             definition.Height = GridLength(max(18.0, height_mm * PX_PER_MM))
@@ -1774,14 +1943,17 @@ class PanelScheduleEditor(forms.WPFWindow):
             for col in cols:
                 if (row, col) in covered:
                     continue
-                merged = safe(lambda: section.GetMergedCell(row, col))
                 bottom, right = row, col
-                if merged is not None and merged.Top == row \
-                        and merged.Left == col:
-                    bottom, right = merged.Bottom, merged.Right
-                for r in range(row, bottom + 1):
-                    for c in range(col, right + 1):
-                        covered.add((r, c))
+                try:
+                    merged = section.GetMergedCell(row, col)
+                    if merged.Top == row and merged.Left == col:
+                        bottom, right = merged.Bottom, merged.Right
+                except Exception:
+                    pass
+                if bottom != row or right != col:
+                    for r in range(row, bottom + 1):
+                        for c in range(col, right + 1):
+                            covered.add((r, c))
                 info = self.read_cell(name, st, section, view, row, col)
                 info.update({
                     "editable": editable, "row0": rows[0], "col0": cols[0],
@@ -1810,49 +1982,63 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.sp_preview.Children.Add(frame)
 
     def read_cell(self, name, st, section, view, row, col):
-        cell_type = str(safe(lambda: section.GetCellType(row, col), "Text"))
-        raw = safe(lambda: section.GetCellText(row, col), "") or ""
+        try:
+            cell_type = str(section.GetCellType(row, col))
+        except Exception:
+            cell_type = "Text"
+        try:
+            raw = section.GetCellText(row, col) or ""
+        except Exception:
+            raw = ""
         param_id = None
         if "Parameter" in cell_type:
-            param_id = safe(lambda: section.GetCellParamId(row, col))
-            if param_id is not None and element_id_value(param_id) == -1:
+            try:
+                param_id = section.GetCellParamId(row, col)
+                if element_id_value(param_id) == -1:
+                    param_id = None
+            except Exception:
                 param_id = None
         param_label = None
         if param_id is not None:
-            param_label = self.parameter_names.get(
-                element_id_value(param_id)) or safe(
-                lambda: parameter_name(param_id), "Parameter")
+            id_key = element_id_value(param_id)
+            param_label = self.parameter_names.get(id_key)
+            if param_label is None:
+                param_label = safe(lambda: parameter_name(param_id),
+                                   "Parameter")
+                self.parameter_names[id_key] = param_label
+        shown = raw
         if view is not None:
-            shown = safe(lambda: view.GetCellText(st, row, col), raw) or ""
-        else:
-            shown = raw
+            try:
+                shown = view.GetCellText(st, row, col) or ""
+            except Exception:
+                pass
+        try:
+            style = section.GetTableCellStyle(row, col)
+        except Exception:
+            style = None
         return {
             "section": name, "row": row, "col": col, "raw": raw,
             "shown": shown, "param": param_id is not None,
             "param_id": param_id, "param_label": param_label,
             "type": cell_type, "live": view is not None,
-            "style": safe(lambda: section.GetTableCellStyle(row, col)),
+            "style": style, "look": style_look(style),
         }
 
     def cell_visual(self, info):
-        style = info["style"]
+        look = info["look"]
         border = Border()
         border.BorderBrush = brush("#374151")
-        border.BorderThickness = Thickness(0, 0, 1, 1)
-        background = safe(lambda: style.BackgroundColor)
-        if colour_is_valid(background):
-            base = revit_colour_brush(background)
-        else:
-            base = brush("#FFFFFF")
+        border.BorderThickness = THICK_GRID
+        base = (rgb_brush(look["background"]) if look["background"]
+                else brush("#FFFFFF"))
         info["base"] = base
         info["painted"] = base
         border.Background = base
         border.Padding = Thickness(3, 1, 3, 1)
-        border.Cursor = System.Windows.Input.Cursors.Hand
-        align = str(safe(lambda: style.FontHorizontalAlignment, "Left"))
+        border.Cursor = Cursors.Hand
         h_align = {"Center": HorizontalAlignment.Center,
                    "Right": HorizontalAlignment.Right}.get(
-                       align, HorizontalAlignment.Left)
+                       look["align"], HorizontalAlignment.Left)
 
         if info["param"] and not info["live"]:
             chip = Border()
@@ -1878,52 +2064,124 @@ class PanelScheduleEditor(forms.WPFWindow):
             text.TextTrimming = TextTrimming.CharacterEllipsis
             text.HorizontalAlignment = h_align
             text.VerticalAlignment = VerticalAlignment.Center
-            if safe(lambda: style.IsFontBold, False):
+            if look["bold"]:
                 text.FontWeight = FontWeights.Bold
-            if safe(lambda: style.IsFontItalic, False):
+            if look["italic"]:
                 text.FontStyle = FontStyles.Italic
-            if safe(lambda: style.IsFontUnderline, False):
+            if look["underline"]:
                 text.TextDecorations = TextDecorations.Underline
-            colour = safe(lambda: style.TextColor)
-            if colour_is_valid(colour):
-                text.Foreground = revit_colour_brush(colour)
+            if look["text"]:
+                text.Foreground = rgb_brush(look["text"])
             border.Child = text
             if info["param"]:
                 border.ToolTip = u"{}  (parameter: {})".format(
                     info["shown"], info["param_label"])
+        # Mouse events are handled ONCE on the schedule panel (see
+        # on_preview_*), which finds the cell from this Tag.
         border.Tag = (info["section"], info["row"], info["col"])
-        border.MouseLeftButtonDown += self.on_cell_mouse
-        border.MouseRightButtonUp += self.on_cell_right
-        border.MouseEnter += self.on_cell_enter
-        border.MouseMove += self.on_cell_move
-        border.MouseLeave += self.on_cell_leave
         return border
 
     # selection painting -----------------------------------------------
     def paint_selection(self):
-        in_range = set(self.selection_cells())
+        """Repaint ONLY the cells whose selection look changed (old and new
+        selection), not every cell of the schedule."""
+        in_range = self.selection_cells()
         multi = len(in_range) > 1
+        state = dict((key, ("range", multi)) for key in in_range)
         active = self.cells.get(self.sel) if self.sel else None
-        for key, info in self.cells.items():
-            if key != (info["section"], info["row"], info["col"]):
-                continue        # covered part of a merge
-            border = info["border"]
-            # a multi-cell selection can be dragged: show the move cursor
-            border.Cursor = (Cursors.SizeAll if multi and key in in_range
-                             else Cursors.Hand)
-            if info is active:
-                border.BorderBrush = brush("#2563EB")
-                border.BorderThickness = Thickness(2)
-                info["painted"] = brush("#EFF6FF")
-            elif key in in_range:
-                border.BorderBrush = brush("#374151")
-                border.BorderThickness = Thickness(0, 0, 1, 1)
-                info["painted"] = brush("#DBEAFE")
-            else:
-                border.BorderBrush = brush("#374151")
-                border.BorderThickness = Thickness(0, 0, 1, 1)
-                info["painted"] = info["base"]
-            border.Background = info["painted"]
+        if active is not None:
+            state[(active["section"], active["row"], active["col"])] = (
+                "active", multi)
+        plain = ("none", False)
+        for key in set(self.painted) | set(state):
+            info = self.cells.get(key)
+            if info is None or key != (info["section"], info["row"],
+                                       info["col"]):
+                continue
+            look = state.get(key, plain)
+            if self.painted.get(key, plain) == look:
+                continue
+            self.apply_paint(info, look)
+        self.painted = state
+
+    @staticmethod
+    def apply_paint(info, look):
+        kind, movable = look
+        border = info["border"]
+        # a multi-cell selection can be dragged: show the move cursor
+        border.Cursor = Cursors.SizeAll if movable else Cursors.Hand
+        if kind == "active":
+            border.BorderBrush = brush("#2563EB")
+            border.BorderThickness = THICK_ACTIVE
+            info["painted"] = brush("#EFF6FF")
+        elif kind == "range":
+            border.BorderBrush = brush("#374151")
+            border.BorderThickness = THICK_GRID
+            info["painted"] = brush("#DBEAFE")
+        else:
+            border.BorderBrush = brush("#374151")
+            border.BorderThickness = THICK_GRID
+            info["painted"] = info["base"]
+        border.Background = info["painted"]
+
+    # one set of mouse handlers for the whole schedule ---------------------
+    def cell_key_from(self, element):
+        """The cell (section, row, col) an element of the drawing is in."""
+        for _ in range(10):
+            if element is None or element is self.sp_preview:
+                return None
+            tag = getattr(element, "Tag", None)
+            if isinstance(tag, tuple) and len(tag) == 3 and tag in self.cells:
+                return tag
+            try:
+                element = VisualTreeHelper.GetParent(element)
+            except Exception:
+                element = getattr(element, "Parent", None)   # text runs
+        return None
+
+    @staticmethod
+    def is_within(element, container):
+        for _ in range(12):
+            if element is None:
+                return False
+            if element is container:
+                return True
+            try:
+                element = VisualTreeHelper.GetParent(element)
+            except Exception:
+                element = getattr(element, "Parent", None)
+        return False
+
+    def on_preview_down(self, sender, args):
+        key = self.cell_key_from(args.OriginalSource)
+        if key is not None:
+            self.on_cell_mouse(self.cells[key]["border"], args)
+
+    def on_preview_right(self, sender, args):
+        if self.inline_box is not None and self.is_within(
+                args.OriginalSource, self.inline_box):
+            return          # the in-place text box has its own menu
+        key = self.cell_key_from(args.OriginalSource)
+        if key is not None:
+            self.on_cell_right(self.cells[key]["border"], args)
+
+    def on_preview_move(self, sender, args):
+        key = self.cell_key_from(args.OriginalSource)
+        if key != self.hover_key:
+            old = self.cells.get(self.hover_key) if self.hover_key else None
+            if old is not None:
+                self.on_cell_leave(old["border"], None)
+            self.hover_key = key
+            if key is not None:
+                self.on_cell_enter(self.cells[key]["border"], None)
+        if key is not None and key in self.cells:
+            self.on_cell_move(self.cells[key]["border"], args)
+
+    def on_preview_leave(self, sender, args):
+        old = self.cells.get(self.hover_key) if self.hover_key else None
+        if old is not None:
+            self.on_cell_leave(old["border"], None)
+        self.hover_key = None
 
     def on_cell_enter(self, sender, args):
         if self.drag_mode and Mouse.LeftButton != MouseButtonState.Pressed:
@@ -1999,6 +2257,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         Mouse.OverrideCursor = None
         if mode != "move":
             return
+        self.clear_drop_preview()
         target = self.drag_target
         if target is None or target == self.drag_origin:
             # a plain click inside a selection selects just that cell
@@ -2016,8 +2275,15 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.drag_mode = None
         Mouse.OverrideCursor = None
         if was_moving:
-            self.paint_selection()
+            self.clear_drop_preview()
             self.set_status(message or "Move cancelled.")
+
+    def clear_drop_preview(self):
+        for key in self.preview_keys:
+            info = self.cells.get(key)
+            if info is not None:
+                info["border"].Background = info["painted"]
+        self.preview_keys = []
 
     def drop_cells(self, target):
         """[(source key, destination row, destination col)] for a drop on
@@ -2037,15 +2303,16 @@ class PanelScheduleEditor(forms.WPFWindow):
         return fits, skipped
 
     def show_drop_preview(self):
-        self.paint_selection()
+        self.clear_drop_preview()
         target = self.drag_target
         if target is None or target == self.drag_origin:
             return
         Mouse.OverrideCursor = Cursors.SizeAll
         fits, skipped = self.drop_cells(target)
         for _, row, col in fits:
-            self.cells[(target[0], row, col)]["border"].Background = \
-                brush("#BBF7D0")
+            key = (target[0], row, col)
+            self.cells[key]["border"].Background = brush("#BBF7D0")
+            self.preview_keys.append(key)
         info = self.cells[target]
         message = (u"Let go to move {} cell{} to {} {}{}  \u00B7  hold Ctrl "
                    u"to copy  \u00B7  Esc cancels".format(
@@ -2108,8 +2375,11 @@ class PanelScheduleEditor(forms.WPFWindow):
             "" if len(moves) == 1 else "s", where)
         top = min(row for row, _, _ in moves)
         left = min(col for _, col, _ in moves)
+        touched = list(to_clear) + [(target_name, row, col)
+                                    for row, col, _ in moves]
         if not self.edit_table(label, mutate,
-                               keep_selection=(target_name, top, left)):
+                               keep_selection=(target_name, top, left),
+                               cells=touched):
             return
         bottom = max(row for row, _, _ in moves)
         right = max(col for _, col, _ in moves)
@@ -2383,7 +2653,9 @@ class PanelScheduleEditor(forms.WPFWindow):
                  "style": "Paste format"}[mode]
         label += u" ({} cell{})".format(len(targets),
                                         "" if len(targets) == 1 else "s")
-        if not self.edit_table(label, mutate, keep_selection=self.sel):
+        if not self.edit_table(label, mutate, keep_selection=self.sel,
+                               cells=[(name, row, col)
+                                      for row, col, _ in targets]):
             return
         if not (single and len(keys) > 1):
             # select what was pasted
@@ -2513,23 +2785,18 @@ class PanelScheduleEditor(forms.WPFWindow):
             if not info["editable"]:
                 kind += "   (view only in this source)"
             self.lbl_cell_kind.Text = kind
-            style = info["style"]
-            self.tg_bold.IsChecked = safe(lambda: style.IsFontBold, False)
-            self.tg_italic.IsChecked = safe(lambda: style.IsFontItalic, False)
-            self.tg_underline.IsChecked = safe(
-                lambda: style.IsFontUnderline, False)
-            align = str(safe(lambda: style.FontHorizontalAlignment, ""))
-            self.tg_left.IsChecked = align == "Left"
-            self.tg_center.IsChecked = align == "Center"
-            self.tg_right.IsChecked = align == "Right"
-            background = safe(lambda: style.BackgroundColor)
-            self.sw_fill.Background = (revit_colour_brush(background)
-                                       if colour_is_valid(background)
+            look = info["look"]
+            self.tg_bold.IsChecked = look["bold"]
+            self.tg_italic.IsChecked = look["italic"]
+            self.tg_underline.IsChecked = look["underline"]
+            self.tg_left.IsChecked = look["align"] == "Left"
+            self.tg_center.IsChecked = look["align"] == "Center"
+            self.tg_right.IsChecked = look["align"] == "Right"
+            self.sw_fill.Background = (rgb_brush(look["background"])
+                                       if look["background"]
                                        else brush("#FFFFFF"))
-            colour = safe(lambda: style.TextColor)
-            self.sw_text.Background = (revit_colour_brush(colour)
-                                       if colour_is_valid(colour)
-                                       else brush("#000000"))
+            self.sw_text.Background = (rgb_brush(look["text"])
+                                       if look["text"] else brush("#000000"))
             self.tb_width.Text = "{:.1f}".format(info["width_mm"])
             self.tb_height.Text = "{:.1f}".format(info["height_mm"])
         finally:
@@ -2556,6 +2823,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         box.LostKeyboardFocus += self.on_inline_lost
         info["border"].Child = box
         self.inline_box = box
+        self.inline_key = self.sel
         self.inline_done = False
         box.Focus()
         if initial is None:
@@ -2576,7 +2844,8 @@ class PanelScheduleEditor(forms.WPFWindow):
         if commit:
             self.apply_text(text)
         if self.render_count == count:
-            self.render()       # unchanged text: just close the box
+            # unchanged text: just close the box
+            self.close_inline_cell(getattr(self, "inline_key", None), box)
         self.sv_preview.Focus()
 
     def on_inline_key(self, sender, args):
