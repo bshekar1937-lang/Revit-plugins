@@ -1,0 +1,20 @@
+# Stand-alone panel schedule scripts
+
+Each `script.py` here is complete on its own (no lib folder needed).
+Copy a whole `<Name>.pushbutton` folder - or just its `script.py` into a
+pushbutton folder of your own - into any pyRevit extension panel, then
+reload pyRevit.
+
+| Folder | Button |
+|---|---|
+| Panel Tools.pushbutton | All tools in one window with tabs |
+| Template Editor.pushbutton | Template tools from a menu |
+| Schedule Manager.pushbutton | Switch / create schedules, auto by panel name |
+| Bulk Delete Templates.pushbutton | Delete templates (skip or reassign used ones) |
+| Load Calcs.pushbutton | Formulas from an Excel sheet written to parameters |
+
+`Panel load formulas (starter).csv` is the sample formula sheet for Load
+Calcs / the Calculations tab.
+
+These files are generated - edit `PanelTools.extension/lib/panelsched/`
+and run `python tools/build_standalone.py`.
