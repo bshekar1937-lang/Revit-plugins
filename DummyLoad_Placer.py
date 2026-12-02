@@ -469,10 +469,14 @@ class AreaRef(object):
     position and level expressed in THIS model. Parameter reads are passed
     to the real element, so parameter_text() works on it."""
 
-    def __init__(self, element, level, link=None):
+    def __init__(self, element, level, link=None, floor_z=None):
         self.element = element
         self.level = level                      # host Level
         self.link = link                        # RevitLinkInstance or None
+        # Real floor height of the room in THIS model's coordinates.
+        if floor_z is None and level is not None:
+            floor_z = level_z(level)
+        self.floor_z = floor_z
         if link is not None:
             self.transform = link.GetTotalTransform()
             self.inverse = self.transform.Inverse
@@ -576,7 +580,8 @@ def make_area(element, link, levels):
     origin = element.Location.Point
     z = transform.OfPoint(DB.XYZ(origin.X, origin.Y,
                                  level_z(link_level))).Z
-    return AreaRef(element, host_level_for(z, levels, link_level.Name), link)
+    return AreaRef(element, host_level_for(z, levels, link_level.Name), link,
+                   floor_z=z)
 
 
 def all_areas(category, source):
@@ -770,6 +775,62 @@ def area_matches_text(area, text):
     return False
 
 
+FLOOR_MERGE_MM = 50.0          # rooms within 50 mm height = one floor
+ABOVE_FLOOR_MM = 300.0         # a DB may stand slightly below its floor
+
+
+def room_floors(areas):
+    """[(floor height, [rooms])] sorted by height - floors are taken from
+    the ROOMS themselves (their level height in this model), so level
+    names or a second set of levels do not matter."""
+    floors = []
+    merge = mm_to_internal(FLOOR_MERGE_MM)
+    for area in sorted([a for a in areas if a.floor_z is not None],
+                       key=lambda a: a.floor_z):
+        z = area.floor_z
+        if floors and abs(floors[-1][0] - z) <= merge:
+            floors[-1][1].append(area)
+        else:
+            floors.append((z, [area]))
+    return floors
+
+
+def rooms_on_floor_of(panel, floors):
+    """Rooms of the floor the DB really stands on: the highest room floor
+    at or below the DB's insertion point (from its actual height - not
+    from its level, which may differ from the rooms' level by a finish /
+    slab offset)."""
+    point = element_point(panel)
+    if point is None or not floors:
+        return []
+    allowance = mm_to_internal(ABOVE_FLOOR_MM)
+    below = [f for f in floors if f[0] <= point.Z + allowance]
+    if not below:
+        return []
+    return below[-1][1]
+
+
+def nearest_panel_text(area, panels):
+    """'nearest: DB-.. 2.4 m, 0.1 m lower' - shown for a room without a DB
+    so the reason is visible."""
+    centre = area.point
+    floor = area.floor_z if area.floor_z is not None else centre.Z
+    best = None
+    for panel in panels:
+        point = element_point(panel)
+        if point is None:
+            continue
+        plan = DB.XYZ(point.X, point.Y, 0).DistanceTo(
+            DB.XYZ(centre.X, centre.Y, 0))
+        if best is None or plan < best[0]:
+            best = (plan, panel, point.Z - floor)
+    if best is None:
+        return u"no DB in this room"
+    to_m = 0.3048
+    return u"no DB in this room (nearest {} {:.1f} m away, {:+.1f} m)".format(
+        panel_label(best[1]), best[0] * to_m, best[2] * to_m)
+
+
 def assign_panels(areas, panels):
     """{area key: [DBs]} - each DB goes to ONE room on its own FLOOR
     (compared by height, so 'L02' and 'H L02' are the same floor):
@@ -779,23 +840,18 @@ def assign_panels(areas, panels):
       2. else the room reached first at 150 / 300 / 600 mm around it
          (wall-mounted DBs sit in the wall, on the room outline);
       3. else the room named in its Location parameter."""
-    levels = all_levels()
-    tolerance = mm_to_internal(LEVEL_TOLERANCE_MM)
     probe = mm_to_internal(ROOM_PROBE_MM)
     result = {}
+    floors = room_floors(areas)
     for panel in panels:
-        floor_z = panel_floor_z(panel, levels)
-        if floor_z is None:
-            continue
-        candidates = [a for a in areas if a.level is not None and
-                      abs(level_z(a.level) - floor_z) <= tolerance]
+        candidates = rooms_on_floor_of(panel, floors)
         if not candidates:
             continue                    # no target room on this floor
         owner = None
         for _, points in panel_probe_rings(panel):
             for point in points:        # front first, then behind, sides
                 for area in candidates:
-                    floor = level_z(area.level) + probe
+                    floor = area.floor_z + probe
                     if area.contains(point) or area.contains(
                             DB.XYZ(point.X, point.Y, floor)):
                         owner = area
@@ -1092,6 +1148,7 @@ def expand_targets(base_targets, values):
             target.short = u""
         kept.append(target)
     owners = {}
+    candidate_panels = []
     if circuit == SAME_ROOM:
         # ALL rooms on the levels compete for the DBs - so an SMDB in an
         # electrical room (no Short Name) belongs to that room and is never
@@ -1103,10 +1160,11 @@ def expand_targets(base_targets, values):
         rooms += [t.area for t in kept
                   if t.area is not None and t.area.key not in known]
         prefixes = values.get("db_prefixes") or []
-        panels = [p for p in values["panels"]
-                  if not prefixes or any(normalise(panel_label(p))
-                                         .startswith(x) for x in prefixes)]
-        owners = assign_panels(rooms, panels)
+        candidate_panels = [p for p in values["panels"]
+                            if not prefixes or any(
+                                normalise(panel_label(p)).startswith(x)
+                                for x in prefixes)]
+        owners = assign_panels(rooms, candidate_panels)
     for target in kept:
         if circuit is None:
             result.append(target)
@@ -1121,7 +1179,7 @@ def expand_targets(base_targets, values):
             continue
         panels = owners.get(target.area.key, [])
         if not panels:
-            target.reason = "no DB in this room"
+            target.reason = nearest_panel_text(target.area, candidate_panels)
             result.append(target)
             continue
         if not values["one_per_panel"]:
