@@ -42,6 +42,8 @@ __doc__ = (
 #   The whole session runs inside one TransactionGroup:
 #     Apply & Close -> one undo step in Revit (Ctrl+Z removes it again).
 #     Cancel / X    -> everything rolled back, the model is untouched.
+#   Each edit is a TransactionGroup nested inside the previous edit's group,
+#   so Undo (Ctrl+Z in the window) rolls back exactly the last edit.
 #   Temporary preview schedules are always deleted.
 #
 # MODIFIES THE MODEL - only the panel schedule templates you edit.
@@ -350,18 +352,20 @@ class EditSession(object):
             raise Exception("Revit did not accept the change.")
         return result
 
-    def probe(self, action):
-        """Run something and always roll it back. Returns its result."""
-        transaction = DB.Transaction(self.doc, "Probe")
-        transaction.Start()
+    def edit(self, label, template, action):
+        """Every edit gets its own TransactionGroup, nested inside the group
+        of the edit before it, and the group is left open. Undo rolls the
+        innermost group back, so Revit itself restores exactly what that
+        edit changed - no copies of table data are kept (Revit invalidates
+        those as soon as the template changes)."""
+        group = DB.TransactionGroup(self.doc, label)
+        group.Start()
         try:
-            return action()
-        finally:
-            transaction.RollBack()
-
-    def edit(self, label, template, action, undo):
-        self.run(label, action)
-        entry = {"label": label, "undo": undo, "time": now_text(),
+            self.run(label, action)
+        except Exception:
+            group.RollBack()
+            raise
+        entry = {"label": label, "group": group, "time": now_text(),
                  "template_key": element_id_value(template.Id),
                  "template_name": template.Name}
         self.history.append(entry)
@@ -370,22 +374,31 @@ class EditSession(object):
     def undo_last(self):
         entry = self.history.pop()
         try:
-            self.run("Undo " + entry["label"], entry["undo"])
+            entry["group"].RollBack()
         except Exception:
             self.history.append(entry)
             raise
         return entry
 
     def finish(self, keep):
+        """Close the nested edit groups innermost first, then the session
+        group: Assimilate (keep, one undo step in Revit) or RollBack."""
         if self.closed:
             return
         self.closed = True
         if not keep:
+            for entry in reversed(self.history):
+                try:
+                    entry["group"].RollBack()
+                except Exception:
+                    pass
             self.group.RollBack()
             return
-        if self.temp_views:
+        live = [view_id for view_id in self.temp_views
+                if self.doc.GetElement(view_id) is not None]
+        if live:
             def delete():
-                for view_id in self.temp_views:
+                for view_id in live:
                     try:
                         self.doc.Delete(view_id)
                     except Exception:
@@ -394,6 +407,8 @@ class EditSession(object):
                 self.run("Delete preview schedules", delete)
             except Exception:
                 pass
+        for entry in reversed(self.history):
+            entry["group"].Assimilate()
         self.group.Assimilate()
 
 
@@ -925,7 +940,6 @@ class PanelScheduleEditor(forms.WPFWindow):
             for name, parameter_id in items:
                 self.parameter_names[element_id_value(parameter_id)] = name
         self.collect_panels()
-        self.undo_supported = True
         self.build_palette()
 
         for template in templates:
@@ -962,25 +976,6 @@ class PanelScheduleEditor(forms.WPFWindow):
             if isinstance(panel, DB.FamilyInstance):
                 self.panels.append(panel)
         self.panels.sort(key=lambda p: panel_display_name(p).lower())
-
-    def check_undo_support(self):
-        """Edits are undone by putting back a copy of the table data.
-        Check once that GetTableData() really returns a copy."""
-        template = self.template
-
-        def test():
-            before = template.GetTableData()
-            section = before.GetSectionData(DB.SectionType.Header)
-            row, col = section.FirstRowNumber, section.FirstColumnNumber
-            original = section.GetCellText(row, col)
-            work = template.GetTableData()
-            work_section = work.GetSectionData(DB.SectionType.Header)
-            work_section.SetCellText(row, col, "__probe__")
-            template.SetTableData(work)
-            return before.GetSectionData(DB.SectionType.Header).GetCellText(
-                row, col) == original
-        self.undo_supported = bool(safe(lambda: self.session.probe(test),
-                                        True))
 
     # ----------------------------------------------------------- palette
     def build_palette(self):
@@ -1049,7 +1044,7 @@ class PanelScheduleEditor(forms.WPFWindow):
 
     def update_footer(self):
         count = len(self.session.history)
-        self.btn_undo.IsEnabled = count > 0 and self.undo_supported
+        self.btn_undo.IsEnabled = count > 0
         self.lbl_changes.Text = ("no changes yet" if not count else
                                  "{} change{}".format(
                                      count, "" if count == 1 else "s"))
@@ -1065,8 +1060,6 @@ class PanelScheduleEditor(forms.WPFWindow):
     def load_template(self, template):
         self.commit_name()
         self.template = template
-        if len(self.session.history) == 0:
-            self.check_undo_support()
         self.lbl_kind.Text = template_kind(template)
         self.loading = True
         self.tb_name.Text = template.Name
@@ -1075,10 +1068,6 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.lbl_usage.Text = ("Used by {} panel schedule{}.".format(
             uses, "" if uses == 1 else "s") if uses else
             "Not used by any panel schedule yet.")
-        if not self.undo_supported:
-            self.lbl_usage.Text += ("  Step-by-step undo is not available "
-                                    "in this Revit version - Cancel still "
-                                    "discards everything.")
         self.sel = None
         self.fill_sources()
         self.build_options()
@@ -1095,11 +1084,7 @@ class PanelScheduleEditor(forms.WPFWindow):
 
         def action():
             template.Name = name
-
-        def undo():
-            template.Name = old
-        if self.do_edit(u"Rename to \u201C{}\u201D".format(name), action,
-                        undo):
+        if self.do_edit(u"Rename to \u201C{}\u201D".format(name), action):
             index = self.templates.index(template)
             self.loading = True
             self.cb_template.Items[index] = u"{}   \u00B7  {}".format(
@@ -1192,9 +1177,9 @@ class PanelScheduleEditor(forms.WPFWindow):
         self.set_option(sender.Tag, value)
 
     # ------------------------------------------------------ edit core
-    def do_edit(self, label, action, undo):
+    def do_edit(self, label, action):
         try:
-            entry = self.session.edit(label, self.template, action, undo)
+            entry = self.session.edit(label, self.template, action)
         except Exception as error:
             self.set_status(u"Could not {}: {}".format(
                 label[0].lower() + label[1:], error), "err")
@@ -1206,19 +1191,15 @@ class PanelScheduleEditor(forms.WPFWindow):
         return True
 
     def edit_table(self, label, mutate, keep_selection=None):
-        """mutate(data) changes a fresh copy of the template's table data,
-        which is then written back. Undo writes the old copy back."""
+        """mutate(data) changes the template's table data, which is then
+        written back - all inside one undoable edit."""
         template = self.template
-        snapshot = template.GetTableData()
 
         def action():
             data = template.GetTableData()
             mutate(data)
             template.SetTableData(data)
-
-        def undo():
-            template.SetTableData(snapshot)
-        ok = self.do_edit(label, action, undo)
+        ok = self.do_edit(label, action)
         if ok and keep_selection is not None:
             self.sel = keep_selection
         self.render()
@@ -1334,7 +1315,11 @@ class PanelScheduleEditor(forms.WPFWindow):
         if not self.require_cell():
             self.refresh_inspector()
             return
-        style = self.cells[self.sel]["style"]
+        name, row, col = self.sel
+        # Read the style fresh from the template: objects read before an
+        # edit or undo may no longer be valid.
+        style = safe(lambda: self.template.GetTableData().GetSectionData(
+            section_type(name)).GetTableCellStyle(row, col))
         current = {
             "bold": safe(lambda: style.IsFontBold, False),
             "italic": safe(lambda: style.IsFontItalic, False),
@@ -1520,6 +1505,10 @@ class PanelScheduleEditor(forms.WPFWindow):
             key = (element_id_value(self.template.Id),
                    element_id_value(obj.Id))
             view = self.temp_views.get(key)
+            if view is not None and not safe(lambda: view.IsValidObject,
+                                             False):
+                view = None             # its creation was undone
+                del self.temp_views[key]
             if view is None:
                 template_id = self.template.Id
 
@@ -2173,10 +2162,6 @@ class PanelScheduleEditor(forms.WPFWindow):
         if not self.session.history:
             self.set_status("Nothing to undo.", "warn")
             return
-        if not self.undo_supported:
-            self.set_status("Step-by-step undo is not available here - "
-                            "Cancel discards all changes.", "warn")
-            return
         try:
             entry = self.session.undo_last()
         except Exception as error:
@@ -2184,6 +2169,10 @@ class PanelScheduleEditor(forms.WPFWindow):
             return
         if self.lb_log.Items.Count:
             self.lb_log.Items.RemoveAt(0)
+        # A preview schedule created after that edit is rolled back with it.
+        for key, view in list(self.temp_views.items()):
+            if not safe(lambda: view.IsValidObject, False):
+                del self.temp_views[key]
         self.temp_dirty = set(self.temp_views.keys())
         target = None
         for template in self.templates:
