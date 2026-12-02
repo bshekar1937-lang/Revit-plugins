@@ -110,11 +110,11 @@ XAML = """
             <TextBlock Style="{StaticResource Head}"
                        Text="Edit in Excel"/>
             <TextBlock Style="{StaticResource Note}"
-                       Text="Export writes one CSV per selected template. Edit in Excel ({Parameter}, [[{A} x {B}]] for combined, &lt;calc:Name&gt; for formulas), save as CSV UTF-8, then import. Only changed cells are written, and you confirm the change list."/>
+                       Text="Export writes one Excel workbook per selected template, drawn like the Revit template: colours, merged cells, column widths, fonts, borders. Edit the cell texts ({Parameter}, [[{A} x {B}]] for combined, &lt;calc:Name&gt; for formulas) and the grey width rows, save as .xlsx, then import. Only changed cells are written, and you confirm the change list. (Plain CSV is still offered.)"/>
             <WrapPanel>
-              <Button Content="Export selected to CSV" Click="export_click"
+              <Button Content="Export selected to Excel" Click="export_click"
                       FontWeight="Bold"/>
-              <Button Content="Import CSV files" Click="import_click"/>
+              <Button Content="Import Excel / CSV files" Click="import_click"/>
             </WrapPanel>
           </StackPanel>
         </TabItem>

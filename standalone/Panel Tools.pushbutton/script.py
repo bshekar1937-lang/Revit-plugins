@@ -26,7 +26,11 @@ __doc__ = (
 # -----------------------------------------------------------------------------
 # One button, seven tools (picked from a menu):
 #
-#   1. EXPORT TO EXCEL (CSV)
+#   1. EXPORT TO EXCEL (.xlsx in the Revit layout, or plain CSV)
+#        .xlsx: drawn like the template - sections stacked, Revit column
+#        widths, merged cells, colours, fonts, alignment, borders, row
+#        heights - with the same cell values as below. Grey rows hold each
+#        section's column widths in mm.
 #        Writes each chosen template as a grid, laid out like the Revit
 #        template editor: one block per section (Header, Body = circuit
 #        table, Summary, Footer), one CSV row per table row, one CSV column
@@ -819,12 +823,21 @@ def export_template(template, folder, catalog):
     return path
 
 
-def run_export(chosen=None):
-    chosen = chosen or pick_templates("Export templates to CSV (Excel)",
-                            button="Export")
+FORMAT_XLSX = "Excel workbook (.xlsx) - looks like the Revit template"
+FORMAT_CSV = "CSV - plain grid, no formatting"
+
+
+def run_export(chosen=None, file_format=None):
+    chosen = chosen or pick_templates("Export templates to Excel",
+                                      button="Export")
     if not chosen:
         return
-    folder = forms.pick_folder(title="Folder for the CSV files")
+    file_format = file_format or forms.CommandSwitchWindow.show(
+        [FORMAT_XLSX, FORMAT_CSV], message="Export as:")
+    if not file_format:
+        return
+    as_xlsx = file_format == FORMAT_XLSX
+    folder = forms.pick_folder(title="Folder for the exported files")
     if not folder:
         return
     catalog = ParamCatalog()
@@ -833,19 +846,573 @@ def run_export(chosen=None):
     transaction.Start()
     try:
         for item in chosen:
-            paths.append(export_template(item.template, folder, catalog))
+            if as_xlsx:
+                paths.append(export_template_xlsx(item.template, folder,
+                                                  catalog))
+            else:
+                paths.append(export_template(item.template, folder, catalog))
     finally:
         transaction.RollBack()   # reading only - nothing is changed
     output.print_md("## Exported {} template(s)".format(len(paths)))
     for path in paths:
         output.print_md(u"- `{}`".format(path))
-    output.print_md(
-        "Open in Excel, edit, **save as CSV (UTF-8)**, then use "
-        "*Import from Excel (CSV)*. Type parameters as `{Parameter Name}`.")
+    if as_xlsx:
+        output.print_md(
+            "Open in Excel: it looks like the Revit template (colours, "
+            "merged cells, widths, borders). Edit cell texts and the grey "
+            "width rows, **save as .xlsx**, then use *Import*. Type "
+            "parameters as `{Parameter Name}`. Formatting changes made in "
+            "Excel are not imported - use Bulk formatting in Revit.")
+    else:
+        output.print_md(
+            "Open in Excel, edit, **save as CSV (UTF-8)**, then use "
+            "*Import*. Type parameters as `{Parameter Name}`.")
     try:
         os.startfile(folder)
     except Exception:
         pass
+
+
+# =============================================================================
+# 1b. EXCEL WORKBOOK (.xlsx) IN THE REVIT LAYOUT
+# -----------------------------------------------------------------------------
+# The workbook is drawn like the template: all sections stacked, every
+# column at its Revit width, merged cells, background / text colours, font,
+# bold / italic / underline, alignment, borders and row heights. Revit
+# sections have different column widths, so the sheet uses a common grid
+# made from every section's column edges; a section column covering several
+# grid columns is a merged cell. Hidden column A and the hidden '_layout'
+# sheet tell Import where every Revit cell is. The grey row above each
+# section holds that section's column widths in mm (editable).
+# Written with plain zip + XML, so no Excel or extra library is needed.
+# =============================================================================
+import zipfile
+
+XLSX_SHEET = "Template"
+XLSX_LAYOUT = "_layout"
+WIDTH_KEY = "W"
+GRID_TOLERANCE_MM = 0.3
+
+
+def _xml_escape(text):
+    return (text.replace(u"&", u"&amp;").replace(u"<", u"&lt;")
+            .replace(u">", u"&gt;").replace(u'"', u"&quot;"))
+
+
+def _xml_unescape(text):
+    text = re.sub(u"&#x([0-9a-fA-F]+);",
+                  lambda m: _unichr(int(m.group(1), 16)), text)
+    text = re.sub(u"&#([0-9]+);", lambda m: _unichr(int(m.group(1))), text)
+    return (text.replace(u"&lt;", u"<").replace(u"&gt;", u">")
+            .replace(u"&quot;", u'"').replace(u"&apos;", u"'")
+            .replace(u"&amp;", u"&"))
+
+
+def _unichr(code):
+    try:
+        return unichr(code)          # IronPython 2.7
+    except NameError:
+        return chr(code)             # CPython 3
+
+
+def col_letter(index):
+    """1 -> A, 27 -> AA"""
+    letters = u""
+    while index:
+        index, rem = divmod(index - 1, 26)
+        letters = u"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[rem] + letters
+    return letters
+
+
+def col_index(letters):
+    index = 0
+    for ch in letters.upper():
+        index = index * 26 + (ord(ch) - 64)
+    return index
+
+
+def _hex(rgb):
+    return u"FF{:02X}{:02X}{:02X}".format(*rgb) if rgb else None
+
+
+def _text_size_pt(value):
+    """TableCellStyle.TextSize -> points (feet if tiny, else points)."""
+    try:
+        value = float(value)
+    except Exception:
+        return 9.0
+    if 0 < value < 0.1:
+        value = value * 864.0         # feet -> points
+    return value if 4 <= value <= 72 else 9.0
+
+
+def cell_xlsx_style(section, r, c):
+    """Style tuple of a Revit cell (the merged cell's top-left decides)."""
+    try:
+        merged = section.GetMergedCell(r, c)
+        style = section.GetTableCellStyle(merged.Top, merged.Left)
+    except Exception:
+        return None
+    halign = {u"Left": u"left", u"Center": u"center", u"Right": u"right"}
+    valign = {u"Top": u"top", u"Middle": u"center", u"Bottom": u"bottom"}
+    borders = []
+    for prop in ("BorderLeftLineStyle", "BorderRightLineStyle",
+                 "BorderTopLineStyle", "BorderBottomLineStyle"):
+        try:
+            borders.append(u"thin" if is_valid_id(getattr(style, prop))
+                           else None)
+        except Exception:
+            borders.append(None)
+    try:
+        font_name = style.FontName or u"Arial"
+    except Exception:
+        font_name = u"Arial"
+    return (
+        (font_name, _text_size_pt(getattr(style, "TextSize", 9)),
+         bool(getattr(style, "IsFontBold", False)),
+         bool(getattr(style, "IsFontItalic", False)),
+         bool(getattr(style, "IsFontUnderline", False)),
+         _hex(_rgb(getattr(style, "TextColor", None)))),
+        _hex(_rgb(getattr(style, "BackgroundColor", None))),
+        tuple(borders),
+        (halign.get(str(getattr(style, "FontHorizontalAlignment", "")),
+                    u"center"),
+         valign.get(str(getattr(style, "FontVerticalAlignment", "")),
+                    u"center")),
+    )
+
+
+WIDTH_ROW_STYLE = ((u"Arial", 8.0, False, True, False, u"FF555555"),
+                   u"FFEDEDED", (None, None, None, u"thin"),
+                   (u"center", u"center"))
+DEFAULT_STYLE = ((u"Arial", 9.0, False, False, False, None), None,
+                 (u"thin", u"thin", u"thin", u"thin"), (u"center", u"center"))
+PLAIN_STYLE = ((u"Arial", 9.0, False, False, False, None), None,
+               (None, None, None, None), (u"left", u"center", False))
+
+
+class StyleSheet(object):
+    """Collects fonts / fills / borders / cell formats for styles.xml."""
+
+    def __init__(self):
+        self.fonts, self.fills, self.borders, self.xfs = [], [], [], []
+        self._font, self._fill, self._border, self._xf = {}, {}, {}, {}
+        self.index(PLAIN_STYLE)       # xf 0 = every unwritten cell
+
+    def _get(self, cache, items, key):
+        if key not in cache:
+            cache[key] = len(items)
+            items.append(key)
+        return cache[key]
+
+    def index(self, style):
+        style = style or DEFAULT_STYLE
+        font, fill, border, align = style
+        key = (self._get(self._font, self.fonts, font),
+               self._get(self._fill, self.fills, fill),
+               self._get(self._border, self.borders, border), align)
+        return self._get(self._xf, self.xfs, key)
+
+    def xml(self):
+        out = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+               u'<styleSheet xmlns="http://schemas.openxmlformats.org/'
+               u'spreadsheetml/2006/main">']
+        out.append(u'<fonts count="{}">'.format(len(self.fonts)))
+        for name, size, bold, italic, underline, color in self.fonts:
+            out.append(u"<font>{}{}{}<sz val=\"{}\"/>{}<name val=\"{}\"/>"
+                       u"</font>".format(
+                           u"<b/>" if bold else u"",
+                           u"<i/>" if italic else u"",
+                           u"<u/>" if underline else u"",
+                           round(size, 1),
+                           u'<color rgb="{}"/>'.format(color) if color
+                           else u"",
+                           _xml_escape(name)))
+        out.append(u"</fonts>")
+        out.append(u'<fills count="{}"><fill><patternFill patternType="none"'
+                   u'/></fill><fill><patternFill patternType="gray125"/>'
+                   u'</fill>'.format(len(self.fills) + 2))
+        for rgb in self.fills:
+            if rgb:
+                out.append(u'<fill><patternFill patternType="solid">'
+                           u'<fgColor rgb="{}"/><bgColor indexed="64"/>'
+                           u'</patternFill></fill>'.format(rgb))
+            else:
+                out.append(u'<fill><patternFill patternType="none"/></fill>')
+        out.append(u"</fills>")
+        out.append(u'<borders count="{}">'.format(len(self.borders)))
+        for sides in self.borders:
+            out.append(u"<border>")
+            for tag, side in zip((u"left", u"right", u"top", u"bottom"),
+                                 sides):
+                if side:
+                    out.append(u'<{0} style="{1}"><color rgb="FF000000"/>'
+                               u'</{0}>'.format(tag, side))
+                else:
+                    out.append(u"<{}/>".format(tag))
+            out.append(u"<diagonal/></border>")
+        out.append(u"</borders>")
+        out.append(u'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" '
+                   u'fillId="0" borderId="0"/></cellStyleXfs>')
+        out.append(u'<cellXfs count="{}">'.format(len(self.xfs)))
+        for font_id, fill_id, border_id, align in self.xfs:
+            h, v = align[0], align[1]
+            wrap = align[2] if len(align) > 2 else True
+            out.append(
+                u'<xf numFmtId="49" fontId="{}" fillId="{}" borderId="{}" '
+                u'xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1"'
+                u' applyBorder="1" applyAlignment="1"><alignment '
+                u'horizontal="{}" vertical="{}"{}/></xf>'.format(
+                    font_id, fill_id + 2, border_id, h, v,
+                    u' wrapText="1"' if wrap else u""))
+        out.append(u'</cellXfs><cellStyles count="1"><cellStyle '
+                   u'name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+                   u'</styleSheet>')
+        return u"".join(out)
+
+
+def build_grid(sections_cols):
+    """sections_cols: {name: [widths mm]} -> (grid widths, {name: [start
+    index per column + end index]}) using the union of all column edges."""
+    edges = [0.0]
+    for widths in sections_cols.values():
+        position = 0.0
+        for width in widths:
+            position += width
+            edges.append(position)
+    edges.sort()
+    merged = []
+    for edge in edges:
+        if not merged or edge - merged[-1] > GRID_TOLERANCE_MM:
+            merged.append(edge)
+    grid = [b - a for a, b in zip(merged, merged[1:])]
+
+    def nearest(value):
+        return min(range(len(merged)), key=lambda i: abs(merged[i] - value))
+
+    starts = {}
+    for name, widths in sections_cols.items():
+        position, marks = 0.0, [0]
+        for width in widths:
+            position += width
+            marks.append(nearest(position))
+        starts[name] = marks
+    return grid, starts
+
+
+def _excel_width(mm):
+    pixels = mm * 96.0 / 25.4
+    return max(1.0, round((pixels - 5) / 7.0, 2))
+
+
+def export_template_xlsx(template, folder, catalog):
+    """Write <template>.xlsx in the Revit layout. Returns the path."""
+    data = get_data(template)
+    name = element_name(template)
+    blocks = []
+    for section_name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        cols = list(section_cols(section))
+        blocks.append((section_name, section, cols,
+                       [section.GetColumnWidth(c) * FT_TO_MM for c in cols]))
+    grid, starts = build_grid(dict((b[0], b[3]) for b in blocks))
+    styles = StyleSheet()
+    cells = {}             # (row, col) -> (text, xf)
+    merges, heights, layout = [], {}, []
+    layout.append([u"TEMPLATE", name, template_type_label(template)])
+    row = 1
+    note_xf = styles.index(((u"Arial", 9.0, False, True, False,
+                             u"FF555555"), None, (None, None, None, None),
+                            (u"left", u"center", False)))
+    cells[(row, 2)] = (u"{}  ({})".format(name, template_type_label(template)),
+                       styles.index(((u"Arial", 11.0, True, False, False,
+                                      None), None, (None, None, None, None),
+                                     (u"left", u"center", False))))
+    cells[(row + 1, 2)] = (u"Edit the texts and the grey width rows (mm). "
+                           u"{Name} = parameter, [[{A} x {B}]] = combined, "
+                           u"<calc:Name> = formula. Save as .xlsx and "
+                           u"import.", note_xf)
+    row += 3
+    width_xf = styles.index(WIDTH_ROW_STYLE)
+    for section_name, section, cols, widths in blocks:
+        marks = starts[section_name]
+        # width row
+        cells[(row, 1)] = (u"{}|{}".format(section_name, WIDTH_KEY), 0)
+        for index, c in enumerate(cols):
+            first, last = 2 + marks[index], 1 + marks[index + 1]
+            cells[(row, first)] = (u"{:.1f}".format(widths[index]), width_xf)
+            for extra in range(first + 1, last + 1):
+                cells[(row, extra)] = (u"", width_xf)
+            if last > first:
+                merges.append((row, first, row, last))
+            layout.append([u"COL", section_name, c, first, last])
+        heights[row] = 12
+        layout.append([u"WIDTHROW", section_name, row])
+        row += 1
+        # table rows
+        row_of = {}
+        for r in section_rows(section):
+            row_of[r] = row
+            cells[(row, 1)] = (u"{}|R{}".format(section_name, r), 0)
+            layout.append([u"ROW", section_name, r, row])
+            try:
+                height_pt = section.GetRowHeight(r) * 864.0
+                heights[row] = max(10, min(120, round(height_pt, 1)))
+            except Exception:
+                pass
+            row += 1
+        for r in section_rows(section):
+            for index, c in enumerate(cols):
+                if is_merged_child(section, r, c):
+                    continue
+                try:
+                    merged = section.GetMergedCell(r, c)
+                    right = cols.index(merged.Right) \
+                        if merged.Right in cols else index
+                    bottom = merged.Bottom if merged.Bottom in row_of else r
+                except Exception:
+                    right, bottom = index, r
+                first = 2 + marks[index]
+                last = 1 + marks[right + 1]
+                top_row, bottom_row = row_of[r], row_of[bottom]
+                xf = styles.index(cell_xlsx_style(section, r, c))
+                for rr in range(top_row, bottom_row + 1):
+                    for cc in range(first, last + 1):
+                        cells[(rr, cc)] = (u"", xf)
+                cells[(top_row, first)] = (cell_token(section, r, c, catalog),
+                                           xf)
+                if last > first or bottom_row > top_row:
+                    merges.append((top_row, first, bottom_row, last))
+        row += 1                 # blank row between sections
+
+    path = os.path.join(folder, safe_file_name(name) + u".xlsx")
+    _write_xlsx(path, cells, merges, heights,
+                [_excel_width(w) for w in grid], layout, styles)
+    return path
+
+
+def _sheet_xml(cells, merges=(), heights=None, widths=None, hide_a=False,
+               show_grid=True):
+    heights = heights or {}
+    out = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+           u'<worksheet xmlns="http://schemas.openxmlformats.org/'
+           u'spreadsheetml/2006/main">',
+           u'<sheetViews><sheetView workbookViewId="0"{}/></sheetViews>'
+           .format(u"" if show_grid else u' showGridLines="0"'),
+           u'<sheetFormatPr defaultRowHeight="15"/>']
+    if widths is not None:
+        out.append(u"<cols>")
+        out.append(u'<col min="1" max="1" width="14" customWidth="1"{}/>'
+                   .format(u' hidden="1"' if hide_a else u""))
+        for index, width in enumerate(widths):
+            out.append(u'<col min="{0}" max="{0}" width="{1}" '
+                       u'customWidth="1"/>'.format(index + 2, width))
+        out.append(u"</cols>")
+    out.append(u"<sheetData>")
+    rows = {}
+    for (r, c), value in cells.items():
+        rows.setdefault(r, []).append((c, value))
+    for r in sorted(rows):
+        attrs = u' ht="{}" customHeight="1"'.format(heights[r]) \
+            if r in heights else u""
+        out.append(u'<row r="{}"{}>'.format(r, attrs))
+        for c, (text, xf) in sorted(rows[r]):
+            ref = u"{}{}".format(col_letter(c), r)
+            style = u' s="{}"'.format(xf) if xf else u""
+            if text == u"":
+                out.append(u'<c r="{}"{}/>'.format(ref, style))
+            else:
+                out.append(u'<c r="{}"{} t="inlineStr"><is><t xml:space='
+                           u'"preserve">{}</t></is></c>'.format(
+                               ref, style, _xml_escape(text)))
+        out.append(u"</row>")
+    out.append(u"</sheetData>")
+    if merges:
+        out.append(u'<mergeCells count="{}">'.format(len(merges)))
+        for r1, c1, r2, c2 in merges:
+            out.append(u'<mergeCell ref="{}{}:{}{}"/>'.format(
+                col_letter(c1), r1, col_letter(c2), r2))
+        out.append(u"</mergeCells>")
+    out.append(u'<pageMargins left="0.5" right="0.5" top="0.5" bottom="0.5" '
+               u'header="0.3" footer="0.3"/></worksheet>')
+    return u"".join(out)
+
+
+def _write_xlsx(path, cells, merges, heights, widths, layout, styles):
+    layout_cells = {}
+    for r, values in enumerate(layout, 1):
+        for c, value in enumerate(values, 1):
+            layout_cells[(r, c)] = (u"{}".format(value), 0)
+    files = {
+        "[Content_Types].xml":
+            u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            u'<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
+            u'content-types"><Default Extension="rels" ContentType="'
+            u'application/vnd.openxmlformats-package.relationships+xml"/>'
+            u'<Default Extension="xml" ContentType="application/xml"/>'
+            u'<Override PartName="/xl/workbook.xml" ContentType="application/'
+            u'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"'
+            u'/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="'
+            u'application/vnd.openxmlformats-officedocument.spreadsheetml.'
+            u'worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" '
+            u'ContentType="application/vnd.openxmlformats-officedocument.'
+            u'spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.'
+            u'xml" ContentType="application/vnd.openxmlformats-'
+            u'officedocument.spreadsheetml.styles+xml"/></Types>',
+        "_rels/.rels":
+            u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            u'<Relationships xmlns="http://schemas.openxmlformats.org/'
+            u'package/2006/relationships"><Relationship Id="rId1" Type="'
+            u'http://schemas.openxmlformats.org/officeDocument/2006/'
+            u'relationships/officeDocument" Target="xl/workbook.xml"/>'
+            u'</Relationships>',
+        "xl/workbook.xml":
+            u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            u'<workbook xmlns="http://schemas.openxmlformats.org/'
+            u'spreadsheetml/2006/main" xmlns:r="http://schemas.'
+            u'openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+            u'<sheet name="{}" sheetId="1" r:id="rId1"/><sheet name="{}" '
+            u'sheetId="2" state="hidden" r:id="rId2"/></sheets></workbook>'
+            .format(XLSX_SHEET, XLSX_LAYOUT),
+        "xl/_rels/workbook.xml.rels":
+            u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            u'<Relationships xmlns="http://schemas.openxmlformats.org/'
+            u'package/2006/relationships"><Relationship Id="rId1" Type="'
+            u'http://schemas.openxmlformats.org/officeDocument/2006/'
+            u'relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            u'<Relationship Id="rId2" Type="http://schemas.openxmlformats.'
+            u'org/officeDocument/2006/relationships/worksheet" Target="'
+            u'worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://'
+            u'schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            u'styles" Target="styles.xml"/></Relationships>',
+        "xl/styles.xml": styles.xml(),
+        "xl/worksheets/sheet1.xml": _sheet_xml(
+            cells, merges, heights, widths, hide_a=True, show_grid=False),
+        "xl/worksheets/sheet2.xml": _sheet_xml(layout_cells),
+    }
+    archive = zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED)
+    try:
+        for name, text in files.items():
+            archive.writestr(name, text.encode("utf-8"))
+    finally:
+        archive.close()
+
+
+# ---- reading an .xlsx back (also after Excel re-saves it) -------------------
+CELL_RE = re.compile(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', re.S)
+ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+TEXT_RE = re.compile(r'<t\b[^>]*>(.*?)</t>', re.S)
+
+
+def _zip_text(archive, name):
+    data = archive.read(name)
+    return data.decode("utf-8") if not isinstance(data, type(u"")) else data
+
+
+def _read_sheet_cells(xml, shared):
+    cells = {}
+    for match in CELL_RE.finditer(xml):
+        attrs = dict(ATTR_RE.findall(match.group(1)))
+        ref = attrs.get("r")
+        if not ref:
+            continue
+        letters = re.match(r"[A-Z]+", ref).group(0)
+        r, c = int(ref[len(letters):]), col_index(letters)
+        body = match.group(2) or u""
+        kind = attrs.get("t", "n")
+        if kind == "inlineStr":
+            value = u"".join(_xml_unescape(t) for t in TEXT_RE.findall(body))
+        else:
+            v = re.search(r"<v>(.*?)</v>", body, re.S)
+            value = _xml_unescape(v.group(1)) if v else u""
+            if kind == "s" and value:
+                value = shared[int(value)]
+            elif kind in ("n", "") and value:
+                try:
+                    number = float(value)
+                    value = (u"{}".format(int(number))
+                             if number == int(number)
+                             else u"{}".format(round(number, 6)))
+                except ValueError:
+                    pass
+            elif kind == "b":
+                value = u"TRUE" if value == u"1" else u"FALSE"
+        cells[(r, c)] = value
+    return cells
+
+
+def parse_export_xlsx(path):
+    """Read a workbook written by export_template_xlsx (or re-saved by
+    Excel) into the same shape parse_export_file() returns."""
+    archive = zipfile.ZipFile(path, "r")
+    try:
+        names = archive.namelist()
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            for si in re.findall(r"<si>(.*?)</si>",
+                                 _zip_text(archive, "xl/sharedStrings.xml"),
+                                 re.S):
+                shared.append(u"".join(_xml_unescape(t)
+                                       for t in TEXT_RE.findall(si)))
+        workbook = _zip_text(archive, "xl/workbook.xml")
+        rels = _zip_text(archive, "xl/_rels/workbook.xml.rels")
+        targets = dict((m.group(1), m.group(2)) for m in re.finditer(
+            r'<Relationship\b[^>]*?Id="([^"]+)"[^>]*?Target="([^"]+)"',
+            rels))
+        targets.update(dict((m.group(2), m.group(1)) for m in re.finditer(
+            r'<Relationship\b[^>]*?Target="([^"]+)"[^>]*?Id="([^"]+)"',
+            rels)))
+        sheets = {}
+        for m in re.finditer(r"<sheet\b([^>]*)/>", workbook):
+            attrs = dict(ATTR_RE.findall(m.group(1)))
+            rid = attrs.get("id") or [v for k, v in attrs.items()
+                                      if k.endswith("id") and
+                                      v.startswith("rId")][0]
+            target = targets[rid].lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            sheets[_xml_unescape(attrs["name"])] = _read_sheet_cells(
+                _zip_text(archive, target), shared)
+    finally:
+        archive.close()
+    if XLSX_LAYOUT not in sheets or XLSX_SHEET not in sheets:
+        raise ValueError(u"not a workbook exported by this tool "
+                         u"(sheets '{}' / '{}' missing)".format(
+                             XLSX_SHEET, XLSX_LAYOUT))
+    layout = sheets[XLSX_LAYOUT]
+    sheet = sheets[XLSX_SHEET]
+    result = {"template": None, "sections": {}}
+    max_row = max([r for r, _ in layout] or [0])
+    for r in range(1, max_row + 1):
+        kind = layout.get((r, 1), u"")
+        values = [layout.get((r, c), u"") for c in range(2, 7)]
+        if kind == u"TEMPLATE":
+            result["template"] = values[0]
+            continue
+        if kind not in (u"COL", u"ROW", u"WIDTHROW"):
+            continue
+        block = result["sections"].setdefault(values[0], {
+            "columns": [], "widths": [], "rows": {}, "_cols": [],
+            "_rows": [], "_wrow": None})
+        if kind == u"COL":
+            block["_cols"].append((int(values[1]), int(values[2])))
+        elif kind == u"ROW":
+            block["_rows"].append((int(values[1]), int(values[2])))
+        else:
+            block["_wrow"] = int(values[1])
+    for block in result["sections"].values():
+        block["columns"] = [c for c, _ in block["_cols"]]
+        if block["_wrow"]:
+            block["widths"] = [sheet.get((block["_wrow"], x), u"")
+                               for _, x in block["_cols"]]
+        for revit_row, sheet_row in block["_rows"]:
+            block["rows"][revit_row] = [sheet.get((sheet_row, x), u"")
+                                        for _, x in block["_cols"]]
+        for key in ("_cols", "_rows", "_wrow"):
+            del block[key]
+    return result
 
 
 # =============================================================================
@@ -942,8 +1509,9 @@ def import_into_template(template, parsed, catalog, changes, problems):
 
 
 def run_import():
-    paths = forms.pick_file(file_ext="csv", multi_file=True,
-                            title="CSV files exported by this tool")
+    paths = forms.pick_file(
+        files_filter="Excel or CSV (*.xlsx;*.csv)|*.xlsx;*.csv",
+        multi_file=True, title="Files exported by this tool (.xlsx / .csv)")
     if not paths:
         return
     if isinstance(paths, str):
@@ -961,7 +1529,10 @@ def run_import():
         catalog.add_project_parameters()
         for path in paths:
             try:
-                parsed = parse_export_file(path)
+                if path.lower().endswith(".xlsx"):
+                    parsed = parse_export_xlsx(path)
+                else:
+                    parsed = parse_export_file(path)
             except Exception as error:
                 problems.append(u"{}: cannot read ({})".format(path, error))
                 continue
@@ -2100,8 +2671,8 @@ def run_list_parameters(item=None):
 # Menu (used by the stand-alone Template Editor button)
 # =============================================================================
 TOOLS = [
-    ("1. Export to Excel (CSV)", run_export),
-    ("2. Import from Excel (CSV)", run_import),
+    ("1. Export to Excel (.xlsx Revit look, or CSV)", run_export),
+    ("2. Import from Excel (.xlsx or CSV)", run_import),
     ("3. Column editor (circuit table)", run_column_editor),
     ("4. Copy layout to many templates", run_copy_layout),
     ("5. Bulk formatting", run_bulk_formatting),
@@ -3888,11 +4459,11 @@ XAML = """
             <TextBlock Style="{StaticResource Head}"
                        Text="Edit in Excel"/>
             <TextBlock Style="{StaticResource Note}"
-                       Text="Export writes one CSV per selected template. Edit in Excel ({Parameter}, [[{A} x {B}]] for combined, &lt;calc:Name&gt; for formulas), save as CSV UTF-8, then import. Only changed cells are written, and you confirm the change list."/>
+                       Text="Export writes one Excel workbook per selected template, drawn like the Revit template: colours, merged cells, column widths, fonts, borders. Edit the cell texts ({Parameter}, [[{A} x {B}]] for combined, &lt;calc:Name&gt; for formulas) and the grey width rows, save as .xlsx, then import. Only changed cells are written, and you confirm the change list. (Plain CSV is still offered.)"/>
             <WrapPanel>
-              <Button Content="Export selected to CSV" Click="export_click"
+              <Button Content="Export selected to Excel" Click="export_click"
                       FontWeight="Bold"/>
-              <Button Content="Import CSV files" Click="import_click"/>
+              <Button Content="Import Excel / CSV files" Click="import_click"/>
             </WrapPanel>
           </StackPanel>
         </TabItem>
