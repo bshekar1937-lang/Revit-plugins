@@ -105,6 +105,13 @@ from pyrevit import forms, revit, script
 doc = revit.doc
 output = script.get_output()
 
+
+def bind():
+    """Point this module at the active document (call at every run)."""
+    global doc, output
+    doc = revit.doc
+    output = script.get_output()
+
 TITLE = "Panel Schedule Template Editor"
 FT_TO_MM = 304.8
 
@@ -301,7 +308,8 @@ def pick_templates(title, multiselect=True, items=None, button="Select"):
     items = items if items is not None else project_templates()
     if not items:
         forms.alert("No panel schedule templates found in this project.",
-                    title=TITLE, exitscript=True)
+                    title=TITLE)
+        return None
     return forms.SelectFromList.show(
         items, title=title, name_attr="display", multiselect=multiselect,
         button_name=button, width=650, height=550)
@@ -797,8 +805,8 @@ def export_template(template, folder, catalog):
     return path
 
 
-def run_export():
-    chosen = pick_templates("Export templates to CSV (Excel)",
+def run_export(chosen=None):
+    chosen = chosen or pick_templates("Export templates to CSV (Excel)",
                             button="Export")
     if not chosen:
         return
@@ -1172,8 +1180,8 @@ def column_action(template, catalog, log):
     return True
 
 
-def run_column_editor():
-    item = pick_templates("Template whose circuit table columns to edit",
+def run_column_editor(item=None):
+    item = item or pick_templates("Template whose circuit table columns to edit",
                           multiselect=False, button="Edit columns")
     if not item:
         return
@@ -1220,7 +1228,9 @@ def run_column_editor():
 # =============================================================================
 # 4. COPY LAYOUT TO MANY
 # =============================================================================
-def run_copy_layout():
+def run_copy_layout(targets_hint=None):
+    """targets_hint: templates pre-selected in the Panel Tools window -
+    they are offered first as targets (same type as the source only)."""
     sources = []
     for open_doc in revit.docs:
         if open_doc.IsFamilyDocument or open_doc.IsLinked:
@@ -1240,9 +1250,13 @@ def run_copy_layout():
         forms.alert(u"No other {} templates in this project.".format(
             source.type_label), title=TITLE)
         return
-    chosen = pick_templates(
-        u"Copy layout of '{}' onto (same type only)".format(source.name),
-        items=targets, button="Copy layout")
+    hint_ids = set(element_id_value(t.template.Id)
+                   for t in (targets_hint or []))
+    chosen = [t for t in targets
+              if element_id_value(t.template.Id) in hint_ids] or \
+        pick_templates(
+            u"Copy layout of '{}' onto (same type only)".format(source.name),
+            items=targets, button="Copy layout")
     if not chosen:
         return
     if not forms.alert(
@@ -1465,8 +1479,8 @@ def apply_style(section, r, c, settings, sides=()):
     return True
 
 
-def run_bulk_formatting():
-    chosen = pick_templates("Templates to format", button="Next")
+def run_bulk_formatting(chosen=None):
+    chosen = chosen or pick_templates("Templates to format", button="Next")
     if not chosen:
         return
     font_hint, size_hint = current_style_hint(chosen[0].template)
@@ -1948,8 +1962,8 @@ class GridEditor(forms.WPFWindow):
         self.Close()
 
 
-def run_grid_editor():
-    item = pick_templates("Template to edit in the grid", multiselect=False,
+def run_grid_editor(item=None):
+    item = item or pick_templates("Template to edit in the grid", multiselect=False,
                           button="Open grid")
     if not item:
         return
@@ -1988,8 +2002,8 @@ def run_grid_editor():
 # =============================================================================
 # 7. LIST AVAILABLE PARAMETERS
 # =============================================================================
-def run_list_parameters():
-    item = pick_templates("Template to check (parameters depend on its type)",
+def run_list_parameters(item=None):
+    item = item or pick_templates("Template to check (parameters depend on its type)",
                           multiselect=False, button="List parameters")
     if not item:
         return
@@ -2069,12 +2083,8 @@ def run_list_parameters():
 
 
 # =============================================================================
-# Menu
+# Menu (used by the stand-alone Template Editor button)
 # =============================================================================
-if doc.IsFamilyDocument:
-    forms.alert("Panel schedule templates exist only in project documents.",
-                title=TITLE, exitscript=True)
-
 TOOLS = [
     ("1. Export to Excel (CSV)", run_export),
     ("2. Import from Excel (CSV)", run_import),
@@ -2084,7 +2094,15 @@ TOOLS = [
     ("6. Edit in grid (inside Revit, no export)", run_grid_editor),
     ("7. List available parameters", run_list_parameters),
 ]
-choice = forms.CommandSwitchWindow.show(
-    [name for name, _ in TOOLS], message="Panel schedule templates:")
-if choice:
-    dict(TOOLS)[choice]()
+
+
+def show_menu():
+    bind()
+    if doc.IsFamilyDocument:
+        forms.alert("Panel schedule templates exist only in project "
+                    "documents.", title=TITLE)
+        return
+    choice = forms.CommandSwitchWindow.show(
+        [name for name, _ in TOOLS], message="Panel schedule templates:")
+    if choice:
+        dict(TOOLS)[choice]()

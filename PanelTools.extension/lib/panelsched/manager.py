@@ -56,6 +56,14 @@ doc = revit.doc
 output = script.get_output()
 config = script.get_config()
 
+
+def bind():
+    """Point this module at the active document (call at every run)."""
+    global doc, output, config
+    doc = revit.doc
+    output = script.get_output()
+    config = script.get_config()
+
 TITLE = "Panel Schedule Manager"
 
 TYPE_LABELS = {
@@ -375,6 +383,49 @@ def template_for(item, rules):
     return None
 
 
+def get_saved_rules():
+    return config.get_option("name_rules", DEFAULT_RULES)
+
+
+def save_rules(text):
+    config.name_rules = text
+    script.save_config()
+
+
+def plan_auto(rules_text, do_create, do_switch):
+    """Work out what 'auto by panel name' would do, without changing
+    anything. Returns (to_create, to_switch, no_rule, errors)."""
+    templates, with_schedule, without_schedule = collect()
+    rules, errors = parse_rules(rules_text, templates)
+    if not rules and not errors:
+        errors = [u"no complete rules (part of name = template name)"]
+    to_create, to_switch, no_rule = [], [], []
+    if errors:
+        return to_create, to_switch, no_rule, errors
+    if do_create:
+        for item in without_schedule:
+            template = template_for(item, rules)
+            if template is None:
+                no_rule.append(item.name)
+            else:
+                to_create.append((item, template))
+    if do_switch:
+        for item in with_schedule:
+            template = template_for(item, rules)
+            if template is not None and template.name != item.template_name:
+                to_switch.append((item, template))
+    return to_create, to_switch, no_rule, errors
+
+
+def apply_auto(to_create, to_switch):
+    def work(done, failed):
+        for item, template in to_create:
+            create_schedule(item, template, done, failed)
+        for item, template in to_switch:
+            switch_schedule(item, template, done, failed)
+    return run_in_transaction("Panel schedules by panel name", work)
+
+
 def run_auto():
     from pyrevit.forms import FlexForm, Label, TextBox, CheckBox, Button
     from System.Windows import TextWrapping
@@ -469,18 +520,22 @@ def run_auto():
 
 
 # =============================================================================
-# Menu
+# Menu (used by the stand-alone Schedule Manager button)
 # =============================================================================
-if doc.IsFamilyDocument:
-    forms.alert("Panel schedules exist only in project documents.",
-                title=TITLE, exitscript=True)
-
 TOOLS = [
     ("1. Switch schedules to a template", run_switch),
     ("2. Create missing schedules", run_create),
     ("3. Auto by panel name (create + switch)", run_auto),
 ]
-choice = forms.CommandSwitchWindow.show(
-    [name for name, _ in TOOLS], message="Panel schedules:")
-if choice:
-    dict(TOOLS)[choice]()
+
+
+def show_menu():
+    bind()
+    if doc.IsFamilyDocument:
+        forms.alert("Panel schedules exist only in project documents.",
+                    title=TITLE)
+        return
+    choice = forms.CommandSwitchWindow.show(
+        [name for name, _ in TOOLS], message="Panel schedules:")
+    if choice:
+        dict(TOOLS)[choice]()
