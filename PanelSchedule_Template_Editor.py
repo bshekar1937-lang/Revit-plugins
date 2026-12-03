@@ -64,7 +64,12 @@ __doc__ = (
 #     ANOTHER template (copy, switch the template, paste). "Copy to other
 #     templates..." copies the selected cells (formulas, parameters, text,
 #     format, merges) to the same place in several templates at once, one
-#     undoable step per template. Formula cells are found even when Revit
+#     undoable step per template. LIMIT: Revit copies a calculated value's
+#     name / discipline / type but NOT its formula text (kept per template)
+#     - the report says so. "Copy whole template from..." (Template card)
+#     replaces this template's whole table with another's, like Revit's
+#     Duplicate, which may bring the formula text too (keeps the name and
+#     the panel schedules; undoable). Formula cells are found even when Revit
 #     reports them as ParameterText (it often does). "Copy all formulas..."
 #     does the same for
 #     EVERY calculated value of the template (all sections, optionally with
@@ -168,7 +173,7 @@ doc = revit.doc
 uidoc = revit.uidoc
 
 TITLE = "Panel Schedule Template Editor"
-VERSION = "1.14"
+VERSION = "1.15"
 FEET_TO_MM = 304.8
 PX_PER_MM = 2.8              # preview drawing scale at 100 % zoom
 MAX_SUGGESTIONS = 10
@@ -1481,9 +1486,13 @@ FORM_XAML = """
                         Margin="0,0,6,4"
                         ToolTip="Compare the panel schedules that use this template with it, cell by cell, and list what is different"/>
                 <Button Content="Apply to other schedules..."
-                        Click="on_assign_views" Margin="0,0,0,4"
+                        Click="on_assign_views" Margin="0,0,6,4"
                         Style="{StaticResource Ghost}"
                         ToolTip="Switch other panel schedules (same panel type) to this template"/>
+                <Button Content="Copy whole template from..."
+                        Click="on_copy_whole_template" Margin="0,0,0,4"
+                        Style="{StaticResource Ghost}"
+                        ToolTip="Make this template's table the same as another template's - every cell, WITH the formulas' text, rows, columns and options - like Revit's Duplicate, but this template keeps its name and its panel schedules"/>
               </WrapPanel>
             </StackPanel>
           </Border>
@@ -4132,6 +4141,57 @@ class PanelScheduleEditor(forms.WPFWindow):
                                    len(keys), "" if len(keys) == 1 else "s",
                                    name))
 
+    def on_copy_whole_template(self, sender, args):
+        """This template's table := another template's table. Copying single
+        formula cells brings only their name and type (Revit keeps the
+        formula text per template); the whole table may bring the text
+        too, as Revit's own Duplicate does."""
+        key = element_id_value(self.template.Id)
+        choices = {}
+        for template in self.templates:
+            if element_id_value(template.Id) != key:
+                choices[u"{}   \u00B7  {}".format(
+                    template.Name, template_kind(template))] = template
+        if not choices:
+            self.set_status("There are no other panel schedule templates in "
+                            "this model.", "warn")
+            return
+        picked = forms.SelectFromList.show(
+            sorted(choices), button_name="Use this template",
+            title=u"Copy the whole template into \u201C{}\u201D from"
+            .format(self.template.Name), multiselect=False)
+        source = choices.get(picked) if picked else None
+        if source is None:
+            return
+        choice = forms.alert(
+            u"Replace everything in \u201C{}\u201D with \u201C{}\u201D?"
+            .format(self.template.Name, source.Name),
+            sub_msg=u"All cells, formulas, rows, columns, sizes and template "
+                    u"options become the same as in \u201C{}\u201D. "
+                    u"\u201C{}\u201D keeps its name and its panel schedules. "
+                    u"Undo (or Discard) brings it back.".format(
+                        source.Name, self.template.Name),
+            title=TITLE, ok=False, options=["Replace", "Cancel"])
+        if choice != "Replace":
+            return
+        target = self.template
+        self.sel, self.sel_end = None, None
+        ok = self.do_edit(u"Whole template copied from \u201C{}\u201D".format(
+            source.Name), lambda: target.SetTableData(source.GetTableData()))
+        self.render()
+        safe(self.build_options)
+        if ok:
+            forms.alert(
+                u"\u201C{}\u201D now has the table of \u201C{}\u201D."
+                .format(target.Name, source.Name),
+                sub_msg=u"Please check ONE formula: Apply to Revit & Close, "
+                        u"then Manage > Panel Schedule Templates > Edit, open "
+                        u"\u201C{}\u201D and open a calculated value. If its "
+                        u"formula is filled in, this is the way to share "
+                        u"formulas: copy the whole template, then change what "
+                        u"is different (titles, parameters) in the editor."
+                        .format(target.Name), title=TITLE)
+
     def on_copy_all_formulas(self, sender, args):
         """EVERY calculated value of this template (all sections), with or
         without the label left of it -> other templates."""
@@ -4230,6 +4290,14 @@ class PanelScheduleEditor(forms.WPFWindow):
             if len(result["reasons"]) > 12:
                 lines.append(u"      ... and {} more".format(
                     len(result["reasons"]) - 12))
+        if formulas_done:
+            lines += [u"", u"\u26A0 FORMULAS: Revit copies a calculated "
+                      u"value's name, discipline and type, but NOT its formula "
+                      u"text - in the other templates the formula is EMPTY. "
+                      u"Type the formula there (Manage > Panel Schedule "
+                      u"Templates > Edit > the cell > Calculated Value), or use "
+                      u"\u201CCopy whole template from...\u201D, which copies "
+                      u"the whole table like Revit's Duplicate."]
         self.update_footer()
         self.temp_dirty = set(self.temp_views.keys())
         self.real_fresh = set()
@@ -4245,9 +4313,12 @@ class PanelScheduleEditor(forms.WPFWindow):
         print(u"Copy to other templates (v{}): {}".format(VERSION, summary))
         for line in lines:
             print(line)
-        forms.alert(summary, sub_msg=u"Each template is one step in the "
-                    u"change log (Undo removes it). Apply to Revit & Close "
-                    u"saves them and updates their panel schedules.",
+        forms.alert(summary, sub_msg=(
+                    u"Calculated values arrive with an EMPTY formula (Revit "
+                    u"keeps the formula text per template) - see the details. "
+                    if formulas_done else u"") + u"Each template is one step "
+                    u"in the change log (Undo removes it). Apply to Revit & "
+                    u"Close saves them and updates their panel schedules.",
                     expanded=u"\n".join(lines), title=TITLE,
                     warn_icon=bool(bad or skipped))
 
