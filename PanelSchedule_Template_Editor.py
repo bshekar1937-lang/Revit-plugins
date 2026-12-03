@@ -59,22 +59,18 @@ __doc__ = (
 #     pastes into every selected cell; a block pastes from the top-left.
 #     Text copied from Excel / Notepad pastes as a grid of text cells, and
 #     copied cells go to the Windows clipboard as tab-separated text.
-#     CALCULATED VALUES (formulas such as (Total Connected / 1000 W) / 0.9)
-#     show as purple "fx" chips. Copy / paste carries them - also into
-#     ANOTHER template (copy, switch the template, paste). "Copy to other
-#     templates..." copies the selected cells (formulas, parameters, text,
-#     format, merges) to the same place in several templates at once, one
-#     undoable step per template. LIMIT: Revit copies a calculated value's
-#     name / discipline / type but NOT its formula text (kept per template)
-#     - the report says so. "Copy whole template from..." (Template card)
-#     replaces this template's whole table with another's, like Revit's
-#     Duplicate, which may bring the formula text too (keeps the name and
-#     the panel schedules; undoable). Formula cells are found even when Revit
-#     reports them as ParameterText (it often does). "Copy all formulas..."
-#     does the same for
-#     EVERY calculated value of the template (all sections, optionally with
-#     the label cell left of each), no selection needed. The API can copy a formula but cannot
-#     read or type its text, so create it once in Revit, then copy it.
+#     CALCULATED VALUES (formulas) show as purple "fx" chips when Revit
+#     reports the cell as a Calculated Value. Inside ONE template they copy,
+#     paste and move like other cells.
+#     Between templates: "Copy to other templates..." copies parameters,
+#     text, format and merges to the same place in several templates (one
+#     undoable step each) but NOT formulas - Revit keeps a formula's text in
+#     its own template, so a copied formula cell had an EMPTY formula, which
+#     may make Revit unstable (v1.16 safety). To share formulas use "Copy
+#     whole template from..." (Template card: replaces this template's whole
+#     table with another's, like Revit's Duplicate, keeping the name and the
+#     panel schedules; undoable) or Revit's own Duplicate. Cells are never
+#     probed for a hidden formula (undocumented API use, may crash Revit).
 #
 # Getting the changes into the panel schedules
 #   Editing a template does not change the panel schedules already made
@@ -173,7 +169,7 @@ doc = revit.doc
 uidoc = revit.uidoc
 
 TITLE = "Panel Schedule Template Editor"
-VERSION = "1.15"
+VERSION = "1.16"
 FEET_TO_MM = 304.8
 PX_PER_MM = 2.8              # preview drawing scale at 100 % zoom
 MAX_SUGGESTIONS = 10
@@ -445,36 +441,31 @@ def section_type(name):
 
 
 def is_calculated(section, row, col):
-    """True for a Calculated Value cell (formula, e.g. Total Connected /
-    1000 W ...). Revit often reports such a cell as ParameterText (or
-    Parameter), not CalculatedValue - so for those cells (and empty text
-    cells) it is asked for its calculated value: a formula has a name."""
+    """True for a cell Revit reports as a Calculated Value (formula).
+    SAFETY (v1.16): other cells are NOT asked for a calculated value any
+    more - asking parameter / empty cells for one is not documented and
+    may crash Revit."""
     try:
-        cell_type = str(section.GetCellType(row, col))
-    except Exception:
-        return False
-    if "CalculatedValue" in cell_type:
-        return True
-    if "Parameter" not in cell_type:
-        if "Text" not in cell_type or (safe(
-                lambda: section.GetCellText(row, col), "") or "").strip():
-            return False
-    try:
-        return bool(calculated_name(section.GetCellCalculatedValue(row, col)))
+        return "CalculatedValue" in str(section.GetCellType(row, col))
     except Exception:
         return False
 
 
 def calculated_value(section, row, col):
-    """The cell's TableCellCalculatedValueData, None for other cells. The
-    API cannot read or type the formula text, but it CAN copy this object
-    into another cell - that is how formulas reach other templates."""
+    """The cell's TableCellCalculatedValueData (only for cells Revit reports
+    as Calculated Value), None otherwise."""
     if not is_calculated(section, row, col):
         return None
     try:
         return section.GetCellCalculatedValue(row, col)
     except Exception:
         return None
+
+
+FORMULA_OTHER_TEMPLATE = (
+    u"formula not copied - Revit keeps a formula's text in its own template "
+    u"(copied cells had an EMPTY formula, which can make Revit unstable). "
+    u"Use \u201CCopy whole template from...\u201D or Revit's Duplicate.")
 
 
 def calculated_matches(section, row, col, name):
@@ -868,13 +859,10 @@ def sync_cells(template, view, diffs):
                 fields = fields - set(["merge"])
             if fields - set(["text", "param"]):
                 theirs.SetCellStyle(row, col, ours.GetTableCellStyle(row, col))
-            if "text" in fields:
-                if is_calculated(ours, row, col):   # a formula, not text
-                    write_calculated(theirs, row, col,
-                                     ours.GetCellCalculatedValue(row, col))
-                else:
-                    theirs.SetCellText(row, col,
-                                       ours.GetCellText(row, col) or "")
+            kind = str(safe(lambda: ours.GetCellType(row, col), ""))
+            if "text" in fields and kind == "Text":     # plain text only:
+                theirs.SetCellText(row, col,             # never over a
+                                   ours.GetCellText(row, col) or "")  # formula
             done += 1
         except Exception:
             pass
@@ -1649,12 +1637,9 @@ FORM_XAML = """
                             Margin="0,0,0,4"
                             ToolTip="Paste only bold, italic, alignment, colours, font"/>
                     <Button Content="Copy to other templates..."
-                            Click="on_copy_to_templates" Margin="0,0,4,4"
+                            Click="on_copy_to_templates" Margin="0,0,0,4"
                             Style="{StaticResource Primary}"
-                            ToolTip="Copy the selected cells - calculated values (formulas), parameters, text, format and merges - to the SAME place in other panel schedule templates, all at once"/>
-                    <Button Content="Copy all formulas..."
-                            Click="on_copy_all_formulas" Margin="0,0,0,4"
-                            ToolTip="Find EVERY calculated value (formula) in this template - all sections, no selection needed - and copy them (with their labels if you like) to the same place in other templates"/>
+                            ToolTip="Copy the selected cells - parameters, text, format and merges - to the SAME place in other panel schedule templates, all at once. Formulas cannot be copied between templates: use Copy whole template from..."/>
                   </WrapPanel>
                   <TextBlock x:Name="lbl_clip" Style="{StaticResource Caption}"
                              TextWrapping="Wrap"
@@ -4027,6 +4012,9 @@ class PanelScheduleEditor(forms.WPFWindow):
 
     def write_payload(self, section, row, col, payload, mode):
         if mode in ("all", "content"):
+            if payload["kind"] == "calc" and payload["source"][0] != \
+                    element_id_value(self.template.Id):
+                raise Exception(FORMULA_OTHER_TEMPLATE)
             if payload["kind"] == "calc":
                 write_calculated(section, row, col,
                                  self.fresh_calculated(payload))
@@ -4305,7 +4293,7 @@ class PanelScheduleEditor(forms.WPFWindow):
         done = [line for line in lines if line.startswith(u"\u2714")]
         summary = u"{} cell(s){} copied to {} template(s).".format(
             total, u" incl. {} calculated value(s)".format(formulas_done)
-            if formulas else u"", len(done))
+            if formulas_done else u"", len(done))
         if skipped:
             summary += u" {} cell(s) skipped - see the reasons.".format(
                 skipped)
@@ -4366,6 +4354,10 @@ class PanelScheduleEditor(forms.WPFWindow):
                          if outside else u"inside a merged cell there")
                     continue
                 t_row, t_col = place
+                if payload["kind"] == "calc":
+                    skip(name, source_section, row, col, payload,
+                         FORMULA_OTHER_TEMPLATE)
+                    continue
                 try:
                     if area[:2] != area[2:]:        # merged in the source
                         end = section_cell(section, source_section, area[2],
