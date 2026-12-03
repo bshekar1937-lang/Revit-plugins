@@ -59,6 +59,13 @@ __doc__ = (
 #     pastes into every selected cell; a block pastes from the top-left.
 #     Text copied from Excel / Notepad pastes as a grid of text cells, and
 #     copied cells go to the Windows clipboard as tab-separated text.
+#     CALCULATED VALUES (formulas such as (Total Connected / 1000 W) / 0.9)
+#     show as purple "fx" chips. Copy / paste carries them - also into
+#     ANOTHER template (copy, switch the template, paste). "Copy to other
+#     templates..." copies the selected cells (formulas, parameters, text,
+#     format, merges) to the same place in several templates at once, one
+#     undoable step per template. The API can copy a formula but cannot
+#     read or type its text, so create it once in Revit, then copy it.
 #
 # Getting the changes into the panel schedules
 #   Editing a template does not change the panel schedules already made
@@ -157,7 +164,7 @@ doc = revit.doc
 uidoc = revit.uidoc
 
 TITLE = "Panel Schedule Template Editor"
-VERSION = "1.10"
+VERSION = "1.11"
 FEET_TO_MM = 304.8
 PX_PER_MM = 2.8              # preview drawing scale at 100 % zoom
 MAX_SUGGESTIONS = 10
@@ -426,6 +433,53 @@ def pretty_name(text):
 
 def section_type(name):
     return getattr(DB.SectionType, name)
+
+
+def is_calculated(section, row, col):
+    """True for a Calculated Value cell (formula, e.g. Total Connected /
+    1000 W ...)."""
+    try:
+        return "CalculatedValue" in str(section.GetCellType(row, col))
+    except Exception:
+        return False
+
+
+def calculated_value(section, row, col):
+    """The cell's TableCellCalculatedValueData, None for other cells. The
+    API cannot read or type the formula text, but it CAN copy this object
+    into another cell - that is how formulas reach other templates."""
+    if not is_calculated(section, row, col):
+        return None
+    try:
+        return section.GetCellCalculatedValue(row, col)
+    except Exception:
+        return None
+
+
+def calculated_name(data):
+    try:
+        return data.GetName() or u""
+    except Exception:
+        return u""
+
+
+def section_cell(section, source_section, row, col, anchor=True):
+    """Same place (row / column from the section's start) in another
+    template's section; None when it is outside it or (anchor) inside a
+    merge."""
+    try:
+        row = section.FirstRowNumber + (row - source_section.FirstRowNumber)
+        col = section.FirstColumnNumber + (
+            col - source_section.FirstColumnNumber)
+        if not (section.FirstRowNumber <= row <= section.LastRowNumber
+                and section.FirstColumnNumber <= col
+                <= section.LastColumnNumber):
+            return None
+    except Exception:
+        return None
+    if anchor and merged_area(section, row, col)[:2] != (row, col):
+        return None
+    return row, col
 
 
 def template_kind(template):
@@ -1524,6 +1578,10 @@ FORM_XAML = """
                     <Button Content="Paste format" Click="on_paste_format"
                             Margin="0,0,0,4"
                             ToolTip="Paste only bold, italic, alignment, colours, font"/>
+                    <Button Content="Copy to other templates..."
+                            Click="on_copy_to_templates" Margin="0,0,0,4"
+                            Style="{StaticResource Primary}"
+                            ToolTip="Copy the selected cells - calculated values (formulas), parameters, text, format and merges - to the SAME place in other panel schedule templates, all at once"/>
                   </WrapPanel>
                   <TextBlock x:Name="lbl_clip" Style="{StaticResource Caption}"
                              TextWrapping="Wrap"
@@ -3224,12 +3282,16 @@ class PanelScheduleEditor(forms.WPFWindow):
             style = section.GetTableCellStyle(row, col)
         except Exception:
             style = None
+        calc = None
+        if "CalculatedValue" in cell_type:
+            calc = calculated_name(safe(
+                lambda: section.GetCellCalculatedValue(row, col))) or u"formula"
         return {
             "section": name, "row": row, "col": col, "raw": raw,
             "shown": shown, "param": param_id is not None,
             "param_id": param_id, "param_label": param_label,
             "type": cell_type, "live": view is not None,
-            "style": style, "look": style_look(style),
+            "style": style, "look": style_look(style), "calc": calc,
         }
 
     def cell_visual(self, info):
@@ -3249,23 +3311,27 @@ class PanelScheduleEditor(forms.WPFWindow):
                    "Right": HorizontalAlignment.Right}.get(
                        look["align"], HorizontalAlignment.Left)
 
-        if info["param"] and not info["live"]:
+        calc = info.get("calc")
+        if (info["param"] or calc) and not info["live"]:
             chip = Border()
-            chip.Background = brush("#DBEAFE")
-            chip.BorderBrush = brush("#93C5FD")
+            chip.Background = brush("#EDE9FE" if calc else "#DBEAFE")
+            chip.BorderBrush = brush("#C4B5FD" if calc else "#93C5FD")
             chip.BorderThickness = Thickness(1)
             chip.CornerRadius = CornerRadius(3)
             chip.Padding = Thickness(4, 0, 4, 0)
             chip.HorizontalAlignment = h_align
             chip.VerticalAlignment = VerticalAlignment.Center
             text = TextBlock()
-            text.Text = info["param_label"]
+            text.Text = (u"fx " + calc) if calc else info["param_label"]
             text.FontSize = 10.5
-            text.Foreground = brush("#1D4ED8")
+            text.Foreground = brush("#6D28D9" if calc else "#1D4ED8")
             text.TextTrimming = TextTrimming.CharacterEllipsis
             chip.Child = text
             border.Child = chip
-            border.ToolTip = u"Parameter: {}".format(info["param_label"])
+            border.ToolTip = (u"Calculated value: {}  (copy it with Ctrl+C / "
+                              u"\u201CCopy to other templates...\u201D)"
+                              .format(calc) if calc else
+                              u"Parameter: {}".format(info["param_label"]))
         else:
             text = TextBlock()
             text.Text = info["shown"]
@@ -3785,7 +3851,15 @@ class PanelScheduleEditor(forms.WPFWindow):
             payload["style"] = read_style_values(safe(
                 lambda: template_section.GetTableCellStyle(row, col))) \
                 or payload["style"]
-            if info["param"]:
+            calc = calculated_value(template_section, row, col)
+            if calc is not None:
+                label = calculated_name(calc) or u"formula"
+                payload.update({
+                    "kind": "calc", "calc": calc, "calc_name": label,
+                    "display": u"[fx {}]".format(label),
+                    "source": (element_id_value(self.template.Id), name,
+                               row, col)})
+            elif info["param"]:
                 param_id = safe(lambda: template_section.GetCellParamId(
                     row, col)) or info["param_id"]
                 category_id = safe(lambda: template_section.GetCellCategoryId(
@@ -3861,9 +3935,32 @@ class PanelScheduleEditor(forms.WPFWindow):
             return parse_clipboard_text(text)
         return self.clip
 
+    def fresh_calculated(self, payload):
+        """The copied formula, read again from its template (objects read
+        earlier can be invalid after edits); the copy taken at Ctrl+C time
+        when the source cell has changed since (Cut)."""
+        key, name, row, col = payload["source"]
+        for template in self.templates:
+            if element_id_value(template.Id) == key:
+                data = safe(lambda: template.GetTableData().GetSectionData(
+                    section_type(name)))
+                fresh = calculated_value(data, row, col) if data else None
+                if fresh is not None:
+                    return fresh
+        kept = payload.get("calc")
+        if kept is not None and safe(lambda: kept.IsValidObject, True):
+            return kept
+        raise Exception(u"the copied calculated value is no longer there")
+
     def write_payload(self, section, row, col, payload, mode):
         if mode in ("all", "content"):
-            if payload["kind"] == "param" and payload["param_id"] is not None:
+            if payload["kind"] == "calc":
+                section.SetCellCalculatedValue(row, col,
+                                               self.fresh_calculated(payload))
+                if not is_calculated(section, row, col):
+                    raise Exception(u"Revit did not take the calculated "
+                                    u"value")
+            elif payload["kind"] == "param" and payload["param_id"] is not None:
                 section.SetCellParamIdAndCategoryId(
                     row, col, payload["param_id"], payload["category_id"])
             else:
@@ -3943,6 +4040,124 @@ class PanelScheduleEditor(forms.WPFWindow):
                 u"a merged cell, or a parameter that does not belong in the "
                 u"{}).".format(label, skipped[0],
                                "" if skipped[0] == 1 else "s", name), "warn")
+
+    # copy cells to other templates ------------------------------------
+    def on_copy_to_templates(self, sender, args):
+        """Selected cells (formulas, parameters, text, format, merges) ->
+        the same place in other templates, one undoable edit each."""
+        if not self.require_cell():
+            return
+        name = self.sel[0]
+        seen, keys = set(), []
+        for key in self.selection_cells():
+            info = self.cells[key]
+            anchor = (info["row"], info["col"])
+            if info["editable"] and anchor not in seen:
+                seen.add(anchor)
+                keys.append(key)
+        if not keys:
+            return
+        source_key = element_id_value(self.template.Id)
+        choices = {}
+        for template in self.templates:
+            if element_id_value(template.Id) != source_key:
+                choices[u"{}   \u00B7  {}".format(
+                    template.Name, template_kind(template))] = template
+        if not choices:
+            self.set_status("There are no other panel schedule templates in "
+                            "this model.", "warn")
+            return
+        count = u"{} cell{}".format(len(keys), "" if len(keys) == 1 else "s")
+        picked = forms.SelectFromList.show(
+            [forms.TemplateListItem(label) for label in sorted(choices)],
+            title=u"Copy {} ({}) from \u201C{}\u201D to".format(
+                count, name, self.template.Name),
+            button_name="Copy cells", multiselect=True)
+        if not picked:
+            return
+        source_section = self.template.GetTableData().GetSectionData(
+            section_type(name))
+        cells = []
+        for key in keys:
+            info = self.cells[key]
+            cells.append((info["row"], info["col"],
+                          self.cell_payload(info, source_section),
+                          merged_area(source_section, info["row"],
+                                      info["col"])))
+        formulas = len([c for c in cells if c[2]["kind"] == "calc"])
+        lines, total = [], 0
+        for label in picked:
+            target = choices.get(label)
+            if target is None:
+                continue
+            result = self.copy_cells_into(target, name, source_section,
+                                          cells)
+            total += result["copied"]
+            if result["error"]:
+                lines.append(u"\u2716 {}: not copied - {}".format(
+                    target.Name, result["error"]))
+            else:
+                text = u"\u2714 {}: {} cell(s) copied".format(
+                    target.Name, result["copied"])
+                if result["skipped"]:
+                    text += (u", {} skipped (that template's {} is smaller "
+                             u"there or the cell is inside a merge)".format(
+                                 result["skipped"], name))
+                lines.append(text)
+        self.update_footer()
+        self.temp_dirty = set(self.temp_views.keys())
+        self.real_fresh = set()
+        bad = [line for line in lines if not line.startswith(u"\u2714")]
+        summary = u"{} cell(s){} copied to {} template(s).".format(
+            total, u" incl. {} calculated value(s)".format(formulas)
+            if formulas else u"", len(lines) - len(bad))
+        self.set_status(summary, "warn" if bad else "ok")
+        forms.alert(summary, sub_msg=u"Each template is one step in the "
+                    u"change log (Undo removes it). Apply to Revit & Close "
+                    u"saves them and updates their panel schedules.",
+                    expanded=u"\n".join(lines), title=TITLE,
+                    warn_icon=bool(bad))
+
+    def copy_cells_into(self, target, name, source_section, cells):
+        result = {"copied": 0, "skipped": 0, "error": None}
+
+        def action():
+            result["copied"] = result["skipped"] = 0
+            data = target.GetTableData()
+            section = data.GetSectionData(section_type(name))
+            for row, col, payload, area in cells:
+                place = section_cell(section, source_section, row, col)
+                if place is None:
+                    result["skipped"] += 1
+                    continue
+                t_row, t_col = place
+                try:
+                    if area[:2] != area[2:]:        # merged in the source
+                        end = section_cell(section, source_section, area[2],
+                                           area[3], anchor=False)
+                        if end is not None and merged_area(
+                                section, t_row, t_col) != (t_row, t_col) + end:
+                            try:
+                                merge_area(section, t_row, t_col, *end)
+                            except Exception:
+                                pass
+                    self.write_payload(section, t_row, t_col, payload, "all")
+                    result["copied"] += 1
+                except Exception:
+                    result["skipped"] += 1
+            if not result["copied"]:
+                raise Exception(u"none of the cells fit in its {}".format(
+                    name))
+            target.SetTableData(data)
+        try:
+            entry = self.session.edit(u"Copy {} cell(s) from \u201C{}\u201D "
+                                      u"to \u201C{}\u201D".format(
+                                          len(cells), self.template.Name,
+                                          target.Name), target, action)
+            self.add_log(entry)
+        except Exception as error:
+            result["error"] = u"{}".format(error)
+        return result
 
     def on_merge_selection(self, sender, args):
         if not self.require_cell():
