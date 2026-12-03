@@ -64,7 +64,9 @@ __doc__ = (
 #     ANOTHER template (copy, switch the template, paste). "Copy to other
 #     templates..." copies the selected cells (formulas, parameters, text,
 #     format, merges) to the same place in several templates at once, one
-#     undoable step per template. "Copy all formulas..." does the same for
+#     undoable step per template. Formula cells are found even when Revit
+#     reports them as ParameterText (it often does). "Copy all formulas..."
+#     does the same for
 #     EVERY calculated value of the template (all sections, optionally with
 #     the label cell left of each), no selection needed. The API can copy a formula but cannot
 #     read or type its text, so create it once in Revit, then copy it.
@@ -166,7 +168,7 @@ doc = revit.doc
 uidoc = revit.uidoc
 
 TITLE = "Panel Schedule Template Editor"
-VERSION = "1.13"
+VERSION = "1.14"
 FEET_TO_MM = 304.8
 PX_PER_MM = 2.8              # preview drawing scale at 100 % zoom
 MAX_SUGGESTIONS = 10
@@ -439,9 +441,21 @@ def section_type(name):
 
 def is_calculated(section, row, col):
     """True for a Calculated Value cell (formula, e.g. Total Connected /
-    1000 W ...)."""
+    1000 W ...). Revit often reports such a cell as ParameterText (or
+    Parameter), not CalculatedValue - so for those cells (and empty text
+    cells) it is asked for its calculated value: a formula has a name."""
     try:
-        return "CalculatedValue" in str(section.GetCellType(row, col))
+        cell_type = str(section.GetCellType(row, col))
+    except Exception:
+        return False
+    if "CalculatedValue" in cell_type:
+        return True
+    if "Parameter" not in cell_type:
+        if "Text" not in cell_type or (safe(
+                lambda: section.GetCellText(row, col), "") or "").strip():
+            return False
+    try:
+        return bool(calculated_name(section.GetCellCalculatedValue(row, col)))
     except Exception:
         return False
 
@@ -715,7 +729,10 @@ def cell_signature(section, row, col):
         cell_type = str(section.GetCellType(row, col))
     except Exception:
         cell_type = ""
-    if "Parameter" in cell_type:
+    if is_calculated(section, row, col):
+        sig["text"] = u"fx " + calculated_name(safe(
+            lambda: section.GetCellCalculatedValue(row, col)))
+    elif "Parameter" in cell_type:
         try:
             sig["param"] = element_id_value(section.GetCellParamId(row, col))
         except Exception:
@@ -847,7 +864,12 @@ def sync_cells(template, view, diffs):
             if fields - set(["text", "param"]):
                 theirs.SetCellStyle(row, col, ours.GetTableCellStyle(row, col))
             if "text" in fields:
-                theirs.SetCellText(row, col, ours.GetCellText(row, col) or "")
+                if is_calculated(ours, row, col):   # a formula, not text
+                    write_calculated(theirs, row, col,
+                                     ours.GetCellCalculatedValue(row, col))
+                else:
+                    theirs.SetCellText(row, col,
+                                       ours.GetCellText(row, col) or "")
             done += 1
         except Exception:
             pass
@@ -3299,7 +3321,11 @@ class PanelScheduleEditor(forms.WPFWindow):
         except Exception:
             raw = ""
         param_id = None
-        if "Parameter" in cell_type:
+        calc = None
+        if is_calculated(section, row, col):
+            calc = calculated_name(safe(
+                lambda: section.GetCellCalculatedValue(row, col))) or u"formula"
+        elif "Parameter" in cell_type:
             try:
                 param_id = section.GetCellParamId(row, col)
                 if element_id_value(param_id) == -1:
@@ -3324,10 +3350,6 @@ class PanelScheduleEditor(forms.WPFWindow):
             style = section.GetTableCellStyle(row, col)
         except Exception:
             style = None
-        calc = None
-        if "CalculatedValue" in cell_type:
-            calc = calculated_name(safe(
-                lambda: section.GetCellCalculatedValue(row, col))) or u"formula"
         return {
             "section": name, "row": row, "col": col, "raw": raw,
             "shown": shown, "param": param_id is not None,
