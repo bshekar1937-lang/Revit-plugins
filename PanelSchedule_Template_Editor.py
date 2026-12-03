@@ -166,7 +166,7 @@ doc = revit.doc
 uidoc = revit.uidoc
 
 TITLE = "Panel Schedule Template Editor"
-VERSION = "1.12"
+VERSION = "1.13"
 FEET_TO_MM = 304.8
 PX_PER_MM = 2.8              # preview drawing scale at 100 % zoom
 MAX_SUGGESTIONS = 10
@@ -456,6 +456,43 @@ def calculated_value(section, row, col):
         return section.GetCellCalculatedValue(row, col)
     except Exception:
         return None
+
+
+def calculated_matches(section, row, col, name):
+    """Did the cell take the calculated value? (Revit can report such a
+    cell as CalculatedValue or as ParameterText, so check the name too.)"""
+    found = calculated_name(safe(lambda: section.GetCellCalculatedValue(
+        row, col)))
+    if name:
+        return found == name
+    return is_calculated(section, row, col)
+
+
+def write_calculated(section, row, col, data):
+    """Put a calculated value into a cell, trying the ways the API offers;
+    raise with Revit's own messages when none of them works."""
+    name = calculated_name(data)
+    errors = []
+
+    def direct():
+        section.SetCellCalculatedValue(row, col, data)
+
+    def typed():
+        section.SetCellType(row, col, DB.CellType.CalculatedValue)
+        section.SetCellCalculatedValue(row, col, data)
+    for label, attempt in (("SetCellCalculatedValue", direct),
+                           ("cell type + SetCellCalculatedValue", typed)):
+        try:
+            attempt()
+        except Exception as error:
+            errors.append(u"{}: {}".format(label, error))
+            continue
+        if calculated_matches(section, row, col, name):
+            return label
+        errors.append(u"{}: no error, but the cell is {} afterwards".format(
+            label, safe(lambda: str(section.GetCellType(row, col)), "?")))
+    raise Exception(u"Revit refused the calculated value - " +
+                    u" | ".join(errors))
 
 
 def calculated_name(data):
@@ -3960,11 +3997,8 @@ class PanelScheduleEditor(forms.WPFWindow):
     def write_payload(self, section, row, col, payload, mode):
         if mode in ("all", "content"):
             if payload["kind"] == "calc":
-                section.SetCellCalculatedValue(row, col,
-                                               self.fresh_calculated(payload))
-                if not is_calculated(section, row, col):
-                    raise Exception(u"Revit did not take the calculated "
-                                    u"value")
+                write_calculated(section, row, col,
+                                 self.fresh_calculated(payload))
             elif payload["kind"] == "param" and payload["param_id"] is not None:
                 section.SetCellParamIdAndCategoryId(
                     row, col, payload["param_id"], payload["category_id"])
@@ -4151,13 +4185,15 @@ class PanelScheduleEditor(forms.WPFWindow):
             return
         formulas = len([c for _, _, cells in groups for c in cells
                         if c[2]["kind"] == "calc"])
-        lines, total = [], 0
+        lines, total, formulas_done, skipped = [], 0, 0, 0
         for label in picked:
             target = choices.get(label)
             if target is None:
                 continue
             result = self.copy_cells_into(target, groups)
             total += result["copied"]
+            formulas_done += result["formulas"]
+            skipped += result["skipped"]
             if result["error"]:
                 lines.append(u"\u2716 {}: not copied - {}".format(
                     target.Name, result["error"]))
@@ -4165,48 +4201,76 @@ class PanelScheduleEditor(forms.WPFWindow):
                 text = u"\u2714 {}: {} cell(s) copied".format(
                     target.Name, result["copied"])
                 if result["skipped"]:
-                    text += (u", {} skipped (that template is smaller "
-                             u"there or the cell is inside a merge)".format(
-                                 result["skipped"]))
+                    text += u", {} skipped:".format(result["skipped"])
                 lines.append(text)
+            for reason in result["reasons"][:12]:
+                lines.append(u"      " + reason)
+            if len(result["reasons"]) > 12:
+                lines.append(u"      ... and {} more".format(
+                    len(result["reasons"]) - 12))
         self.update_footer()
         self.temp_dirty = set(self.temp_views.keys())
         self.real_fresh = set()
-        bad = [line for line in lines if not line.startswith(u"\u2714")]
+        bad = [line for line in lines if line.startswith(u"\u2716")]
+        done = [line for line in lines if line.startswith(u"\u2714")]
         summary = u"{} cell(s){} copied to {} template(s).".format(
-            total, u" incl. {} calculated value(s)".format(formulas)
-            if formulas else u"", len(lines) - len(bad))
-        self.set_status(summary, "warn" if bad else "ok")
+            total, u" incl. {} calculated value(s)".format(formulas_done)
+            if formulas else u"", len(done))
+        if skipped:
+            summary += u" {} cell(s) skipped - see the reasons.".format(
+                skipped)
+        self.set_status(summary, "warn" if bad or skipped else "ok")
+        print(u"Copy to other templates (v{}): {}".format(VERSION, summary))
+        for line in lines:
+            print(line)
         forms.alert(summary, sub_msg=u"Each template is one step in the "
                     u"change log (Undo removes it). Apply to Revit & Close "
                     u"saves them and updates their panel schedules.",
                     expanded=u"\n".join(lines), title=TITLE,
-                    warn_icon=bool(bad))
+                    warn_icon=bool(bad or skipped))
 
     def copy_cells_into(self, target, groups):
         """groups: [(section name, source section, [(row, col, payload,
         merged area)])] -> the same places in the target template."""
-        result = {"copied": 0, "skipped": 0, "error": None}
+        result = {"copied": 0, "skipped": 0, "error": None, "reasons": [],
+                  "formulas": 0}
         count = sum(len(cells) for _, _, cells in groups)
 
+        def skip(name, source_section, row, col, payload, reason):
+            result["skipped"] += 1
+            address = u"{} {}{}".format(
+                name, column_letter(col - source_section.FirstColumnNumber),
+                row - source_section.FirstRowNumber + 1)
+            what = (u" (fx {})".format(payload.get("calc_name"))
+                    if payload["kind"] == "calc" else u"")
+            result["reasons"].append(u"{}{}: {}".format(address, what,
+                                                        reason))
+
         def action():
-            result["copied"] = result["skipped"] = 0
+            result["copied"] = result["skipped"] = result["formulas"] = 0
+            result["reasons"] = []
             data = target.GetTableData()
             for name, source_section, cells in groups:
                 section = safe(lambda: data.GetSectionData(section_type(name)))
                 if section is None:
-                    result["skipped"] += len(cells)
+                    for row, col, payload, _ in cells:
+                        skip(name, source_section, row, col, payload,
+                             u"this template has no {} section".format(name))
                     continue
-                copy_section(section, source_section, cells)
+                copy_section(name, section, source_section, cells)
             if not result["copied"]:
-                raise Exception(u"none of the cells fit in it")
+                raise Exception(u"nothing could be copied - reasons below")
             target.SetTableData(data)
 
-        def copy_section(section, source_section, cells):
+        def copy_section(name, section, source_section, cells):
             for row, col, payload, area in cells:
                 place = section_cell(section, source_section, row, col)
                 if place is None:
-                    result["skipped"] += 1
+                    outside = section_cell(section, source_section, row, col,
+                                           anchor=False) is None
+                    skip(name, source_section, row, col, payload,
+                         u"this template's {} is smaller there".format(name)
+                         if outside else u"inside a merged cell there")
                     continue
                 t_row, t_col = place
                 try:
@@ -4221,8 +4285,11 @@ class PanelScheduleEditor(forms.WPFWindow):
                                 pass
                     self.write_payload(section, t_row, t_col, payload, "all")
                     result["copied"] += 1
-                except Exception:
-                    result["skipped"] += 1
+                    if payload["kind"] == "calc":
+                        result["formulas"] += 1
+                except Exception as error:
+                    skip(name, source_section, row, col, payload,
+                         u"{}".format(error))
         try:
             entry = self.session.edit(u"Copy {} cell(s) from \u201C{}\u201D "
                                       u"to \u201C{}\u201D".format(
