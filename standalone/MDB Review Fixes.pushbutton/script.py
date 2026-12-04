@@ -67,6 +67,12 @@ INCOMING_TITLE = u"INCOMING"        # title above the incomer table, styled
                                     # like OUTGOING (u"" = no title)
 CABLE_SIZE_PLAIN = True             # cable sizes as "95", not "95.00 mm"
 
+REAPPLY_TO_SCHEDULES = True         # existing schedules keep their own copy of
+                                    # the template - re-apply the fixed
+                                    # template so they show the changes
+                                    # (cell edits made in a schedule itself
+                                    # are replaced by the template)
+
 # Colours (hex). COLOURS = False leaves all colours as they are.
 COLOURS = True
 NAVY = u"#1F3864"            # headings, INCOMING / OUTGOING, total row
@@ -892,12 +898,49 @@ def run_templates():
             except Exception as error:
                 problems.append(u"{}: failed - {}".format(
                     element_name(item.template), error))
+        reapplied = reapply_templates(
+            [item.template for item in chosen], log, problems) \
+            if REAPPLY_TO_SCHEDULES else 0
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
     report(u"Templates fixed: {}".format(len(chosen)), log, problems)
+    forms.alert(
+        u"{} template(s) fixed, {} panel schedule(s) updated from them.\n\n"
+        u"{} change(s), {} item(s) to check - see the output window."
+        .format(len(chosen), reapplied, len(log), len(problems)),
+        title=TITLE)
+
+
+def reapply_templates(templates, log, problems):
+    """Existing panel schedules hold their own copy of the template:
+    assign the fixed template again so they show the changes."""
+    ids = set(id_value(t.Id) for t in templates)
+    try:
+        doc.Regenerate()
+    except Exception:
+        pass
+    count = 0
+    for view in DB.FilteredElementCollector(doc).OfClass(PanelScheduleView):
+        try:
+            if view.IsPanelScheduleTemplate():
+                continue
+            template_id = view.GetTemplate()
+            if id_value(template_id) not in ids:
+                continue
+            view.GenerateInstanceFromTemplate(template_id)
+            count += 1
+        except Exception as error:
+            problems.append(u"{}: could not update from its template - {}"
+                            .format(element_name(view), error))
+    log.append(u"{} panel schedule(s) updated from the fixed template(s)"
+               .format(count))
+    if not count:
+        problems.append(u"no panel schedule uses the fixed template(s) - "
+                        u"assign them with Schedule Manager")
+    return count
 
 
 # =============================================================================
@@ -1094,7 +1137,11 @@ def fix_schedule(view, log, problems):
     space_ids = column_parameter_ids(body, sorted(space_cols), circuit_rows)
     fault_ids = column_parameter_ids(body, sorted(fault_cols), circuit_rows)
 
-    seen, normal = set(), []
+    seen, normal, stuck = set(), [], set()
+    if not spare_ids:
+        problems.append(u"{}: no parameters found under the cable / load "
+                        u"headings - spare and space rows not changed"
+                        .format(label))
     load_ids = []
     for name in LOAD_PARAMS:
         try:
@@ -1126,6 +1173,11 @@ def fix_schedule(view, log, problems):
                     try:
                         if clear_parameter(parameter):
                             count += 1
+                        elif not is_empty(parameter) and value_text(
+                                parameter) != SPARE_SPACE_TEXT:
+                            stuck.add(parameter.Definition.Name + (
+                                u" (read-only)" if parameter.IsReadOnly
+                                else u""))
                     except Exception:
                         pass
             else:
@@ -1154,6 +1206,9 @@ def fix_schedule(view, log, problems):
                             pass
     elif not fault_cols:
         problems.append(u"{}: no 'FAULT DUTY' heading found".format(label))
+    if stuck:
+        problems.append(u"{}: could not clear on spare / space rows: {}"
+                        .format(label, u", ".join(sorted(stuck))))
     log.append(u"{}: {} spare/space/fault-duty value(s) changed".format(
         label, count))
 
@@ -1203,6 +1258,9 @@ def run_schedules():
             transaction.RollBack()
         raise
     report(u"Schedules fixed: {}".format(len(chosen)), log, problems)
+    forms.alert(u"{} panel schedule(s) processed, {} item(s) to check - see "
+                u"the output window.".format(len(chosen), len(problems)),
+                title=TITLE)
 
 
 # =============================================================================
