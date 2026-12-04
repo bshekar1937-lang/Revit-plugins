@@ -61,6 +61,7 @@ __doc__ = (
 # =============================================================================
 
 import math
+from collections import OrderedDict
 
 from Autodesk.Revit.DB import (
     BuiltInCategory,
@@ -977,13 +978,27 @@ class ViewOption(object):
     def __init__(self, plan_view):
         self.value = plan_view
         level = plan_view.GenLevel
+        self.level_name = level.Name
+        self.kind = plan_view.ViewType.ToString()
         try:
-            crop = u"crop ON" if plan_view.CropBoxActive else u"crop OFF - whole level"
+            self.cropped = bool(plan_view.CropBoxActive)
         except Exception:
-            crop = u"crop ?"
+            self.cropped = False
+        self.sheet = u""
+        try:
+            sheet = plan_view.get_Parameter(BuiltInParameter.VIEWER_SHEET_NUMBER)
+            text = sheet.AsString() if sheet is not None else u""
+            if text and text.strip() not in (u"", u"---"):
+                self.sheet = text.strip()
+        except Exception:
+            pass
         self.sort_key = (elev(level), plan_view.Name.lower())
-        self.name = u"{}  |  {}  |  {}  ({})".format(
-            level.Name, plan_view.Name, plan_view.ViewType.ToString(), crop)
+        self.name = u"{}  |  {}  |  {}  |  {}{}".format(
+            level.Name, plan_view.Name,
+            {"FloorPlan": u"Floor plan", "CeilingPlan": u"Ceiling plan",
+             "EngineeringPlan": u"Structural plan"}.get(self.kind, self.kind),
+            u"crop ON" if self.cropped else u"crop OFF (whole level)",
+            u"  |  sheet {}".format(self.sheet) if self.sheet else u"")
 
 
 chosen_views = []
@@ -998,14 +1013,50 @@ if any(option.value == "VIEWS" for option in selected_levels):
         except Exception:
             continue
     view_options.sort(key=lambda option: option.sort_key)
-    picked_views = forms.SelectFromList.show(
-        view_options, name_attr="name", multiselect=True,
-        title="Views to annotate - each gets the symbols inside its crop "
-              "region (search by level or view name)",
-        button_name="Use these views")
+    # Filter groups for the "Show" drop-down of the list. Combine with the
+    # search box (level, view name, sheet number) and Check all.
+    view_groups = [
+        (u"All plan views", view_options),
+        (u"Cropped views only", [o for o in view_options if o.cropped]),
+        (u"Views on sheets only", [o for o in view_options if o.sheet]),
+        (u"Cropped AND on sheets", [o for o in view_options
+                                    if o.cropped and o.sheet]),
+        (u"Floor plans only", [o for o in view_options
+                               if o.kind == "FloorPlan"]),
+        (u"Ceiling plans only", [o for o in view_options
+                                 if o.kind == "CeilingPlan"]),
+    ]
+    seen_levels = []
+    for option in view_options:
+        if option.level_name not in seen_levels:
+            seen_levels.append(option.level_name)
+    for level_name in seen_levels:
+        view_groups.append((u"Level: {}".format(level_name),
+                            [o for o in view_options
+                             if o.level_name == level_name]))
+    context = OrderedDict((name, members) for name, members in view_groups
+                          if members)
+    try:
+        picked_views = forms.SelectFromList.show(
+            context, name_attr="name", multiselect=True,
+            group_selector_title=u"Show:",
+            default_group=u"Cropped views only"
+            if u"Cropped views only" in context else u"All plan views",
+            title="Views to annotate - each gets the symbols inside its crop "
+                  "region. Filter with 'Show', search by level / view / "
+                  "sheet, then tick (or Check all)",
+            button_name="Use these views")
+    except TypeError:                      # older pyRevit: plain list
+        picked_views = forms.SelectFromList.show(
+            view_options, name_attr="name", multiselect=True,
+            title="Views to annotate (search by level, view or sheet)",
+            button_name="Use these views")
     if not picked_views:
         script.exit()
-    chosen_views = [option.value for option in picked_views]
+    chosen_views = []
+    for option in picked_views:
+        if all(v.Id != option.value.Id for v in chosen_views):
+            chosen_views.append(option.value)
 elif any(option.value == "VIEW" for option in selected_levels):
     chosen_views = [active_view]
 
@@ -1486,6 +1537,7 @@ for reference in picked_refs:
         continue
 
 STATUS_TEXT = {
+    "filtered": u"left out by the preview filters",
     "outside": (u"it is outside this view's crop region / on another floor"
                 if view_only else u"it is on another floor (not selected)"),
     "noloc": u"no insertion point",
@@ -2048,6 +2100,8 @@ class PreviewWindow(object):
         self.visible_kinds = set(STATUS_RGB.keys())
         self.level_key = "ALL"
         self.level_keys = []
+        self.view_key = "ALL"              # filter: target view (views mode)
+        self.type_key = "ALL"              # filter: linked Family : Type
         self.shown = []
         self.screen = []
         self.list_markers = []
@@ -2139,6 +2193,17 @@ class PreviewWindow(object):
         self.align_box.IsEnabled = bool(to_align)
         self.align_box.VerticalAlignment = VerticalAlignment.Center
         self.align_box.Margin = Thickness(0, 0, 12, 0)
+        self.filter_box = CheckBox()
+        self.filter_box.Content = u"Only what the filters show"
+        self.filter_box.ToolTip = (
+            u"Place / align / delete ONLY the fixtures and symbols the "
+            u"filters show: Level, View, Type, the SHOW tick boxes and the "
+            u"search text. Off: everything listed is processed.")
+        self.filter_box.IsChecked = False
+        self.filter_box.VerticalAlignment = VerticalAlignment.Center
+        self.filter_box.Margin = Thickness(0, 0, 12, 0)
+        self.filter_box.Checked += lambda sender, args: self.refresh_button()
+        self.filter_box.Unchecked += lambda sender, args: self.refresh_button()
         cancel = make_button("Cancel", False)
         cancel.IsCancel = True
         cancel.Click += lambda sender, args: window.Close()
@@ -2148,6 +2213,7 @@ class PreviewWindow(object):
         self.align_box.Checked += lambda sender, args: self.refresh_button()
         self.align_box.Unchecked += lambda sender, args: self.refresh_button()
         place.Click += self.on_place
+        buttons.Children.Add(self.filter_box)
         buttons.Children.Add(self.watt_box)
         buttons.Children.Add(self.align_box)
         buttons.Children.Add(cancel)
@@ -2244,6 +2310,59 @@ class PreviewWindow(object):
         self.fill_levels()
         self.level_combo.SelectionChanged += self.on_level_changed
         bar.Children.Add(self.level_combo)
+
+        # filters: view (when several views were chosen) and linked type
+        self.view_keys = ["ALL"]
+        view_names = {}
+        for marker in self.markers:
+            target = marker.item.target_view if marker.item is not None \
+                else None
+            if target is not None and view_only:
+                view_names[id_value(target.Id)] = target.Name
+        if len(view_names) > 1:
+            bar.Children.Add(text_block(u"View", 12, True, "#334155",
+                                        Thickness(14, 6, 8, 0)))
+            self.view_combo = ComboBox()
+            self.view_combo.MinWidth = 200
+            self.view_combo.Height = 28
+            entry = ComboBoxItem()
+            entry.Content = u"All chosen views"
+            self.view_combo.Items.Add(entry)
+            for key, name in sorted(view_names.items(),
+                                    key=lambda pair: pair[1].lower()):
+                entry = ComboBoxItem()
+                entry.Content = name
+                self.view_combo.Items.Add(entry)
+                self.view_keys.append(key)
+            self.view_combo.SelectedIndex = 0
+            self.view_combo.SelectionChanged += self.on_filter_changed
+            bar.Children.Add(self.view_combo)
+        else:
+            self.view_combo = None
+        bar.Children.Add(text_block(u"Type", 12, True, "#334155",
+                                    Thickness(14, 6, 8, 0)))
+        self.type_combo = ComboBox()
+        self.type_combo.MinWidth = 220
+        self.type_combo.Height = 28
+        self.type_keys = ["ALL"]
+        entry = ComboBoxItem()
+        entry.Content = u"All linked types"
+        self.type_combo.Items.Add(entry)
+        type_counts = {}
+        for marker in self.markers:
+            if marker.item is not None:
+                type_counts[marker.item.key] = \
+                    type_counts.get(marker.item.key, 0) + 1
+        for key in sorted(type_counts, key=lambda k: (k[0].lower(),
+                                                      k[1].lower())):
+            entry = ComboBoxItem()
+            entry.Content = u"{} : {}   ({})".format(key[0], key[1],
+                                                     type_counts[key])
+            self.type_combo.Items.Add(entry)
+            self.type_keys.append(key)
+        self.type_combo.SelectedIndex = 0
+        self.type_combo.SelectionChanged += self.on_filter_changed
+        bar.Children.Add(self.type_combo)
         for name, handler in ((u"Plan", self.on_plan), (u"3D", self.on_iso), (u"Fit", self.on_fit)):
             button = make_button(name, False)
             button.Height = 28
@@ -2452,8 +2571,55 @@ class PreviewWindow(object):
 
     def level_markers(self):
         if self.level_key == "ALL":
-            return list(self.markers)
-        return [m for m in self.markers if m.level_id == self.level_key]
+            members = list(self.markers)
+        else:
+            members = [m for m in self.markers if m.level_id == self.level_key]
+        return [m for m in members if self.passes_filters(m)]
+
+    def passes_filters(self, marker):
+        """The View and Type filters of the toolbar."""
+        if self.view_key != "ALL":
+            if marker.item is not None:
+                target = marker.item.target_view
+                if target is None or id_value(target.Id) != self.view_key:
+                    return False
+            else:
+                owner = None
+                try:
+                    owner = marker.orphan.instance.OwnerViewId
+                except Exception:
+                    pass
+                if owner is not None and owner != ElementId.InvalidElementId \
+                        and id_value(owner) != self.view_key:
+                    return False
+        if self.type_key != "ALL":
+            if marker.item is None or marker.item.key != self.type_key:
+                return False
+        return True
+
+    def filtered_markers(self):
+        """Everything the filters show: level, view, type, the status
+        tick boxes and the search text."""
+        text = (self.search_box.Text or u"").strip().lower()
+        return [m for m in self.level_markers()
+                if m.kind in self.visible_kinds
+                and (not text or text in m.search)]
+
+    def on_filter_changed(self, sender, args):
+        if self.view_combo is not None:
+            index = self.view_combo.SelectedIndex
+            self.view_key = self.view_keys[index] \
+                if 0 <= index < len(self.view_keys) else "ALL"
+        index = self.type_combo.SelectedIndex
+        self.type_key = self.type_keys[index] \
+            if 0 <= index < len(self.type_keys) else "ALL"
+        self.selected = None
+        self.show_details(None)
+        self.refresh(fit=True)
+        try:
+            self.refresh_button()
+        except Exception:
+            pass
 
     def level_fixtures(self):
         """Linked fixtures of the current level (used to frame the view)."""
@@ -2595,6 +2761,10 @@ class PreviewWindow(object):
 
     def on_search(self, sender, args):
         self.fill_list()
+        try:
+            self.refresh_button()
+        except Exception:
+            pass
 
     def on_list_select(self, sender, args):
         if self.list_guard:
@@ -2610,6 +2780,10 @@ class PreviewWindow(object):
         else:
             self.visible_kinds.discard(key)
         self.refresh()
+        try:
+            self.refresh_button()
+        except Exception:
+            pass
 
     def on_toggle(self, sender, args):
         tag = sender.Tag
@@ -3104,22 +3278,49 @@ class PreviewWindow(object):
         frame.Child = block
         return frame
 
+    def filter_on(self):
+        box = getattr(self, "filter_box", None)
+        return box is not None and box.IsChecked == True
+
+    def shown_sets(self):
+        """(items, orphans) the filters show, as id() sets."""
+        shown = self.filtered_markers()
+        return (set(id(m.item) for m in shown if m.item is not None),
+                set(id(m.orphan) for m in shown if m.orphan is not None))
+
+    def work_lists(self):
+        """What pressing the button will do, with the filters applied when
+        'Only what the filters show' is ticked."""
+        places, aligns = list(to_place), list(to_align)
+        if self.filter_on():
+            items_shown, _ = self.shown_sets()
+            places = [i for i in places if id(i) in items_shown]
+            aligns = [i for i in aligns if id(i) in items_shown]
+        return places, aligns
+
     def deletion_list(self):
         if self.delete_box.IsChecked != True:
             return []
-        return orphans_to_delete(self.other_box.IsChecked == True, self.circuit_box.IsChecked == True)
+        doomed = orphans_to_delete(self.other_box.IsChecked == True, self.circuit_box.IsChecked == True)
+        if self.filter_on():
+            _, orphans_shown = self.shown_sets()
+            doomed = [o for o in doomed if id(o) in orphans_shown]
+        return doomed
 
     def refresh_button(self):
-        align = bool(to_align) and self.align_box.IsChecked == True
+        if not hasattr(self, "place_button") or not hasattr(self, "delete_box"):
+            return
+        places, aligns = self.work_lists()
+        align = bool(aligns) and self.align_box.IsChecked == True
         to_delete = self.deletion_list()
         candidates = orphans_to_delete(self.other_box.IsChecked == True, self.circuit_box.IsChecked == True)
         self.orphan_count.Text = u"{} symbol(s) {} deleted with these settings.".format(
             len(candidates), u"WILL BE" if self.delete_box.IsChecked == True else u"would be")
         parts = []
-        if to_place:
-            parts.append(u"Place {} new".format(len(to_place)))
+        if places:
+            parts.append(u"Place {} new".format(len(places)))
         if align:
-            parts.append(u"Align {} existing".format(len(to_align)))
+            parts.append(u"Align {} existing".format(len(aligns)))
         if to_delete:
             parts.append(u"Delete {}".format(len(to_delete)))
         self.place_button.Content = u", ".join(parts) if parts else u"Nothing to do"
@@ -3127,6 +3328,7 @@ class PreviewWindow(object):
 
     def on_place(self, sender, args):
         self.accepted = True
+        self.work = self.work_lists()
         self.copy_watts = self.watt_box.IsChecked == True
         self.align_existing = self.align_box.IsChecked == True
         self.delete_ids = [o.id for o in self.deletion_list()]
@@ -3186,6 +3388,15 @@ if not preview.show():
     script.exit()
 copy_watts = preview.copy_watts
 align_existing = getattr(preview, "align_existing", False)
+if preview.filter_on():
+    # 'Only what the filters show': narrow the work to the filtered items
+    _places, _aligns = preview.work
+    _keep = set(id(i) for i in _places + _aligns)
+    for _item in to_place + to_align:
+        if id(_item) not in _keep:
+            _item.status = "filtered"
+    to_place[:] = _places
+    to_align[:] = _aligns
 delete_ids = getattr(preview, "delete_ids", [])
 
 
