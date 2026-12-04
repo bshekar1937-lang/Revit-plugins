@@ -46,10 +46,12 @@ __doc__ = (
 #                 optionally lights and devices. Or pick one source and the
 #                 destinations yourself in the model.
 #
-# MODIFIES THE MODEL only when you ask it to draw: it creates view-specific
-# red detail lines (line style "Auto Cable Route - Red") in one transaction
-# and replaces the ones a previous run drew. Those red lines are never used
-# as a route by later runs. A single Undo removes everything a run created.
+# MODIFIES THE MODEL only when you ask it to draw, like a mark-up: the run
+# along the tray as red "Auto Cable Route - Red" lines, and the branch from
+# the tray to the equipment (where the tray stops short) as "Auto Cable
+# Branch" lines, each in the plan view of its own level. A previous run's
+# lines in those views are replaced, and these lines are never used as a
+# route by later runs. One transaction: a single Undo removes them all.
 #
 # Revit versions: 2023 - 2027 (pyRevit, IronPython engine).
 # =============================================================================
@@ -99,7 +101,9 @@ MM_TO_FT = 1.0 / 304.8
 EPSILON = 1e-9
 
 PLAN_VIEW_TYPES = ("FloorPlan", "CeilingPlan", "EngineeringPlan")
-ROUTE_STYLE_NAME = "Auto Cable Route - Red"
+ROUTE_STYLE_NAME = "Auto Cable Route - Red"       # along the trays
+BRANCH_STYLE_NAME = "Auto Cable Branch"           # tray to equipment
+TOOL_STYLE_NAMES = (ROUTE_STYLE_NAME, BRANCH_STYLE_NAME)
 ANY_STYLE = "<Any line style>"
 
 # A level's band runs from a little below it up to the next level: trays and
@@ -138,6 +142,7 @@ DEFAULT_SETTINGS = {
     "detail_style": ANY_STYLE,  # which detail lines are cable routes
     "draw_lines": "1",
     "add_drops": "0",           # vertical tray-to-equipment drops, same level
+    "branch_only": "0",         # draw only the branch lines, not the tray run
 }
 
 
@@ -810,17 +815,24 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
         drops = 0.0
 
     points = []
+    pieces = []         # [(group, [points])]: the parts drawn in the model
     for edge in edges:
         for point in edge["points"]:
             if not points or distance3(points[-1], point) > 1e-6:
                 points.append(point)
+        group = ("branch" if edge["kind"] in ("drop", "detail", "link")
+                 else "riser" if edge["kind"] == "riser" else "tray")
+        if pieces and pieces[-1][0] == group:
+            pieces[-1][1].extend(edge["points"][1:])
+        else:
+            pieces.append((group, list(edge["points"])))
     estimated = any(edge.get("attach") == "estimate"
                     for edge in (first, last))
     return {
         "tray": tray, "riser": riser, "branch": branch, "drops": drops,
         "gap": gap, "detail": detail,
         "total": tray + riser + branch + drops, "points": points,
-        "estimated": estimated,
+        "pieces": pieces, "estimated": estimated,
     }
 
 
@@ -1153,7 +1165,7 @@ def collect_detail_lines():
             if level_id is None:
                 continue
             style = element.LineStyle.Name if element.LineStyle else ""
-            if style == ROUTE_STYLE_NAME:
+            if style in TOOL_STYLE_NAMES:
                 continue
             curve = element.GeometryCurve
         except Exception:
@@ -1457,6 +1469,7 @@ def make_route(source, destination, circuit, measurement, joins):
         "drops": measurement["drops"],
         "total": measurement["total"],
         "points": measurement["points"],
+        "pieces": measurement["pieces"],
         "estimated": measurement["estimated"],
         "note": "; ".join(notes),
         "include": True,
@@ -2056,7 +2069,11 @@ SETUP_XAML = """
                       Content="Also add the vertical drop from tray to each panel / equipment"
                       ToolTip="Off: vertical length is added only for the level difference when the destination is on another level. On: the drop from tray height down to the panel / equipment connector is added at both ends too."/>
             <CheckBox x:Name="cbDraw"
-                      Content="Offer to draw the routes as red detail lines"/>
+                      Content="Offer to draw the routes as detail lines"
+                      ToolTip="Along the tray: red 'Auto Cable Route - Red'. From the tray to the equipment, where there is no tray: 'Auto Cable Branch'. Each part is drawn in the plan view of its own level."/>
+            <CheckBox x:Name="cbBranchOnly" Margin="20,0,0,8"
+                      IsEnabled="{Binding IsChecked, ElementName=cbDraw}"
+                      Content="Draw only the branch lines (where there is no tray)"/>
           </StackPanel>
         </Border>
         <Border Style="{StaticResource Card}">
@@ -2102,6 +2119,7 @@ class SetupWindow(forms.WPFWindow):
         self.cbOther.IsChecked = settings["dest_other"] == "1"
         self.cbDraw.IsChecked = settings["draw_lines"] == "1"
         self.cbDrops.IsChecked = settings["add_drops"] == "1"
+        self.cbBranchOnly.IsChecked = settings["branch_only"] == "1"
         self.tbTolerance.Text = settings["tolerance"]
         self.tbBridge.Text = settings["bridge_gap"]
         self.tbBranchMax.Text = settings["branch_max"]
@@ -2166,6 +2184,7 @@ class SetupWindow(forms.WPFWindow):
             "dest_other": self.cbOther.IsChecked == True,
             "draw_lines": self.cbDraw.IsChecked == True,
             "add_drops": self.cbDrops.IsChecked == True,
+            "branch_only": self.cbBranchOnly.IsChecked == True,
             "panel_ids": self.panel_ids,
             "tolerance": self.read_number(self.tbTolerance.Text,
                                           "Connection tolerance", 1.0),
@@ -2208,7 +2227,7 @@ class SetupWindow(forms.WPFWindow):
 def values_to_settings(values):
     settings = {}
     for key in ("dest_feeds", "dest_equipment", "dest_isolators",
-                "dest_other", "draw_lines", "add_drops"):
+                "dest_other", "draw_lines", "add_drops", "branch_only"):
         settings[key] = "1" if values[key] else "0"
     for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
                 "detail_reach"):
@@ -2954,28 +2973,31 @@ def System_Thickness(left, top, right, bottom):
 # =============================================================================
 # DRAWING THE ROUTES (the only part that changes the model)
 # =============================================================================
-def get_red_style():
+def get_line_style(name, colour, weight):
+    """A line subcategory this tool draws with, made if needed."""
     lines = doc.Settings.Categories.get_Item("Lines")
     for subcategory in lines.SubCategories:
-        if subcategory.Name == ROUTE_STYLE_NAME:
+        if subcategory.Name == name:
             return subcategory.GetGraphicsStyle(GraphicsStyleType.Projection)
-    subcategory = doc.Settings.Categories.NewSubcategory(lines,
-                                                         ROUTE_STYLE_NAME)
-    subcategory.LineColor = Color(255, 0, 0)
-    subcategory.SetLineWeight(6, GraphicsStyleType.Projection)
+    subcategory = doc.Settings.Categories.NewSubcategory(lines, name)
+    subcategory.LineColor = Color(*colour)
+    subcategory.SetLineWeight(weight, GraphicsStyleType.Projection)
     return subcategory.GetGraphicsStyle(GraphicsStyleType.Projection)
 
 
-def project_to_view(point, target_view):
+def flatten(point, target_view):
+    """A model point on the plane of a plan view."""
+    xyz = to_xyz(point)
     origin = target_view.Origin
     normal = target_view.ViewDirection.Normalize()
-    return point - normal.Multiply((point - origin).DotProduct(normal))
+    return xyz - normal.Multiply((xyz - origin).DotProduct(normal))
 
 
-def simplify_points(points, minimum_length, tolerance=0.001):
+def clean_polyline(points, minimum_length, tolerance=0.001):
+    """Drop repeated points and merge straight runs into one line."""
     cleaned = []
     for point in points:
-        if not cleaned or cleaned[-1].DistanceTo(point) > tolerance:
+        if not cleaned or cleaned[-1].DistanceTo(point) > minimum_length:
             cleaned.append(point)
     index = 1
     while index < len(cleaned) - 1:
@@ -2987,89 +3009,103 @@ def simplify_points(points, minimum_length, tolerance=0.001):
             del cleaned[index]
         else:
             index += 1
-    return [point for index, point in enumerate(cleaned)
-            if index == 0 or point.DistanceTo(cleaned[index - 1])
-            >= minimum_length]
+    return cleaned
 
 
-def previous_route_lines(line_style, target_view):
-    found = []
-    for detail in FilteredElementCollector(doc, target_view.Id).OfClass(
-            CurveElement):
+class PlanViews(object):
+    """The plan view each level's lines go in: the active view for its own
+    level, otherwise a plan of the same kind (floor / ceiling) for that
+    level."""
+
+    def __init__(self):
+        self.kind = view.ViewType
+        if view.ViewType.ToString() not in PLAN_VIEW_TYPES:
+            self.kind = DB.ViewType.FloorPlan
+        self.by_level = {}
+        self.active_level = None
         try:
-            if (detail.ViewSpecific and detail.OwnerViewId == target_view.Id
-                    and detail.LineStyle
-                    and detail.LineStyle.Id == line_style.Id):
-                found.append(detail.Id)
+            if view.ViewType.ToString() in PLAN_VIEW_TYPES and \
+                    view.GenLevel is not None:
+                self.active_level = element_id_value(view.GenLevel.Id)
+                self.by_level[self.active_level] = view
         except Exception:
-            continue
-    return found
-
-
-def route_views(route):
-    """The active plan, plus a plan view of each end's level."""
-    found = {element_id_value(view.Id): view}
-    wanted_levels = set()
-    for element in (route["source"], route["destination"]):
-        level_id = get_element_level_id(element)
-        if level_id is not None:
-            wanted_levels.add(level_id)
-    try:
-        if view.GenLevel is not None:
-            wanted_levels.discard(element_id_value(view.GenLevel.Id))
-    except Exception:
-        pass
-    for plan_view in sorted(FilteredElementCollector(doc).OfClass(ViewPlan),
-                            key=lambda item: item.Name):
-        try:
-            if (plan_view.IsTemplate or plan_view.ViewType != view.ViewType
-                    or plan_view.GenLevel is None):
+            pass
+        for plan_view in sorted(FilteredElementCollector(doc).OfClass(
+                ViewPlan), key=lambda item: item.Name):
+            try:
+                if (plan_view.IsTemplate or plan_view.ViewType != self.kind
+                        or plan_view.GenLevel is None):
+                    continue
+                level_id = element_id_value(plan_view.GenLevel.Id)
+            except Exception:
                 continue
-            level_id = element_id_value(plan_view.GenLevel.Id)
-        except Exception:
-            continue
-        if level_id in wanted_levels:
-            found[element_id_value(plan_view.Id)] = plan_view
-            wanted_levels.discard(level_id)
-    return list(found.values())
+            self.by_level.setdefault(level_id, plan_view)
+
+    def for_level(self, level_id):
+        return self.by_level.get(level_id)
 
 
-def draw_routes(routes):
-    summary = {"created": 0, "deleted": 0, "errors": [], "committed": False}
+def draw_routes(routes, bands, branch_only):
+    """Draw each route like a mark-up: the run along the tray in red, and
+    the branch from the tray to the equipment as its own detail line, each
+    in the plan view of its own level. Replaces a previous run's lines in
+    those views. One transaction, one Undo."""
+    summary = {"created": 0, "branches": 0, "deleted": 0, "errors": [],
+               "committed": False, "missing_levels": set(), "views": set()}
     transaction = Transaction(doc, "Draw panel cable routes")
     transaction.Start()
     try:
-        red_style = get_red_style()
-        views_by_route = {}
-        all_views = {}
+        styles = {
+            "tray": get_line_style(ROUTE_STYLE_NAME, (255, 0, 0), 6),
+            "branch": get_line_style(BRANCH_STYLE_NAME, (255, 0, 255), 5),
+        }
+        plans = PlanViews()
+        jobs = []           # (route, group, view, points)
         for route in routes:
-            views_by_route[id(route)] = route_views(route)
-            for target_view in views_by_route[id(route)]:
-                all_views[element_id_value(target_view.Id)] = target_view
+            pieces = route["pieces"]
+            for index, (group, points) in enumerate(pieces):
+                if group == "riser":
+                    continue        # vertical: nothing to see in plan
+                if branch_only and group != "branch":
+                    continue
+                height = sum(point[2] for point in points) / len(points)
+                level_id = bands.band_of_height(height)
+                if group == "branch" and index in (0, len(pieces) - 1):
+                    # an end branch belongs to its equipment's level
+                    end = route["source"] if index == 0 \
+                        else route["destination"]
+                    level_id = get_element_level_id(end) or level_id
+                target_view = plans.for_level(level_id)
+                if target_view is None:
+                    summary["missing_levels"].add(level_id)
+                    continue
+                jobs.append((route, group, target_view, points))
         stale = []
-        for target_view in all_views.values():
-            stale.extend(previous_route_lines(red_style, target_view))
+        for target_view in set(job[2] for job in jobs):
+            summary["views"].add(element_id_value(target_view.Id))
+            stale.extend(previous_route_lines(styles.values(), target_view))
         short_curve = doc.Application.ShortCurveTolerance
-        for route in routes:
-            for target_view in views_by_route[id(route)]:
-                cleaned = simplify_points(
-                    [project_to_view(to_xyz(point), target_view)
-                     for point in route["points"]], short_curve)
-                for index in range(len(cleaned) - 1):
-                    try:
-                        detail = doc.Create.NewDetailCurve(
-                            target_view,
-                            Line.CreateBound(cleaned[index],
-                                             cleaned[index + 1]))
-                        detail.LineStyle = red_style
-                        summary["created"] += 1
-                    except Exception as error:
-                        if len(summary["errors"]) < 10:
-                            summary["errors"].append(u"{} in {}: {}".format(
-                                route_title(route), target_view.Name, error))
+        for route, group, target_view, points in jobs:
+            cleaned = clean_polyline(
+                [flatten(point, target_view) for point in points],
+                short_curve)
+            for index in range(len(cleaned) - 1):
+                try:
+                    detail = doc.Create.NewDetailCurve(
+                        target_view,
+                        Line.CreateBound(cleaned[index], cleaned[index + 1]))
+                    detail.LineStyle = styles[group]
+                    summary["created"] += 1
+                    if group == "branch":
+                        summary["branches"] += 1
+                except Exception as error:
+                    if len(summary["errors"]) < 10:
+                        summary["errors"].append(u"{} in {}: {}".format(
+                            route_title(route), target_view.Name, error))
         if summary["created"] == 0:
             raise Exception(summary["errors"][0] if summary["errors"]
-                            else "Revit did not accept any route segment.")
+                            else "There was nothing to draw (no plan view "
+                                 "for the levels, or no branch lines).")
         for element_id in stale:
             try:
                 doc.Delete(element_id)
@@ -3083,6 +3119,21 @@ def draw_routes(routes):
             transaction.RollBack()
         summary["failure"] = u"{}".format(error)
     return summary
+
+
+def previous_route_lines(line_styles, target_view):
+    style_ids = set(element_id_value(style.Id) for style in line_styles)
+    found = []
+    for detail in FilteredElementCollector(doc, target_view.Id).OfClass(
+            CurveElement):
+        try:
+            if (detail.ViewSpecific and detail.OwnerViewId == target_view.Id
+                    and detail.LineStyle is not None
+                    and element_id_value(detail.LineStyle.Id) in style_ids):
+                found.append(detail.Id)
+        except Exception:
+            continue
+    return found
 
 
 # =============================================================================
@@ -3110,7 +3161,7 @@ def pick_connections():
 
 
 def main():
-    can_draw = view.ViewType.ToString() in PLAN_VIEW_TYPES
+    can_draw = True     # lines go in each level's plan view
 
     panels = collect_panels()
     trays_found = (FilteredElementCollector(doc)
@@ -3171,7 +3222,8 @@ def main():
     draw_summary = None
     if window.choice == "draw":
         draw_summary = draw_routes([route for route in result["routes"]
-                                    if route["include"]])
+                                    if route["include"]], bands,
+                                   values.get("branch_only", False))
         if not draw_summary.get("committed"):
             forms.alert("The red lines could not be drawn - nothing was "
                         "changed:\n\n{}".format(
@@ -3217,9 +3269,17 @@ def main():
                 link = get_name(element)
             output.print_md(u"- {} - {}".format(link, reason))
     if draw_summary is not None and draw_summary.get("committed"):
-        output.print_md("{} red detail line segment(s) drawn; {} from a "
-                        "previous run replaced.".format(
-                            draw_summary["created"], draw_summary["deleted"]))
+        output.print_md(
+            "{} detail line(s) drawn in {} plan view(s) ({} branch line(s) "
+            "from tray to equipment); {} from a previous run replaced.".format(
+                draw_summary["created"], len(draw_summary["views"]),
+                draw_summary["branches"], draw_summary["deleted"]))
+        if draw_summary["missing_levels"]:
+            output.print_md(
+                "No plan view found for level id(s) {} - those parts were not "
+                "drawn. Create a plan view for that level and run again."
+                .format(", ".join(str(item) for item in
+                                  draw_summary["missing_levels"])))
 
 
 if __name__ == "__main__":
