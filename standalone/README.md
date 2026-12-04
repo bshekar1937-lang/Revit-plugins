@@ -12,6 +12,7 @@ reload pyRevit.
 | Schedule Manager.pushbutton | Switch / create schedules, auto by panel name |
 | Bulk Delete Templates.pushbutton | Delete templates (skip or reassign used ones) |
 | Load Calcs.pushbutton | Formulas from an Excel sheet written to parameters |
+| MDB Review Fixes.pushbutton | Applies the MDB review mark-up: headings, location, voltage, IP, incomer busbar, alignment, blank spare/space rows, fault duty |
 
 `Panel load formulas (starter).csv` is the sample formula sheet for Load
 Calcs / the Calculations tab.

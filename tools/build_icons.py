@@ -119,6 +119,15 @@ def icon_load_calcs(d, t):
                 (88, 40)]], fill=AMBER, outline=t["ink"])
 
 
+def icon_review_fixes(d, t):
+    # schedule with red mark-up arrows, green check circle
+    sheet(d, t, 6, 8, 70, 78, cols=3, rows=5, orange_col=1)
+    line(d, [(48, 30), (64, 22)], RED, 4)
+    line(d, [(30, 52), (50, 46)], RED, 4)
+    d.ellipse([px(50), px(50), px(92), px(92)], fill=GREEN)
+    line(d, [(60, 72), (68, 80), (82, 62)], (255, 255, 255), 6)
+
+
 ICONS = {
     "Panel Tools": icon_panel_tools,
     "Template Editor": icon_template_editor,
@@ -126,6 +135,7 @@ ICONS = {
     "Bulk Delete": icon_bulk_delete,
     "Bulk Delete Templates": icon_bulk_delete,
     "Load Calcs": icon_load_calcs,
+    "MDB Review Fixes": icon_review_fixes,
 }
 
 FOLDERS = [

@@ -41,6 +41,10 @@ SIMPLE = [
      "Your formulas (diversified load, currents...) from an Excel sheet, "
      "calculated per panel and circuit and written to parameters.",
      "calc", "run()"),
+    ("MDB Review Fixes", "MDB Review\\nFixes",
+     "Applies the MDB schedule review: headings, location, voltage, IP, "
+     "incomer busbar cells, alignment, blank spare/space rows, fault duty.",
+     "review", "show_menu()"),
 ]
 
 

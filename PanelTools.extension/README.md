@@ -27,6 +27,7 @@ and prefer an own tab, rename the folder `pyRevit.tab` to e.g.
 | Schedule Manager | Switch / create schedules, auto by panel name |
 | Bulk Delete Templates | Delete templates, skip or reassign used ones |
 | Load Calcs | Your formulas from an Excel sheet, written to panel / circuit parameters |
+| MDB Review Fixes | Applies the MDB review mark-up to templates and schedules in one go (settings at the top of lib/panelsched/review.py) |
 
 All buttons share the code in `lib/panelsched/`:
 
