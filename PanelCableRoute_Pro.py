@@ -839,6 +839,87 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
     }
 
 
+def _gap_candidates(network, reach, own_node):
+    """The best-reached network node in each 3 m cell (plan and height):
+    where a route from this end could leave the trays to cross a gap."""
+    size = feet(3000.0)
+    best = {}
+    for node, cost in reach["distances"].items():
+        if node in network.equipment_nodes:
+            continue
+        point = network.points[node]
+        key = (int(math.floor(point[0] / size)),
+               int(math.floor(point[1] / size)),
+               int(math.floor(point[2] / size)))
+        if key not in best or cost < best[key][0]:
+            best[key] = (cost, node)
+    found = sorted(best.values())
+    # only when this end reaches no tray at all does the gap start here
+    return found or [(0.0, own_node)]
+
+
+def _empty_measurement(point):
+    return {"tray": 0.0, "riser": 0.0, "branch": 0.0, "drops": 0.0,
+            "gap": 0.0, "detail": 0.0, "total": 0.0, "points": [point],
+            "pieces": [], "estimated": False}
+
+
+def measure_across_gap(network, source_reach, source_node, destination_node,
+                       add_drops=False):
+    """No continuous tray path: follow the trays from each end as far as
+    they help, and cross the shortest gap between the two networks in a
+    straight line (plan, then up / down). The gap is reported so it can be
+    checked or closed with a detail line."""
+    destination_reach = network.shortest_from(destination_node)
+    from_source = _gap_candidates(network, source_reach, source_node)
+    from_destination = _gap_candidates(network, destination_reach,
+                                       destination_node)
+    if not from_source or not from_destination:
+        return None
+    best = None
+    lowest_source = from_source[0][0]
+    for cost_b, node_b in from_destination:
+        if best is not None and cost_b + lowest_source >= best[0]:
+            break
+        point_b = network.points[node_b]
+        for cost_a, node_a in from_source:
+            if best is not None and cost_a + cost_b >= best[0]:
+                break
+            point_a = network.points[node_a]
+            plan = plan_distance(point_a, point_b)
+            vertical = abs(point_a[2] - point_b[2])
+            # weighted like a branch, so the trays are used as far as they go
+            total = cost_a + cost_b + plan * BRANCH_WEIGHT + vertical
+            if best is None or total < best[0]:
+                best = (total, node_a, node_b, plan + vertical)
+    if best is None:
+        return None
+    _, node_a, node_b, jump = best
+    first = (measure(network, source_reach, source_node, node_a, add_drops)
+             if node_a != source_node else None) or \
+        _empty_measurement(network.points[source_node])
+    second = (measure(network, destination_reach, destination_node, node_b,
+                      add_drops) if node_b != destination_node else None) or \
+        _empty_measurement(network.points[destination_node])
+    point_a, point_b = network.points[node_a], network.points[node_b]
+    corner = (point_b[0], point_b[1], point_a[2])
+    result = {}
+    for key in ("tray", "riser", "branch", "drops", "detail", "gap"):
+        result[key] = first[key] + second[key]
+    result["jump"] = jump
+    result["gap"] += jump
+    result["tray"] += jump              # counted with the run, like a gap
+    result["total"] = first["total"] + second["total"] + jump
+    result["points"] = (list(first["points"]) + [corner] +
+                        list(reversed(second["points"])))
+    result["pieces"] = (list(first["pieces"]) +
+                        [("branch", [point_a, corner, point_b])] +
+                        [(group, list(reversed(points)))
+                         for group, points in reversed(second["pieces"])])
+    result["estimated"] = first["estimated"] or second["estimated"]
+    return result
+
+
 # =============================================================================
 # Reading the Revit elements
 # =============================================================================
@@ -1446,9 +1527,14 @@ def make_route(source, destination, circuit, measurement, joins):
             " and ".join(name for name, how in
                          (("source", joins[0]), ("destination", joins[1]))
                          if how == "estimate") or "an end"))
-    if measurement["gap"] > EPSILON:
+    jump = measurement.get("jump", 0.0)
+    if jump > EPSILON:
+        notes.append("CHECK - trays not connected: includes {:.2f} m straight "
+                     "across the gap (close it with a detail line or tray, "
+                     "or add the shaft)".format(metres(jump)))
+    if measurement["gap"] - jump > EPSILON:
         notes.append("includes {:.2f} m tray gap".format(
-            metres(measurement["gap"])))
+            metres(measurement["gap"] - jump)))
     if measurement["detail"] > EPSILON:
         notes.append("follows detail lines")
     if measurement["riser"] > EPSILON:
@@ -1560,6 +1646,10 @@ def measure_connections(network, values, bands, connections):
                 measurement = measure(network, reach, source_node,
                                       destination_node,
                                       values.get("add_drops", False))
+                if measurement is None:
+                    measurement = measure_across_gap(
+                        network, reach, source_node, destination_node,
+                        values.get("add_drops", False))
                 if measurement is None:
                     unreachable.append((
                         destination,
@@ -3228,16 +3318,6 @@ class TreeNode(object):
         return u" > ".join([node.name for node in self.ancestors()]
                            + [self.name])
 
-    def from_main(self):
-        """Cable length from the main board, through every board above."""
-        total = 0.0
-        node = self
-        while node.parent is not None:
-            if node.route is None:
-                return None
-            total += node.route["total"]
-            node = node.parent
-        return total
 
 
 def find_main_boards(panels, by_panel):
@@ -3356,7 +3436,7 @@ TREE_HEADER = (
     u"Tree level", u"Board / isolator", u"Type", u"Fed from", u"Circuit",
     u"Model level", u"Comments", u"Family : type", u"Tray route (m)",
     u"Level difference / riser (m)", u"Branch (m)", u"Vertical drops (m)",
-    u"Cable length (m)", u"Distance from MDB (m)", u"Note",
+    u"Cable length (m)", u"Note",
     u"Level change",
 )
 
@@ -3379,7 +3459,6 @@ def tree_rows(nodes):
             metres_or_blank(route["branch"]) if route else u"",
             metres_or_blank(route["drops"]) if route else u"",
             metres_or_blank(route["total"]) if route else u"",
-            metres_or_blank(node.from_main()) if node.parent else u"",
             (route["note"] if route else node.problem) or u"",
             level_change(node) if hasattr(node, "level_name") else u"",
         ))
@@ -3703,8 +3782,7 @@ PDF_COLUMNS = (            # (title, width, align, row value index)
     (u"Riser", 52.0, "right", 9),
     (u"Branch", 52.0, "right", 10),
     (u"Cable (m)", 62.0, "right", 12),
-    (u"From MDB (m)", 80.0, "right", 13),
-    (u"Note", 0.0, "left", 14),
+    (u"Note", 0.0, "left", 13),
 )
 ROW_H = 13.0
 INDENT = 12.0
@@ -3861,6 +3939,9 @@ def sld_row(node, top, column):
                 u"Cct {}  ".format(node.circuit) if node.circuit else u"",
                 metres(route["total"]))
             colour = SLD_GREY
+            if u"CHECK" in (route.get("note") or u""):
+                label += u" (check)"
+                colour = (0.8, 0.42, 0.0)
         else:
             label = u"not measured"
             colour = SLD_RED
@@ -3868,13 +3949,7 @@ def sld_row(node, top, column):
         items.append(("text", bx + 4, middle - 3, label, SLD_SMALL, False,
                       colour))
 
-    from_main = node.from_main() if node.parent is not None else None
-    if from_main is not None:
-        info = u"{:.1f} m from MDB".format(metres(from_main))
-    elif node.parent is not None:
-        info = u"distance from MDB unknown"
-    else:
-        info = u""
+    info = u""
     change = level_change(node)
 
     if node.kind == "isolator":
@@ -4306,11 +4381,11 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
                 level["name"], level["boards"], level["isolators"])
             for level in levels) + u".",
         u"Cable = tray route + level difference (through the nearest shaft) "
-        u"+ branch from the tray{}. Distance from MDB adds up every cable "
-        u"above it. No allowance added.".format(
+        u"+ branch from the tray{}, measured from each board to the board "
+        u"or isolator it feeds. No allowance added.".format(
             u" + vertical drops" if values.get("add_drops") else u""),
     ]
-    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 14, 40, 22)
+    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 50, 22)
     bold = set(index for index, node in enumerate(nodes)
                if node.kind != "isolator")
     sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
@@ -4334,18 +4409,18 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     output.print_md(u"# Distribution tree")
     for line in summary_lines:
         output.print_md(u"- {}".format(line))
-    output.print_md(u"| Board / isolator | Type | Circuit | Cable (m) | "
-                    u"From MDB (m) | Note |")
-    output.print_md(u"|---|---|---|---:|---:|---|")
+    output.print_md(u"| Board / isolator | Fed from | Type | Circuit | "
+                    u"Cable (m) | Note |")
+    output.print_md(u"|---|---|---|---|---:|---|")
     for node, row in zip(nodes, rows):
         try:
             link = output.linkify(node.element.Id, title=node.name)
         except Exception:
             link = node.name
         output.print_md(u"| {}{} | {} | {} | {} | {} | {} |".format(
-            u"&nbsp;&nbsp;&nbsp;&nbsp;" * node.depth, link, row[2],
-            row[4] or u"-", row[12], row[13],
-            u"{}".format(row[14]).replace(u"|", u"/")))
+            u"&nbsp;&nbsp;&nbsp;&nbsp;" * node.depth, link, row[3], row[2],
+            row[4] or u"-", row[12],
+            u"{}".format(row[13]).replace(u"|", u"/")))
     view = None
     if values.get("tree_view"):
         try:
