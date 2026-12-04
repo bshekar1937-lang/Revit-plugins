@@ -1,0 +1,3009 @@
+# -*- coding: utf-8 -*-
+__title__ = "Panel Cable Route Pro"
+__doc__ = (
+    "Measure the cable length from a source panel to each destination "
+    "(panels it feeds, equipment, isolators) along the modelled cable trays. "
+    "Where a tray does not reach the equipment, the detail lines you draw in "
+    "plan are followed for the last leg. No allowance and no voltage drop: "
+    "just the measured length."
+)
+
+# =============================================================================
+# PANEL CABLE ROUTE PRO  -  source panel to destination, along the trays
+# -----------------------------------------------------------------------------
+# What it measures
+#   Total length = tray route + detail line route + drops
+#
+#   tray route   : along the cable tray centre lines and through the tray
+#                  fittings (elbows and tees measured to their corner point).
+#   detail line  : where the tray does not go all the way, the detail lines
+#                  drawn in plan views carry the route on. A detail line joins
+#                  a tray when its end touches the tray (within half the tray
+#                  width + the connection tolerance) and joins the equipment
+#                  when its end is at / near the equipment in plan.
+#   drops        : at each end, the vertical run between the equipment's
+#                  connector and the tray height, plus any short horizontal
+#                  step from the equipment to the tray when the tray passes
+#                  right beside it.
+#
+#   The route is the true shortest path through trays + detail lines. There
+#   is no cable allowance, no tray "preference" weighting and no voltage drop
+#   calculation - those made the old figures longer than the real route.
+#
+# What it connects
+#   Source      : each panel in scope (electrical equipment).
+#   Destination : what that panel feeds through its Revit circuits - the
+#                 panels / boards it feeds, equipment, isolators - and
+#                 optionally lights and devices. Or pick one source and the
+#                 destinations yourself in the model.
+#
+# MODIFIES THE MODEL only when you ask it to draw: it creates view-specific
+# red detail lines (line style "Auto Cable Route - Red") in one transaction
+# and replaces the ones a previous run drew. Those red lines are never used
+# as a route by later runs. A single Undo removes everything a run created.
+#
+# Revit versions: 2023 - 2027 (pyRevit, IronPython engine).
+# =============================================================================
+
+import math
+import heapq
+
+from Autodesk.Revit import DB
+from Autodesk.Revit.DB import (
+    BuiltInCategory, BuiltInParameter, Color, CurveElement, ElementId,
+    FilteredElementCollector, GraphicsStyleType, Level, Line,
+    LocationCurve, LocationPoint, Transaction, ViewPlan, XYZ
+)
+from Autodesk.Revit.DB.Electrical import ElectricalSystem
+from Autodesk.Revit.UI.Selection import ObjectType
+from pyrevit import forms, revit, script
+
+import clr
+clr.AddReference("PresentationFramework")
+clr.AddReference("PresentationCore")
+clr.AddReference("WindowsBase")
+from System.Collections.Generic import List
+from System.Windows import (
+    Clipboard, GridLength, GridUnitType, HorizontalAlignment,
+    SystemParameters, TextWrapping, VerticalAlignment
+)
+from System.Windows.Controls import (
+    Border, Button, CheckBox, ColumnDefinition, ComboBoxItem, Grid,
+    Orientation, StackPanel, TextBlock
+)
+from System.Windows.Media import Color as MediaColor, SolidColorBrush
+from System.Windows.Media.Media3D import (
+    AmbientLight, DiffuseMaterial, DirectionalLight, GeometryModel3D,
+    MeshGeometry3D, Model3DGroup, ModelVisual3D, PerspectiveCamera, Point3D,
+    ScaleTransform3D, Transform3DGroup, TranslateTransform3D, Vector3D
+)
+
+
+doc = revit.doc
+uidoc = revit.uidoc
+view = doc.ActiveView
+output = script.get_output()
+
+TITLE = "Panel Cable Route Pro"
+FT_TO_M = 0.3048
+MM_TO_FT = 1.0 / 304.8
+EPSILON = 1e-9
+
+PLAN_VIEW_TYPES = ("FloorPlan", "CeilingPlan", "EngineeringPlan")
+ROUTE_STYLE_NAME = "Auto Cable Route - Red"
+ANY_STYLE = "<Any line style>"
+
+# A level's band runs from a little below it up to the next level: trays and
+# detail lines in that band serve equipment on that level.
+LEVEL_BELOW_MM = 500.0
+TOP_LEVEL_HEIGHT_MM = 10000.0
+
+TRAY_SPACE = "T"            # trays and fittings live in 3D
+
+DEFAULT_SETTINGS = {
+    "dest_feeds": "1",          # panels / boards fed by the source panel
+    "dest_equipment": "1",      # mechanical, specialty, generic equipment
+    "dest_isolators": "1",      # isolators
+    "dest_other": "0",          # lights, sockets and other devices
+    "tolerance": "100",         # tray ends this close are joined, mm
+    "bridge_gap": "500",        # small gaps between tray runs closed, mm
+    "tray_reach": "1000",       # equipment this close to a tray drops onto it
+    "detail_reach": "500",      # detail line end this close to equipment
+    "detail_style": ANY_STYLE,  # which detail lines are cable routes
+    "draw_lines": "1",
+}
+
+
+def load_settings():
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        config = script.get_config()
+    except Exception:
+        return settings, None
+    for key in DEFAULT_SETTINGS:
+        try:
+            stored = config.get_option(key, None)
+        except Exception:
+            stored = None
+        if stored is not None and str(stored).strip() != "":
+            settings[key] = str(stored)
+    return settings, config
+
+
+def save_settings(config, settings):
+    if config is None or not settings:
+        return
+    try:
+        for key, value in settings.items():
+            setattr(config, key, value)
+        script.save_config()
+    except Exception:
+        pass
+
+
+# =============================================================================
+# Units, ids and plain geometry (points are (x, y, z) tuples, in feet)
+# =============================================================================
+def metres(length_feet):
+    return length_feet * FT_TO_M
+
+
+def feet(millimetres):
+    return millimetres * MM_TO_FT
+
+
+def element_id_value(element_id):
+    """ElementId.IntegerValue was removed in Revit 2026; .Value is 2024+."""
+    if element_id is None:
+        return None
+    try:
+        return element_id.Value
+    except AttributeError:
+        return element_id.IntegerValue
+
+
+def to_tuple(point):
+    return (point.X, point.Y, point.Z)
+
+
+def to_xyz(point):
+    return XYZ(point[0], point[1], point[2])
+
+
+def distance3(first, second):
+    return math.sqrt((first[0] - second[0]) ** 2 +
+                     (first[1] - second[1]) ** 2 +
+                     (first[2] - second[2]) ** 2)
+
+
+def plan_distance(first, second):
+    return math.sqrt((first[0] - second[0]) ** 2 +
+                     (first[1] - second[1]) ** 2)
+
+
+def lerp(first, second, t):
+    return (first[0] + (second[0] - first[0]) * t,
+            first[1] + (second[1] - first[1]) * t,
+            first[2] + (second[2] - first[2]) * t)
+
+
+def plan_gap_to_box(point, box):
+    """Plan distance from a point to a box's footprint (0 when inside)."""
+    if box is None:
+        return 0.0
+    (low_x, low_y), (high_x, high_y) = box
+    dx = max(low_x - point[0], 0.0, point[0] - high_x)
+    dy = max(low_y - point[1], 0.0, point[1] - high_y)
+    return math.sqrt(dx * dx + dy * dy)
+
+
+def in_band(z, band):
+    return band is None or band[0] - EPSILON <= z <= band[1] + EPSILON
+
+
+# =============================================================================
+# THE ROUTE NETWORK (no Revit calls in here)
+# =============================================================================
+# Segments are tray centre lines (3D) and detail lines (plan, one space per
+# level). Each segment carries "stations": the points along it where
+# something joins - its ends, a detail line touching it, a piece of equipment
+# dropping onto it. finalize() turns consecutive stations into edges, so a
+# cable joining a tray part way along is measured from exactly that point.
+#
+# Equipment gets its own node, joined by "drop" edges to the trays / detail
+# line ends it can reach. A route never passes THROUGH a piece of equipment.
+# =============================================================================
+class RouteNetwork(object):
+
+    def __init__(self, tolerance_mm):
+        self.tolerance = feet(max(tolerance_mm, 1.0))
+        self.points = {}            # node -> (x, y, z)
+        self.spaces = {}            # node -> TRAY_SPACE / ("D", level) / "E"
+        self.buckets = {}
+        self.graph = {}
+        self.segments = []
+        self.equipment_nodes = set()
+        self.cell = feet(3000.0)
+        self.segment_cells = {"tray": {}, "detail": {}}
+        self.detail_end_cells = {}
+        self.tray_count = 0
+        self.detail_count = 0
+        self.fitting_count = 0
+        self.link_count = 0
+        self.gap_edges = 0
+        self.gap_length = 0.0
+        self.component_count = 0
+
+    # ----- nodes and edges ---------------------------------------------------
+    def _bucket(self, point, space, offset=(0, 0, 0)):
+        size = self.tolerance
+        key_x = int(math.floor(point[0] / size)) + offset[0]
+        key_y = int(math.floor(point[1] / size)) + offset[1]
+        if space == TRAY_SPACE:
+            key_z = int(math.floor(point[2] / size)) + offset[2]
+            return (space, key_x, key_y, key_z)
+        return (space, key_x, key_y)
+
+    def node_at(self, point, space):
+        """The node at this point in this space, within the tolerance, or a
+        new one. Detail line spaces match in plan only."""
+        planar = space != TRAY_SPACE
+        offsets_z = (0,) if planar else (-1, 0, 1)
+        nearest = None
+        nearest_distance = self.tolerance
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in offsets_z:
+                    bucket = self._bucket(point, space, (dx, dy, dz))
+                    for node in self.buckets.get(bucket, ()):
+                        other = self.points[node]
+                        gap = (plan_distance(point, other) if planar
+                               else distance3(point, other))
+                        if gap <= nearest_distance:
+                            nearest = node
+                            nearest_distance = gap
+        if nearest is not None:
+            return nearest
+        node = self._new_node(point, space)
+        self.buckets.setdefault(self._bucket(point, space), []).append(node)
+        return node
+
+    def _new_node(self, point, space):
+        node = len(self.points)
+        self.points[node] = point
+        self.spaces[node] = space
+        return node
+
+    def add_edge(self, node_a, node_b, length, kind, owner_id, points,
+                 **extra):
+        if node_a == node_b:
+            return
+        forward = {"from": node_a, "to": node_b, "length": length,
+                   "kind": kind, "id": owner_id, "points": list(points)}
+        forward.update(extra)
+        backward = dict(forward)
+        backward["from"] = node_b
+        backward["to"] = node_a
+        backward["points"] = list(reversed(points))
+        self.graph.setdefault(node_a, []).append(forward)
+        self.graph.setdefault(node_b, []).append(backward)
+
+    # ----- segments ----------------------------------------------------------
+    def add_segment(self, kind, owner_id, start, end, space,
+                    half_width=0.0, band=None, element=None):
+        """A tray centre line or one straight piece of a detail line."""
+        index = len(self.segments)
+        node_a = self.node_at(start, space)
+        node_b = self.node_at(end, space)
+        segment = {
+            "kind": kind, "id": owner_id, "a": start, "b": end,
+            "space": space, "half_width": half_width, "band": band,
+            "element": element, "stations": [(0.0, node_a), (1.0, node_b)],
+        }
+        self.segments.append(segment)
+        pad = half_width + self.tolerance
+        for cell in self._plan_cells(
+                (min(start[0], end[0]) - pad, min(start[1], end[1]) - pad),
+                (max(start[0], end[0]) + pad, max(start[1], end[1]) + pad)):
+            self.segment_cells[kind].setdefault(cell, []).append(index)
+        if kind == "tray":
+            self.tray_count += 1
+        else:
+            self.detail_count += 1
+            for node in (node_a, node_b):
+                cell = self._plan_cell(self.points[node])
+                self.detail_end_cells.setdefault(cell, []).append(node)
+        return index
+
+    def _plan_cell(self, point):
+        return (int(math.floor(point[0] / self.cell)),
+                int(math.floor(point[1] / self.cell)))
+
+    def _plan_cells(self, low, high):
+        first = self._plan_cell(low)
+        last = self._plan_cell(high)
+        return [(cx, cy) for cx in range(first[0], last[0] + 1)
+                for cy in range(first[1], last[1] + 1)]
+
+    def segments_near(self, point, radius, kind):
+        found = set()
+        for cell in self._plan_cells((point[0] - radius, point[1] - radius),
+                                     (point[0] + radius, point[1] + radius)):
+            found.update(self.segment_cells[kind].get(cell, ()))
+        return sorted(found)
+
+    def detail_ends_near(self, point, radius):
+        found = set()
+        for cell in self._plan_cells((point[0] - radius, point[1] - radius),
+                                     (point[0] + radius, point[1] + radius)):
+            found.update(self.detail_end_cells.get(cell, ()))
+        return sorted(found)
+
+    @staticmethod
+    def is_vertical(segment):
+        a, b = segment["a"], segment["b"]
+        return plan_distance(a, b) < 1e-6
+
+    @staticmethod
+    def plan_parameter(segment, point, target_z=None):
+        """Where along the segment is nearest this point in plan (0..1).
+        A vertical riser has no plan length: use the target height."""
+        a, b = segment["a"], segment["b"]
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        squared = dx * dx + dy * dy
+        if squared < 1e-12:
+            dz = b[2] - a[2]
+            if abs(dz) < 1e-9 or target_z is None:
+                return 0.0
+            t = (target_z - a[2]) / dz
+        else:
+            t = ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / squared
+        return max(0.0, min(1.0, t))
+
+    def station(self, index, t):
+        """The node at parameter t on a segment, made if needed."""
+        segment = self.segments[index]
+        t = max(0.0, min(1.0, t))
+        point = lerp(segment["a"], segment["b"], t)
+        planar = segment["space"] != TRAY_SPACE
+        for _, node in segment["stations"]:
+            other = self.points[node]
+            gap = (plan_distance(point, other) if planar
+                   else distance3(point, other))
+            if gap <= self.tolerance:
+                return node
+        node = self.node_at(point, segment["space"])
+        segment["stations"].append((t, node))
+        return node
+
+    # ----- fittings ----------------------------------------------------------
+    def add_fitting(self, fitting_id, connector_points, corner):
+        """An elbow / tee / cross joins its connectors through its corner
+        point, the way a tray run is measured centre line to centre line."""
+        if len(connector_points) < 2:
+            return
+        if corner is None:
+            corner = tuple(
+                sum(point[axis] for point in connector_points)
+                / len(connector_points) for axis in range(3))
+        hub = self._new_node(corner, TRAY_SPACE)
+        for point in connector_points:
+            node = self.node_at(point, TRAY_SPACE)
+            self.add_edge(node, hub, distance3(point, corner), "fitting",
+                          fitting_id, [point, corner])
+        self.fitting_count += 1
+
+    # ----- detail lines meet trays and each other ------------------------------
+    def join_detail_lines(self):
+        """A detail line end touching a tray (in plan, on that level) joins
+        the tray at that point; one touching the middle of another detail
+        line joins it there."""
+        detail_indices = [index for index, segment in enumerate(self.segments)
+                          if segment["kind"] == "detail"]
+        for index in detail_indices:
+            segment = self.segments[index]
+            for _, node in list(segment["stations"][:2]):
+                point = self.points[node]
+                # --- onto a tray ---
+                best = None
+                for tray_index in self.segments_near(point, feet(1500.0),
+                                                     "tray"):
+                    tray = self.segments[tray_index]
+                    if self.is_vertical(tray):
+                        continue
+                    t = self.plan_parameter(tray, point)
+                    tray_point = lerp(tray["a"], tray["b"], t)
+                    if not in_band(tray_point[2], segment["band"]):
+                        continue
+                    gap = plan_distance(point, tray_point)
+                    if gap > tray["half_width"] + self.tolerance:
+                        continue
+                    if best is None or gap < best[0]:
+                        best = (gap, tray_index, t, tray_point)
+                if best is not None:
+                    gap, tray_index, t, tray_point = best
+                    tray_node = self.station(tray_index, t)
+                    self.add_edge(node, tray_node, gap, "link", -1,
+                                  [point, (point[0], point[1], tray_point[2]),
+                                   self.points[tray_node]])
+                    self.link_count += 1
+                # --- onto the middle of another detail line ---
+                for other_index in self.segments_near(point, self.tolerance,
+                                                      "detail"):
+                    if other_index == index:
+                        continue
+                    other = self.segments[other_index]
+                    if other["space"] != segment["space"]:
+                        continue
+                    t = self.plan_parameter(other, point)
+                    if t <= 0.0 or t >= 1.0:
+                        continue
+                    if plan_distance(point, lerp(other["a"], other["b"], t)) \
+                            <= self.tolerance:
+                        self.station(other_index, t)
+
+    # ----- equipment -----------------------------------------------------------
+    def attach_equipment(self, point, box, band, level_space, tray_reach_mm,
+                         detail_reach_mm):
+        """Join one panel / piece of equipment to the network.
+
+        Returns (equipment node, how it was joined). 'detail' and 'tray' are
+        measured joins; 'estimate' means nothing was close enough and the
+        nearest tray was used in a straight line - flagged in the results."""
+        node = self._new_node(point, "E")
+        self.equipment_nodes.add(node)
+        tray_reach = feet(tray_reach_mm)
+        detail_reach = feet(detail_reach_mm)
+        joined = []
+
+        # 1. The end of a detail line drawn to this equipment.
+        box_radius = 0.0
+        if box is not None:
+            box_radius = plan_distance(box[0], box[1])
+        for end_node in self.detail_ends_near(point,
+                                              detail_reach + box_radius):
+            space = self.spaces[end_node]
+            if level_space is not None and space != level_space:
+                continue
+            if level_space is None:
+                # level unknown: accept detail lines whose band holds it
+                segment_band = self._space_band(space)
+                if not in_band(point[2], segment_band):
+                    continue
+            end_point = self.points[end_node]
+            gap = plan_gap_to_box(end_point, box)
+            if gap > detail_reach:
+                continue
+            self.add_edge(node, end_node, gap, "drop", -1,
+                          [point, (end_point[0], end_point[1], point[2]),
+                           end_point],
+                          attach="detail", plan=gap, vertical=0.0)
+            joined.append("detail")
+
+        # 2. A tray passing beside / above it: drop straight onto it.
+        options = []
+        for tray_index in self.segments_near(point, tray_reach + feet(600.0),
+                                             "tray"):
+            tray = self.segments[tray_index]
+            t = self.plan_parameter(tray, point, point[2])
+            tray_point = lerp(tray["a"], tray["b"], t)
+            if not in_band(tray_point[2], band):
+                continue
+            plan = plan_distance(point, tray_point)
+            if plan > tray_reach + tray["half_width"]:
+                continue
+            options.append((plan + abs(tray_point[2] - point[2]), plan,
+                            tray_index, t, tray_point))
+        options.sort(key=lambda item: item[0])
+        for _, plan, tray_index, t, tray_point in options[:3]:
+            self._drop_to_tray(node, point, tray_index, t, tray_point, plan,
+                               "tray")
+            joined.append("tray")
+
+        if joined:
+            return node, ("detail" if "detail" in joined else "tray")
+
+        # 3. Nothing close: the nearest tray, flagged as an estimate.
+        best = None
+        for radius_mm in (5000.0, 20000.0, 60000.0, None):
+            if radius_mm is None:
+                indices = [index for index, segment in enumerate(self.segments)
+                           if segment["kind"] == "tray"]
+            else:
+                indices = self.segments_near(point, feet(radius_mm), "tray")
+            for prefer_band in (True, False):
+                for tray_index in indices:
+                    tray = self.segments[tray_index]
+                    t = self.plan_parameter(tray, point, point[2])
+                    tray_point = lerp(tray["a"], tray["b"], t)
+                    if prefer_band and not in_band(tray_point[2], band):
+                        continue
+                    plan = plan_distance(point, tray_point)
+                    cost = plan + abs(tray_point[2] - point[2])
+                    if best is None or cost < best[0]:
+                        best = (cost, plan, tray_index, t, tray_point)
+                if best is not None:
+                    break
+            if best is not None:
+                break
+        if best is None:
+            return node, None
+        _, plan, tray_index, t, tray_point = best
+        self._drop_to_tray(node, point, tray_index, t, tray_point, plan,
+                           "estimate")
+        return node, "estimate"
+
+    def _drop_to_tray(self, node, point, tray_index, t, tray_point, plan,
+                      attach):
+        tray_node = self.station(tray_index, t)
+        vertical = abs(tray_point[2] - point[2])
+        self.add_edge(node, tray_node, plan + vertical, "drop", -1,
+                      [point, (point[0], point[1], tray_point[2]),
+                       self.points[tray_node]],
+                      attach=attach, plan=plan, vertical=vertical)
+
+    def _space_band(self, space):
+        for segment in self.segments:
+            if segment["space"] == space:
+                return segment["band"]
+        return None
+
+    # ----- finishing -----------------------------------------------------------
+    def finalize(self):
+        """Edges between consecutive stations of every segment."""
+        for segment in self.segments:
+            stations = sorted(set(segment["stations"]),
+                              key=lambda item: item[0])
+            previous = None
+            for _, node in stations:
+                if previous is not None and previous != node:
+                    first = self.points[previous]
+                    second = self.points[node]
+                    if segment["kind"] == "tray":
+                        length = distance3(first, second)
+                    else:
+                        length = plan_distance(first, second)
+                    self.add_edge(previous, node, length, segment["kind"],
+                                  segment["id"], [first, second])
+                previous = node
+
+    def components(self):
+        component = {}
+        count = 0
+        for start in self.points:
+            if start in component or start in self.equipment_nodes:
+                continue
+            component[start] = count
+            pending = [start]
+            while pending:
+                node = pending.pop()
+                for edge in self.graph.get(node, ()):
+                    target = edge["to"]
+                    if target in component or target in self.equipment_nodes:
+                        continue
+                    component[target] = count
+                    pending.append(target)
+            count += 1
+        return component, count
+
+    def bridge_gaps(self, max_gap_mm):
+        """Close small modelling gaps between tray runs (real length, no
+        weighting). Bigger gaps are for a detail line to close."""
+        component, self.component_count = self.components()
+        if self.component_count <= 1 or max_gap_mm <= 0.0:
+            return
+        max_gap = feet(max_gap_mm)
+        size = max(max_gap, feet(300.0))
+        buckets = {}
+        tray_nodes = [node for node, space in self.spaces.items()
+                      if space == TRAY_SPACE and node in component]
+
+        def key_of(point):
+            return (int(math.floor(point[0] / size)),
+                    int(math.floor(point[1] / size)),
+                    int(math.floor(point[2] / size)))
+
+        for node in tray_nodes:
+            buckets.setdefault(key_of(self.points[node]), []).append(node)
+        added = set()
+        for node in tray_nodes:
+            point = self.points[node]
+            home = key_of(point)
+            best = None
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        for other in buckets.get(
+                                (home[0] + dx, home[1] + dy, home[2] + dz),
+                                ()):
+                            if component[other] == component[node]:
+                                continue
+                            gap = distance3(point, self.points[other])
+                            if gap <= max_gap and (best is None
+                                                   or gap < best[0]):
+                                best = (gap, other)
+            if best is None:
+                continue
+            gap, other = best
+            key = (min(node, other), max(node, other))
+            if key in added:
+                continue
+            added.add(key)
+            self.add_edge(node, other, gap, "gap", -1,
+                          [point, self.points[other]])
+            self.gap_edges += 1
+            self.gap_length += gap
+        _, self.component_count = self.components()
+
+    # ----- shortest paths ------------------------------------------------------
+    def shortest_from(self, source):
+        """Dijkstra on real lengths. Other equipment is never passed through."""
+        distances = {source: 0.0}
+        previous = {}
+        queue = [(0.0, source)]
+        while queue:
+            current, node = heapq.heappop(queue)
+            if current > distances.get(node, float("inf")) + EPSILON:
+                continue
+            if node != source and node in self.equipment_nodes:
+                continue
+            for edge in self.graph.get(node, ()):
+                cost = current + edge["length"]
+                if cost < distances.get(edge["to"], float("inf")) - EPSILON:
+                    distances[edge["to"]] = cost
+                    previous[edge["to"]] = edge
+                    heapq.heappush(queue, (cost, edge["to"]))
+        return {"distances": distances, "previous": previous}
+
+    @staticmethod
+    def path_to(reach, node):
+        edges = []
+        cursor = node
+        guard = 0
+        while cursor in reach["previous"]:
+            edge = reach["previous"][cursor]
+            edges.append(edge)
+            cursor = edge["from"]
+            guard += 1
+            if guard > 1000000:
+                break
+        edges.reverse()
+        return edges
+
+
+def measure(network, reach, source_node, destination_node):
+    """Tray, detail line and drop lengths of the shortest route."""
+    if destination_node not in reach["distances"]:
+        return None
+    edges = network.path_to(reach, destination_node)
+    if not edges:
+        return None
+    tray = detail = drops = gap = 0.0
+    for edge in edges:
+        kind = edge["kind"]
+        if kind in ("tray", "fitting"):
+            tray += edge["length"]
+        elif kind == "gap":
+            tray += edge["length"]
+            gap += edge["length"]
+        elif kind in ("detail", "link"):
+            detail += edge["length"]
+        elif kind == "drop":
+            drops += edge["length"]
+
+    # A detail line is drawn on the floor plan: the cable still has to come
+    # down from (or go up to) the tray it left. Count that vertical run.
+    source_point = network.points[source_node]
+    destination_point = network.points[destination_node]
+    nodes = [edge["from"] for edge in edges] + [edges[-1]["to"]]
+    tray_heights = [network.points[node][2] for node in nodes
+                    if network.spaces.get(node) == TRAY_SPACE]
+    first, last = edges[0], edges[-1]
+    if tray_heights:
+        if first.get("attach") == "detail":
+            drops += abs(source_point[2] - tray_heights[0])
+        if last.get("attach") == "detail":
+            drops += abs(destination_point[2] - tray_heights[-1])
+    else:
+        drops += abs(source_point[2] - destination_point[2])
+
+    points = []
+    for edge in edges:
+        for point in edge["points"]:
+            if not points or distance3(points[-1], point) > 1e-6:
+                points.append(point)
+    estimated = any(edge.get("attach") == "estimate"
+                    for edge in (first, last))
+    return {
+        "tray": tray, "detail": detail, "drops": drops, "gap": gap,
+        "total": tray + detail + drops, "points": points,
+        "estimated": estimated,
+    }
+
+
+# =============================================================================
+# Reading the Revit elements
+# =============================================================================
+NAME_PARAMETERS = ("Panel Name", "Mark", "Equipment Name", "Type Mark")
+
+
+def _named_parameter(element, name):
+    try:
+        return element.LookupParameter(name)
+    except Exception:
+        return None
+
+
+def _builtin_parameter(element, parameter_id):
+    try:
+        return element.get_Parameter(parameter_id)
+    except Exception:
+        return None
+
+
+def _parameter_text(parameter):
+    if parameter is None:
+        return ""
+    try:
+        return parameter.AsString() or parameter.AsValueString() or ""
+    except Exception:
+        return ""
+
+
+def get_name(element):
+    for name in NAME_PARAMETERS:
+        value = _parameter_text(_named_parameter(element, name))
+        if value:
+            return value
+    try:
+        if element.Name:
+            return element.Name
+    except Exception:
+        pass
+    return "Element {}".format(element_id_value(element.Id))
+
+
+def get_comments(element):
+    for parameter in (_builtin_parameter(
+            element, BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS),
+            _named_parameter(element, "Comments")):
+        value = _parameter_text(parameter)
+        if value:
+            return value
+    return ""
+
+
+def get_symbol(element):
+    try:
+        return doc.GetElement(element.GetTypeId())
+    except Exception:
+        return None
+
+
+def get_type_comments(element):
+    symbol = get_symbol(element)
+    if symbol is None:
+        return ""
+    for parameter in (_builtin_parameter(
+            symbol, BuiltInParameter.ALL_MODEL_TYPE_COMMENTS),
+            _named_parameter(symbol, "Comments")):
+        value = _parameter_text(parameter)
+        if value:
+            return value
+    return ""
+
+
+def get_isolator_rating(element):
+    parameter = _named_parameter(element, "JAC-EL-Rating")
+    if parameter is None:
+        symbol = get_symbol(element)
+        if symbol is not None:
+            parameter = _named_parameter(symbol, "JAC-EL-Rating")
+    return _parameter_text(parameter)
+
+
+def get_type_name_text(element):
+    names = []
+    try:
+        if element.Name:
+            names.append(element.Name)
+    except Exception:
+        pass
+    symbol = get_symbol(element)
+    try:
+        if symbol is not None:
+            if symbol.Name:
+                names.append(symbol.Name)
+            family = getattr(symbol, "Family", None)
+            if family is not None and family.Name:
+                names.append(family.Name)
+    except Exception:
+        pass
+    return " ".join(names).lower()
+
+
+def category_id_value(element):
+    try:
+        return element_id_value(element.Category.Id)
+    except Exception:
+        return None
+
+
+def is_category(element, builtin):
+    try:
+        return category_id_value(element) == int(builtin)
+    except Exception:
+        return False
+
+
+def category_name(element):
+    try:
+        return element.Category.Name
+    except Exception:
+        return "Element"
+
+
+def is_isolator(element):
+    text = u"{} {} {}".format(get_comments(element),
+                              get_type_comments(element),
+                              get_isolator_rating(element)).lower()
+    if "isolator" in text:
+        return True
+    return "isolator" in get_type_name_text(element)
+
+
+EQUIPMENT_CATEGORIES = (
+    BuiltInCategory.OST_MechanicalEquipment,
+    BuiltInCategory.OST_SpecialityEquipment,
+    BuiltInCategory.OST_GenericModel,
+    BuiltInCategory.OST_PlumbingFixtures,
+)
+
+
+def destination_type(element):
+    """'isolator', 'panel', 'equipment' or 'other'."""
+    if is_isolator(element):
+        return "isolator"
+    if is_category(element, BuiltInCategory.OST_ElectricalEquipment):
+        return "panel"
+    for builtin in EQUIPMENT_CATEGORIES:
+        if is_category(element, builtin):
+            return "equipment"
+    return "other"
+
+
+TYPE_LABELS = {"isolator": "Isolator", "panel": "Panel / board",
+               "equipment": "Equipment", "other": "Device"}
+
+
+def get_element_level_id(element):
+    try:
+        level_id = element.LevelId
+        if level_id is not None and level_id != ElementId.InvalidElementId:
+            return element_id_value(level_id)
+    except Exception:
+        pass
+    for parameter_id in (BuiltInParameter.FAMILY_LEVEL_PARAM,
+                         BuiltInParameter.INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM):
+        parameter = _builtin_parameter(element, parameter_id)
+        if parameter is None:
+            continue
+        try:
+            level_id = parameter.AsElementId()
+            if level_id is not None and level_id != ElementId.InvalidElementId:
+                return element_id_value(level_id)
+        except Exception:
+            pass
+    return None
+
+
+def get_connectors(element):
+    for getter in (lambda: element.MEPModel.ConnectorManager.Connectors,
+                   lambda: element.ConnectorManager.Connectors):
+        try:
+            return list(getter())
+        except Exception:
+            continue
+    return []
+
+
+def equipment_point(element):
+    """Where the cable enters: the electrical connector if there is one,
+    else the insertion point, else the middle of the element."""
+    electrical = []
+    others = []
+    for connector in get_connectors(element):
+        try:
+            origin = to_tuple(connector.Origin)
+        except Exception:
+            continue
+        try:
+            if connector.Domain == DB.Domain.DomainElectrical:
+                electrical.append(origin)
+                continue
+        except Exception:
+            pass
+        others.append(origin)
+    if electrical:
+        return electrical[0]
+    try:
+        if isinstance(element.Location, LocationPoint):
+            return to_tuple(element.Location.Point)
+    except Exception:
+        pass
+    if others:
+        return others[0]
+    try:
+        if isinstance(element.Location, LocationCurve):
+            curve = element.Location.Curve
+            return to_tuple(curve.Evaluate(0.5, True))
+    except Exception:
+        pass
+    box = element_box(element)
+    if box is not None:
+        return tuple((box[0][axis] + box[1][axis]) / 2.0 for axis in range(3))
+    return None
+
+
+def element_box(element):
+    try:
+        box = element.get_BoundingBox(None)
+    except Exception:
+        box = None
+    if box is None:
+        return None
+    return (to_tuple(box.Min), to_tuple(box.Max))
+
+
+def plan_box(element):
+    box = element_box(element)
+    if box is None:
+        return None
+    return ((box[0][0], box[0][1]), (box[1][0], box[1][1]))
+
+
+# ----- levels ----------------------------------------------------------------
+class LevelBands(object):
+    """Each level's height and the band of heights that serve it."""
+
+    def __init__(self, detail_heights):
+        levels = []
+        for level in FilteredElementCollector(doc).OfClass(Level):
+            key = element_id_value(level.Id)
+            # A detail line lies on its view's level plane, so its height is
+            # the most reliable figure for the level in model coordinates.
+            if key in detail_heights:
+                height = detail_heights[key]
+            else:
+                try:
+                    height = level.ProjectElevation
+                except Exception:
+                    height = level.Elevation
+            levels.append((height, key))
+        levels.sort()
+        self.height = {}
+        self.band = {}
+        for index, (height, key) in enumerate(levels):
+            upper = None
+            for other_height, _ in levels[index + 1:]:
+                if other_height > height + feet(1000.0):
+                    upper = other_height
+                    break
+            if upper is None:
+                upper = height + feet(TOP_LEVEL_HEIGHT_MM)
+            self.height[key] = height
+            self.band[key] = (height - feet(LEVEL_BELOW_MM), upper)
+
+    def band_of_height(self, z):
+        best = None
+        for key, band in self.band.items():
+            if band[0] <= z <= band[1]:
+                if best is None or self.height[key] > self.height[best]:
+                    best = key
+        return best
+
+
+# ----- trays, fittings, detail lines -----------------------------------------
+def tray_half_width(tray):
+    try:
+        parameter = tray.get_Parameter(
+            BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM)
+        if parameter is not None:
+            return parameter.AsDouble() / 2.0
+    except Exception:
+        pass
+    return feet(150.0)
+
+
+def collect_trays():
+    return list(FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_CableTray)
+                .WhereElementIsNotElementType())
+
+
+def collect_fittings():
+    return list(FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_CableTrayFitting)
+                .WhereElementIsNotElementType())
+
+
+def collect_detail_lines():
+    """Detail lines in plan views, except the red ones this tool draws."""
+    plan_levels = {}
+    for plan_view in FilteredElementCollector(doc).OfClass(ViewPlan):
+        try:
+            if plan_view.IsTemplate or plan_view.GenLevel is None:
+                continue
+            plan_levels[element_id_value(plan_view.Id)] = element_id_value(
+                plan_view.GenLevel.Id)
+        except Exception:
+            continue
+    found = []
+    for element in (FilteredElementCollector(doc).OfClass(CurveElement)
+                    .WhereElementIsNotElementType()):
+        try:
+            if not element.ViewSpecific:
+                continue
+            if element.CurveElementType != DB.CurveElementType.DetailCurve:
+                continue
+            level_id = plan_levels.get(element_id_value(element.OwnerViewId))
+            if level_id is None:
+                continue
+            style = element.LineStyle.Name if element.LineStyle else ""
+            if style == ROUTE_STYLE_NAME:
+                continue
+            curve = element.GeometryCurve
+        except Exception:
+            continue
+        found.append({"element": element, "level_id": level_id,
+                      "style": style, "curve": curve})
+    return found
+
+
+def detail_line_heights(detail_lines):
+    """The height each level's detail lines are drawn at."""
+    heights = {}
+    for item in detail_lines:
+        if item["level_id"] in heights:
+            continue
+        try:
+            heights[item["level_id"]] = item["curve"].GetEndPoint(0).Z
+        except Exception:
+            continue
+    return heights
+
+
+def curve_pieces(curve):
+    """A detail curve as straight pieces (arcs and splines tessellated)."""
+    try:
+        if isinstance(curve, Line):
+            return [(to_tuple(curve.GetEndPoint(0)),
+                     to_tuple(curve.GetEndPoint(1)))]
+    except Exception:
+        pass
+    try:
+        points = [to_tuple(point) for point in curve.Tessellate()]
+    except Exception:
+        return []
+    return [(points[index], points[index + 1])
+            for index in range(len(points) - 1)]
+
+
+def build_network(values, detail_lines, bands):
+    network = RouteNetwork(values["tolerance"])
+    network.tray_elements = {}
+
+    for tray in collect_trays():
+        try:
+            curve = tray.Location.Curve
+            start = to_tuple(curve.GetEndPoint(0))
+            end = to_tuple(curve.GetEndPoint(1))
+        except Exception:
+            continue
+        tray_id = element_id_value(tray.Id)
+        network.add_segment("tray", tray_id, start, end, TRAY_SPACE,
+                            half_width=tray_half_width(tray), element=tray)
+        network.tray_elements[tray_id] = (tray, start, end)
+
+    for fitting in collect_fittings():
+        points = []
+        for connector in get_connectors(fitting):
+            try:
+                points.append(to_tuple(connector.Origin))
+            except Exception:
+                continue
+        corner = None
+        try:
+            if isinstance(fitting.Location, LocationPoint):
+                corner = to_tuple(fitting.Location.Point)
+        except Exception:
+            corner = None
+        network.add_fitting(element_id_value(fitting.Id), points, corner)
+
+    style = values["detail_style"]
+    for item in detail_lines:
+        if style != ANY_STYLE and item["style"] != style:
+            continue
+        level_id = item["level_id"]
+        band = bands.band.get(level_id)
+        space = ("D", level_id)
+        for start, end in curve_pieces(item["curve"]):
+            if plan_distance(start, end) < 1e-6:
+                continue
+            network.add_segment("detail", element_id_value(item["element"].Id),
+                                start, end, space, band=band,
+                                element=item["element"])
+    network.join_detail_lines()
+    return network
+
+
+# =============================================================================
+# Panels, circuits and destinations
+# =============================================================================
+def collect_panels():
+    panels = list(FilteredElementCollector(doc)
+                  .OfCategory(BuiltInCategory.OST_ElectricalEquipment)
+                  .WhereElementIsNotElementType())
+    panels.sort(key=lambda item: get_name(item).lower())
+    return panels
+
+
+def collect_isolators():
+    found = {}
+    for builtin in (BuiltInCategory.OST_ElectricalFixtures,
+                    BuiltInCategory.OST_ElectricalEquipment,
+                    BuiltInCategory.OST_GenericModel,
+                    BuiltInCategory.OST_SpecialityEquipment,
+                    BuiltInCategory.OST_MechanicalEquipment):
+        try:
+            elements = (FilteredElementCollector(doc).OfCategory(builtin)
+                        .WhereElementIsNotElementType().ToElements())
+        except Exception:
+            continue
+        for element in elements:
+            key = element_id_value(element.Id)
+            if key not in found and is_isolator(element):
+                found[key] = element
+    return found
+
+
+def collect_circuits():
+    """panel id -> [(circuit number, member element)]."""
+    by_panel = {}
+    for system in (FilteredElementCollector(doc).OfClass(ElectricalSystem)
+                   .WhereElementIsNotElementType()):
+        try:
+            base = system.BaseEquipment
+        except Exception:
+            base = None
+        if base is None:
+            continue
+        base_id = element_id_value(base.Id)
+        try:
+            number = system.CircuitNumber or ""
+        except Exception:
+            number = ""
+        try:
+            members = list(system.Elements)
+        except Exception:
+            members = []
+        for member in members:
+            if element_id_value(member.Id) == base_id:
+                continue
+            by_panel.setdefault(base_id, []).append((number, member))
+    return by_panel
+
+
+def isolators_behind(elements, isolators_by_id):
+    """Isolators wired (by connectors) to these elements."""
+    found = {}
+    checked = set()
+    pending = list(elements)
+    while pending:
+        element = pending.pop()
+        key = element_id_value(element.Id)
+        if key in checked:
+            continue
+        checked.add(key)
+        for connector in get_connectors(element):
+            try:
+                references = list(connector.AllRefs)
+            except Exception:
+                continue
+            for reference in references:
+                try:
+                    owner = reference.Owner
+                    owner_id = element_id_value(owner.Id)
+                except Exception:
+                    continue
+                if owner_id in isolators_by_id and owner_id not in found:
+                    found[owner_id] = isolators_by_id[owner_id]
+                    pending.append(owner)
+    return list(found.values())
+
+
+def wanted(values, kind):
+    return values.get({"panel": "dest_feeds", "equipment": "dest_equipment",
+                       "isolator": "dest_isolators",
+                       "other": "dest_other"}[kind], False)
+
+
+def plan_connections(values, panels, isolators_by_id):
+    """[(source panel, destination, circuit number)] for the scope."""
+    by_panel = collect_circuits()
+    connections = []
+    for panel in panels:
+        panel_id = element_id_value(panel.Id)
+        seen = set()
+        members = []
+        for number, member in by_panel.get(panel_id, []):
+            members.append(member)
+            key = element_id_value(member.Id)
+            if key in seen or not wanted(values, destination_type(member)):
+                continue
+            seen.add(key)
+            connections.append((panel, member, number))
+        if values["dest_isolators"] and isolators_by_id:
+            for isolator in isolators_behind(members, isolators_by_id):
+                key = element_id_value(isolator.Id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                connections.append((panel, isolator, ""))
+    return connections
+
+
+# =============================================================================
+# Measuring
+# =============================================================================
+def make_route(source, destination, circuit, measurement, joins):
+    notes = []
+    if measurement["estimated"]:
+        notes.append("ESTIMATE - no detail line / tray near {}".format(
+            " and ".join(name for name, how in
+                         (("source", joins[0]), ("destination", joins[1]))
+                         if how == "estimate") or "an end"))
+    if measurement["gap"] > EPSILON:
+        notes.append("includes {:.2f} m tray gap".format(
+            metres(measurement["gap"])))
+    if measurement["detail"] > EPSILON:
+        notes.append("follows detail lines")
+    return {
+        "source": source,
+        "source_name": get_name(source),
+        "destination": destination,
+        "destination_name": get_name(destination),
+        "type": TYPE_LABELS.get(destination_type(destination), "Device"),
+        "circuit": circuit or "",
+        "tray": measurement["tray"],
+        "detail": measurement["detail"],
+        "drops": measurement["drops"],
+        "total": measurement["total"],
+        "points": measurement["points"],
+        "estimated": measurement["estimated"],
+        "note": "; ".join(notes),
+        "include": True,
+    }
+
+
+def route_title(route):
+    return u"{}  ->  {}".format(route["source_name"],
+                                route["destination_name"])
+
+
+def measure_connections(network, values, bands, connections):
+    """Attach every element, then one shortest-path pass per source."""
+    attached = {}
+    elements = {}
+
+    def element_band(element, point):
+        level_id = get_element_level_id(element)
+        if level_id is None or level_id not in bands.band:
+            level_id = bands.band_of_height(point[2])
+        return level_id
+
+    for source, destination, _ in connections:
+        for element in (source, destination):
+            elements[element_id_value(element.Id)] = element
+
+    unreachable = []
+    for key, element in elements.items():
+        point = equipment_point(element)
+        if point is None:
+            unreachable.append((element, "no location in the model"))
+            continue
+        level_id = element_band(element, point)
+        band = bands.band.get(level_id)
+        if band is None:
+            band = (point[2] - feet(LEVEL_BELOW_MM),
+                    point[2] + feet(TOP_LEVEL_HEIGHT_MM))
+        space = ("D", level_id) if level_id is not None else None
+        node, how = network.attach_equipment(
+            point, plan_box(element), band, space,
+            values["tray_reach"], values["detail_reach"])
+        if how is None:
+            unreachable.append((element, "no cable tray in the model"))
+            continue
+        attached[key] = (node, how)
+
+    network.finalize()
+    network.bridge_gaps(values["bridge_gap"])
+
+    by_source = {}
+    for source, destination, circuit in connections:
+        by_source.setdefault(element_id_value(source.Id), []).append(
+            (source, destination, circuit))
+
+    routes = []
+    cancelled = False
+    progress = None
+    try:
+        progress = forms.ProgressBar(
+            title="Measuring cable routes  ({value} of {max_value} panels)",
+            cancellable=True)
+        progress.__enter__()
+    except Exception:
+        progress = None
+    try:
+        total = max(len(by_source), 1)
+        for index, (source_key, items) in enumerate(sorted(by_source.items())):
+            if progress is not None:
+                try:
+                    progress.update_progress(index + 1, total)
+                    if progress.cancelled:
+                        cancelled = True
+                        break
+                except Exception:
+                    pass
+            if source_key not in attached:
+                continue
+            source_node, source_how = attached[source_key]
+            reach = network.shortest_from(source_node)
+            for source, destination, circuit in items:
+                destination_key = element_id_value(destination.Id)
+                if destination_key not in attached:
+                    continue
+                destination_node, destination_how = attached[destination_key]
+                measurement = measure(network, reach, source_node,
+                                      destination_node)
+                if measurement is None:
+                    unreachable.append((
+                        destination,
+                        u"no continuous path from {} along the trays and "
+                        u"detail lines - draw a detail line across the "
+                        u"gap".format(get_name(source))))
+                    continue
+                routes.append(make_route(
+                    source, destination, circuit, measurement,
+                    (source_how, destination_how)))
+            reach = None
+    finally:
+        if progress is not None:
+            try:
+                progress.__exit__(None, None, None)
+            except Exception:
+                pass
+    routes.sort(key=lambda item: (item["source_name"].lower(),
+                                  item["destination_name"].lower()))
+    return {"routes": routes, "unreachable": unreachable,
+            "cancelled": cancelled}
+
+
+# =============================================================================
+# Export
+# =============================================================================
+EXPORT_HEADER = (
+    "Source panel", "Destination", "Type", "Circuit", "Tray route (m)",
+    "Detail line (m)", "Drops (m)", "Total length (m)", "Note",
+)
+
+
+def export_rows(routes):
+    rows = []
+    for route in routes:
+        rows.append((
+            route["source_name"], route["destination_name"], route["type"],
+            route["circuit"],
+            round(metres(route["tray"]), 2),
+            round(metres(route["detail"]), 2),
+            round(metres(route["drops"]), 2),
+            round(metres(route["total"]), 2),
+            route["note"],
+        ))
+    return rows
+
+
+def csv_value(value):
+    if value is None:
+        text = u""
+    elif isinstance(value, float):
+        text = u"{:.2f}".format(value)
+    else:
+        text = u"{}".format(value)
+    if any(character in text for character in (u",", u'"', u"\n", u"\r")):
+        return u'"{}"'.format(text.replace(u'"', u'""'))
+    return text
+
+
+def write_csv(path, header, rows):
+    import codecs
+    lines = [u",".join(csv_value(item) for item in header)]
+    for row in rows:
+        lines.append(u",".join(csv_value(item) for item in row))
+    stream = codecs.open(path, "w", "utf-8-sig")
+    try:
+        stream.write(u"\r\n".join(lines) + u"\r\n")
+    finally:
+        stream.close()
+    return path
+
+
+def default_export_name():
+    name = "Panel cable routes"
+    try:
+        if doc.Title:
+            name = "{} - panel cable routes".format(doc.Title)
+    except Exception:
+        pass
+    return "{}.csv".format(name.replace(":", "-"))
+
+
+def ask_export_path():
+    try:
+        return forms.save_file(file_ext="csv",
+                               default_name=default_export_name())
+    except Exception:
+        return None
+
+
+def open_in_excel(path):
+    from System import Activator, Type
+    excel_type = Type.GetTypeFromProgID("Excel.Application")
+    if excel_type is None:
+        raise Exception("Excel is not installed on this machine.")
+    excel = Activator.CreateInstance(excel_type)
+    excel.Visible = True
+    workbook = excel.Workbooks.Open(path)
+    sheet = workbook.ActiveSheet
+    for step in (
+            lambda: sheet.Rows[1].Font.__setattr__("Bold", True),
+            lambda: sheet.UsedRange.AutoFilter(),
+            lambda: sheet.Columns.AutoFit(),
+            lambda: excel.ActiveWindow.__setattr__("SplitRow", 1),
+            lambda: excel.ActiveWindow.__setattr__("FreezePanes", True)):
+        try:
+            step()
+        except Exception:
+            pass
+    try:
+        xlsx_path = path[:-4] + ".xlsx" if path.lower().endswith(".csv") \
+            else path + ".xlsx"
+        workbook.SaveAs(xlsx_path, 51)
+        return xlsx_path
+    except Exception:
+        return None
+
+
+def report_lines(result, values, network):
+    routes = result["routes"]
+    estimated = [route for route in routes if route["estimated"]]
+    with_detail = [route for route in routes if route["detail"] > EPSILON]
+    lines = [
+        "Routes measured: {}".format(len(routes)),
+        "  {} follow detail lines for part of the way".format(
+            len(with_detail)),
+        "  {} are ESTIMATES (no tray or detail line near one end)".format(
+            len(estimated)),
+        "",
+        "Total length = tray route + detail line + drops. No allowance is "
+        "added.",
+        "",
+        "Network: {} tray(s), {} fitting(s), {} detail line piece(s), "
+        "{} detail line end(s) joined to a tray.".format(
+            network.tray_count, network.fitting_count, network.detail_count,
+            network.link_count),
+        "Connection tolerance {:g} mm; tray gaps up to {:g} mm closed "
+        "({} closed, {:.2f} m in all).".format(
+            values["tolerance"], values["bridge_gap"], network.gap_edges,
+            metres(network.gap_length)),
+        "Equipment joins a tray within {:g} mm in plan, or a detail line "
+        "ending within {:g} mm of it.".format(
+            values["tray_reach"], values["detail_reach"]),
+        "Detail lines used: {}".format(
+            "all styles" if values["detail_style"] == ANY_STYLE
+            else values["detail_style"]),
+    ]
+    if network.component_count > 1:
+        lines.append(
+            "Note: the trays + detail lines form {} separate groups. Routes "
+            "cannot cross between groups - draw a detail line across each "
+            "gap.".format(network.component_count))
+    if routes:
+        longest = max(routes, key=lambda item: item["total"])
+        lines.append("")
+        lines.append("Longest route: {:.2f} m  {}".format(
+            metres(longest["total"]), route_title(longest)))
+    lines.append("Not reached: {}".format(
+        len(result["unreachable"]) or "none"))
+    if result["cancelled"]:
+        lines.append("The run was cancelled - this is a partial set.")
+    return lines
+
+
+# =============================================================================
+# 3D PREVIEW GEOMETRY (nothing is drawn in the model)
+# =============================================================================
+VIEW_COLOURS = {
+    "tray": (80, 148, 163, 184),
+    "panel": (235, 37, 99, 235),
+    "route": (210, 34, 211, 238),
+    "estimate": (235, 249, 115, 22),
+    "selected": (255, 250, 204, 21),
+}
+PRESET_VIEWS = {"iso": (35.0, 26.0), "top": (90.0, 88.0),
+                "front": (0.0, 3.0), "side": (90.0, 3.0)}
+BOX_TRIANGLES = (
+    (0, 1, 5), (0, 5, 4), (3, 7, 6), (3, 6, 2), (0, 4, 7), (0, 7, 3),
+    (1, 2, 6), (1, 6, 5), (0, 3, 2), (0, 2, 1), (4, 5, 6), (4, 6, 7),
+)
+ROUTE_TUBE_MM = 45.0
+SELECTED_TUBE_MM = 110.0
+MAX_SCENE_BOXES = 24000
+
+
+def media_brush(argb):
+    return SolidColorBrush(MediaColor.FromArgb(*argb))
+
+
+def vector_cross(first, second):
+    return (first[1] * second[2] - first[2] * second[1],
+            first[2] * second[0] - first[0] * second[2],
+            first[0] * second[1] - first[1] * second[0])
+
+
+def vector_unit(vector):
+    length = math.sqrt(sum(value * value for value in vector))
+    if length <= 1e-12:
+        return None
+    return tuple(value / length for value in vector)
+
+
+def prism_corners(start, end, normal, up):
+    corners = []
+    for point in (start, end):
+        for sign_n, sign_u in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+            corners.append(tuple(point[axis] + sign_n * normal[axis]
+                                 + sign_u * up[axis] for axis in range(3)))
+    return corners
+
+
+def axis_box_corners(low, high):
+    middle_y = (low[1] + high[1]) / 2.0
+    middle_z = (low[2] + high[2]) / 2.0
+    return prism_corners((low[0], middle_y, middle_z),
+                         (high[0], middle_y, middle_z),
+                         (0.0, (high[1] - low[1]) / 2.0, 0.0),
+                         (0.0, 0.0, (high[2] - low[2]) / 2.0))
+
+
+def tube_corners(start, end, half_width, half_height=None):
+    direction = vector_unit(tuple(end[axis] - start[axis]
+                                  for axis in range(3)))
+    if direction is None:
+        return None
+    helper = (0.0, 0.0, 1.0) if abs(direction[2]) < 0.9 else (1.0, 0.0, 0.0)
+    normal = vector_unit(vector_cross(direction, helper))
+    if normal is None:
+        return None
+    up = vector_unit(vector_cross(normal, direction)) or (0.0, 0.0, 1.0)
+    half_height = half_width if half_height is None else half_height
+    return prism_corners(start, end,
+                         tuple(value * half_width for value in normal),
+                         tuple(value * half_height for value in up))
+
+
+def add_box(mesh, corners):
+    base = mesh.Positions.Count
+    for corner in corners:
+        mesh.Positions.Add(Point3D(corner[0], corner[1], corner[2]))
+    for triangle in BOX_TRIANGLES:
+        for index in triangle:
+            mesh.TriangleIndices.Add(base + index)
+
+
+def add_polyline(mesh, points, half_width, cloud, limit):
+    added = 0
+    previous = None
+    for current in points:
+        if previous is not None and distance3(previous, current) > half_width:
+            corners = tube_corners(previous, current, half_width)
+            if corners is not None:
+                add_box(mesh, corners)
+                cloud.extend(corners)
+                added += 1
+                if added >= limit:
+                    return added
+        previous = current
+    return added
+
+
+def shaded_model(mesh, argb):
+    material = DiffuseMaterial(media_brush(argb))
+    model = GeometryModel3D(mesh, material)
+    model.BackMaterial = material
+    return model
+
+
+def tray_prism(data):
+    tray, start, end = data
+    width = height = feet(100.0)
+    try:
+        width = max(tray.get_Parameter(
+            BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM).AsDouble(), feet(1.0))
+        height = max(tray.get_Parameter(
+            BuiltInParameter.RBS_CABLETRAY_HEIGHT_PARAM).AsDouble(), feet(1.0))
+    except Exception:
+        pass
+    return tube_corners(start, end, width / 2.0, height / 2.0)
+
+
+# =============================================================================
+# SETUP DIALOG
+# =============================================================================
+COMMON_STYLES = """
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="16,14"/>
+    </Style>
+    <Style x:Key="CardTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
+      <Setter Property="Margin" Value="0,0,0,12"/>
+    </Style>
+    <Style x:Key="Label" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,0,0,5"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Margin" Value="0,4,0,0"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Margin" Value="0,0,0,8"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="PrimaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="#2563EB"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="18,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1D4ED8"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Background" Value="#94A3B8"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SecondaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="14,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="#CBD5E1" BorderThickness="1"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+"""
+
+SETUP_XAML = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Panel Cable Route Pro" Width="860" SizeToContent="Height"
+        ResizeMode="NoResize" WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False" Background="#F1F4F9"
+        FontFamily="Segoe UI" FontSize="12" Foreground="#1E293B">
+  <Window.Resources>
+""" + COMMON_STYLES + """
+  </Window.Resources>
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <Border Grid.Row="0" Padding="24,16" Background="#1E3A8A">
+      <StackPanel>
+        <TextBlock Text="Panel Cable Route Pro" FontSize="20"
+                   FontWeight="SemiBold" Foreground="White"/>
+        <TextBlock Text="Cable length from source panel to destination, along the cable trays and your detail lines"
+                   FontSize="12" Foreground="#DBEAFE" Margin="0,2,0,0"/>
+      </StackPanel>
+    </Border>
+
+    <Grid Grid.Row="1" Margin="20,16,20,8">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="14"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+
+      <StackPanel Grid.Column="0">
+        <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+          <StackPanel>
+            <TextBlock Text="1  Source panels" Style="{StaticResource CardTitle}"/>
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="10"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <Border Background="#F8FAFC" BorderBrush="#E2E8F0"
+                      BorderThickness="1" CornerRadius="6" Padding="10,8">
+                <TextBlock x:Name="tbPanelScope" TextWrapping="Wrap"/>
+              </Border>
+              <Button x:Name="btnChoosePanels" Grid.Column="2"
+                      Content="Choose..." Style="{StaticResource SecondaryButton}"/>
+            </Grid>
+            <TextBlock Text="2  Destinations (from each panel's circuits)"
+                       Style="{StaticResource CardTitle}" Margin="0,16,0,10"/>
+            <CheckBox x:Name="cbFeeds" Content="Panels / boards it feeds"/>
+            <CheckBox x:Name="cbEquipment" Content="Equipment (mechanical, specialty, generic models)"/>
+            <CheckBox x:Name="cbIsolators" Content="Isolators"/>
+            <CheckBox x:Name="cbOther" Content="Lights, sockets and other devices (many rows)"/>
+            <Border Background="#EFF6FF" CornerRadius="6" Padding="10,8"
+                    Margin="0,6,0,0">
+              <StackPanel>
+                <TextBlock TextWrapping="Wrap" Foreground="#1E3A8A"
+                           Text="Just one route? Pick the source panel, then the destination(s), in the model."/>
+                <Button x:Name="btnPick" Content="Pick in model..."
+                        HorizontalAlignment="Left" Margin="0,8,0,0"
+                        Style="{StaticResource SecondaryButton}"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+
+      <StackPanel Grid.Column="2">
+        <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+          <StackPanel>
+            <TextBlock Text="3  Trays and detail lines" Style="{StaticResource CardTitle}"/>
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="10"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+              </Grid.RowDefinitions>
+              <StackPanel Grid.Column="0" Grid.Row="0" Margin="0,0,0,10">
+                <TextBlock Text="Connection tolerance (mm)" Style="{StaticResource Label}"/>
+                <TextBox x:Name="tbTolerance"
+                         ToolTip="Tray ends and detail line ends this close count as joined."/>
+              </StackPanel>
+              <StackPanel Grid.Column="2" Grid.Row="0" Margin="0,0,0,10">
+                <TextBlock Text="Close tray gaps up to (mm)" Style="{StaticResource Label}"/>
+                <TextBox x:Name="tbBridge"
+                         ToolTip="Small modelling gaps between tray runs are closed (at their real length). Larger gaps need a detail line. 0 = off."/>
+              </StackPanel>
+              <StackPanel Grid.Column="0" Grid.Row="1">
+                <TextBlock Text="Tray to equipment (mm)" Style="{StaticResource Label}"/>
+                <TextBox x:Name="tbTrayReach"
+                         ToolTip="If a tray passes within this distance (in plan) of the equipment, the cable drops straight from the tray. Further away, draw a detail line."/>
+              </StackPanel>
+              <StackPanel Grid.Column="2" Grid.Row="1">
+                <TextBlock Text="Detail line to equipment (mm)" Style="{StaticResource Label}"/>
+                <TextBox x:Name="tbDetailReach"
+                         ToolTip="A detail line ending within this distance of the equipment (in plan) connects to it."/>
+              </StackPanel>
+            </Grid>
+            <TextBlock Text="Detail lines to follow (line style)"
+                       Style="{StaticResource Label}" Margin="0,10,0,5"/>
+            <ComboBox x:Name="cmbStyle"
+                      ToolTip="Pick the line style you draw cable routes with, so other detail lines are ignored."/>
+            <TextBlock Style="{StaticResource Hint}"
+                       Text="Draw a detail line in plan from the tray to the equipment / isolator wherever the tray stops short. Start it ON the tray and end it AT the equipment. The red lines this tool draws are never used."/>
+            <CheckBox x:Name="cbDraw" Margin="0,12,0,0"
+                      Content="Offer to draw the routes as red detail lines"/>
+          </StackPanel>
+        </Border>
+        <Border Style="{StaticResource Card}">
+          <StackPanel>
+            <TextBlock Text="How the length is measured" Style="{StaticResource CardTitle}"/>
+            <TextBlock TextWrapping="Wrap" Foreground="#334155"
+                       Text="Total = tray route + detail line + drops. Tray route follows the tray centre lines and fittings; detail line is its plan length; drops are the vertical runs between the tray and the panel / equipment connector. Shortest real path, no allowance."/>
+            <TextBlock x:Name="tbModelSummary" Style="{StaticResource Hint}"
+                       Margin="0,10,0,0"/>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </Grid>
+
+    <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0"
+            BorderThickness="0,1,0,0" Padding="20,12">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="btnCancel" Content="Cancel" IsCancel="True"
+                Style="{StaticResource SecondaryButton}" Margin="0,0,10,0"/>
+        <Button x:Name="btnRun" Content="Measure routes" IsDefault="True"
+                Style="{StaticResource PrimaryButton}"/>
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>
+"""
+
+
+class SetupWindow(forms.WPFWindow):
+
+    def __init__(self, settings, panels, styles, summary):
+        forms.WPFWindow.__init__(self, SETUP_XAML, literal_string=True)
+        self.panels = panels
+        self.panel_ids = None
+        self.values = None
+        try:
+            self.MaxHeight = SystemParameters.WorkArea.Height - 20
+        except Exception:
+            pass
+        self.cbFeeds.IsChecked = settings["dest_feeds"] == "1"
+        self.cbEquipment.IsChecked = settings["dest_equipment"] == "1"
+        self.cbIsolators.IsChecked = settings["dest_isolators"] == "1"
+        self.cbOther.IsChecked = settings["dest_other"] == "1"
+        self.cbDraw.IsChecked = settings["draw_lines"] == "1"
+        self.tbTolerance.Text = settings["tolerance"]
+        self.tbBridge.Text = settings["bridge_gap"]
+        self.tbTrayReach.Text = settings["tray_reach"]
+        self.tbDetailReach.Text = settings["detail_reach"]
+        selected = 0
+        for index, name in enumerate([ANY_STYLE] + styles):
+            item = ComboBoxItem()
+            item.Content = name
+            self.cmbStyle.Items.Add(item)
+            if name == settings["detail_style"]:
+                selected = index
+        self.cmbStyle.SelectedIndex = selected
+        self.tbModelSummary.Text = summary
+        self.btnChoosePanels.Click += self.on_choose_panels
+        self.btnPick.Click += self.on_pick
+        self.btnRun.Click += self.on_run
+        self.btnCancel.Click += self.on_cancel
+        self.update_scope_text()
+
+    def update_scope_text(self):
+        if self.panel_ids is None:
+            self.tbPanelScope.Text = "All {} panel(s)".format(len(self.panels))
+            return
+        names = sorted(get_name(panel) for panel in self.panels
+                       if element_id_value(panel.Id) in self.panel_ids)
+        shown = ", ".join(names[:6])
+        if len(names) > 6:
+            shown += " and {} more".format(len(names) - 6)
+        self.tbPanelScope.Text = "{} panel(s): {}".format(len(names), shown)
+
+    def on_choose_panels(self, sender, args):
+        labels = {}
+        for panel in self.panels:
+            label = u"{}  |  ID {}".format(get_name(panel),
+                                          element_id_value(panel.Id))
+            labels[label] = element_id_value(panel.Id)
+        chosen = forms.SelectFromList.show(
+            sorted(labels), title="Source panels", button_name="Use these",
+            multiselect=True)
+        if chosen:
+            self.panel_ids = set(labels[label] for label in chosen) or None
+        self.update_scope_text()
+
+    @staticmethod
+    def read_number(text, label, minimum=0.0):
+        try:
+            value = float(str(text).strip())
+        except ValueError:
+            raise ValueError("{} must be a number.".format(label))
+        if math.isnan(value) or math.isinf(value) or value < minimum:
+            raise ValueError("{} must be {:g} or more.".format(label, minimum))
+        return value
+
+    def collect(self, pick):
+        item = self.cmbStyle.SelectedItem
+        values = {
+            "pick": pick,
+            "dest_feeds": self.cbFeeds.IsChecked == True,
+            "dest_equipment": self.cbEquipment.IsChecked == True,
+            "dest_isolators": self.cbIsolators.IsChecked == True,
+            "dest_other": self.cbOther.IsChecked == True,
+            "draw_lines": self.cbDraw.IsChecked == True,
+            "panel_ids": self.panel_ids,
+            "tolerance": self.read_number(self.tbTolerance.Text,
+                                          "Connection tolerance", 1.0),
+            "bridge_gap": self.read_number(self.tbBridge.Text,
+                                           "Close tray gaps"),
+            "tray_reach": self.read_number(self.tbTrayReach.Text,
+                                           "Tray to equipment"),
+            "detail_reach": self.read_number(self.tbDetailReach.Text,
+                                             "Detail line to equipment"),
+            "detail_style": str(item.Content) if item is not None
+            else ANY_STYLE,
+        }
+        if not pick and not (values["dest_feeds"] or values["dest_equipment"]
+                             or values["dest_isolators"]
+                             or values["dest_other"]):
+            raise ValueError("Tick at least one kind of destination.")
+        return values
+
+    def on_run(self, sender, args):
+        try:
+            self.values = self.collect(False)
+            self.Close()
+        except ValueError as error:
+            forms.alert(str(error), title=TITLE, warn_icon=True)
+
+    def on_pick(self, sender, args):
+        try:
+            self.values = self.collect(True)
+            self.Close()
+        except ValueError as error:
+            forms.alert(str(error), title=TITLE, warn_icon=True)
+
+    def on_cancel(self, sender, args):
+        self.values = None
+        self.Close()
+
+
+def values_to_settings(values):
+    settings = {}
+    for key in ("dest_feeds", "dest_equipment", "dest_isolators",
+                "dest_other", "draw_lines"):
+        settings[key] = "1" if values[key] else "0"
+    for key in ("tolerance", "bridge_gap", "tray_reach", "detail_reach"):
+        settings[key] = "{:g}".format(values[key])
+    settings["detail_style"] = values["detail_style"]
+    return settings
+
+
+# =============================================================================
+# RESULTS WINDOW
+# =============================================================================
+MAX_TABLE_ROWS = 400
+COLUMN_WIDTHS = (24, None, 110, 80, 80, 70, 84, 112)
+
+RESULT_XAML = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Panel Cable Routes" Width="1120" SizeToContent="Height"
+        ResizeMode="NoResize" WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False" Background="#F1F4F9"
+        FontFamily="Segoe UI" FontSize="12" Foreground="#1E293B">
+  <Window.Resources>
+""" + COMMON_STYLES + """
+    <Style x:Key="SmallButton" TargetType="Button"
+           BasedOn="{StaticResource SecondaryButton}">
+      <Setter Property="Height" Value="25"/>
+      <Setter Property="Padding" Value="9,0"/>
+      <Setter Property="FontSize" Value="10.5"/>
+      <Setter Property="FontWeight" Value="Normal"/>
+      <Setter Property="Margin" Value="4,0,0,0"/>
+    </Style>
+    <Style x:Key="RowCard" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="8,6"/>
+      <Setter Property="Margin" Value="0,0,0,4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style x:Key="RowCardWarn" TargetType="Border" BasedOn="{StaticResource RowCard}">
+      <Setter Property="Background" Value="#FFF7ED"/>
+      <Setter Property="BorderBrush" Value="#FDBA74"/>
+    </Style>
+    <Style x:Key="RowCardPicked" TargetType="Border" BasedOn="{StaticResource RowCard}">
+      <Setter Property="Background" Value="#FEFCE8"/>
+      <Setter Property="BorderBrush" Value="#FACC15"/>
+      <Setter Property="BorderThickness" Value="2"/>
+    </Style>
+    <Style x:Key="RowTitle" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="RowMeta" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="RowNumber" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="HorizontalAlignment" Value="Right"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+    </Style>
+    <Style x:Key="RowTotal" TargetType="TextBlock" BasedOn="{StaticResource RowNumber}">
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
+    </Style>
+    <Style x:Key="HeaderText" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#475569"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+  </Window.Resources>
+
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <Border Grid.Row="0" Padding="24,14" Background="#1E3A8A">
+      <StackPanel>
+        <TextBlock Text="Panel cable routes" FontSize="19"
+                   FontWeight="SemiBold" Foreground="White"/>
+        <TextBlock x:Name="tbHeadline" FontSize="12" Foreground="#DBEAFE"
+                   Margin="0,2,0,0"/>
+      </StackPanel>
+    </Border>
+
+    <TabControl Grid.Row="1" Margin="20,12,20,0" Background="Transparent"
+                BorderThickness="0">
+      <TabItem x:Name="tabRoutes">
+        <Border Style="{StaticResource Card}">
+          <StackPanel>
+            <Grid Margin="0,0,0,8">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBox x:Name="tbFilter" Margin="0,0,10,0"
+                       ToolTip="Type part of a panel / equipment name or circuit number."/>
+              <ComboBox x:Name="cbSort" Grid.Column="1" Width="180" Margin="0,0,10,0">
+                <ComboBoxItem Content="Sort: source panel" Tag="source"/>
+                <ComboBoxItem Content="Sort: longest first" Tag="length"/>
+                <ComboBoxItem Content="Sort: destination" Tag="destination"/>
+              </ComboBox>
+              <StackPanel Grid.Column="2" Orientation="Horizontal">
+                <Button x:Name="btnTickAll" Content="Tick all" Style="{StaticResource SmallButton}"/>
+                <Button x:Name="btnTickNone" Content="Tick none" Style="{StaticResource SmallButton}"/>
+              </StackPanel>
+            </Grid>
+            <Border Padding="8,4" Background="#F1F5F9" CornerRadius="6" Margin="0,0,0,4">
+              <Grid x:Name="gridHeader"/>
+            </Border>
+            <ScrollViewer MaxHeight="460" VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="spRoutes"/>
+            </ScrollViewer>
+            <TextBlock x:Name="tbRouteStatus" Style="{StaticResource Hint}"/>
+          </StackPanel>
+        </Border>
+      </TabItem>
+
+      <TabItem x:Name="tab3d">
+        <Border Style="{StaticResource Card}">
+          <StackPanel>
+            <Grid Margin="0,0,0,8">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBlock Style="{StaticResource Hint}" VerticalAlignment="Center"
+                         Text="Grey: trays.  Blue: panels / equipment.  Cyan: routes.  Orange: estimated routes.  Yellow: the route picked in the table."/>
+              <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button x:Name="btnViewIso" Content="Iso" Style="{StaticResource SmallButton}"/>
+                <Button x:Name="btnViewTop" Content="Top" Style="{StaticResource SmallButton}"/>
+                <Button x:Name="btnViewFront" Content="Front" Style="{StaticResource SmallButton}"/>
+                <Button x:Name="btnViewSide" Content="Side" Style="{StaticResource SmallButton}"/>
+                <Button x:Name="btnViewFit" Content="Fit" Style="{StaticResource SmallButton}"/>
+              </StackPanel>
+            </Grid>
+            <Border x:Name="brd3d" Background="#0F172A" CornerRadius="8"
+                    Height="440" ClipToBounds="True">
+              <Viewport3D x:Name="vp3d" ClipToBounds="True"/>
+            </Border>
+            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+              <CheckBox x:Name="cbShowTrays" IsChecked="True" Content="Trays" Margin="0,0,14,0"/>
+              <CheckBox x:Name="cbShowPanels" IsChecked="True" Content="Panels" Margin="0,0,14,0"/>
+              <CheckBox x:Name="cbShowAllRoutes" IsChecked="True" Content="All routes" Margin="0,0,14,0"/>
+              <TextBlock x:Name="tb3dStatus" Style="{StaticResource Hint}" VerticalAlignment="Center"/>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+      </TabItem>
+
+      <TabItem x:Name="tabIssues">
+        <Border Style="{StaticResource Card}">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="16"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <ScrollViewer MaxHeight="480" VerticalScrollBarVisibility="Auto">
+              <TextBlock x:Name="tbOverview" TextWrapping="Wrap"
+                         FontFamily="Consolas" FontSize="11.5"/>
+            </ScrollViewer>
+            <ScrollViewer Grid.Column="2" MaxHeight="480" VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="spIssues"/>
+            </ScrollViewer>
+          </Grid>
+        </Border>
+      </TabItem>
+    </TabControl>
+
+    <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0"
+            BorderThickness="0,1,0,0" Padding="20,12" Margin="0,12,0,0">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <Button x:Name="btnCopy" Content="Copy table" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0"/>
+          <Button x:Name="btnCsv" Content="Export CSV" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0"/>
+          <Button x:Name="btnExcel" Content="Open in Excel" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0"/>
+          <Button x:Name="btnClose" Content="Close" IsCancel="True" Style="{StaticResource SecondaryButton}" Margin="0,0,10,0"/>
+          <Button x:Name="btnDraw" Content="Draw detail lines" IsDefault="True" Style="{StaticResource PrimaryButton}"/>
+        </StackPanel>
+        <TextBlock x:Name="tbBanner" TextWrapping="Wrap" VerticalAlignment="Center"
+                   Foreground="#334155" Margin="0,0,16,0"/>
+      </DockPanel>
+    </Border>
+  </Grid>
+</Window>
+"""
+
+SORT_KEYS = {
+    "source": lambda route: (route["source_name"].lower(),
+                             route["destination_name"].lower()),
+    "length": lambda route: -route["total"],
+    "destination": lambda route: (route["destination_name"].lower(),
+                                  route["source_name"].lower()),
+}
+
+
+def columns_grid(widths):
+    grid = Grid()
+    for width in widths:
+        column = ColumnDefinition()
+        column.Width = (GridLength(1, GridUnitType.Star) if width is None
+                        else GridLength(width))
+        grid.ColumnDefinitions.Add(column)
+    return grid
+
+
+def place(grid, element, column):
+    Grid.SetColumn(element, column)
+    grid.Children.Add(element)
+
+
+class ResultWindow(forms.WPFWindow):
+
+    def __init__(self, result, values, network, can_draw):
+        forms.WPFWindow.__init__(self, RESULT_XAML, literal_string=True)
+        self.result = result
+        self.values = values
+        self.network = network
+        self.routes = result["routes"]
+        self.shown = []
+        self.picked = None
+        self.choice = "close"
+        self.exported = []
+        try:
+            self.MaxHeight = SystemParameters.WorkArea.Height - 20
+        except Exception:
+            pass
+        self.azimuth, self.elevation = PRESET_VIEWS["iso"]
+        self.distance = 24.0
+        self.target = [0.0, 0.0, 0.0]
+        self.drag_mode = None
+        self.drag_origin = None
+        self.camera = PerspectiveCamera()
+        self.camera.FieldOfView = 45.0
+        self.vp3d.Camera = self.camera
+        self.brd3d.MouseLeftButtonDown += self.on_view_down
+        self.brd3d.MouseRightButtonDown += self.on_view_down
+        self.brd3d.MouseLeftButtonUp += self.on_view_up
+        self.brd3d.MouseRightButtonUp += self.on_view_up
+        self.brd3d.MouseMove += self.on_view_move
+        self.brd3d.MouseWheel += self.on_view_wheel
+        for button, preset in ((self.btnViewIso, "iso"),
+                               (self.btnViewTop, "top"),
+                               (self.btnViewFront, "front"),
+                               (self.btnViewSide, "side")):
+            button.Click += self.preset_handler(preset)
+        self.btnViewFit.Click += self.on_view_fit
+        for check in (self.cbShowTrays, self.cbShowPanels,
+                      self.cbShowAllRoutes):
+            check.Checked += self.on_view_option
+            check.Unchecked += self.on_view_option
+        self.cbSort.SelectedIndex = 0
+        self.cbSort.SelectionChanged += self.on_table_changed
+        self.tbFilter.TextChanged += self.on_table_changed
+        self.btnTickAll.Click += self.tick_handler(True)
+        self.btnTickNone.Click += self.tick_handler(False)
+        self.btnCopy.Click += self.on_copy
+        self.btnCsv.Click += self.on_csv
+        self.btnExcel.Click += self.on_excel
+        self.btnDraw.Click += self.on_draw
+        self.btnClose.Click += self.on_close
+        self.btnDraw.IsEnabled = bool(self.routes) and can_draw
+        if not can_draw:
+            self.btnDraw.ToolTip = "Open a plan view to draw the routes."
+        self.build_header()
+        self.refresh()
+
+    # ----- table --------------------------------------------------------------
+    def build_header(self):
+        grid = columns_grid(COLUMN_WIDTHS)
+        for column, text in enumerate((
+                "", "Source  ->  Destination", "Type", "Tray (m)",
+                "Detail line (m)", "Drops (m)", "Total (m)", "")):
+            label = TextBlock()
+            label.Style = self.FindResource("HeaderText")
+            label.Text = text
+            if 3 <= column <= 6:
+                label.HorizontalAlignment = HorizontalAlignment.Right
+                label.Margin = System_Thickness(0, 0, 8, 0)
+            place(grid, label, column)
+        self.gridHeader.Children.Add(grid)
+
+    def refresh(self):
+        estimated = len([route for route in self.routes
+                         if route["estimated"]])
+        self.tabRoutes.Header = "Routes ({})".format(len(self.routes))
+        self.tab3d.Header = "3D preview"
+        self.tabIssues.Header = "Overview and issues ({})".format(
+            len(self.result["unreachable"]) + estimated)
+        self.tbHeadline.Text = (
+            "{} route(s) measured along trays and detail lines{}. Nothing is "
+            "drawn in the model until you ask.".format(
+                len(self.routes),
+                " - {} estimated".format(estimated) if estimated else ""))
+        self.tbOverview.Text = "\n".join(
+            report_lines(self.result, self.values, self.network))
+        self.show_routes()
+        self.show_issues()
+        self.update_banner()
+        self.build_scene()
+
+    def update_banner(self, message=None):
+        if message is None:
+            message = "{} of {} route(s) ticked for drawing and export.".format(
+                len(self.ticked_routes()), len(self.routes))
+        self.tbBanner.Text = message
+
+    def ticked_routes(self):
+        return [route for route in self.routes if route["include"]]
+
+    def filtered_routes(self):
+        text = (self.tbFilter.Text or "").strip().lower()
+        found = []
+        for route in self.routes:
+            if text:
+                haystack = u" ".join((route["source_name"],
+                                      route["destination_name"],
+                                      route["circuit"], route["type"])).lower()
+                if text not in haystack:
+                    continue
+            found.append(route)
+        item = self.cbSort.SelectedItem
+        key = str(item.Tag) if item is not None else "source"
+        found.sort(key=SORT_KEYS.get(key, SORT_KEYS["source"]))
+        return found
+
+    def show_routes(self):
+        self.spRoutes.Children.Clear()
+        self.shown = self.filtered_routes()
+        note = "Showing {} of {} route(s). Click a row to pick it out in the " \
+               "3D preview.".format(min(len(self.shown), MAX_TABLE_ROWS),
+                                    len(self.routes))
+        if len(self.shown) > MAX_TABLE_ROWS:
+            note += " Narrow the filter or export to see them all."
+        self.tbRouteStatus.Text = note
+        for route in self.shown[:MAX_TABLE_ROWS]:
+            self.spRoutes.Children.Add(self.make_route_row(route))
+
+    def make_route_row(self, route):
+        card = Border()
+        if route is self.picked:
+            card.Style = self.FindResource("RowCardPicked")
+        elif route["estimated"]:
+            card.Style = self.FindResource("RowCardWarn")
+        else:
+            card.Style = self.FindResource("RowCard")
+        grid = columns_grid(COLUMN_WIDTHS)
+
+        tick = CheckBox()
+        tick.IsChecked = route["include"]
+        tick.VerticalAlignment = VerticalAlignment.Center
+        tick.Margin = System_Thickness(0, 0, 0, 0)
+        tick.Click += self.tick_route_handler(route, tick)
+
+        details = StackPanel()
+        title = TextBlock()
+        title.Style = self.FindResource("RowTitle")
+        title.Text = route_title(route)
+        details.Children.Add(title)
+        meta_parts = []
+        if route["circuit"]:
+            meta_parts.append(u"circuit {}".format(route["circuit"]))
+        if route["note"]:
+            meta_parts.append(route["note"])
+        if meta_parts:
+            meta = TextBlock()
+            meta.Style = self.FindResource("RowMeta")
+            meta.Text = u"  |  ".join(meta_parts)
+            details.Children.Add(meta)
+
+        kind = TextBlock()
+        kind.Style = self.FindResource("RowMeta")
+        kind.Text = route["type"]
+
+        numbers = []
+        for key, style in (("tray", "RowNumber"), ("detail", "RowNumber"),
+                           ("drops", "RowNumber"), ("total", "RowTotal")):
+            label = TextBlock()
+            label.Style = self.FindResource(style)
+            label.Text = "{:.2f}".format(metres(route[key]))
+            numbers.append(label)
+
+        buttons = StackPanel()
+        buttons.Orientation = Orientation.Horizontal
+        for caption, zoom in (("Select", False), ("Zoom", True)):
+            button = Button()
+            button.Content = caption
+            button.Style = self.FindResource("SmallButton")
+            button.Click += self.focus_handler(route, zoom)
+            buttons.Children.Add(button)
+
+        for column, element in enumerate(
+                [tick, details, kind] + numbers + [buttons]):
+            place(grid, element, column)
+        card.Child = grid
+        card.MouseLeftButtonUp += self.pick_handler(route)
+        return card
+
+    def show_issues(self):
+        self.spIssues.Children.Clear()
+        problems = []
+        for element, reason in self.result["unreachable"]:
+            problems.append((get_name(element), reason, element))
+        for route in self.routes:
+            if route["estimated"]:
+                problems.append((route_title(route), route["note"],
+                                 route["destination"]))
+        if not problems:
+            self.spIssues.Children.Add(self.message_row(
+                "Every route was measured along trays and detail lines."))
+            return
+        for title_text, reason, element in problems[:MAX_TABLE_ROWS]:
+            card = Border()
+            card.Style = self.FindResource("RowCardWarn")
+            grid = columns_grid((None, 60))
+            details = StackPanel()
+            title = TextBlock()
+            title.Style = self.FindResource("RowTitle")
+            title.Text = title_text
+            meta = TextBlock()
+            meta.Style = self.FindResource("RowMeta")
+            meta.TextWrapping = TextWrapping.Wrap
+            meta.Text = reason
+            details.Children.Add(title)
+            details.Children.Add(meta)
+            button = Button()
+            button.Content = "Zoom"
+            button.Style = self.FindResource("SmallButton")
+            button.Click += self.element_focus_handler(element)
+            place(grid, details, 0)
+            place(grid, button, 1)
+            card.Child = grid
+            self.spIssues.Children.Add(card)
+
+    def message_row(self, message):
+        card = Border()
+        card.Style = self.FindResource("RowCard")
+        label = TextBlock()
+        label.Text = message
+        label.TextWrapping = TextWrapping.Wrap
+        card.Child = label
+        return card
+
+    # ----- interaction ---------------------------------------------------------
+    def tick_route_handler(self, route, checkbox):
+        def handler(sender, args):
+            route["include"] = checkbox.IsChecked == True
+            self.update_banner()
+            try:
+                args.Handled = True
+            except Exception:
+                pass
+        return handler
+
+    def tick_handler(self, state):
+        def handler(sender, args):
+            for route in (self.shown or self.routes):
+                route["include"] = state
+            self.show_routes()
+            self.update_banner()
+        return handler
+
+    def pick_handler(self, route):
+        def handler(sender, args):
+            self.picked = None if route is self.picked else route
+            self.show_routes()
+            self.build_scene()
+            if self.picked is not None:
+                self.update_banner(
+                    u"{}: tray {:.2f} m + detail line {:.2f} m + drops "
+                    u"{:.2f} m = {:.2f} m".format(
+                        route_title(route), metres(route["tray"]),
+                        metres(route["detail"]), metres(route["drops"]),
+                        metres(route["total"])))
+            else:
+                self.update_banner()
+        return handler
+
+    def focus_handler(self, route, zoom):
+        def handler(sender, args):
+            self.focus_elements([route["source"], route["destination"]],
+                                zoom, route_title(route))
+            try:
+                args.Handled = True
+            except Exception:
+                pass
+        return handler
+
+    def element_focus_handler(self, element):
+        def handler(sender, args):
+            self.focus_elements([element], True, get_name(element))
+        return handler
+
+    def focus_elements(self, elements, zoom, label):
+        try:
+            element_ids = List[ElementId]()
+            for element in elements:
+                element_ids.Add(element.Id)
+            uidoc.Selection.SetElementIds(element_ids)
+            if zoom:
+                uidoc.ShowElements(element_ids)
+            self.update_banner(u"{} selected in Revit.".format(label))
+        except Exception as error:
+            self.update_banner(u"Revit could not show {}: {}".format(
+                label, error))
+
+    def on_table_changed(self, sender, args):
+        self.show_routes()
+        self.build_scene()
+
+    def on_view_option(self, sender, args):
+        self.build_scene()
+
+    # ----- 3D --------------------------------------------------------------------
+    def build_scene(self):
+        try:
+            self.vp3d.Children.Clear()
+            meshes = dict((key, MeshGeometry3D()) for key in VIEW_COLOURS)
+            cloud = []
+            tray_cloud = []
+            boxes = 0
+            if self.cbShowAllRoutes.IsChecked == True:
+                drawn = list(self.shown or self.routes)
+            else:
+                drawn = [self.picked] if self.picked is not None else []
+            for route in drawn:
+                if route is self.picked:
+                    key, half = "selected", feet(SELECTED_TUBE_MM) / 2.0
+                elif route["estimated"]:
+                    key, half = "estimate", feet(ROUTE_TUBE_MM) / 2.0
+                else:
+                    key, half = "route", feet(ROUTE_TUBE_MM) / 2.0
+                boxes += add_polyline(meshes[key], route["points"], half,
+                                      cloud, max(MAX_SCENE_BOXES - boxes, 1))
+                if boxes >= MAX_SCENE_BOXES:
+                    break
+            if self.cbShowPanels.IsChecked == True:
+                seen = set()
+                for route in drawn:
+                    for element in (route["source"], route["destination"]):
+                        key = element_id_value(element.Id)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        box = element_box(element)
+                        if box is None:
+                            continue
+                        corners = axis_box_corners(box[0], box[1])
+                        add_box(meshes["panel"], corners)
+                        cloud.extend(corners)
+            if self.cbShowTrays.IsChecked == True:
+                for data in self.network.tray_elements.values():
+                    if boxes >= MAX_SCENE_BOXES:
+                        break
+                    corners = tray_prism(data)
+                    if corners is None:
+                        continue
+                    add_box(meshes["tray"], corners)
+                    tray_cloud.extend(corners)
+                    boxes += 1
+            group = Model3DGroup()
+            group.Children.Add(AmbientLight(MediaColor.FromArgb(255, 112, 112,
+                                                                120)))
+            group.Children.Add(DirectionalLight(
+                MediaColor.FromArgb(255, 215, 215, 220),
+                Vector3D(-1.0, -1.4, -2.2)))
+            group.Children.Add(DirectionalLight(
+                MediaColor.FromArgb(255, 120, 120, 128),
+                Vector3D(1.6, 1.0, 0.6)))
+            for key in ("tray", "panel", "route", "estimate", "selected"):
+                if meshes[key].Positions.Count:
+                    group.Children.Add(shaded_model(meshes[key],
+                                                    VIEW_COLOURS[key]))
+            self.scene_transform(group, cloud or tray_cloud)
+            visual = ModelVisual3D()
+            visual.Content = group
+            self.vp3d.Children.Add(visual)
+            self.update_camera()
+            self.tb3dStatus.Text = ("drag to orbit, right-drag to pan, "
+                                    "wheel to zoom")
+        except Exception as error:
+            self.tb3dStatus.Text = "3D preview unavailable ({})".format(error)
+
+    def scene_transform(self, group, cloud):
+        if not cloud:
+            return
+        lows = [min(corner[axis] for corner in cloud) for axis in range(3)]
+        highs = [max(corner[axis] for corner in cloud) for axis in range(3)]
+        centre = [(lows[axis] + highs[axis]) / 2.0 for axis in range(3)]
+        extent = max([highs[axis] - lows[axis] for axis in range(3)]
+                     + [EPSILON])
+        scale = 10.0 / extent
+        transform = Transform3DGroup()
+        transform.Children.Add(TranslateTransform3D(-centre[0], -centre[1],
+                                                    -centre[2]))
+        transform.Children.Add(ScaleTransform3D(scale, scale, scale))
+        group.Transform = transform
+
+    def update_camera(self):
+        azimuth = math.radians(self.azimuth)
+        elevation = math.radians(max(-89.0, min(89.0, self.elevation)))
+        offset = (self.distance * math.cos(elevation) * math.cos(azimuth),
+                  self.distance * math.cos(elevation) * math.sin(azimuth),
+                  self.distance * math.sin(elevation))
+        self.camera.Position = Point3D(self.target[0] + offset[0],
+                                       self.target[1] + offset[1],
+                                       self.target[2] + offset[2])
+        self.camera.LookDirection = Vector3D(-offset[0], -offset[1],
+                                             -offset[2])
+        self.camera.UpDirection = Vector3D(0.0, 0.0, 1.0)
+
+    def preset_handler(self, preset):
+        def handler(sender, args):
+            self.azimuth, self.elevation = PRESET_VIEWS[preset]
+            self.update_camera()
+        return handler
+
+    def on_view_fit(self, sender, args):
+        self.distance = 24.0
+        self.target = [0.0, 0.0, 0.0]
+        self.update_camera()
+
+    def on_view_down(self, sender, args):
+        self.drag_mode = ("pan" if args.ChangedButton.ToString() == "Right"
+                          else "orbit")
+        self.drag_origin = args.GetPosition(self.brd3d)
+        self.brd3d.CaptureMouse()
+
+    def on_view_up(self, sender, args):
+        self.drag_mode = None
+        self.brd3d.ReleaseMouseCapture()
+
+    def on_view_move(self, sender, args):
+        if self.drag_mode is None or self.drag_origin is None:
+            return
+        position = args.GetPosition(self.brd3d)
+        delta_x = position.X - self.drag_origin.X
+        delta_y = position.Y - self.drag_origin.Y
+        self.drag_origin = position
+        if self.drag_mode == "orbit":
+            self.azimuth = (self.azimuth - delta_x * 0.4) % 360.0
+            self.elevation = max(-89.0, min(89.0,
+                                            self.elevation + delta_y * 0.4))
+        else:
+            azimuth = math.radians(self.azimuth)
+            elevation = math.radians(self.elevation)
+            right = (-math.sin(azimuth), math.cos(azimuth), 0.0)
+            forward = (-math.cos(elevation) * math.cos(azimuth),
+                       -math.cos(elevation) * math.sin(azimuth),
+                       -math.sin(elevation))
+            up = vector_cross(right, forward)
+            step = self.distance * 0.0016
+            for axis in range(3):
+                self.target[axis] -= right[axis] * delta_x * step
+                self.target[axis] += up[axis] * delta_y * step
+        self.update_camera()
+
+    def on_view_wheel(self, sender, args):
+        factor = 0.88 if args.Delta > 0 else 1.0 / 0.88
+        self.distance = max(1.5, min(240.0, self.distance * factor))
+        self.update_camera()
+
+    # ----- export / close --------------------------------------------------------
+    def on_copy(self, sender, args):
+        lines = [u"\t".join(EXPORT_HEADER)]
+        for row in export_rows(self.ticked_routes()):
+            lines.append(u"\t".join(u"{}".format(item) for item in row))
+        try:
+            Clipboard.SetText(u"\n".join(lines))
+            self.update_banner("{} route(s) copied - paste into Excel.".format(
+                len(self.ticked_routes())))
+        except Exception as error:
+            self.update_banner("Could not copy: {}".format(error))
+
+    def export_file(self):
+        routes = self.ticked_routes()
+        if not routes:
+            self.update_banner("Tick at least one route to export.")
+            return None
+        path = ask_export_path()
+        if not path:
+            return None
+        try:
+            write_csv(path, EXPORT_HEADER, export_rows(routes))
+        except Exception as error:
+            self.update_banner("Could not write the file: {}".format(error))
+            return None
+        self.exported.append(path)
+        return path
+
+    def on_csv(self, sender, args):
+        path = self.export_file()
+        if path:
+            self.update_banner(u"Exported to {}".format(path))
+
+    def on_excel(self, sender, args):
+        path = self.export_file()
+        if not path:
+            return
+        try:
+            saved = open_in_excel(path)
+        except Exception as error:
+            self.update_banner(u"Excel could not be opened ({}). The CSV is "
+                               u"at {}".format(error, path))
+            return
+        self.update_banner(u"Opened in Excel{}.".format(
+            u", saved as {}".format(saved) if saved else u""))
+
+    def on_draw(self, sender, args):
+        if not self.ticked_routes():
+            self.update_banner("Tick at least one route to draw.")
+            return
+        self.choice = "draw"
+        self.Close()
+
+    def on_close(self, sender, args):
+        self.choice = "close"
+        self.Close()
+
+
+def System_Thickness(left, top, right, bottom):
+    from System.Windows import Thickness
+    return Thickness(left, top, right, bottom)
+
+
+# =============================================================================
+# DRAWING THE ROUTES (the only part that changes the model)
+# =============================================================================
+def get_red_style():
+    lines = doc.Settings.Categories.get_Item("Lines")
+    for subcategory in lines.SubCategories:
+        if subcategory.Name == ROUTE_STYLE_NAME:
+            return subcategory.GetGraphicsStyle(GraphicsStyleType.Projection)
+    subcategory = doc.Settings.Categories.NewSubcategory(lines,
+                                                         ROUTE_STYLE_NAME)
+    subcategory.LineColor = Color(255, 0, 0)
+    subcategory.SetLineWeight(6, GraphicsStyleType.Projection)
+    return subcategory.GetGraphicsStyle(GraphicsStyleType.Projection)
+
+
+def project_to_view(point, target_view):
+    origin = target_view.Origin
+    normal = target_view.ViewDirection.Normalize()
+    return point - normal.Multiply((point - origin).DotProduct(normal))
+
+
+def simplify_points(points, minimum_length, tolerance=0.001):
+    cleaned = []
+    for point in points:
+        if not cleaned or cleaned[-1].DistanceTo(point) > tolerance:
+            cleaned.append(point)
+    index = 1
+    while index < len(cleaned) - 1:
+        first = cleaned[index] - cleaned[index - 1]
+        second = cleaned[index + 1] - cleaned[index]
+        if (first.DotProduct(second) >= 0.0
+                and first.CrossProduct(second).GetLength()
+                <= tolerance * (first.GetLength() + second.GetLength())):
+            del cleaned[index]
+        else:
+            index += 1
+    return [point for index, point in enumerate(cleaned)
+            if index == 0 or point.DistanceTo(cleaned[index - 1])
+            >= minimum_length]
+
+
+def previous_route_lines(line_style, target_view):
+    found = []
+    for detail in FilteredElementCollector(doc, target_view.Id).OfClass(
+            CurveElement):
+        try:
+            if (detail.ViewSpecific and detail.OwnerViewId == target_view.Id
+                    and detail.LineStyle
+                    and detail.LineStyle.Id == line_style.Id):
+                found.append(detail.Id)
+        except Exception:
+            continue
+    return found
+
+
+def route_views(route):
+    """The active plan, plus a plan view of each end's level."""
+    found = {element_id_value(view.Id): view}
+    wanted_levels = set()
+    for element in (route["source"], route["destination"]):
+        level_id = get_element_level_id(element)
+        if level_id is not None:
+            wanted_levels.add(level_id)
+    try:
+        if view.GenLevel is not None:
+            wanted_levels.discard(element_id_value(view.GenLevel.Id))
+    except Exception:
+        pass
+    for plan_view in sorted(FilteredElementCollector(doc).OfClass(ViewPlan),
+                            key=lambda item: item.Name):
+        try:
+            if (plan_view.IsTemplate or plan_view.ViewType != view.ViewType
+                    or plan_view.GenLevel is None):
+                continue
+            level_id = element_id_value(plan_view.GenLevel.Id)
+        except Exception:
+            continue
+        if level_id in wanted_levels:
+            found[element_id_value(plan_view.Id)] = plan_view
+            wanted_levels.discard(level_id)
+    return list(found.values())
+
+
+def draw_routes(routes):
+    summary = {"created": 0, "deleted": 0, "errors": [], "committed": False}
+    transaction = Transaction(doc, "Draw panel cable routes")
+    transaction.Start()
+    try:
+        red_style = get_red_style()
+        views_by_route = {}
+        all_views = {}
+        for route in routes:
+            views_by_route[id(route)] = route_views(route)
+            for target_view in views_by_route[id(route)]:
+                all_views[element_id_value(target_view.Id)] = target_view
+        stale = []
+        for target_view in all_views.values():
+            stale.extend(previous_route_lines(red_style, target_view))
+        short_curve = doc.Application.ShortCurveTolerance
+        for route in routes:
+            for target_view in views_by_route[id(route)]:
+                cleaned = simplify_points(
+                    [project_to_view(to_xyz(point), target_view)
+                     for point in route["points"]], short_curve)
+                for index in range(len(cleaned) - 1):
+                    try:
+                        detail = doc.Create.NewDetailCurve(
+                            target_view,
+                            Line.CreateBound(cleaned[index],
+                                             cleaned[index + 1]))
+                        detail.LineStyle = red_style
+                        summary["created"] += 1
+                    except Exception as error:
+                        if len(summary["errors"]) < 10:
+                            summary["errors"].append(u"{} in {}: {}".format(
+                                route_title(route), target_view.Name, error))
+        if summary["created"] == 0:
+            raise Exception(summary["errors"][0] if summary["errors"]
+                            else "Revit did not accept any route segment.")
+        for element_id in stale:
+            try:
+                doc.Delete(element_id)
+                summary["deleted"] += 1
+            except Exception:
+                pass
+        transaction.Commit()
+        summary["committed"] = True
+    except Exception as error:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        summary["failure"] = u"{}".format(error)
+    return summary
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def pick_connections():
+    """Pick one source panel, then one or more destinations."""
+    try:
+        reference = uidoc.Selection.PickObject(
+            ObjectType.Element, "Pick the SOURCE panel")
+        source = doc.GetElement(reference)
+        references = uidoc.Selection.PickObjects(
+            ObjectType.Element,
+            "Pick the DESTINATION(s) - equipment, isolators, panels - then "
+            "click Finish")
+    except Exception:
+        return []
+    connections = []
+    for reference in references:
+        destination = doc.GetElement(reference)
+        if destination is None or destination.Id == source.Id:
+            continue
+        connections.append((source, destination, ""))
+    return connections
+
+
+def main():
+    can_draw = view.ViewType.ToString() in PLAN_VIEW_TYPES
+
+    panels = collect_panels()
+    trays_found = (FilteredElementCollector(doc)
+                   .OfCategory(BuiltInCategory.OST_CableTray)
+                   .WhereElementIsNotElementType().GetElementCount())
+    if not trays_found:
+        forms.alert("No cable trays were found in this model, so there is "
+                    "nothing to measure along.", title=TITLE, exitscript=True)
+    isolators_by_id = collect_isolators()
+    detail_lines = collect_detail_lines()
+    styles = sorted(set(item["style"] for item in detail_lines
+                        if item["style"]))
+
+    summary = ("In this model: {} panel(s), {} isolator(s), {} cable tray(s), "
+               "{} detail line(s) in plan views.".format(
+                   len(panels), len(isolators_by_id), trays_found,
+                   len(detail_lines)))
+    stored_settings, user_config = load_settings()
+    setup = SetupWindow(stored_settings, panels, styles, summary)
+    setup.ShowDialog()
+    values = setup.values
+    if values is None:
+        return
+    save_settings(user_config, values_to_settings(values))
+
+    if values["pick"]:
+        connections = pick_connections()
+        if not connections:
+            return
+    else:
+        scope = values["panel_ids"]
+        in_scope = [panel for panel in panels
+                    if scope is None or element_id_value(panel.Id) in scope]
+        connections = plan_connections(values, in_scope, isolators_by_id)
+        if not connections:
+            forms.alert(
+                "The chosen panels have no circuits to the destination types "
+                "ticked. Use 'Pick in model...' to measure to any element.",
+                title=TITLE)
+            return
+
+    bands = LevelBands(detail_line_heights(detail_lines))
+    network = build_network(values, detail_lines, bands)
+    result = measure_connections(network, values, bands, connections)
+    if not result["routes"]:
+        forms.alert(
+            "No route could be measured.\n\n" + "\n".join(
+                u"{} - {}".format(get_name(element), reason)
+                for element, reason in result["unreachable"][:15]),
+            title=TITLE)
+        return
+
+    window = ResultWindow(result, values, network,
+                          can_draw and values["draw_lines"])
+    window.tabRoutes.IsSelected = True
+    window.ShowDialog()
+
+    draw_summary = None
+    if window.choice == "draw":
+        draw_summary = draw_routes([route for route in result["routes"]
+                                    if route["include"]])
+        if not draw_summary.get("committed"):
+            forms.alert("The red lines could not be drawn - nothing was "
+                        "changed:\n\n{}".format(
+                            draw_summary.get("failure", "unknown reason")),
+                        title=TITLE, warn_icon=True)
+
+    # ---- report in the pyRevit output window ----
+    routes = result["routes"]
+    output.print_md("# Panel cable routes")
+    for line in report_lines(result, values, network):
+        if line:
+            output.print_md("- {}".format(line.strip()))
+    output.print_md("## Routes")
+    output.print_md("| Source panel | Destination | Type | Circuit | "
+                    "Tray (m) | Detail line (m) | Drops (m) | **Total (m)** "
+                    "| Note |")
+    output.print_md("|---|---|---|---|---:|---:|---:|---:|---|")
+    for route in routes:
+        try:
+            source_link = output.linkify(route["source"].Id,
+                                         title=route["source_name"])
+            destination_link = output.linkify(
+                route["destination"].Id, title=route["destination_name"])
+        except Exception:
+            source_link = route["source_name"]
+            destination_link = route["destination_name"]
+        output.print_md(
+            u"| {} | {} | {} | {} | {:.2f} | {:.2f} | {:.2f} | **{:.2f}** | "
+            u"{} |".format(source_link, destination_link, route["type"],
+                           route["circuit"] or "-", metres(route["tray"]),
+                           metres(route["detail"]), metres(route["drops"]),
+                           metres(route["total"]), route["note"] or ""))
+    if result["unreachable"]:
+        output.print_md("## Not reached")
+        for element, reason in result["unreachable"]:
+            try:
+                link = output.linkify(element.Id, title=get_name(element))
+            except Exception:
+                link = get_name(element)
+            output.print_md(u"- {} - {}".format(link, reason))
+    if draw_summary is not None and draw_summary.get("committed"):
+        output.print_md("{} red detail line segment(s) drawn; {} from a "
+                        "previous run replaced.".format(
+                            draw_summary["created"], draw_summary["deleted"]))
+
+
+if __name__ == "__main__":
+    main()
