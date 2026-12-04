@@ -145,6 +145,7 @@ DEFAULT_SETTINGS = {
     "draw_lines": "1",
     "add_drops": "0",           # vertical tray-to-equipment drops, same level
     "branch_only": "0",         # draw only the branch lines, not the tray run
+    "tree_view": "1",           # distribution tree: also a drafting view
 }
 
 
@@ -2020,7 +2021,9 @@ SETUP_XAML = """
                     Margin="0,6,0,0">
               <StackPanel>
                 <TextBlock TextWrapping="Wrap" Foreground="#4C1D95"
-                           Text="Whole distribution from the MDB: every SMDB, DB and isolator it feeds (no lights or sockets), with cable lengths, to Excel and PDF."/>
+                           Text="Whole distribution from the MDB: every SMDB, DB and isolator it feeds (no lights or sockets), with cable lengths, to Excel and a PDF with the single-line diagram."/>
+                <CheckBox x:Name="cbTreeView" Margin="0,8,0,0"
+                          Content="Also draw the single-line diagram in a Revit drafting view"/>
                 <Button x:Name="btnTree" Content="Distribution tree from MDB..."
                         HorizontalAlignment="Left" Margin="0,8,0,0"
                         Style="{StaticResource SecondaryButton}"/>
@@ -2132,6 +2135,7 @@ class SetupWindow(forms.WPFWindow):
         self.cbDraw.IsChecked = settings["draw_lines"] == "1"
         self.cbDrops.IsChecked = settings["add_drops"] == "1"
         self.cbBranchOnly.IsChecked = settings["branch_only"] == "1"
+        self.cbTreeView.IsChecked = settings["tree_view"] == "1"
         self.tbTolerance.Text = settings["tolerance"]
         self.tbBridge.Text = settings["bridge_gap"]
         self.tbBranchMax.Text = settings["branch_max"]
@@ -2199,6 +2203,7 @@ class SetupWindow(forms.WPFWindow):
             "draw_lines": self.cbDraw.IsChecked == True,
             "add_drops": self.cbDrops.IsChecked == True,
             "branch_only": self.cbBranchOnly.IsChecked == True,
+            "tree_view": self.cbTreeView.IsChecked == True,
             "panel_ids": self.panel_ids,
             "tolerance": self.read_number(self.tbTolerance.Text,
                                           "Connection tolerance", 1.0),
@@ -2248,7 +2253,8 @@ class SetupWindow(forms.WPFWindow):
 def values_to_settings(values):
     settings = {}
     for key in ("dest_feeds", "dest_equipment", "dest_isolators",
-                "dest_other", "draw_lines", "add_drops", "branch_only"):
+                "dest_other", "draw_lines", "add_drops", "branch_only",
+                "tree_view"):
         settings[key] = "1" if values[key] else "0"
     for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
                 "detail_reach"):
@@ -3610,6 +3616,27 @@ class PdfDocument(object):
                 colour[0], colour[1], colour[2], x, PAGE_H - y - h, w, h)
         ).encode("ascii"))
 
+    def outline(self, x, y, w, h, colour, width=0.8):
+        self.current.append((
+            "{:.3f} {:.3f} {:.3f} RG {:.2f} w {:.2f} {:.2f} {:.2f} {:.2f} re S"
+            .format(colour[0], colour[1], colour[2], width, x,
+                    PAGE_H - y - h, w, h)).encode("ascii"))
+
+    def circle(self, cx, cy, radius, colour, width=1.0):
+        k = 0.5523 * radius             # Bezier approximation of a circle
+        cy = PAGE_H - cy
+        self.current.append((
+            "{c[0]:.3f} {c[1]:.3f} {c[2]:.3f} RG {w:.2f} w "
+            "{x1:.2f} {y:.2f} m "
+            "{x1:.2f} {yk1:.2f} {xk1:.2f} {y1:.2f} {x:.2f} {y1:.2f} c "
+            "{xk0:.2f} {y1:.2f} {x0:.2f} {yk1:.2f} {x0:.2f} {y:.2f} c "
+            "{x0:.2f} {yk0:.2f} {xk0:.2f} {y0:.2f} {x:.2f} {y0:.2f} c "
+            "{xk1:.2f} {y0:.2f} {x1:.2f} {yk0:.2f} {x1:.2f} {y:.2f} c S"
+            .format(c=colour, w=width, x=cx, y=cy, x0=cx - radius,
+                    x1=cx + radius, y0=cy - radius, y1=cy + radius,
+                    xk0=cx - k, xk1=cx + k, yk0=cy - k, yk1=cy + k)
+        ).encode("ascii"))
+
     def save(self, path):
         objects = []                         # bytes of objects 1..n
 
@@ -3679,6 +3706,336 @@ PDF_COLUMNS = (            # (title, width, align, row value index)
 )
 ROW_H = 13.0
 INDENT = 12.0
+
+
+# ----- Single-line diagram ------------------------------------------------------
+# One layout, two outputs: PDF pages and (optionally) a Revit drafting view.
+# Each tree node is one row. A board is a box; a vertical bus drops from the
+# box and each outgoing feeder leaves it horizontally, labelled with its
+# circuit and cable length; an isolator is drawn as a switch symbol.
+# Units are PDF points (1/72 inch), y downwards.
+SLD_ROW = 24.0
+SLD_BOX_W = 132.0
+SLD_BOX_H = 15.0
+SLD_BUS = 12.0              # bus x offset from the left of a board box
+SLD_INFO_W = 190.0          # room kept right of the deepest box
+SLD_TEXT = 7.5
+SLD_SMALL = 6.5
+
+SLD_BLUE = (0.12, 0.23, 0.54)
+SLD_PURPLE = (0.35, 0.2, 0.55)
+SLD_GREY = (0.33, 0.37, 0.43)
+SLD_RED = (0.73, 0.11, 0.11)
+
+
+def sld_column_width(nodes, page_width):
+    deepest = max([node.depth for node in nodes] + [1])
+    room = page_width - SLD_BOX_W - SLD_INFO_W
+    return max(70.0, min(150.0, room / float(deepest)))
+
+
+def sld_row(node, top, column):
+    """Drawing primitives for one row:
+    ("line", x1, y1, x2, y2, colour, width)
+    ("box", x, y, w, h, fill, stroke)
+    ("circle", cx, cy, r, colour)
+    ("text", x, baseline, text, size, bold, colour)"""
+    items = []
+    depth = node.depth
+    middle = top + SLD_ROW / 2.0
+    bottom = top + SLD_ROW
+    x0 = depth * column
+
+    def bus_x(level):
+        return level * column + SLD_BUS
+
+    ancestors = node.ancestors()
+    for level in range(1, depth):
+        if not ancestors[level].last:          # that board's bus goes on
+            items.append(("line", bus_x(level - 1), top, bus_x(level - 1),
+                          bottom, SLD_BLUE, 1.0))
+    if depth > 0:
+        bx = bus_x(depth - 1)
+        items.append(("line", bx, top, bx, middle if node.last else bottom,
+                      SLD_BLUE, 1.0))
+        items.append(("line", bx, middle, x0, middle, SLD_BLUE, 1.0))
+        route = node.route
+        if route is not None:
+            label = u"{}{:.1f} m".format(
+                u"Cct {}  ".format(node.circuit) if node.circuit else u"",
+                metres(route["total"]))
+            colour = SLD_GREY
+        else:
+            label = u"not measured"
+            colour = SLD_RED
+        label = _fit(label, x0 - bx - 6, SLD_SMALL)
+        items.append(("text", bx + 4, middle - 3, label, SLD_SMALL, False,
+                      colour))
+
+    from_main = node.from_main() if node.parent is not None else None
+    info = get_level_name(node.element)
+    if from_main is not None:
+        info = u"{}   {:.1f} m from MDB".format(info, metres(from_main))
+    elif node.parent is not None:
+        info = u"{}   (distance from MDB unknown)".format(info)
+
+    if node.kind == "isolator":
+        radius = 2.2
+        items.append(("circle", x0 + radius, middle, radius, SLD_PURPLE))
+        items.append(("line", x0 + 2 * radius, middle, x0 + 15, middle - 6,
+                      SLD_PURPLE, 1.0))         # the open switch blade
+        items.append(("line", x0 + 15, middle - 2.5, x0 + 15, middle,
+                      SLD_PURPLE, 1.0))
+        items.append(("line", x0 + 15, middle, x0 + 20, middle,
+                      SLD_PURPLE, 1.0))
+        name = _fit(node.name, SLD_BOX_W - 24, SLD_TEXT)
+        items.append(("text", x0 + 24, middle + 2.6, name, SLD_TEXT, True,
+                      SLD_PURPLE))
+        info_x = x0 + 24 + _text_width(name, SLD_TEXT) + 8
+    else:
+        main = node.kind == "main"
+        items.append(("box", x0, middle - SLD_BOX_H / 2.0, SLD_BOX_W,
+                      SLD_BOX_H, SLD_BLUE if main else (0.86, 0.92, 1.0),
+                      SLD_BLUE))
+        items.append(("text", x0 + 4, middle + 2.6,
+                      _fit(node.name, SLD_BOX_W - 8, SLD_TEXT), SLD_TEXT,
+                      True, (1, 1, 1) if main else (0.06, 0.09, 0.16)))
+        if node.children:                       # this board's bus starts
+            items.append(("line", bus_x(depth), middle + SLD_BOX_H / 2.0,
+                          bus_x(depth), bottom, SLD_BLUE, 1.0))
+        info_x = x0 + SLD_BOX_W + 6
+    items.append(("text", info_x, middle + 2.4, info, SLD_SMALL, False,
+                  SLD_GREY))
+    return items
+
+
+def sld_legend():
+    """A legend line: board box, isolator symbol and feeder label."""
+    items = [("box", 0, 0, 28, 10, (0.86, 0.92, 1.0), SLD_BLUE),
+             ("text", 34, 7.5, u"Board / DB", SLD_SMALL, False, SLD_GREY),
+             ("circle", 102, 5, 2.2, SLD_PURPLE),
+             ("line", 104.4, 5, 115, -1, SLD_PURPLE, 1.0),
+             ("line", 115, 2.5, 115, 5, SLD_PURPLE, 1.0),
+             ("line", 115, 5, 120, 5, SLD_PURPLE, 1.0),
+             ("text", 126, 7.5, u"Isolator", SLD_SMALL, False, SLD_GREY),
+             ("line", 180, 5, 240, 5, SLD_BLUE, 1.0),
+             ("text", 184, 2, u"Cct 3  12.5 m", SLD_SMALL, False, SLD_GREY),
+             ("text", 246, 7.5, u"Feeder: circuit and cable length (tray + "
+              u"level difference + branch)", SLD_SMALL, False, SLD_GREY)]
+    return items
+
+
+def _pdf_draw(pdf, items, dx, dy):
+    for item in items:
+        kind = item[0]
+        if kind == "line":
+            _, x1, y1, x2, y2, colour, width = item
+            pdf.line(x1 + dx, y1 + dy, x2 + dx, y2 + dy, width, colour)
+        elif kind == "box":
+            _, x, y, w, h, fill, stroke = item
+            pdf.box(x + dx, y + dy, w, h, fill)
+            pdf.outline(x + dx, y + dy, w, h, stroke)
+        elif kind == "circle":
+            _, cx, cy, radius, colour = item
+            pdf.circle(cx + dx, cy + dy, radius, colour)
+        elif kind == "text":
+            _, x, y, text, size, bold, colour = item
+            pdf.text(x + dx, y + dy, text, size, bold, colour)
+
+
+def add_sld_pages(pdf, nodes, title):
+    """The single-line diagram, paginated by rows, appended to the PDF."""
+    width = PAGE_W - 2 * MARGIN
+    column = sld_column_width(nodes, width)
+    bottom = PAGE_H - MARGIN - 16
+    index = 0
+    first = True
+    while index < len(nodes):
+        pdf.new_page()
+        y = MARGIN
+        if first:
+            pdf.text(MARGIN, y + 14, u"Single-line diagram - {}".format(title),
+                     16, True, SLD_BLUE)
+            y += 26
+            _pdf_draw(pdf, sld_legend(), MARGIN, y)
+            y += 22
+        else:
+            parent = nodes[index].parent
+            if parent is not None:
+                pdf.text(MARGIN, y + 8, u"continued:  {}".format(
+                    parent.path_text()), 8, False, SLD_GREY)
+            y += 16
+        first = False
+        while index < len(nodes) and y + SLD_ROW <= bottom:
+            _pdf_draw(pdf, sld_row(nodes[index], 0, column), MARGIN, y)
+            y += SLD_ROW
+            index += 1
+        if index < len(nodes):
+            pdf.text(MARGIN, bottom + 10, u"continues on the next page",
+                     7, False, SLD_GREY)
+        pdf.text(PAGE_W - MARGIN - 60, PAGE_H - 18,
+                 u"Page {}".format(len(pdf.pages)), 8, False,
+                 (0.4, 0.45, 0.5))
+        pdf.text(MARGIN, PAGE_H - 18, u"Single-line diagram - {}".format(
+            title), 8, False, (0.4, 0.45, 0.5))
+
+
+def sld_layout(nodes, title):
+    """All rows in one continuous drawing (for a Revit drafting view)."""
+    column = sld_column_width(nodes, PAGE_W - 2 * MARGIN)
+    items = [("text", 0, 14, u"Single-line diagram - {}".format(title), 14,
+              True, SLD_BLUE)]
+    items += [(item[0],) + _shift(item, 0, 26) for item in sld_legend()]
+    top = 52.0
+    for node in nodes:
+        items += [(item[0],) + _shift(item, 0, top)
+                  for item in sld_row(node, 0, column)]
+        top += SLD_ROW
+    return items
+
+
+def _shift(item, dx, dy):
+    kind = item[0]
+    if kind == "line":
+        return (item[1] + dx, item[2] + dy, item[3] + dx, item[4] + dy) + \
+            tuple(item[5:])
+    if kind in ("box", "circle", "text"):
+        return (item[1] + dx, item[2] + dy) + tuple(item[3:])
+    return tuple(item[1:])
+
+
+POINT_MM = 25.4 / 72.0
+
+
+def _text_note_type():
+    try:
+        type_id = doc.GetDefaultElementTypeId(DB.ElementTypeGroup.TextNoteType)
+        if type_id is not None and type_id != ElementId.InvalidElementId:
+            return doc.GetElement(type_id)
+    except Exception:
+        pass
+    for note_type in FilteredElementCollector(doc).OfClass(DB.TextNoteType):
+        return note_type
+    return None
+
+
+def _text_size_mm(note_type):
+    try:
+        size = note_type.get_Parameter(BuiltInParameter.TEXT_SIZE).AsDouble()
+        if size > 0:
+            return size * 304.8
+    except Exception:
+        pass
+    return 2.5
+
+
+def draw_sld_view(nodes, title):
+    """A drafting view at 1:1 holding the diagram as detail lines and text
+    notes (scaled so the model's default text fits the rows). Returns the
+    view, or raises with the reason."""
+    note_type = _text_note_type()
+    if note_type is None:
+        raise ValueError("the model has no text note type")
+    # Text notes are drawn at their type's size, so scale the layout to it.
+    scale = _text_size_mm(note_type) / (SLD_TEXT * POINT_MM * 0.72)
+    factor = POINT_MM * scale / 304.8          # points -> feet
+
+    def xyz(x, y):
+        return XYZ(x * factor, -y * factor, 0)
+
+    drafting_type = None
+    for view_type in FilteredElementCollector(doc).OfClass(
+            DB.ViewFamilyType):
+        try:
+            if view_type.ViewFamily == DB.ViewFamily.Drafting:
+                drafting_type = view_type
+                break
+        except Exception:
+            continue
+    if drafting_type is None:
+        raise ValueError("the model has no drafting view type")
+
+    transaction = Transaction(doc, "Draw distribution single-line diagram")
+    transaction.Start()
+    try:
+        view = DB.ViewDrafting.Create(doc, drafting_type.Id)
+        base = u"Single-line diagram - {}".format(
+            u", ".join(node.name for node in nodes if node.parent is None))
+        for attempt in range(1, 100):
+            try:
+                view.Name = base if attempt == 1 else u"{} ({})".format(
+                    base, attempt)
+                break
+            except Exception:
+                continue
+        try:
+            view.Scale = 1
+        except Exception:
+            pass
+        styles = {}
+
+        def style_for(colour):
+            key = tuple(int(round(part * 255)) for part in colour)
+            if key not in styles:
+                name = (u"Auto SLD - Isolator" if colour == SLD_PURPLE
+                        else u"Auto SLD - Feeder")
+                try:
+                    styles[key] = get_line_style(name, key, 2)
+                except Exception:
+                    styles[key] = None
+            return styles[key]
+
+        def curve(geometry, colour):
+            detail = doc.Create.NewDetailCurve(view, geometry)
+            style = style_for(colour)
+            if style is not None:
+                try:
+                    detail.LineStyle = style
+                except Exception:
+                    pass
+
+        def segment(x1, y1, x2, y2, colour):
+            if abs(x1 - x2) + abs(y1 - y2) < 0.5:
+                return
+            curve(Line.CreateBound(xyz(x1, y1), xyz(x2, y2)), colour)
+
+        for item in sld_layout(nodes, title):
+            kind = item[0]
+            if kind == "line":
+                _, x1, y1, x2, y2, colour, _ = item
+                segment(x1, y1, x2, y2, colour)
+            elif kind == "box":
+                _, x, y, w, h, _, stroke = item
+                segment(x, y, x + w, y, stroke)
+                segment(x + w, y, x + w, y + h, stroke)
+                segment(x + w, y + h, x, y + h, stroke)
+                segment(x, y + h, x, y, stroke)
+            elif kind == "circle":
+                _, cx, cy, radius, colour = item
+                centre = xyz(cx, cy)
+                for start in (0.0, math.pi):
+                    curve(DB.Arc.Create(centre, radius * factor, start,
+                                        start + math.pi, XYZ.BasisX,
+                                        XYZ.BasisY), colour)
+            elif kind == "text":
+                _, x, y, text, size, bold, _ = item
+                # a text note's origin is its top-left corner
+                note = DB.TextNote.Create(doc, view.Id,
+                                          xyz(x, y - size * 0.8), text,
+                                          note_type.Id)
+                if bold:
+                    try:
+                        formatted = note.GetFormattedText()
+                        formatted.SetBoldStatus(True)
+                        note.SetFormattedText(formatted)
+                    except Exception:
+                        pass
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    return view
 
 
 def write_tree_pdf(path, nodes, rows, title, summary_lines):
@@ -3761,6 +4118,7 @@ def write_tree_pdf(path, nodes, rows, title, summary_lines):
         pdf.line(MARGIN, y + ROW_H, PAGE_W - MARGIN, y + ROW_H, 0.3,
                  (0.85, 0.88, 0.92))
         y += ROW_H
+    add_sld_pages(pdf, nodes, title)
     return pdf.save(path)
 
 
@@ -3860,11 +4218,25 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
             u"&nbsp;&nbsp;&nbsp;&nbsp;" * node.depth, link, row[2],
             row[4] or u"-", row[12], row[13],
             u"{}".format(row[14]).replace(u"|", u"/")))
-    if not errors:
+    view = None
+    if values.get("tree_view"):
+        try:
+            view = draw_sld_view(nodes, doc.Title)
+        except Exception as error:
+            errors.append(u"Drafting view: {}".format(error))
+    if not any(error.startswith(u"Excel") for error in errors):
         open_file(path)
+    if not any(error.startswith(u"PDF") for error in errors):
         open_file(pdf_path)
-    forms.alert(u"Distribution tree written:\n\n{}\n{}{}".format(
+    if view is not None:
+        try:
+            uidoc.ActiveView = view
+        except Exception:
+            pass
+    forms.alert(u"Distribution tree written:\n\n{}\n{}{}{}".format(
         path, pdf_path,
+        u"\n\nSingle-line diagram drawn in the drafting view '{}'.".format(
+            view.Name) if view is not None else u"",
         u"\n\nProblems:\n" + u"\n".join(errors) if errors else u""),
         title=TITLE)
 
