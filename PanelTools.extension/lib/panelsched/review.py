@@ -47,15 +47,19 @@ VOLTAGE_TEXT = u"400/230 V"         # u"" = leave the voltage cell alone
 IP_RATING_TEXT = u"IP41"            # u"" = leave alone
 FAULT_RATING = u"clear"             # u"clear" | u"keep" | text, e.g. u"50 kA"
 POLES_HEADING = u"TP/SP"
-BREAKER_HEADING = u"BREAKER RATING (A)"
+BREAKER_HEADING = u"Breaker Rating (A)"
 PHASE_CABLE_HEADING = u"Phase Cable Size (mm²)"
 ECC_CABLE_HEADING = u"ECC Cable Size (mm²)"
-INCOMER_BUSBAR_PREFIX = u"BUSBAR "  # text in front of the busbar rating
+INCOMER_BUSBAR_PREFIX = u"Busbar "  # text in front of the busbar rating
 CENTER_TEXT = True                  # centre headings and values
+HEADING_CASE = u"title"             # u"title" = Circuit No., Breaker Rating (A)
+                                    # u"upper" = CIRCUIT NO.   u"keep" = as is
+                                    # (kW, kVA, kA, mm\u00b2, TP/SP, ECC, ELCB ...
+                                    # always keep their own spelling)
 SAME_SIZE_TEXT = True               # one font + size for all headings (bold)
-                                    # and one for all values - the size most
-                                    # cells already use is taken
-INCOMING_TITLE = u"INCOMING"        # title above the incomer table, styled
+                                    # and values - ONE size for the whole
+                                    # table (the size most values use)
+INCOMING_TITLE = u"Incoming"        # title above the incomer table, styled
                                     # like OUTGOING (u"" = no title)
 CABLE_SIZE_PLAIN = True             # cable sizes as "95", not "95.00 mm"
 
@@ -67,20 +71,23 @@ REAPPLY_TO_SCHEDULES = True         # existing schedules keep their own copy of
 
 # Colours (hex). COLOURS = False leaves all colours as they are.
 COLOURS = True
-NAVY = u"#1F3864"            # headings, INCOMING / OUTGOING, total row
+HEADING_FILL = u"#DDEBF7"    # headings, Incoming / Outgoing, total row
+HEADING_TEXT = u"#1F3864"
 WHITE = u"#FFFFFF"
-LABEL_FILL = u"#D6DCE4"      # panel info labels, INCOMER labels
+LABEL_FILL = u"#F2F2F2"      # panel info labels, Incomer labels
 LABEL_TEXT = u"#1F2A44"
-INCOMER_FILL = u"#F2F5FA"    # rest of the incomer rows
-HIGHLIGHT_FILL = u"#FFF2CC"  # BUSBAR cells and the total value
+INCOMER_FILL = u"#F7FAFD"    # rest of the incomer rows
+HIGHLIGHT_FILL = u"#FFF2CC"  # Busbar cells and the total value
 HIGHLIGHT_TEXT = u"#7F4F00"
-CABLE_GROUP = u"#7F4F00"     # BUSBAR / CABLE SIZE, ECC SIZE
-CABLE_SUB = u"#A66A00"       # No of Runs / Cores, Phase / ECC Cable Size
-LOAD_GROUP = u"#375623"      # CONNECTED LOAD
-LOAD_SUB = u"#548235"        # R-PH ... TOTAL (kVA)
-LOAD_TEXT = u"#2E5E1E"       # kW / kVA values
-METER_GROUP = u"#3A3A3A"     # PROPOSED TYPE & NO. OF kWh METERS
-METER_SUB = u"#595959"       # 1PH / 3PH / LV/HV/CT
+CABLE_GROUP = u"#FCE4D6"     # Busbar / Cable Size, ECC Size
+CABLE_SUB = u"#FDF0E8"       # No of Runs / Cores, Phase / ECC Cable Size
+CABLE_TEXT = u"#833C0C"
+LOAD_GROUP = u"#E2EFDA"      # Connected Load
+LOAD_SUB = u"#EFF6EA"        # R-PH ... Total (kVA)
+LOAD_TEXT = u"#375623"       # load headings and kW / kVA values
+METER_GROUP = u"#E7E6E6"     # Proposed Type & No. of kWh Meters
+METER_SUB = u"#F3F3F3"       # 1PH / 3PH / LV/HV/CT
+METER_TEXT = u"#3A3A3A"
 
 LOCATION_FORMAT = u"{name}"         # also {number}, {level}: u"{name} - {number}"
 OVERWRITE_LOCATION = False          # True = replace locations already typed
@@ -125,11 +132,19 @@ SPACE_ONLY_COLUMNS = ("breaker", "mccb", "isolato")
 # Headings written the same way everywhere (key = letters/digits only).
 CANONICAL_HEADINGS = {
     "rphkw": u"R-PH (kW)", "yphkw": u"Y-PH (kW)", "bphkw": u"B-PH (kW)",
-    "totalkw": u"TOTAL (kW)", "totalkva": u"TOTAL (kVA)",
+    "totalkw": u"Total (kW)", "totalkva": u"Total (kVA)",
     "noofruns": u"No of Runs", "noofcores": u"No of Cores",
-    "faultdutyka": u"FAULT DUTY kA", "elcbreq": u"ELCB Req.",
-    "cabletype": u"CABLE TYPE", "circuitno": u"CIRCUIT NO.",
+    "faultdutyka": u"Fault Duty kA", "elcbreq": u"ELCB Req.",
+    "cabletype": u"Cable Type", "circuitno": u"Circuit No.",
 }
+
+# Words that keep their own spelling when headings are re-cased.
+KEEP_WORDS = dict((w.lower(), w) for w in (
+    u"kW", u"kVA", u"kA", u"kWh", u"kVAR", u"mm", u"mm\u00b2", u"TP", u"SP",
+    u"ECC", u"ELCB", u"ACB", u"MCCB", u"MCB", u"RCD", u"RCBO", u"PH", u"1PH",
+    u"3PH", u"LV", u"HV", u"CT", u"SMDB", u"DB", u"MDB", u"MCC", u"TCL",
+    u"IP", u"SPD", u"PFC", u"AHF", u"R", u"Y", u"B", u"A", u"V", u"No"))
+SMALL_WORDS = (u"of", u"in", u"and", u"or", u"at", u"to", u"for")
 SECTION_TITLES = ("incoming", "outgoing")
 LOAD_PARAMS = ("RBS_ELEC_APPARENT_LOAD", "RBS_ELEC_APPARENT_LOAD_PHASEA",
                "RBS_ELEC_APPARENT_LOAD_PHASEB", "RBS_ELEC_APPARENT_LOAD_PHASEC")
@@ -432,6 +447,8 @@ def fix_template(template, log, problems):
     # ---- INCOMING title (like OUTGOING) ----------------------------------
     if INCOMING_TITLE and add_incoming_title(data, cells, note, missing):
         cells = text_cells(data)
+    apply_case(data, note)
+    cells = text_cells(data)
 
     # ---- incomer rows: merge runs ... ECC size, show busbar rating --------
     busbar = None
@@ -482,6 +499,56 @@ def fix_template(template, log, problems):
         plain_cable_sizes(data, note)
 
     template.SetTableData(data)
+
+
+def recase(text):
+    """'CIRCUIT NO.' -> 'Circuit No.', keeping kW, kVA, TP/SP, ECC ..."""
+    if HEADING_CASE == u"keep":
+        return text
+    if HEADING_CASE == u"upper":
+        return u"".join(
+            KEEP_WORDS.get(w.lower(), w.upper()) if w.lower() in KEEP_WORDS
+            and w.lower() not in (u"no", u"a", u"r", u"y", u"b", u"v")
+            else w.upper() for w in re.split(u"([^\\s/()\\-&:.,]+)", text))
+    parts = re.split(u"([^\\s/()\\-&:.,]+)", text)
+    first = True
+    for index, word in enumerate(parts):
+        if index % 2 == 0:
+            continue
+        low = word.lower()
+        if low in KEEP_WORDS:
+            parts[index] = KEEP_WORDS[low]
+        elif low in SMALL_WORDS and not first:
+            parts[index] = low
+        else:
+            parts[index] = word[:1].upper() + word[1:].lower()
+        first = False
+    return u"".join(parts)
+
+
+def apply_case(data, note):
+    count = 0
+    for section_name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        for r in rows(section):
+            kind = row_kind(section, r)
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                text = text_of(section, r, c)
+                key = norm(text)
+                if not text.strip():
+                    continue
+                if kind in ("heading", "title") or key.startswith(
+                        "incomer") or key.startswith("totalconnectedload"):
+                    new = recase(text)
+                    if new != text:
+                        section.SetCellText(r, c, new)
+                        count += 1
+    if count:
+        note(u"{} heading(s) written in {} case".format(count, HEADING_CASE))
 
 
 def row_kind(section, r):
@@ -549,7 +616,7 @@ def style_cell(section, r, c, font=None, size=None, bold=None, align=True):
 def restyle(data, note):
     """Headings: one font / size, bold, centred. Values: one font / size,
     centred. Info block: labels bold, nothing else changed."""
-    groups = {"heading": [], "value": [], "info": []}
+    groups = {"heading": [], "value": [], "info": [], "title": []}
     for _, section_type in SECTIONS[:2]:
         section = data.GetSectionData(section_type)
         if section is None or section.NumberOfRows == 0:
@@ -576,7 +643,10 @@ def restyle(data, note):
         return most_common(fonts), most_common(sizes)
 
     same = SAME_SIZE_TEXT
-    font, size = look(groups["heading"], True) if same else (None, None)
+    vfont, vsize = look(groups["value"], False) if same else (None, None)
+    hfont, hsize = look(groups["heading"], True) if same else (None, None)
+    font, size = vfont or hfont, vsize or hsize     # one size everywhere
+    vfont, vsize = font, size
     count = 0
     for section, r, c in groups["heading"]:
         try:
@@ -585,7 +655,6 @@ def restyle(data, note):
                 count += 1
         except Exception:
             pass
-    vfont, vsize = look(groups["value"], False) if same else (None, None)
     for section, r, c in groups["value"]:
         label = norm(text_of(section, r, c)).startswith("incomer")
         try:
@@ -597,11 +666,17 @@ def restyle(data, note):
         except Exception:
             pass
     for section, r, c in groups["info"]:
-        if norm(text_of(section, r, c)) in INFO_LABELS:
-            try:
-                style_cell(section, r, c, bold=True, align=False)
-            except Exception:
-                pass
+        label = norm(text_of(section, r, c)) in INFO_LABELS
+        try:
+            style_cell(section, r, c, font, size, True if label else None,
+                       align=False)
+        except Exception:
+            pass
+    for section, r, c in groups["title"]:
+        try:
+            style_cell(section, r, c, font, size, True, CENTER_TEXT)
+        except Exception:
+            pass
     note(u"{} heading / value cells given the same font, size and "
          u"centred".format(count))
 
@@ -643,19 +718,20 @@ METER_SUB_KEYS = ("1ph", "3ph", "lvhvct")
 
 
 def heading_colour(key):
+    """(fill, text colour) of a heading cell."""
     if key in LOAD_SUB_KEYS:
-        return LOAD_SUB
+        return LOAD_SUB, LOAD_TEXT
     if key in METER_SUB_KEYS:
-        return METER_SUB
+        return METER_SUB, METER_TEXT
     if key in CABLE_SUB_KEYS or "sizemm" in key:
-        return CABLE_SUB
+        return CABLE_SUB, CABLE_TEXT
     if any(key.startswith(k) for k in METER_GROUP_KEYS):
-        return METER_GROUP
+        return METER_GROUP, METER_TEXT
     if key in LOAD_GROUP_KEYS:
-        return LOAD_GROUP
+        return LOAD_GROUP, LOAD_TEXT
     if key in CABLE_GROUP_KEYS:
-        return CABLE_GROUP
-    return NAVY
+        return CABLE_GROUP, CABLE_TEXT
+    return HEADING_FILL, HEADING_TEXT
 
 
 def load_columns(section):
@@ -693,16 +769,17 @@ def colour(data, note):
                 fill, text, bold = None, None, None
                 if total_row:
                     if key.startswith("totalconnectedload"):
-                        fill, text, bold = NAVY, WHITE, True
+                        fill, text, bold = HEADING_FILL, HEADING_TEXT, True
                         value_after = merged_area(section, r, c)[3] + 1
                     elif value_after is not None and c == value_after:
                         fill, text, bold = HIGHLIGHT_FILL, LABEL_TEXT, True
                     else:
-                        fill, text = NAVY, WHITE
+                        fill, text = HEADING_FILL, HEADING_TEXT
                 elif kind == "heading":
-                    fill, text, bold = heading_colour(key), WHITE, True
+                    fill, text = heading_colour(key)
+                    bold = True
                 elif kind == "title":
-                    fill, text, bold = NAVY, WHITE, True
+                    fill, text, bold = HEADING_FILL, HEADING_TEXT, True
                 elif kind == "info":
                     if key in INFO_LABELS:
                         fill, text = LABEL_FILL, LABEL_TEXT
