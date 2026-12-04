@@ -80,24 +80,28 @@ REAPPLY_TO_SCHEDULES = True         # existing schedules keep their own copy of
                                     # are replaced by the template)
 
 # Colours (hex). COLOURS = False leaves all colours as they are.
+# Option C: one pale blue for headings, yellow only for key values, light
+# green for cells you type in yourself.
 COLOURS = True
-HEADING_FILL = u"#EEF5FC"    # headings, Incoming / Outgoing, total row
+HEADING_FILL = u"#E9F1FA"    # headings, INCOMING / OUTGOING, total row
 HEADING_TEXT = u"#1F3864"
 WHITE = u"#FFFFFF"
-LABEL_FILL = u"#F8F8F8"      # panel info labels, Incomer labels
-LABEL_TEXT = u"#1F2A44"
-INCOMER_FILL = u"#FBFDFF"    # rest of the incomer rows
-HIGHLIGHT_FILL = u"#FFF9E6"  # Busbar cells and the total value
-HIGHLIGHT_TEXT = u"#7F4F00"
-CABLE_GROUP = u"#FEF2EB"     # Busbar / Cable Size, ECC Size
-CABLE_SUB = u"#FFF8F4"       # No of Runs / Cores, Phase / ECC Cable Size
-CABLE_TEXT = u"#833C0C"
-LOAD_GROUP = u"#F1F8ED"      # Connected Load
-LOAD_SUB = u"#F8FCF5"        # R-PH ... Total (kVA)
-LOAD_TEXT = u"#375623"       # load headings and kW / kVA values
-METER_GROUP = u"#F3F3F3"     # Proposed Type & No. of kWh Meters
-METER_SUB = u"#FAFAFA"       # 1PH / 3PH / LV/HV/CT
-METER_TEXT = u"#3A3A3A"
+VALUE_TEXT = u"#000000"
+LABEL_FILL = u"#F4F8FC"      # panel info labels, INCOMER labels
+LABEL_TEXT = u"#1F3864"
+INCOMER_FILL = WHITE         # incomer values filled by Revit
+HIGHLIGHT_FILL = u"#FFF6D9"  # key values: BUSBAR cells and the total
+HIGHLIGHT_TEXT = u"#5C4400"
+MARK_MANUAL = True           # colour the cells you type in yourself
+MANUAL_FILL = u"#EEF7E9"     # light green
+# Column groups - all the same blue in Option C; give them their own colour
+# here if you ever want the groups to stand out.
+CABLE_GROUP = CABLE_SUB = HEADING_FILL
+CABLE_TEXT = HEADING_TEXT
+LOAD_GROUP = LOAD_SUB = HEADING_FILL
+LOAD_TEXT = VALUE_TEXT       # kW / kVA values
+METER_GROUP = METER_SUB = HEADING_FILL
+METER_TEXT = HEADING_TEXT
 
 LOCATION_FORMAT = u"{name}"         # also {number}, {level}: u"{name} - {number}"
 OVERWRITE_LOCATION = False          # True = replace locations already typed
@@ -507,7 +511,7 @@ def fix_template(template, log, problems):
     # ---- alignment, same font / size ------------------------------------
     restyle(data, note)
     if COLOURS:
-        colour(data, note)
+        colour(data, note, template)
     if CABLE_SIZE_PLAIN:
         plain_cable_sizes(data, note)
 
@@ -734,7 +738,7 @@ METER_SUB_KEYS = ("1ph", "3ph", "lvhvct")
 def heading_colour(key):
     """(fill, text colour) of a heading cell."""
     if key in LOAD_SUB_KEYS:
-        return LOAD_SUB, LOAD_TEXT
+        return LOAD_SUB, HEADING_TEXT
     if key in METER_SUB_KEYS:
         return METER_SUB, METER_TEXT
     if key in CABLE_SUB_KEYS or "sizemm" in key:
@@ -742,7 +746,7 @@ def heading_colour(key):
     if any(key.startswith(k) for k in METER_GROUP_KEYS):
         return METER_GROUP, METER_TEXT
     if key in LOAD_GROUP_KEYS:
-        return LOAD_GROUP, LOAD_TEXT
+        return LOAD_GROUP, HEADING_TEXT
     if key in CABLE_GROUP_KEYS:
         return CABLE_GROUP, CABLE_TEXT
     return HEADING_FILL, HEADING_TEXT
@@ -761,8 +765,100 @@ def load_columns(section):
     return found
 
 
-def colour(data, note):
+# Built-in parameters Revit lets you edit but that are not typed per panel
+# (names, numbers, location filled by part 2) - never marked as manual.
+NOT_MANUAL = []
+for _name in ("RBS_ELEC_PANEL_NAME", "RBS_ELEC_PANEL_LOCATION_PARAM",
+              "RBS_ELEC_CIRCUIT_NUMBER", "RBS_ELEC_NUMBER_OF_POLES",
+              "RBS_ELEC_VOLTAGE", "RBS_ELEC_PANEL_SUPPLY_FROM_PARAM",
+              "RBS_ELEC_PANEL_FEED_PARAM"):
+    try:
+        NOT_MANUAL.append(int(getattr(DB.BuiltInParameter, _name)))
+    except Exception:
+        pass
+EDITABLE_BUILTINS = []
+for _name in ("RBS_ELEC_CIRCUIT_NAME", "RBS_ELEC_CIRCUIT_RATING_PARAM",
+              "RBS_ELEC_CIRCUIT_NOTES_PARAM", "RBS_ELEC_CIRCUIT_FRAME_PARAM",
+              "RBS_ELEC_PANEL_MCB_RATING_PARAM", "ALL_MODEL_INSTANCE_COMMENTS"):
+    try:
+        EDITABLE_BUILTINS.append(int(getattr(DB.BuiltInParameter, _name)))
+    except Exception:
+        pass
+
+
+class ManualCheck(object):
+    """Tells whether a cell shows a parameter you type in yourself: asked
+    from a real panel / circuit that uses the template (parameter not
+    read-only), else guessed (shared / project parameters are typed)."""
+
+    def __init__(self, template):
+        self.panel, self.circuit, self.cache = None, None, {}
+        if template is None:
+            return
+        try:
+            for view in DB.FilteredElementCollector(doc).OfClass(
+                    PanelScheduleView):
+                if view.IsPanelScheduleTemplate() or \
+                        id_value(view.GetTemplate()) != id_value(template.Id):
+                    continue
+                panel = doc.GetElement(view.GetPanel())
+                if panel is None:
+                    continue
+                self.panel = panel
+                for circuit in panel.MEPModel.GetAssignedElectricalSystems():
+                    self.circuit = circuit
+                    break
+                if self.circuit is not None:
+                    break
+        except Exception:
+            pass
+
+    def ids(self, section, r, c):
+        try:
+            cell_type = section.GetCellType(r, c)
+            if cell_type == DB.CellType.CombinedParameter:
+                return [id_value(p.ParamId)
+                        for p in section.GetCellCombinedParameters(r, c)]
+            if cell_type in (DB.CellType.Parameter, DB.CellType.Inherited):
+                pid = section.GetCellParamId(r, c)
+                if is_valid(pid):
+                    return [id_value(pid)]
+        except Exception:
+            pass
+        return []
+
+    def one(self, body, value):
+        key = (body, value)
+        if key in self.cache:
+            return self.cache[key]
+        result = None
+        if value in NOT_MANUAL:
+            result = False
+        else:
+            element = self.circuit if body else self.panel
+            if element is not None:
+                try:
+                    for parameter in element.Parameters:
+                        if id_value(parameter.Id) == value:
+                            result = not parameter.IsReadOnly
+                            break
+                except Exception:
+                    pass
+            if result is None:
+                result = value > 0 or value in EDITABLE_BUILTINS
+        self.cache[key] = result
+        return result
+
+    def __call__(self, section_name, section, r, c):
+        if not MARK_MANUAL:
+            return False
+        return any(self.one(section_name == "Body", value)
+                   for value in self.ids(section, r, c))
+
+
+def colour(data, note, template=None):
     count = 0
+    manual = ManualCheck(template)
     body_load = columns_for(body_columns_by_heading(data), LOAD_SUB_KEYS)
     for section_name, section_type in SECTIONS:
         section = data.GetSectionData(section_type)
@@ -786,7 +882,7 @@ def colour(data, note):
                         fill, text, bold = HEADING_FILL, HEADING_TEXT, True
                         value_after = merged_area(section, r, c)[3] + 1
                     elif value_after is not None and c == value_after:
-                        fill, text, bold = HIGHLIGHT_FILL, LABEL_TEXT, True
+                        fill, text, bold = HIGHLIGHT_FILL, HIGHLIGHT_TEXT, True
                     else:
                         fill, text = HEADING_FILL, HEADING_TEXT
                 elif kind == "heading":
@@ -797,8 +893,10 @@ def colour(data, note):
                 elif kind == "info":
                     if key in INFO_LABELS:
                         fill, text = LABEL_FILL, LABEL_TEXT
+                    elif manual(section_name, section, r, c):
+                        fill, text = MANUAL_FILL, VALUE_TEXT
                     else:
-                        fill = WHITE
+                        fill, text = WHITE, VALUE_TEXT
                 elif incomer:
                     if key.startswith("incomer"):
                         fill, text = LABEL_FILL, LABEL_TEXT
@@ -806,11 +904,24 @@ def colour(data, note):
                             section.GetCellType(r, c) == \
                             DB.CellType.CombinedParameter:
                         fill, text, bold = HIGHLIGHT_FILL, HIGHLIGHT_TEXT, True
+                    elif c in own_load:
+                        fill, text = INCOMER_FILL, LOAD_TEXT
+                    elif manual(section_name, section, r, c):
+                        fill, text = MANUAL_FILL, VALUE_TEXT
                     else:
-                        fill = INCOMER_FILL
-                        text = LOAD_TEXT if c in own_load else None
-                elif kind == "value" and c in own_load:
-                    text = LOAD_TEXT
+                        fill, text = INCOMER_FILL, VALUE_TEXT
+                elif kind == "value":
+                    if c in own_load:
+                        fill, text = WHITE, LOAD_TEXT
+                    elif merged_area(section, r, c)[3] > c and \
+                            section.GetCellType(r, c) == \
+                            DB.CellType.CombinedParameter and \
+                            section_name != "Body":
+                        fill, text, bold = HIGHLIGHT_FILL, HIGHLIGHT_TEXT, True
+                    elif manual(section_name, section, r, c):
+                        fill, text = MANUAL_FILL, VALUE_TEXT
+                    else:
+                        fill, text = WHITE, VALUE_TEXT
                 else:
                     continue
                 try:
