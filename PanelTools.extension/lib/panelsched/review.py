@@ -18,7 +18,12 @@
 #                           to "Busbar Rating")
 #     * Text alignment   -> headings and values centred (H + V), double
 #                           spaces removed ("Y-PH   (kW)" -> "Y-PH (kW)").
-#                           The panel information block stays as it is.
+#     * Same text size   -> every heading gets the same font, size and bold
+#                           (R-PH / Y-PH / B-PH / TOTAL no longer differ),
+#                           every value the same font and size; panel
+#                           information labels bold, values left as they are
+#     * INCOMING title   -> above the incomer table, looks like OUTGOING
+#     * Cable sizes      -> "95" instead of "95.00 mm" (heading says mm²)
 #
 #   PART 2 - SCHEDULES (panel schedules you pick, i.e. the real data)
 #     * Panel Location   -> filled from the room / space the panel stands in
@@ -47,6 +52,12 @@ PHASE_CABLE_HEADING = u"Phase Cable Size (mm²)"
 ECC_CABLE_HEADING = u"ECC Cable Size (mm²)"
 INCOMER_BUSBAR_PREFIX = u"BUSBAR "  # text in front of the busbar rating
 CENTER_TEXT = True                  # centre headings and values
+SAME_SIZE_TEXT = True               # one font + size for all headings (bold)
+                                    # and one for all values - the size most
+                                    # cells already use is taken
+INCOMING_TITLE = u"INCOMING"        # title above the incomer table, styled
+                                    # like OUTGOING (u"" = no title)
+CABLE_SIZE_PLAIN = True             # cable sizes as "95", not "95.00 mm"
 
 LOCATION_FORMAT = u"{name}"         # also {number}, {level}: u"{name} - {number}"
 OVERWRITE_LOCATION = False          # True = replace locations already typed
@@ -88,6 +99,15 @@ SPARE_COLUMNS = ("noofruns", "noofcores", "sizemm", "cabletype",
                  "faultduty", "elcb", "rphkw", "yphkw", "bphkw",
                  "totalkw", "totalkva")
 SPACE_ONLY_COLUMNS = ("breaker", "mccb", "isolato")
+# Headings written the same way everywhere (key = letters/digits only).
+CANONICAL_HEADINGS = {
+    "rphkw": u"R-PH (kW)", "yphkw": u"Y-PH (kW)", "bphkw": u"B-PH (kW)",
+    "totalkw": u"TOTAL (kW)", "totalkva": u"TOTAL (kVA)",
+    "noofruns": u"No of Runs", "noofcores": u"No of Cores",
+    "faultdutyka": u"FAULT DUTY kA", "elcbreq": u"ELCB Req.",
+    "cabletype": u"CABLE TYPE", "circuitno": u"CIRCUIT NO.",
+}
+SECTION_TITLES = ("incoming", "outgoing")
 LOAD_PARAMS = ("RBS_ELEC_APPARENT_LOAD", "RBS_ELEC_APPARENT_LOAD_PHASEA",
                "RBS_ELEC_APPARENT_LOAD_PHASEB", "RBS_ELEC_APPARENT_LOAD_PHASEC")
 
@@ -375,13 +395,20 @@ def fix_template(template, log, problems):
                 set_text(section, row, c, new)
                 note(u"'{}' -> '{}'".format(text.replace(u"\n", u" "), new))
 
-    # tidy double spaces ("Y-PH   (kW)")
+    # tidy double spaces ("Y-PH   (kW)"), same wording everywhere
     for name_, section, r, c, text in text_cells(data):
-        tidy = u"\n".join(re.sub(u"[ \t]{2,}", u" ", line).strip()
-                          for line in text.split(u"\n"))
+        tidy = u" ".join(re.sub(u"[ \t]{2,}", u" ", line).strip()
+                         for line in text.split(u"\n")).strip()
+        tidy = CANONICAL_HEADINGS.get(norm(tidy), tidy)
         if tidy != text:
             section.SetCellText(r, c, tidy)
+            if norm(tidy) in CANONICAL_HEADINGS:
+                note(u"'{}' -> '{}'".format(text.replace(u"\n", u" "), tidy))
     cells = text_cells(data)
+
+    # ---- INCOMING title (like OUTGOING) ----------------------------------
+    if INCOMING_TITLE and add_incoming_title(data, cells, note, missing):
+        cells = text_cells(data)
 
     # ---- incomer rows: merge runs ... ECC size, show busbar rating --------
     busbar = None
@@ -424,30 +451,262 @@ def fix_template(template, log, problems):
             missing(u"'{}': busbar rating could not be placed".format(
                 text.strip()))
 
-    # ---- alignment ---------------------------------------------------------
-    if CENTER_TEXT:
-        count = 0
-        for section_name, section_type in SECTIONS[:2]:
-            section = data.GetSectionData(section_type)
-            if section is None or section.NumberOfRows == 0:
-                continue
-            for r in rows(section):
-                row_texts = [norm(text_of(section, r, c)) for c in cols(section)]
-                if any(t in INFO_LABELS for t in row_texts):
-                    continue          # panel information row - keep as is
-                for c in cols(section):
-                    if is_child(section, r, c):
-                        continue
-                    if norm(text_of(section, r, c)).startswith("incomer"):
-                        continue
-                    try:
-                        if center(section, r, c):
-                            count += 1
-                    except Exception:
-                        pass
-        note(u"{} heading / value cells centred".format(count))
+    # ---- alignment, same font / size ------------------------------------
+    restyle(data, note)
+    if CABLE_SIZE_PLAIN:
+        plain_cable_sizes(data, note)
 
     template.SetTableData(data)
+
+
+def row_kind(section, r):
+    """'info', 'title', 'heading', 'value' or 'empty'."""
+    texts, has_param = [], False
+    for c in cols(section):
+        if is_child(section, r, c):
+            continue
+        try:
+            cell_type = section.GetCellType(r, c)
+        except Exception:
+            continue
+        if cell_type == DB.CellType.Text:
+            text = norm(section.GetCellText(r, c))
+            if text:
+                texts.append(text)
+        elif cell_type in (DB.CellType.Parameter, DB.CellType.Inherited,
+                           DB.CellType.CombinedParameter,
+                           DB.CellType.CalculatedValue):
+            has_param = True
+    if any(t in INFO_LABELS for t in texts):
+        return "info"
+    if has_param or any(t.startswith("incomer") for t in texts):
+        return "value"
+    if len(texts) == 1 and texts[0] in SECTION_TITLES:
+        return "title"
+    return "heading" if texts else "empty"
+
+
+def most_common(values):
+    counts = {}
+    for value in values:
+        if value is not None:
+            counts[value] = counts.get(value, 0) + 1
+    return max(counts, key=counts.get) if counts else None
+
+
+def style_cell(section, r, c, font=None, size=None, bold=None, align=True):
+    try:
+        if not section.AllowOverrideCellStyle(r, c):
+            return False
+    except Exception:
+        pass
+    style = section.GetTableCellStyle(r, c)
+    options = style.GetCellStyleOverrideOptions()
+    if font:
+        style.FontName = font
+        options.Font = True
+    if size:
+        style.TextSize = size
+        options.FontSize = True
+    if bold is not None:
+        style.IsFontBold = bold
+        options.Bold = True
+    if align:
+        style.FontHorizontalAlignment = DB.HorizontalAlignmentStyle.Center
+        style.FontVerticalAlignment = DB.VerticalAlignmentStyle.Middle
+        options.HorizontalAlignment = True
+        options.VerticalAlignment = True
+    style.SetCellStyleOverrideOptions(options)
+    section.SetCellStyle(r, c, style)
+    return True
+
+
+def restyle(data, note):
+    """Headings: one font / size, bold, centred. Values: one font / size,
+    centred. Info block: labels bold, nothing else changed."""
+    groups = {"heading": [], "value": [], "info": []}
+    for _, section_type in SECTIONS[:2]:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        for r in rows(section):
+            kind = row_kind(section, r)
+            if kind not in groups:
+                continue
+            for c in cols(section):
+                if not is_child(section, r, c):
+                    groups[kind].append((section, r, c))
+
+    def look(cells, with_text_only):
+        fonts, sizes = [], []
+        for section, r, c in cells:
+            if with_text_only and not text_of(section, r, c).strip():
+                continue
+            try:
+                style = section.GetTableCellStyle(r, c)
+                fonts.append(style.FontName)
+                sizes.append(round(style.TextSize, 9))
+            except Exception:
+                pass
+        return most_common(fonts), most_common(sizes)
+
+    same = SAME_SIZE_TEXT
+    font, size = look(groups["heading"], True) if same else (None, None)
+    count = 0
+    for section, r, c in groups["heading"]:
+        try:
+            if style_cell(section, r, c, font, size, True if same else None,
+                          CENTER_TEXT):
+                count += 1
+        except Exception:
+            pass
+    vfont, vsize = look(groups["value"], False) if same else (None, None)
+    for section, r, c in groups["value"]:
+        label = norm(text_of(section, r, c)).startswith("incomer")
+        try:
+            if label:
+                style_cell(section, r, c, vfont, vsize, True, False)
+            elif style_cell(section, r, c, vfont, vsize,
+                            False if same else None, CENTER_TEXT):
+                count += 1
+        except Exception:
+            pass
+    for section, r, c in groups["info"]:
+        if norm(text_of(section, r, c)) in INFO_LABELS:
+            try:
+                style_cell(section, r, c, bold=True, align=False)
+            except Exception:
+                pass
+    note(u"{} heading / value cells given the same font, size and "
+         u"centred".format(count))
+
+
+def add_incoming_title(data, cells, note, missing):
+    if any(norm(cell[4]) == norm(INCOMING_TITLE) for cell in cells):
+        return False
+    incomers = [cell for cell in cells if norm(cell[4]).startswith("incomer")]
+    if not incomers:
+        return False
+    _, section, first, _, _ = min(incomers, key=lambda cell: cell[2])
+    heads = [cell for cell in cells if cell[1] is section and cell[2] < first
+             and norm(cell[4]) == "circuitno"]
+    if not heads:
+        missing(u"INCOMING title: no 'CIRCUIT NO.' heading above the "
+                u"incomers")
+        return False
+    head = max(heads, key=lambda cell: cell[2])
+    top = merged_area(section, head[2], head[3])[0]
+    target = top - 1
+    usable = target >= section.FirstRowNumber and \
+        row_kind(section, target) == "empty" and all(
+            merged_area(section, target, c)[0] == target ==
+            merged_area(section, target, c)[2] for c in cols(section))
+    if not usable:
+        try:
+            if not section.CanInsertRow(top):
+                raise ValueError("Revit does not allow a row here")
+            section.InsertRow(top)
+            target = top
+        except Exception as error:
+            missing(u"INCOMING title: could not add a row - {}".format(error))
+            return False
+    first_col, last_col = section.FirstColumnNumber, section.LastColumnNumber
+    for c in cols(section):
+        try:
+            section.ClearCell(target, c)
+        except Exception:
+            pass
+    try:
+        section.MergeCells(DB.TableMergedCell(target, first_col, target,
+                                              last_col))
+    except Exception:
+        pass
+    set_text(section, target, first_col, INCOMING_TITLE)
+    outgoing = [cell for cell in cells if norm(cell[4]) == "outgoing"]
+    try:
+        if outgoing:
+            style = outgoing[0][1].GetTableCellStyle(outgoing[0][2],
+                                                     outgoing[0][3])
+            section.SetCellStyle(target, first_col, style)
+        else:
+            style_cell(section, target, first_col, bold=True)
+    except Exception:
+        pass
+    note(u"'{}' title added above the incomer table".format(INCOMING_TITLE))
+    return True
+
+
+def cell_spec(section, r, c):
+    """Data type (spec) of the parameter in a cell, when Revit tells it."""
+    try:
+        element = doc.GetElement(section.GetCellParamId(r, c))
+        return element.GetDefinition().GetDataType()
+    except Exception:
+        return None
+
+
+def plain_cable_sizes(data, note):
+    """Phase / ECC cable size cells show the number only ('95')."""
+    body = data.GetSectionData(DB.SectionType.Body)
+    if body is None or body.NumberOfRows == 0:
+        return
+    columns = columns_for(body_columns_by_heading(data), ("sizemm",))
+    targets = []
+    for r in rows(body):
+        for c in sorted(columns):
+            try:
+                if body.GetCellType(r, c) in (DB.CellType.Parameter,
+                                              DB.CellType.Inherited):
+                    targets.append((body, r, c))
+            except Exception:
+                pass
+    count = 0
+    for section, r, c in targets:
+        try:
+            if not section.IsCellFormattable(r, c):
+                continue
+            options = section.GetCellFormatOptions(r, c, doc)
+            unit = None
+            try:
+                unit = options.GetUnitTypeId()
+            except Exception:
+                pass
+            candidates = [unit] if unit is not None and \
+                not unit.Empty() else []
+            candidates += [DB.UnitTypeId.SquareMillimeters,
+                           DB.UnitTypeId.Millimeters]
+            spec = cell_spec(section, r, c)
+            if spec is not None:
+                fitting = []
+                for candidate in candidates:
+                    try:
+                        if DB.UnitUtils.IsValidUnit(spec, candidate):
+                            fitting.append(candidate)
+                    except Exception:
+                        pass
+                candidates = fitting
+            for candidate in candidates:
+                try:
+                    options = section.GetCellFormatOptions(r, c, doc)
+                    options.UseDefault = False
+                    options.SetUnitTypeId(candidate)
+                    options.Accuracy = 0.1        # 2.5 stays 2.5
+                    try:
+                        options.SuppressTrailingZeros = True   # 95 not 95.0
+                    except Exception:
+                        pass
+                    options.SetSymbolTypeId(DB.ForgeTypeId())
+                    section.SetCellFormatOptions(r, c, options)
+                    count += 1
+                    break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+    if count:
+        note(u"{} cable size cell(s) show the number only".format(count))
+    elif targets:
+        note(u"cable size cells are text - typed values are shown as typed")
 
 
 def run_templates():
