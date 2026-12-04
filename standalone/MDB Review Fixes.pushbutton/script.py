@@ -67,6 +67,23 @@ INCOMING_TITLE = u"INCOMING"        # title above the incomer table, styled
                                     # like OUTGOING (u"" = no title)
 CABLE_SIZE_PLAIN = True             # cable sizes as "95", not "95.00 mm"
 
+# Colours (hex). COLOURS = False leaves all colours as they are.
+COLOURS = True
+NAVY = u"#1F3864"            # headings, INCOMING / OUTGOING, total row
+WHITE = u"#FFFFFF"
+LABEL_FILL = u"#D6DCE4"      # panel info labels, INCOMER labels
+LABEL_TEXT = u"#1F2A44"
+INCOMER_FILL = u"#F2F5FA"    # rest of the incomer rows
+HIGHLIGHT_FILL = u"#FFF2CC"  # BUSBAR cells and the total value
+HIGHLIGHT_TEXT = u"#7F4F00"
+CABLE_GROUP = u"#7F4F00"     # BUSBAR / CABLE SIZE, ECC SIZE
+CABLE_SUB = u"#A66A00"       # No of Runs / Cores, Phase / ECC Cable Size
+LOAD_GROUP = u"#375623"      # CONNECTED LOAD
+LOAD_SUB = u"#548235"        # R-PH ... TOTAL (kVA)
+LOAD_TEXT = u"#2E5E1E"       # kW / kVA values
+METER_GROUP = u"#3A3A3A"     # PROPOSED TYPE & NO. OF kWh METERS
+METER_SUB = u"#595959"       # 1PH / 3PH / LV/HV/CT
+
 LOCATION_FORMAT = u"{name}"         # also {number}, {level}: u"{name} - {number}"
 OVERWRITE_LOCATION = False          # True = replace locations already typed
 SPARE_SPACE_TEXT = u"-"             # shown in text cells of spare/space rows
@@ -461,6 +478,8 @@ def fix_template(template, log, problems):
 
     # ---- alignment, same font / size ------------------------------------
     restyle(data, note)
+    if COLOURS:
+        colour(data, note)
     if CABLE_SIZE_PLAIN:
         plain_cable_sizes(data, note)
 
@@ -587,6 +606,130 @@ def restyle(data, note):
                 pass
     note(u"{} heading / value cells given the same font, size and "
          u"centred".format(count))
+
+
+def to_color(text):
+    text = text.lstrip(u"#")
+    return DB.Color(int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16))
+
+
+def paint(section, r, c, fill=None, text=None, bold=None):
+    try:
+        if not section.AllowOverrideCellStyle(r, c):
+            return False
+    except Exception:
+        pass
+    style = section.GetTableCellStyle(r, c)
+    options = style.GetCellStyleOverrideOptions()
+    if fill:
+        style.BackgroundColor = to_color(fill)
+        options.BackgroundColor = True
+    if text:
+        style.TextColor = to_color(text)
+        options.FontColor = True
+    if bold is not None:
+        style.IsFontBold = bold
+        options.Bold = True
+    style.SetCellStyleOverrideOptions(options)
+    section.SetCellStyle(r, c, style)
+    return True
+
+
+CABLE_GROUP_KEYS = ("busbarcablesize", "eccsize", "cablesize")
+CABLE_SUB_KEYS = ("noofruns", "noofcores", "phasecablesizemm",
+                  "ecccablesizemm", "sizemm")
+LOAD_GROUP_KEYS = ("connectedload",)
+LOAD_SUB_KEYS = ("rphkw", "yphkw", "bphkw", "totalkw", "totalkva")
+METER_GROUP_KEYS = ("proposedtype",)
+METER_SUB_KEYS = ("1ph", "3ph", "lvhvct")
+
+
+def heading_colour(key):
+    if key in LOAD_SUB_KEYS:
+        return LOAD_SUB
+    if key in METER_SUB_KEYS:
+        return METER_SUB
+    if key in CABLE_SUB_KEYS or "sizemm" in key:
+        return CABLE_SUB
+    if any(key.startswith(k) for k in METER_GROUP_KEYS):
+        return METER_GROUP
+    if key in LOAD_GROUP_KEYS:
+        return LOAD_GROUP
+    if key in CABLE_GROUP_KEYS:
+        return CABLE_GROUP
+    return NAVY
+
+
+def load_columns(section):
+    """Columns under R-PH ... TOTAL (kVA) headings in this section."""
+    found = set()
+    for r in rows(section):
+        for c in cols(section):
+            if is_child(section, r, c):
+                continue
+            if norm(text_of(section, r, c)) in LOAD_SUB_KEYS:
+                _, left, _, right = merged_area(section, r, c)
+                found.update(range(left, right + 1))
+    return found
+
+
+def colour(data, note):
+    count = 0
+    body_load = columns_for(body_columns_by_heading(data), LOAD_SUB_KEYS)
+    for section_name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        own_load = load_columns(section) if section_name != "Body" \
+            else body_load
+        for r in rows(section):
+            kind = row_kind(section, r)
+            texts = [norm(text_of(section, r, c)) for c in cols(section)]
+            total_row = any(t.startswith("totalconnectedload") for t in texts)
+            incomer = any(t.startswith("incomer") for t in texts)
+            value_after = None
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                key = norm(text_of(section, r, c))
+                fill, text, bold = None, None, None
+                if total_row:
+                    if key.startswith("totalconnectedload"):
+                        fill, text, bold = NAVY, WHITE, True
+                        value_after = merged_area(section, r, c)[3] + 1
+                    elif value_after is not None and c == value_after:
+                        fill, text, bold = HIGHLIGHT_FILL, LABEL_TEXT, True
+                    else:
+                        fill, text = NAVY, WHITE
+                elif kind == "heading":
+                    fill, text, bold = heading_colour(key), WHITE, True
+                elif kind == "title":
+                    fill, text, bold = NAVY, WHITE, True
+                elif kind == "info":
+                    if key in INFO_LABELS:
+                        fill, text = LABEL_FILL, LABEL_TEXT
+                    else:
+                        fill = WHITE
+                elif incomer:
+                    if key.startswith("incomer"):
+                        fill, text = LABEL_FILL, LABEL_TEXT
+                    elif merged_area(section, r, c)[3] > c and \
+                            section.GetCellType(r, c) == \
+                            DB.CellType.CombinedParameter:
+                        fill, text, bold = HIGHLIGHT_FILL, HIGHLIGHT_TEXT, True
+                    else:
+                        fill = INCOMER_FILL
+                        text = LOAD_TEXT if c in own_load else None
+                elif kind == "value" and c in own_load:
+                    text = LOAD_TEXT
+                else:
+                    continue
+                try:
+                    if paint(section, r, c, fill, text, bold):
+                        count += 1
+                except Exception:
+                    pass
+    note(u"{} cell(s) coloured".format(count))
 
 
 def add_incoming_title(data, cells, note, missing):
