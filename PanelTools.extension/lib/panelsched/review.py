@@ -47,19 +47,21 @@ VOLTAGE_TEXT = u"400/230 V"         # u"" = leave the voltage cell alone
 IP_RATING_TEXT = u"IP41"            # u"" = leave alone
 FAULT_RATING = u"clear"             # u"clear" | u"keep" | text, e.g. u"50 kA"
 POLES_HEADING = u"TP/SP"
-BREAKER_HEADING = u"Breaker Rating (A)"
-PHASE_CABLE_HEADING = u"Phase Cable Size (mm²)"
-ECC_CABLE_HEADING = u"ECC Cable Size (mm²)"
-INCOMER_BUSBAR_PREFIX = u"Busbar "  # text in front of the busbar rating
+BREAKER_HEADING = u"BREAKER RATING (A)"
+PHASE_CABLE_HEADING = u"PHASE CABLE SIZE (mm²)"
+ECC_CABLE_HEADING = u"ECC CABLE SIZE (mm²)"
+INCOMER_BUSBAR_PREFIX = u"BUSBAR "  # text in front of the busbar rating
 CENTER_TEXT = True                  # centre headings and values
-HEADING_CASE = u"title"             # u"title" = Circuit No., Breaker Rating (A)
-                                    # u"upper" = CIRCUIT NO.   u"keep" = as is
+HEADING_CASE = u"upper"             # u"upper" = CIRCUIT NO., PANEL TAG NO.
+                                    # u"title" = Circuit No.   u"keep" = as is
+                                    # (headings, titles, INCOMER and panel
+                                    # information labels)
                                     # (kW, kVA, kA, mm\u00b2, TP/SP, ECC, ELCB ...
                                     # always keep their own spelling)
 SAME_SIZE_TEXT = True               # one font + size for all headings (bold)
                                     # and values - ONE size for the whole
                                     # table (the size most values use)
-INCOMING_TITLE = u"Incoming"        # title above the incomer table, styled
+INCOMING_TITLE = u"INCOMING"        # title above the incomer table, styled
                                     # like OUTGOING (u"" = no title)
 CABLE_SIZE_PLAIN = True             # cable sizes as "95", not "95.00 mm"
 
@@ -144,6 +146,8 @@ KEEP_WORDS = dict((w.lower(), w) for w in (
     u"ECC", u"ELCB", u"ACB", u"MCCB", u"MCB", u"RCD", u"RCBO", u"PH", u"1PH",
     u"3PH", u"LV", u"HV", u"CT", u"SMDB", u"DB", u"MDB", u"MCC", u"TCL",
     u"IP", u"SPD", u"PFC", u"AHF", u"R", u"Y", u"B", u"A", u"V", u"No"))
+UNIT_WORDS = dict((w.lower(), w) for w in (     # kept in capitals mode
+    u"kW", u"kVA", u"kA", u"kWh", u"kVAR", u"mm", u"mm\u00b2"))
 SMALL_WORDS = (u"of", u"in", u"and", u"or", u"at", u"to", u"for")
 SECTION_TITLES = ("incoming", "outgoing")
 LOAD_PARAMS = ("RBS_ELEC_APPARENT_LOAD", "RBS_ELEC_APPARENT_LOAD_PHASEA",
@@ -437,7 +441,8 @@ def fix_template(template, log, problems):
     for name_, section, r, c, text in text_cells(data):
         tidy = u" ".join(re.sub(u"[ \t]{2,}", u" ", line).strip()
                          for line in text.split(u"\n")).strip()
-        tidy = CANONICAL_HEADINGS.get(norm(tidy), tidy)
+        if norm(tidy) in CANONICAL_HEADINGS:
+            tidy = recase(CANONICAL_HEADINGS[norm(tidy)])
         if tidy != text:
             section.SetCellText(r, c, tidy)
             if norm(tidy) in CANONICAL_HEADINGS:
@@ -506,10 +511,10 @@ def recase(text):
     if HEADING_CASE == u"keep":
         return text
     if HEADING_CASE == u"upper":
+        parts = re.split(u"([^\\s/()\\-&:.,]+)", text)
         return u"".join(
-            KEEP_WORDS.get(w.lower(), w.upper()) if w.lower() in KEEP_WORDS
-            and w.lower() not in (u"no", u"a", u"r", u"y", u"b", u"v")
-            else w.upper() for w in re.split(u"([^\\s/()\\-&:.,]+)", text))
+            UNIT_WORDS.get(w.lower(), w.upper()) if i % 2 else w
+            for i, w in enumerate(parts))
     parts = re.split(u"([^\\s/()\\-&:.,]+)", text)
     first = True
     for index, word in enumerate(parts):
@@ -541,7 +546,8 @@ def apply_case(data, note):
                 key = norm(text)
                 if not text.strip():
                     continue
-                if kind in ("heading", "title") or key.startswith(
+                if kind in ("heading", "title") or (
+                        kind == "info" and key in INFO_LABELS) or key.startswith(
                         "incomer") or key.startswith("totalconnectedload"):
                     new = recase(text)
                     if new != text:
