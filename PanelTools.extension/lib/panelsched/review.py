@@ -1115,6 +1115,48 @@ def clear_parameter(parameter):
         return False
 
 
+def search_points(panel):
+    """Points around the panel. A wall-hosted panel's insertion point is
+    often inside the wall, just outside the room - so also look in front
+    of / behind it, around it and at its level."""
+    bases = []
+    try:
+        bases.append(panel.Location.Point)
+    except Exception:
+        pass
+    try:
+        box = panel.get_BoundingBox(None)
+        bases.append((box.Min + box.Max) * 0.5)
+    except Exception:
+        pass
+    if not bases:
+        return []
+    directions = []
+    try:
+        facing = panel.FacingOrientation
+        directions += [facing, facing.Negate()]
+    except Exception:
+        pass
+    directions += [DB.XYZ(1, 0, 0), DB.XYZ(-1, 0, 0),
+                   DB.XYZ(0, 1, 0), DB.XYZ(0, -1, 0)]
+    heights = []
+    try:
+        level = doc.GetElement(panel.LevelId)
+        heights.append(level.Elevation + 1.0)
+    except Exception:
+        pass
+    points = []
+    for base in bases:
+        zs = [base.Z, base.Z + 1.0] + heights
+        for z in zs:
+            centre = DB.XYZ(base.X, base.Y, z)
+            points.append(centre)
+            for distance in (0.5, 1.0, 2.0):       # feet
+                for direction in directions:
+                    points.append(centre + direction * distance)
+    return points
+
+
 def find_room(panel):
     """Room or space the panel stands in (this model, then linked models)."""
     for attr in ("Space", "Room"):
@@ -1124,32 +1166,53 @@ def find_room(panel):
                 return found
         except Exception:
             pass
+    points = search_points(panel)
+    phases = []
     try:
-        point = panel.Location.Point
+        phases.append(doc.GetElement(panel.CreatedPhaseId))
     except Exception:
-        return None
-    points = [point, point + DB.XYZ(0, 0, 1.0), point - DB.XYZ(0, 0, 1.0)]
+        pass
     for p in points:
         for getter in ("GetSpaceAtPoint", "GetRoomAtPoint"):
-            try:
-                found = getattr(doc, getter)(p)
-                if found is not None:
-                    return found
-            except Exception:
-                pass
+            for phase in [None] + phases:
+                try:
+                    method = getattr(doc, getter)
+                    found = method(p) if phase is None else method(p, phase)
+                    if found is not None:
+                        return found
+                except Exception:
+                    pass
     for link in DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance):
         link_doc = link.GetLinkDocument()
         if link_doc is None:
             continue
         inverse = link.GetTotalTransform().Inverse
+        link_phases = [None]
+        try:
+            link_phases += list(link_doc.Phases)[::-1]   # newest first
+        except Exception:
+            pass
         for p in points:
-            try:
-                found = link_doc.GetRoomAtPoint(inverse.OfPoint(p))
-                if found is not None:
-                    return found
-            except Exception:
-                pass
+            local = inverse.OfPoint(p)
+            for phase in link_phases:
+                try:
+                    found = link_doc.GetRoomAtPoint(local) if phase is None \
+                        else link_doc.GetRoomAtPoint(local, phase)
+                    if found is not None:
+                        return found
+                except Exception:
+                    pass
     return None
+
+
+def link_summary():
+    loaded, unloaded = 0, 0
+    for link in DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance):
+        if link.GetLinkDocument() is None:
+            unloaded += 1
+        else:
+            loaded += 1
+    return loaded, unloaded
 
 
 def room_text(room):
@@ -1185,8 +1248,16 @@ def fix_schedule(view, log, problems):
                 (OVERWRITE_LOCATION or is_empty(location)):
             room = find_room(panel)
             if room is None:
-                problems.append(u"{}: panel is not inside a room / space - "
-                                u"location left empty".format(label))
+                loaded, unloaded = link_summary()
+                problems.append(
+                    u"{}: no room / space found at the panel - location left "
+                    u"empty (searched this model and {} loaded linked "
+                    u"model(s){}). Check the panel is inside a room in the "
+                    u"architectural model, or type the location in the "
+                    u"panel's Location parameter".format(
+                        label, loaded,
+                        u", {} link(s) NOT loaded - load them".format(unloaded)
+                        if unloaded else u""))
             else:
                 text = room_text(room)
                 if text and text != (location.AsString() or u""):
