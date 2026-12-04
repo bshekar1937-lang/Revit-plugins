@@ -12,7 +12,16 @@ __doc__ = (
 # PANEL CABLE ROUTE PRO  -  source panel to destination, along the trays
 # -----------------------------------------------------------------------------
 # What it measures
-#   Total length = tray route + detail line route + drops
+#   Total length = tray route + riser + branch + drops
+#
+#   riser        : going to another level, the route rises / drops through
+#                  the nearest shaft (shaft opening, or a room / space named
+#                  shaft / riser, or a modelled vertical tray). The level
+#                  difference is added.
+#   branch       : where the cable leaves the tray. By default it leaves the
+#                  nearest tray on the equipment's level at the point nearest
+#                  the equipment and runs straight to it. A detail line drawn
+#                  to the equipment overrides that, and is followed instead.
 #
 #   tray route   : along the cable tray centre lines and through the tray
 #                  fittings (elbows and tees measured to their corner point).
@@ -100,6 +109,14 @@ TOP_LEVEL_HEIGHT_MM = 10000.0
 
 TRAY_SPACE = "T"            # trays and fittings live in 3D
 
+# The branch leaves the NEAREST tray. Trays up to this much further away are
+# offered too, so a route can use the main tray run when the nearest tray is
+# a short stub that does not connect to anything.
+BRANCH_SLACK_MM = 3000.0
+
+# Rooms / spaces whose name contains one of these are treated as shafts.
+SHAFT_WORDS = ("shaft", "riser")
+
 DEFAULT_SETTINGS = {
     "dest_feeds": "1",          # panels / boards fed by the source panel
     "dest_equipment": "1",      # mechanical, specialty, generic equipment
@@ -107,7 +124,8 @@ DEFAULT_SETTINGS = {
     "dest_other": "0",          # lights, sockets and other devices
     "tolerance": "100",         # tray ends this close are joined, mm
     "bridge_gap": "500",        # small gaps between tray runs closed, mm
-    "tray_reach": "1000",       # equipment this close to a tray drops onto it
+    "branch_max": "15000",      # longest branch from tray to equipment, mm
+    "shaft_reach": "2000",      # trays this close to a shaft rise through it
     "detail_reach": "500",      # detail line end this close to equipment
     "detail_style": ANY_STYLE,  # which detail lines are cable routes
     "draw_lines": "1",
@@ -233,6 +251,7 @@ class RouteNetwork(object):
         self.gap_edges = 0
         self.gap_length = 0.0
         self.component_count = 0
+        self.shaft_count = 0
 
     # ----- nodes and edges ---------------------------------------------------
     def _bucket(self, point, space, offset=(0, 0, 0)):
@@ -443,33 +462,33 @@ class RouteNetwork(object):
                         self.station(other_index, t)
 
     # ----- equipment -----------------------------------------------------------
-    def attach_equipment(self, point, box, band, level_space, tray_reach_mm,
+    def attach_equipment(self, point, box, band, level_space, branch_max_mm,
                          detail_reach_mm):
         """Join one panel / piece of equipment to the network.
 
-        Returns (equipment node, how it was joined). 'detail' and 'tray' are
-        measured joins; 'estimate' means nothing was close enough and the
-        nearest tray was used in a straight line - flagged in the results."""
+        1. A detail line drawn to the equipment wins: the route follows it.
+        2. Otherwise the cable leaves the nearest tray on the equipment's
+           level at the point nearest the equipment and runs straight to it
+           (the branch), then drops / rises to the connector.
+        3. No tray on that level, or the branch is longer than the limit:
+           the nearest tray anywhere is used and the route is flagged.
+
+        Returns (equipment node, 'detail' / 'tray' / 'estimate' / None)."""
         node = self._new_node(point, "E")
         self.equipment_nodes.add(node)
-        tray_reach = feet(tray_reach_mm)
         detail_reach = feet(detail_reach_mm)
-        joined = []
 
-        # 1. The end of a detail line drawn to this equipment.
-        box_radius = 0.0
-        if box is not None:
-            box_radius = plan_distance(box[0], box[1])
+        # --- 1. detail line drawn to this equipment ---
+        box_radius = plan_distance(box[0], box[1]) if box is not None else 0.0
+        found_detail = False
         for end_node in self.detail_ends_near(point,
                                               detail_reach + box_radius):
             space = self.spaces[end_node]
             if level_space is not None and space != level_space:
                 continue
-            if level_space is None:
-                # level unknown: accept detail lines whose band holds it
-                segment_band = self._space_band(space)
-                if not in_band(point[2], segment_band):
-                    continue
+            if level_space is None and not in_band(
+                    point[2], self._space_band(space)):
+                continue
             end_point = self.points[end_node]
             gap = plan_gap_to_box(end_point, box)
             if gap > detail_reach:
@@ -478,60 +497,95 @@ class RouteNetwork(object):
                           [point, (end_point[0], end_point[1], point[2]),
                            end_point],
                           attach="detail", plan=gap, vertical=0.0)
-            joined.append("detail")
+            found_detail = True
+        if found_detail:
+            return node, "detail"
 
-        # 2. A tray passing beside / above it: drop straight onto it.
-        options = []
-        for tray_index in self.segments_near(point, tray_reach + feet(600.0),
-                                             "tray"):
-            tray = self.segments[tray_index]
-            t = self.plan_parameter(tray, point, point[2])
-            tray_point = lerp(tray["a"], tray["b"], t)
-            if not in_band(tray_point[2], band):
-                continue
-            plan = plan_distance(point, tray_point)
-            if plan > tray_reach + tray["half_width"]:
-                continue
-            options.append((plan + abs(tray_point[2] - point[2]), plan,
-                            tray_index, t, tray_point))
+        # --- 2. branch from the nearest tray on this level ---
+        options = self._tray_options(point, band)
+        attach = "tray"
+        if not options:
+            options = self._tray_options(point, None)
+            attach = "estimate"
+        if not options:
+            return node, None
+        nearest = min(option[1] for option in options)
+        if nearest > feet(branch_max_mm):
+            attach = "estimate"
+        reach = nearest + feet(BRANCH_SLACK_MM)
+        options = [option for option in options if option[1] <= reach]
         options.sort(key=lambda item: item[0])
-        for _, plan, tray_index, t, tray_point in options[:3]:
+        for _, plan, tray_index, t, tray_point in options[:6]:
             self._drop_to_tray(node, point, tray_index, t, tray_point, plan,
-                               "tray")
-            joined.append("tray")
+                               attach)
+        return node, attach
 
-        if joined:
-            return node, ("detail" if "detail" in joined else "tray")
-
-        # 3. Nothing close: the nearest tray, flagged as an estimate.
-        best = None
+    def _tray_options(self, point, band):
+        """(branch + drop, plan branch, tray, t, tray point) for the trays
+        nearest this point, widening the search until some turn up."""
         for radius_mm in (5000.0, 20000.0, 60000.0, None):
             if radius_mm is None:
                 indices = [index for index, segment in enumerate(self.segments)
                            if segment["kind"] == "tray"]
             else:
                 indices = self.segments_near(point, feet(radius_mm), "tray")
-            for prefer_band in (True, False):
-                for tray_index in indices:
-                    tray = self.segments[tray_index]
-                    t = self.plan_parameter(tray, point, point[2])
-                    tray_point = lerp(tray["a"], tray["b"], t)
-                    if prefer_band and not in_band(tray_point[2], band):
-                        continue
-                    plan = plan_distance(point, tray_point)
-                    cost = plan + abs(tray_point[2] - point[2])
-                    if best is None or cost < best[0]:
-                        best = (cost, plan, tray_index, t, tray_point)
-                if best is not None:
-                    break
+            options = []
+            for tray_index in indices:
+                tray = self.segments[tray_index]
+                t = self.plan_parameter(tray, point, point[2])
+                tray_point = lerp(tray["a"], tray["b"], t)
+                if band is not None and not in_band(tray_point[2], band):
+                    continue
+                plan = plan_distance(point, tray_point)
+                options.append((plan + abs(tray_point[2] - point[2]), plan,
+                                tray_index, t, tray_point))
+            if options:
+                return options
+        return []
+
+    # ----- shafts: where the trays go from one level to the next ---------------
+    def add_shaft(self, shaft_id, box, bands, reach_mm):
+        """Join the trays of every level at a shaft.
+
+        On each level the tray point nearest the shaft (within its footprint
+        plus the reach) is found; consecutive levels are joined by a riser
+        whose length is the level difference plus any plan offset."""
+        (low_x, low_y), (high_x, high_y) = box
+        centre = ((low_x + high_x) / 2.0, (low_y + high_y) / 2.0, 0.0)
+        reach = feet(reach_mm)
+        radius = plan_distance(box[0], box[1]) / 2.0 + reach
+        stops = []
+        for band in sorted(bands, key=lambda item: item[0]):
+            best = None
+            for tray_index in self.segments_near(centre, radius, "tray"):
+                tray = self.segments[tray_index]
+                if self.is_vertical(tray):
+                    continue
+                t = self.plan_parameter(tray, centre)
+                tray_point = lerp(tray["a"], tray["b"], t)
+                if not in_band(tray_point[2], band):
+                    continue
+                if plan_gap_to_box(tray_point, box) > reach:
+                    continue
+                gap = plan_distance(tray_point, centre)
+                if best is None or gap < best[0]:
+                    best = (gap, tray_index, t)
             if best is not None:
-                break
-        if best is None:
-            return node, None
-        _, plan, tray_index, t, tray_point = best
-        self._drop_to_tray(node, point, tray_index, t, tray_point, plan,
-                           "estimate")
-        return node, "estimate"
+                stops.append(self.station(best[1], best[2]))
+        joined = 0
+        for lower, upper in zip(stops, stops[1:]):
+            if lower == upper:
+                continue
+            first, second = self.points[lower], self.points[upper]
+            self.add_edge(lower, upper,
+                          abs(second[2] - first[2])
+                          + plan_distance(first, second),
+                          "riser", shaft_id,
+                          [first, (first[0], first[1], second[2]), second])
+            joined += 1
+        if joined:
+            self.shaft_count += 1
+        return joined
 
     def _drop_to_tray(self, node, point, tray_index, t, tray_point, plan,
                       attach):
@@ -559,11 +613,14 @@ class RouteNetwork(object):
                 if previous is not None and previous != node:
                     first = self.points[previous]
                     second = self.points[node]
-                    if segment["kind"] == "tray":
+                    kind = segment["kind"]
+                    if kind == "tray":
                         length = distance3(first, second)
+                        if self.is_vertical(segment):
+                            kind = "riser"      # a modelled vertical tray
                     else:
                         length = plan_distance(first, second)
-                    self.add_edge(previous, node, length, segment["kind"],
+                    self.add_edge(previous, node, length, kind,
                                   segment["id"], [first, second])
                 previous = node
 
@@ -678,7 +735,7 @@ def measure(network, reach, source_node, destination_node):
     edges = network.path_to(reach, destination_node)
     if not edges:
         return None
-    tray = detail = drops = gap = 0.0
+    tray = riser = branch = drops = gap = detail = 0.0
     for edge in edges:
         kind = edge["kind"]
         if kind in ("tray", "fitting"):
@@ -686,10 +743,14 @@ def measure(network, reach, source_node, destination_node):
         elif kind == "gap":
             tray += edge["length"]
             gap += edge["length"]
+        elif kind == "riser":
+            riser += edge["length"]
         elif kind in ("detail", "link"):
+            branch += edge["length"]
             detail += edge["length"]
         elif kind == "drop":
-            drops += edge["length"]
+            branch += edge.get("plan", 0.0)
+            drops += edge.get("vertical", 0.0)
 
     # A detail line is drawn on the floor plan: the cable still has to come
     # down from (or go up to) the tray it left. Count that vertical run.
@@ -715,8 +776,9 @@ def measure(network, reach, source_node, destination_node):
     estimated = any(edge.get("attach") == "estimate"
                     for edge in (first, last))
     return {
-        "tray": tray, "detail": detail, "drops": drops, "gap": gap,
-        "total": tray + detail + drops, "points": points,
+        "tray": tray, "riser": riser, "branch": branch, "drops": drops,
+        "gap": gap, "detail": detail,
+        "total": tray + riser + branch + drops, "points": points,
         "estimated": estimated,
     }
 
@@ -1134,7 +1196,70 @@ def build_network(values, detail_lines, bands):
                                 start, end, space, band=band,
                                 element=item["element"])
     network.join_detail_lines()
+
+    # Shafts: where the cables go from one level to the next.
+    level_bands = list(bands.band.values())
+    for shaft_id, box in collect_shafts():
+        network.add_shaft(shaft_id, box, level_bands, values["shaft_reach"])
     return network
+
+
+def collect_shafts():
+    """(id, plan box) of every shaft opening, and of every room / space
+    named as a shaft or riser."""
+    found = []
+    seen = set()
+    for builtin in (BuiltInCategory.OST_ShaftOpening,
+                    BuiltInCategory.OST_Rooms, BuiltInCategory.OST_MEPSpaces):
+        try:
+            elements = (FilteredElementCollector(doc).OfCategory(builtin)
+                        .WhereElementIsNotElementType().ToElements())
+        except Exception:
+            continue
+        for element in elements:
+            if builtin != BuiltInCategory.OST_ShaftOpening:
+                try:
+                    name = u"{} {}".format(
+                        _parameter_text(_builtin_parameter(
+                            element, BuiltInParameter.ROOM_NAME)),
+                        element.Name or "").lower()
+                except Exception:
+                    name = ""
+                if not any(word in name for word in SHAFT_WORDS):
+                    continue
+            box = plan_box(element)
+            if box is None:
+                continue
+            key = (round(box[0][0], 1), round(box[0][1], 1),
+                   round(box[1][0], 1), round(box[1][1], 1))
+            if key in seen:
+                continue        # the same shaft as a room on every level
+            seen.add(key)
+            found.append((element_id_value(element.Id), box))
+    return found
+
+
+def get_level_name(element):
+    level_id = get_element_level_id(element)
+    if level_id is None:
+        return ""
+    try:
+        level = doc.GetElement(ElementId(level_id))
+        return level.Name if level is not None else ""
+    except Exception:
+        return ""
+
+
+def family_type_name(element):
+    symbol = get_symbol(element)
+    try:
+        family = symbol.Family.Name if symbol is not None else ""
+        type_name = symbol.Name if symbol is not None else ""
+    except Exception:
+        family, type_name = "", ""
+    if family and type_name:
+        return u"{} : {}".format(family, type_name)
+    return family or type_name or category_name(element)
 
 
 # =============================================================================
@@ -1259,7 +1384,7 @@ def plan_connections(values, panels, isolators_by_id):
 def make_route(source, destination, circuit, measurement, joins):
     notes = []
     if measurement["estimated"]:
-        notes.append("ESTIMATE - no detail line / tray near {}".format(
+        notes.append("CHECK - no tray on its level / very long branch at {}".format(
             " and ".join(name for name, how in
                          (("source", joins[0]), ("destination", joins[1]))
                          if how == "estimate") or "an end"))
@@ -1268,6 +1393,8 @@ def make_route(source, destination, circuit, measurement, joins):
             metres(measurement["gap"])))
     if measurement["detail"] > EPSILON:
         notes.append("follows detail lines")
+    if measurement["riser"] > EPSILON:
+        notes.append("through shaft")
     return {
         "source": source,
         "source_name": get_name(source),
@@ -1275,7 +1402,14 @@ def make_route(source, destination, circuit, measurement, joins):
         "destination_name": get_name(destination),
         "type": TYPE_LABELS.get(destination_type(destination), "Device"),
         "circuit": circuit or "",
+        "source_level": get_level_name(source),
+        "destination_level": get_level_name(destination),
+        "comments": get_comments(destination),
+        "type_comments": get_type_comments(destination),
+        "family_type": family_type_name(destination),
         "tray": measurement["tray"],
+        "riser": measurement["riser"],
+        "branch": measurement["branch"],
         "detail": measurement["detail"],
         "drops": measurement["drops"],
         "total": measurement["total"],
@@ -1320,7 +1454,7 @@ def measure_connections(network, values, bands, connections):
         space = ("D", level_id) if level_id is not None else None
         node, how = network.attach_equipment(
             point, plan_box(element), band, space,
-            values["tray_reach"], values["detail_reach"])
+            values["branch_max"], values["detail_reach"])
         if how is None:
             unreachable.append((element, "no cable tray in the model"))
             continue
@@ -1369,9 +1503,12 @@ def measure_connections(network, values, bands, connections):
                 if measurement is None:
                     unreachable.append((
                         destination,
-                        u"no continuous path from {} along the trays and "
-                        u"detail lines - draw a detail line across the "
-                        u"gap".format(get_name(source))))
+                        u"no continuous path from {} along the trays. If it "
+                        u"is on another level: put a shaft opening (or a "
+                        u"room / space named shaft or riser) where the trays "
+                        u"rise, or model the vertical tray. Otherwise draw a "
+                        u"detail line across the gap".format(
+                            get_name(source))))
                     continue
                 routes.append(make_route(
                     source, destination, circuit, measurement,
@@ -1393,8 +1530,11 @@ def measure_connections(network, values, bands, connections):
 # Export
 # =============================================================================
 EXPORT_HEADER = (
-    "Source panel", "Destination", "Type", "Circuit", "Tray route (m)",
-    "Detail line (m)", "Drops (m)", "Total length (m)", "Note",
+    "Source panel", "Source level", "Destination", "Destination level",
+    "Type", "Destination comments", "Destination type comments",
+    "Destination family : type", "Circuit", "Tray route (m)",
+    "Riser / shaft (m)", "Branch to equipment (m)", "Vertical drops (m)",
+    "Total length (m)", "Note",
 )
 
 
@@ -1402,10 +1542,13 @@ def export_rows(routes):
     rows = []
     for route in routes:
         rows.append((
-            route["source_name"], route["destination_name"], route["type"],
-            route["circuit"],
+            route["source_name"], route["source_level"],
+            route["destination_name"], route["destination_level"],
+            route["type"], route["comments"], route["type_comments"],
+            route["family_type"], route["circuit"],
             round(metres(route["tray"]), 2),
-            round(metres(route["detail"]), 2),
+            round(metres(route["riser"]), 2),
+            round(metres(route["branch"]), 2),
             round(metres(route["drops"]), 2),
             round(metres(route["total"]), 2),
             route["note"],
@@ -1492,11 +1635,13 @@ def report_lines(result, values, network):
         "Routes measured: {}".format(len(routes)),
         "  {} follow detail lines for part of the way".format(
             len(with_detail)),
-        "  {} are ESTIMATES (no tray or detail line near one end)".format(
-            len(estimated)),
+        "  {} to CHECK (no tray on the level / branch over {:g} mm)".format(
+            len(estimated), values["branch_max"]),
+        "  {} go through a shaft to another level".format(
+            len([route for route in routes if route["riser"] > EPSILON])),
         "",
-        "Total length = tray route + detail line + drops. No allowance is "
-        "added.",
+        "Total = tray route + riser (shaft) + branch from tray to equipment "
+        "+ vertical drops. No allowance is added.",
         "",
         "Network: {} tray(s), {} fitting(s), {} detail line piece(s), "
         "{} detail line end(s) joined to a tray.".format(
@@ -1506,9 +1651,10 @@ def report_lines(result, values, network):
         "({} closed, {:.2f} m in all).".format(
             values["tolerance"], values["bridge_gap"], network.gap_edges,
             metres(network.gap_length)),
-        "Equipment joins a tray within {:g} mm in plan, or a detail line "
-        "ending within {:g} mm of it.".format(
-            values["tray_reach"], values["detail_reach"]),
+        "Branch from the nearest tray on the equipment's level (flagged over "
+        "{:g} mm), unless a detail line ends within {:g} mm of it.".format(
+            values["branch_max"], values["detail_reach"]),
+        "Shafts joining the levels: {}".format(network.shaft_count),
         "Detail lines used: {}".format(
             "all styles" if values["detail_style"] == ANY_STYLE
             else values["detail_style"]),
@@ -1827,6 +1973,7 @@ SETUP_XAML = """
               <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
               </Grid.RowDefinitions>
               <StackPanel Grid.Column="0" Grid.Row="0" Margin="0,0,0,10">
                 <TextBlock Text="Connection tolerance (mm)" Style="{StaticResource Label}"/>
@@ -1838,15 +1985,20 @@ SETUP_XAML = """
                 <TextBox x:Name="tbBridge"
                          ToolTip="Small modelling gaps between tray runs are closed (at their real length). Larger gaps need a detail line. 0 = off."/>
               </StackPanel>
-              <StackPanel Grid.Column="0" Grid.Row="1">
-                <TextBlock Text="Tray to equipment (mm)" Style="{StaticResource Label}"/>
-                <TextBox x:Name="tbTrayReach"
-                         ToolTip="If a tray passes within this distance (in plan) of the equipment, the cable drops straight from the tray. Further away, draw a detail line."/>
+              <StackPanel Grid.Column="0" Grid.Row="1" Margin="0,0,0,10">
+                <TextBlock Text="Longest branch from tray (mm)" Style="{StaticResource Label}"/>
+                <TextBox x:Name="tbBranchMax"
+                         ToolTip="The cable leaves the nearest tray on the equipment's level and runs straight to it. Branches longer than this are still measured but flagged CHECK."/>
               </StackPanel>
-              <StackPanel Grid.Column="2" Grid.Row="1">
+              <StackPanel Grid.Column="2" Grid.Row="1" Margin="0,0,0,10">
                 <TextBlock Text="Detail line to equipment (mm)" Style="{StaticResource Label}"/>
                 <TextBox x:Name="tbDetailReach"
-                         ToolTip="A detail line ending within this distance of the equipment (in plan) connects to it."/>
+                         ToolTip="A detail line ending within this distance of the equipment (in plan) connects to it, and the route follows the detail line instead of the straight branch."/>
+              </StackPanel>
+              <StackPanel Grid.Column="0" Grid.Row="2">
+                <TextBlock Text="Tray to shaft (mm)" Style="{StaticResource Label}"/>
+                <TextBox x:Name="tbShaftReach"
+                         ToolTip="On each level, the tray within this distance of a shaft (shaft opening, or a room / space named shaft or riser) rises through it to the next level."/>
               </StackPanel>
             </Grid>
             <TextBlock Text="Detail lines to follow (line style)"
@@ -1854,7 +2006,7 @@ SETUP_XAML = """
             <ComboBox x:Name="cmbStyle"
                       ToolTip="Pick the line style you draw cable routes with, so other detail lines are ignored."/>
             <TextBlock Style="{StaticResource Hint}"
-                       Text="Draw a detail line in plan from the tray to the equipment / isolator wherever the tray stops short. Start it ON the tray and end it AT the equipment. The red lines this tool draws are never used."/>
+                       Text="Without detail lines the cable branches straight off the nearest tray to each item. To force a different path, draw a detail line in plan: start it ON the tray, end it AT the equipment. The red lines this tool draws are never used."/>
             <CheckBox x:Name="cbDraw" Margin="0,12,0,0"
                       Content="Offer to draw the routes as red detail lines"/>
           </StackPanel>
@@ -1863,7 +2015,7 @@ SETUP_XAML = """
           <StackPanel>
             <TextBlock Text="How the length is measured" Style="{StaticResource CardTitle}"/>
             <TextBlock TextWrapping="Wrap" Foreground="#334155"
-                       Text="Total = tray route + detail line + drops. Tray route follows the tray centre lines and fittings; detail line is its plan length; drops are the vertical runs between the tray and the panel / equipment connector. Shortest real path, no allowance."/>
+                       Text="Total = tray route + riser + branch + drops. Tray route follows the tray centre lines and fittings. Riser is the level difference where the route goes up / down a shaft to another level. Branch is the plan run from the tray to the item (straight, or along your detail line). Drops are the vertical runs between the tray and the panel / equipment connector. Shortest real path, no allowance."/>
             <TextBlock x:Name="tbModelSummary" Style="{StaticResource Hint}"
                        Margin="0,10,0,0"/>
           </StackPanel>
@@ -1903,7 +2055,8 @@ class SetupWindow(forms.WPFWindow):
         self.cbDraw.IsChecked = settings["draw_lines"] == "1"
         self.tbTolerance.Text = settings["tolerance"]
         self.tbBridge.Text = settings["bridge_gap"]
-        self.tbTrayReach.Text = settings["tray_reach"]
+        self.tbBranchMax.Text = settings["branch_max"]
+        self.tbShaftReach.Text = settings["shaft_reach"]
         self.tbDetailReach.Text = settings["detail_reach"]
         selected = 0
         for index, name in enumerate([ANY_STYLE] + styles):
@@ -1968,8 +2121,10 @@ class SetupWindow(forms.WPFWindow):
                                           "Connection tolerance", 1.0),
             "bridge_gap": self.read_number(self.tbBridge.Text,
                                            "Close tray gaps"),
-            "tray_reach": self.read_number(self.tbTrayReach.Text,
-                                           "Tray to equipment"),
+            "branch_max": self.read_number(self.tbBranchMax.Text,
+                                           "Longest branch from tray"),
+            "shaft_reach": self.read_number(self.tbShaftReach.Text,
+                                            "Tray to shaft"),
             "detail_reach": self.read_number(self.tbDetailReach.Text,
                                              "Detail line to equipment"),
             "detail_style": str(item.Content) if item is not None
@@ -2005,7 +2160,8 @@ def values_to_settings(values):
     for key in ("dest_feeds", "dest_equipment", "dest_isolators",
                 "dest_other", "draw_lines"):
         settings[key] = "1" if values[key] else "0"
-    for key in ("tolerance", "bridge_gap", "tray_reach", "detail_reach"):
+    for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
+                "detail_reach"):
         settings[key] = "{:g}".format(values[key])
     settings["detail_style"] = values["detail_style"]
     return settings
@@ -2015,7 +2171,7 @@ def values_to_settings(values):
 # RESULTS WINDOW
 # =============================================================================
 MAX_TABLE_ROWS = 400
-COLUMN_WIDTHS = (24, None, 110, 80, 80, 70, 84, 112)
+COLUMN_WIDTHS = (24, None, 100, 70, 70, 80, 70, 80, 112)
 
 RESULT_XAML = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -2139,7 +2295,7 @@ RESULT_XAML = """
                 <ColumnDefinition Width="Auto"/>
               </Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource Hint}" VerticalAlignment="Center"
-                         Text="Grey: trays.  Blue: panels / equipment.  Cyan: routes.  Orange: estimated routes.  Yellow: the route picked in the table."/>
+                         Text="Grey: trays.  Blue: panels / equipment.  Cyan: routes.  Orange: routes to check.  Yellow: the route picked in the table."/>
               <StackPanel Grid.Column="1" Orientation="Horizontal">
                 <Button x:Name="btnViewIso" Content="Iso" Style="{StaticResource SmallButton}"/>
                 <Button x:Name="btnViewTop" Content="Top" Style="{StaticResource SmallButton}"/>
@@ -2285,11 +2441,11 @@ class ResultWindow(forms.WPFWindow):
         grid = columns_grid(COLUMN_WIDTHS)
         for column, text in enumerate((
                 "", "Source  ->  Destination", "Type", "Tray (m)",
-                "Detail line (m)", "Drops (m)", "Total (m)", "")):
+                "Riser (m)", "Branch (m)", "Drops (m)", "Total (m)", "")):
             label = TextBlock()
             label.Style = self.FindResource("HeaderText")
             label.Text = text
-            if 3 <= column <= 6:
+            if 3 <= column <= 7:
                 label.HorizontalAlignment = HorizontalAlignment.Right
                 label.Margin = System_Thickness(0, 0, 8, 0)
             place(grid, label, column)
@@ -2306,7 +2462,7 @@ class ResultWindow(forms.WPFWindow):
             "{} route(s) measured along trays and detail lines{}. Nothing is "
             "drawn in the model until you ask.".format(
                 len(self.routes),
-                " - {} estimated".format(estimated) if estimated else ""))
+                " - {} to check".format(estimated) if estimated else ""))
         self.tbOverview.Text = "\n".join(
             report_lines(self.result, self.values, self.network))
         self.show_routes()
@@ -2330,7 +2486,9 @@ class ResultWindow(forms.WPFWindow):
             if text:
                 haystack = u" ".join((route["source_name"],
                                       route["destination_name"],
-                                      route["circuit"], route["type"])).lower()
+                                      route["circuit"], route["type"],
+                                      route["comments"],
+                                      route["destination_level"])).lower()
                 if text not in haystack:
                     continue
             found.append(route)
@@ -2375,6 +2533,10 @@ class ResultWindow(forms.WPFWindow):
         meta_parts = []
         if route["circuit"]:
             meta_parts.append(u"circuit {}".format(route["circuit"]))
+        if route["destination_level"]:
+            meta_parts.append(route["destination_level"])
+        if route["comments"]:
+            meta_parts.append(u"Comments: {}".format(route["comments"]))
         if route["note"]:
             meta_parts.append(route["note"])
         if meta_parts:
@@ -2388,8 +2550,9 @@ class ResultWindow(forms.WPFWindow):
         kind.Text = route["type"]
 
         numbers = []
-        for key, style in (("tray", "RowNumber"), ("detail", "RowNumber"),
-                           ("drops", "RowNumber"), ("total", "RowTotal")):
+        for key, style in (("tray", "RowNumber"), ("riser", "RowNumber"),
+                           ("branch", "RowNumber"), ("drops", "RowNumber"),
+                           ("total", "RowTotal")):
             label = TextBlock()
             label.Style = self.FindResource(style)
             label.Text = "{:.2f}".format(metres(route[key]))
@@ -2482,11 +2645,11 @@ class ResultWindow(forms.WPFWindow):
             self.build_scene()
             if self.picked is not None:
                 self.update_banner(
-                    u"{}: tray {:.2f} m + detail line {:.2f} m + drops "
-                    u"{:.2f} m = {:.2f} m".format(
+                    u"{}: tray {:.2f} + riser {:.2f} + branch {:.2f} + drops "
+                    u"{:.2f} = {:.2f} m".format(
                         route_title(route), metres(route["tray"]),
-                        metres(route["detail"]), metres(route["drops"]),
-                        metres(route["total"])))
+                        metres(route["riser"]), metres(route["branch"]),
+                        metres(route["drops"]), metres(route["total"])))
             else:
                 self.update_banner()
         return handler
@@ -2972,10 +3135,10 @@ def main():
         if line:
             output.print_md("- {}".format(line.strip()))
     output.print_md("## Routes")
-    output.print_md("| Source panel | Destination | Type | Circuit | "
-                    "Tray (m) | Detail line (m) | Drops (m) | **Total (m)** "
-                    "| Note |")
-    output.print_md("|---|---|---|---|---:|---:|---:|---:|---|")
+    output.print_md("| Source panel | Destination | Level | Comments | "
+                    "Circuit | Tray (m) | Riser (m) | Branch (m) | Drops (m) "
+                    "| **Total (m)** | Note |")
+    output.print_md("|---|---|---|---|---|---:|---:|---:|---:|---:|---|")
     for route in routes:
         try:
             source_link = output.linkify(route["source"].Id,
@@ -2986,11 +3149,15 @@ def main():
             source_link = route["source_name"]
             destination_link = route["destination_name"]
         output.print_md(
-            u"| {} | {} | {} | {} | {:.2f} | {:.2f} | {:.2f} | **{:.2f}** | "
-            u"{} |".format(source_link, destination_link, route["type"],
-                           route["circuit"] or "-", metres(route["tray"]),
-                           metres(route["detail"]), metres(route["drops"]),
-                           metres(route["total"]), route["note"] or ""))
+            u"| {} | {} | {} | {} | {} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | "
+            u"**{:.2f}** | {} |".format(
+                source_link, destination_link,
+                route["destination_level"] or "-",
+                (route["comments"] or "-").replace(u"|", u"/"),
+                route["circuit"] or "-", metres(route["tray"]),
+                metres(route["riser"]), metres(route["branch"]),
+                metres(route["drops"]), metres(route["total"]),
+                route["note"] or ""))
     if result["unreachable"]:
         output.print_md("## Not reached")
         for element, reason in result["unreachable"]:
