@@ -971,7 +971,6 @@ selected_levels = forms.SelectFromList.show(
 )
 if not selected_levels:
     script.exit()
-PLAN_KINDS = ("FloorPlan", "CeilingPlan", "EngineeringPlan")
 
 
 class ViewOption(object):
@@ -992,13 +991,29 @@ class ViewOption(object):
                 self.sheet = text.strip()
         except Exception:
             pass
+        extra = u""
+        try:
+            parent_id = plan_view.GetPrimaryViewId()
+            if parent_id is not None and parent_id != ElementId.InvalidElementId:
+                parent = doc.GetElement(parent_id)
+                extra = u"  |  dependent of '{}'".format(
+                    parent.Name if parent is not None else u"?")
+        except Exception:
+            pass
+        try:
+            if plan_view.IsCallout:
+                extra += u"  |  callout"
+        except Exception:
+            pass
         self.sort_key = (elev(level), plan_view.Name.lower())
-        self.name = u"{}  |  {}  |  {}  |  {}{}".format(
+        self.name = u"{}  |  {}  |  {}  |  {}{}{}".format(
             level.Name, plan_view.Name,
             {"FloorPlan": u"Floor plan", "CeilingPlan": u"Ceiling plan",
-             "EngineeringPlan": u"Structural plan"}.get(self.kind, self.kind),
+             "EngineeringPlan": u"Structural plan",
+             "AreaPlan": u"Area plan"}.get(self.kind, self.kind),
             u"crop ON" if self.cropped else u"crop OFF (whole level)",
-            u"  |  sheet {}".format(self.sheet) if self.sheet else u"")
+            u"  |  sheet {}".format(self.sheet) if self.sheet else u"",
+            extra)
 
 
 chosen_views = []
@@ -1006,8 +1021,9 @@ if any(option.value == "VIEWS" for option in selected_levels):
     view_options = []
     for plan_view in FilteredElementCollector(doc).OfClass(ViewPlan):
         try:
-            if plan_view.IsTemplate or plan_view.GenLevel is None or \
-                    plan_view.ViewType.ToString() not in PLAN_KINDS:
+            # every plan view with a level: floor, ceiling, structural and
+            # area plans, dependent views and callouts included
+            if plan_view.IsTemplate or plan_view.GenLevel is None:
                 continue
             view_options.append(ViewOption(plan_view))
         except Exception:
@@ -1017,6 +1033,8 @@ if any(option.value == "VIEWS" for option in selected_levels):
     # search box (level, view name, sheet number) and Check all.
     view_groups = [
         (u"All plan views", view_options),
+        (u"Dependent views only", [o for o in view_options
+                                   if u"dependent of" in o.name]),
         (u"Cropped views only", [o for o in view_options if o.cropped]),
         (u"Views on sheets only", [o for o in view_options if o.sheet]),
         (u"Cropped AND on sheets", [o for o in view_options
@@ -1040,8 +1058,7 @@ if any(option.value == "VIEWS" for option in selected_levels):
         picked_views = forms.SelectFromList.show(
             context, name_attr="name", multiselect=True,
             group_selector_title=u"Show:",
-            default_group=u"Cropped views only"
-            if u"Cropped views only" in context else u"All plan views",
+            default_group=u"All plan views",
             title="Views to annotate - each gets the symbols inside its crop "
                   "region. Filter with 'Show', search by level / view / "
                   "sheet, then tick (or Check all)",
