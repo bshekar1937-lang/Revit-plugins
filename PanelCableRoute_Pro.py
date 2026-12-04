@@ -58,6 +58,8 @@ __doc__ = (
 
 import math
 import heapq
+import re
+import zipfile
 
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB import (
@@ -2014,6 +2016,16 @@ SETUP_XAML = """
                         Style="{StaticResource SecondaryButton}"/>
               </StackPanel>
             </Border>
+            <Border Background="#F5F3FF" CornerRadius="6" Padding="10,8"
+                    Margin="0,6,0,0">
+              <StackPanel>
+                <TextBlock TextWrapping="Wrap" Foreground="#4C1D95"
+                           Text="Whole distribution from the MDB: every SMDB, DB and isolator it feeds (no lights or sockets), with cable lengths, to Excel and PDF."/>
+                <Button x:Name="btnTree" Content="Distribution tree from MDB..."
+                        HorizontalAlignment="Left" Margin="0,8,0,0"
+                        Style="{StaticResource SecondaryButton}"/>
+              </StackPanel>
+            </Border>
           </StackPanel>
         </Border>
       </StackPanel>
@@ -2136,6 +2148,7 @@ class SetupWindow(forms.WPFWindow):
         self.tbModelSummary.Text = summary
         self.btnChoosePanels.Click += self.on_choose_panels
         self.btnPick.Click += self.on_pick
+        self.btnTree.Click += self.on_tree
         self.btnRun.Click += self.on_run
         self.btnCancel.Click += self.on_cancel
         self.update_scope_text()
@@ -2174,10 +2187,11 @@ class SetupWindow(forms.WPFWindow):
             raise ValueError("{} must be {:g} or more.".format(label, minimum))
         return value
 
-    def collect(self, pick):
+    def collect(self, pick, tree=False):
         item = self.cmbStyle.SelectedItem
         values = {
             "pick": pick,
+            "tree": tree,
             "dest_feeds": self.cbFeeds.IsChecked == True,
             "dest_equipment": self.cbEquipment.IsChecked == True,
             "dest_isolators": self.cbIsolators.IsChecked == True,
@@ -2199,7 +2213,7 @@ class SetupWindow(forms.WPFWindow):
             "detail_style": str(item.Content) if item is not None
             else ANY_STYLE,
         }
-        if not pick and not (values["dest_feeds"] or values["dest_equipment"]
+        if not pick and not tree and not (values["dest_feeds"] or values["dest_equipment"]
                              or values["dest_isolators"]
                              or values["dest_other"]):
             raise ValueError("Tick at least one kind of destination.")
@@ -2215,6 +2229,13 @@ class SetupWindow(forms.WPFWindow):
     def on_pick(self, sender, args):
         try:
             self.values = self.collect(True)
+            self.Close()
+        except ValueError as error:
+            forms.alert(str(error), title=TITLE, warn_icon=True)
+
+    def on_tree(self, sender, args):
+        try:
+            self.values = self.collect(False, True)
             self.Close()
         except ValueError as error:
             forms.alert(str(error), title=TITLE, warn_icon=True)
@@ -3160,6 +3181,694 @@ def pick_connections():
     return connections
 
 
+# =============================================================================
+# DISTRIBUTION TREE: MDB -> SMDBs -> DBs -> isolators, with cable lengths
+# =============================================================================
+# Starts at the main board(s) in the model and follows the Revit circuits
+# down: every panel / board a board feeds, and every isolator on (or wired
+# behind) its circuits. Lights, sockets and other devices are left out, and
+# the tree stops at isolators. Each connection is measured with the same
+# route rules as the rest of the tool. The result is written to Excel (.xlsx)
+# and PDF without needing Excel or any add-on installed.
+# =============================================================================
+MDB_PATTERN = re.compile(r"(?<![A-Z])E?MDB", re.IGNORECASE)
+
+
+class TreeNode(object):
+    def __init__(self, element, parent, circuit, kind):
+        self.element = element
+        self.parent = parent
+        self.circuit = circuit or ""
+        self.kind = kind                    # "main", "panel", "isolator"
+        self.children = []
+        self.depth = 0 if parent is None else parent.depth + 1
+        self.route = None
+        self.problem = ""
+        self.last = True                    # last child of its parent
+
+    @property
+    def name(self):
+        return get_name(self.element)
+
+    def ancestors(self):
+        node = self.parent
+        found = []
+        while node is not None:
+            found.append(node)
+            node = node.parent
+        return list(reversed(found))
+
+    def path_text(self):
+        return u" > ".join([node.name for node in self.ancestors()]
+                           + [self.name])
+
+    def from_main(self):
+        """Cable length from the main board, through every board above."""
+        total = 0.0
+        node = self
+        while node.parent is not None:
+            if node.route is None:
+                return None
+            total += node.route["total"]
+            node = node.parent
+        return total
+
+
+def find_main_boards(panels, by_panel):
+    """The MDB(s): boards named MDB (not SMDB) that nothing feeds; else the
+    named ones; else every board that feeds others but is fed by none."""
+    fed = set()
+    for members in by_panel.values():
+        for _, member in members:
+            fed.add(element_id_value(member.Id))
+    named = [panel for panel in panels if MDB_PATTERN.search(get_name(panel))]
+    unfed_named = [panel for panel in named
+                   if element_id_value(panel.Id) not in fed]
+    if unfed_named:
+        return unfed_named
+    if named:
+        return named
+    return [panel for panel in panels
+            if element_id_value(panel.Id) not in fed
+            and by_panel.get(element_id_value(panel.Id))]
+
+
+def build_tree(roots, by_panel, isolators_by_id):
+    """TreeNodes in report order (each board followed by what it feeds)."""
+    ordered = []
+    placed = set()
+
+    def children_of(node):
+        panel_id = element_id_value(node.element.Id)
+        boards, isolators = [], []
+        seen = set()
+        for number, member in by_panel.get(panel_id, []):
+            key = element_id_value(member.Id)
+            if key in seen or key in placed:
+                continue
+            if is_isolator(member):
+                seen.add(key)
+                isolators.append((member, number))
+            elif is_category(member, BuiltInCategory.OST_ElectricalEquipment):
+                seen.add(key)
+                boards.append((member, number))
+            elif isolators_by_id and any(
+                    is_category(member, builtin)
+                    for builtin in EQUIPMENT_CATEGORIES):
+                # equipment on this circuit: an isolator wired behind it
+                # (lights, sockets and other devices are left out)
+                for isolator in isolators_behind([member], isolators_by_id):
+                    other = element_id_value(isolator.Id)
+                    if other not in seen and other not in placed:
+                        seen.add(other)
+                        isolators.append((isolator, number))
+        boards.sort(key=lambda pair: get_name(pair[0]).lower())
+        isolators.sort(key=lambda pair: get_name(pair[0]).lower())
+        result = [TreeNode(member, node, number, "panel")
+                  for member, number in boards]
+        result += [TreeNode(member, node, number, "isolator")
+                   for member, number in isolators]
+        return result
+
+    def walk(node):
+        ordered.append(node)
+        placed.add(element_id_value(node.element.Id))
+        if node.kind == "isolator":
+            return                          # the tree stops at isolators
+        node.children = children_of(node)
+        for child in node.children:
+            placed.add(element_id_value(child.element.Id))
+        for index, child in enumerate(node.children):
+            child.last = index == len(node.children) - 1
+            walk(child)
+
+    for root in roots:
+        if element_id_value(root.Id) in placed:
+            continue
+        walk(TreeNode(root, None, "", "main"))
+    return ordered
+
+
+def measure_tree(nodes, network, values, bands):
+    connections = [(node.parent.element, node.element, node.circuit)
+                   for node in nodes if node.parent is not None]
+    result = measure_connections(network, values, bands, connections)
+    by_pair = {}
+    for route in result["routes"]:
+        by_pair[(element_id_value(route["source"].Id),
+                 element_id_value(route["destination"].Id))] = route
+    problems = {}
+    for element, reason in result["unreachable"]:
+        problems.setdefault(element_id_value(element.Id), reason)
+    for node in nodes:
+        if node.parent is None:
+            continue
+        key = (element_id_value(node.parent.element.Id),
+               element_id_value(node.element.Id))
+        node.route = by_pair.get(key)
+        if node.route is None:
+            node.problem = problems.get(
+                element_id_value(node.element.Id),
+                problems.get(element_id_value(node.parent.element.Id),
+                             "not measured"))
+    return result
+
+
+KIND_LABELS = {"main": u"Main board", "panel": u"Board / DB",
+               "isolator": u"Isolator"}
+
+
+def tree_label(node):
+    return u"{}{}".format(u"    " * node.depth, node.name)
+
+
+def metres_or_blank(value):
+    return round(metres(value), 2) if value is not None else u""
+
+
+TREE_HEADER = (
+    u"Tree level", u"Board / isolator", u"Type", u"Fed from", u"Circuit",
+    u"Model level", u"Comments", u"Family : type", u"Tray route (m)",
+    u"Level difference / riser (m)", u"Branch (m)", u"Vertical drops (m)",
+    u"Cable length (m)", u"Distance from MDB (m)", u"Note",
+)
+
+
+def tree_rows(nodes):
+    rows = []
+    for node in nodes:
+        route = node.route
+        rows.append((
+            node.depth,
+            tree_label(node),
+            KIND_LABELS[node.kind],
+            node.parent.name if node.parent is not None else u"-",
+            node.circuit,
+            get_level_name(node.element),
+            get_comments(node.element),
+            family_type_name(node.element),
+            metres_or_blank(route["tray"]) if route else u"",
+            metres_or_blank(route["riser"]) if route else u"",
+            metres_or_blank(route["branch"]) if route else u"",
+            metres_or_blank(route["drops"]) if route else u"",
+            metres_or_blank(route["total"]) if route else u"",
+            metres_or_blank(node.from_main()) if node.parent else u"",
+            (route["note"] if route else node.problem) or u"",
+        ))
+    return rows
+
+
+# ----- Excel (.xlsx) without Excel --------------------------------------------
+def _xml(text):
+    text = u"{}".format(text)
+    return (text.replace(u"&", u"&amp;").replace(u"<", u"&lt;")
+            .replace(u">", u"&gt;").replace(u'"', u"&quot;"))
+
+
+def _column_name(index):
+    name = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        name = chr(65 + rest) + name
+    return name
+
+
+def _sheet_xml(header, rows, widths, bold_rows=()):
+    lines = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+             u'<worksheet xmlns="http://schemas.openxmlformats.org/'
+             u'spreadsheetml/2006/main">',
+             u'<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" '
+             u'topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+             u'</sheetView></sheetViews>', u'<cols>']
+    for index, width in enumerate(widths):
+        lines.append(u'<col min="{0}" max="{0}" width="{1}" customWidth="1"/>'
+                     .format(index + 1, width))
+    lines.append(u'</cols><sheetData>')
+    for row_index, row in enumerate([header] + list(rows)):
+        cells = []
+        for column, value in enumerate(row):
+            ref = u"{}{}".format(_column_name(column), row_index + 1)
+            if row_index == 0:
+                style = 1
+            elif (row_index - 1) in bold_rows:
+                style = 3 if isinstance(value, float) else 4
+            else:
+                style = 2 if isinstance(value, float) else 0
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                cells.append(u'<c r="{}" s="{}"><v>{}</v></c>'.format(
+                    ref, style, value))
+            elif value in (None, u""):
+                continue
+            else:
+                cells.append(u'<c r="{}" s="{}" t="inlineStr"><is><t '
+                             u'xml:space="preserve">{}</t></is></c>'.format(
+                                 ref, style, _xml(value)))
+        lines.append(u'<row r="{}">{}</row>'.format(row_index + 1,
+                                                     u"".join(cells)))
+    lines.append(u'</sheetData>')
+    if rows:
+        lines.append(u'<autoFilter ref="A1:{}{}"/>'.format(
+            _column_name(len(header) - 1), len(rows) + 1))
+    lines.append(u'</worksheet>')
+    return u"".join(lines)
+
+
+def write_xlsx(path, sheets):
+    """sheets: [(name, header, rows, widths, bold_rows)]."""
+    styles = (
+        u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        u'<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/'
+        u'2006/main"><numFmts count="1"><numFmt numFmtId="164" '
+        u'formatCode="0.00"/></numFmts>'
+        u'<fonts count="3"><font><sz val="10"/><name val="Calibri"/></font>'
+        u'<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/>'
+        u'</font><font><b/><sz val="10"/><name val="Calibri"/></font></fonts>'
+        u'<fills count="4"><fill><patternFill patternType="none"/></fill>'
+        u'<fill><patternFill patternType="gray125"/></fill>'
+        u'<fill><patternFill patternType="solid"><fgColor rgb="FF1E3A8A"/>'
+        u'</patternFill></fill><fill><patternFill patternType="solid">'
+        u'<fgColor rgb="FFDBEAFE"/></patternFill></fill></fills>'
+        u'<borders count="1"><border/></borders>'
+        u'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" '
+        u'borderId="0"/></cellStyleXfs><cellXfs count="5">'
+        u'<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        u'<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" '
+        u'applyFont="1" applyFill="1"/>'
+        u'<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" '
+        u'applyNumberFormat="1"/>'
+        u'<xf numFmtId="164" fontId="2" fillId="3" borderId="0" xfId="0" '
+        u'applyNumberFormat="1" applyFont="1" applyFill="1"/>'
+        u'<xf numFmtId="0" fontId="2" fillId="3" borderId="0" xfId="0" '
+        u'applyFont="1" applyFill="1"/>'
+        u'</cellXfs><cellStyles count="1"><cellStyle name="Normal" '
+        u'xfId="0" builtinId="0"/></cellStyles></styleSheet>')
+    content_types = [
+        u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        u'<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
+        u'content-types"><Default Extension="rels" ContentType="application/'
+        u'vnd.openxmlformats-package.relationships+xml"/><Default '
+        u'Extension="xml" ContentType="application/xml"/><Override '
+        u'PartName="/xl/workbook.xml" ContentType="application/vnd.'
+        u'openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        u'<Override PartName="/xl/styles.xml" ContentType="application/vnd.'
+        u'openxmlformats-officedocument.spreadsheetml.styles+xml"/>']
+    workbook = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                u'<workbook xmlns="http://schemas.openxmlformats.org/'
+                u'spreadsheetml/2006/main" xmlns:r="http://schemas.'
+                u'openxmlformats.org/officeDocument/2006/relationships">'
+                u'<sheets>']
+    relations = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                 u'<Relationships xmlns="http://schemas.openxmlformats.org/'
+                 u'package/2006/relationships">']
+    defined = []
+    for index, (name, header, rows, widths, bold_rows) in enumerate(sheets):
+        number = index + 1
+        content_types.append(
+            u'<Override PartName="/xl/worksheets/sheet{}.xml" ContentType='
+            u'"application/vnd.openxmlformats-officedocument.spreadsheetml.'
+            u'worksheet+xml"/>'.format(number))
+        workbook.append(u'<sheet name="{}" sheetId="{}" r:id="rId{}"/>'.format(
+            _xml(name[:31]), number, number))
+        relations.append(
+            u'<Relationship Id="rId{0}" Type="http://schemas.openxmlformats.'
+            u'org/officeDocument/2006/relationships/worksheet" Target='
+            u'"worksheets/sheet{0}.xml"/>'.format(number))
+        if rows:
+            defined.append(
+                u'<definedName name="_xlnm._FilterDatabase" localSheetId="{}" '
+                u'hidden="1">\'{}\'!$A$1:${}${}</definedName>'.format(
+                    index, _xml(name[:31]), _column_name(len(header) - 1),
+                    len(rows) + 1))
+    relations.append(
+        u'<Relationship Id="rId{}" Type="http://schemas.openxmlformats.org/'
+        u'officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        .format(len(sheets) + 1))
+    workbook.append(u'</sheets>')
+    if defined:
+        workbook.append(u'<definedNames>{}</definedNames>'.format(
+            u"".join(defined)))
+    workbook.append(u'</workbook>')
+    content_types.append(u'</Types>')
+    relations.append(u'</Relationships>')
+    root_relations = (
+        u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        u'<Relationships xmlns="http://schemas.openxmlformats.org/package/'
+        u'2006/relationships"><Relationship Id="rId1" Type="http://schemas.'
+        u'openxmlformats.org/officeDocument/2006/relationships/'
+        u'officeDocument" Target="xl/workbook.xml"/></Relationships>')
+    try:
+        archive = zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED)
+    except Exception:
+        archive = zipfile.ZipFile(path, "w", zipfile.ZIP_STORED)
+    try:
+        parts = [("[Content_Types].xml", u"".join(content_types)),
+                 ("_rels/.rels", root_relations),
+                 ("xl/workbook.xml", u"".join(workbook)),
+                 ("xl/_rels/workbook.xml.rels", u"".join(relations)),
+                 ("xl/styles.xml", styles)]
+        for index, (name, header, rows, widths, bold_rows) in \
+                enumerate(sheets):
+            parts.append(("xl/worksheets/sheet{}.xml".format(index + 1),
+                          _sheet_xml(header, rows, widths, bold_rows)))
+        for name, text in parts:
+            archive.writestr(name, text.encode("utf-8"))
+    finally:
+        archive.close()
+    return path
+
+
+# ----- PDF without any library --------------------------------------------------
+PAGE_W, PAGE_H = 1190.55, 841.89            # A3 landscape, points
+MARGIN = 36.0
+
+
+def _pdf_text(text):
+    text = u"{}".format(text)
+    try:
+        raw = text.encode("cp1252")
+    except Exception:
+        raw = text.encode("cp1252", "replace")
+    raw = raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(") \
+        .replace(b")", b"\\)")
+    return raw
+
+
+def _text_width(text, size):
+    width = 0.0
+    for character in u"{}".format(text):
+        if character.isupper():
+            width += 0.667
+        elif character.isdigit():
+            width += 0.556
+        elif character in u" .,:;|!il'":
+            width += 0.278
+        elif character.islower():
+            width += 0.52
+        else:
+            width += 0.58
+    return width * size
+
+
+def _fit(text, width, size):
+    text = u"{}".format(text)
+    if _text_width(text, size) <= width:
+        return text
+    while text and _text_width(text + u"...", size) > width:
+        text = text[:-1]
+    return text + u"..."
+
+
+class PdfDocument(object):
+    """Just enough PDF: pages of text, lines and filled boxes."""
+
+    def __init__(self):
+        self.pages = []
+        self.current = None
+
+    def new_page(self):
+        self.current = []
+        self.pages.append(self.current)
+
+    def text(self, x, y, text, size=8, bold=False, colour=(0, 0, 0)):
+        self.current.append(
+            b"BT /" + (b"F2" if bold else b"F1") + b" " +
+            ("{:.2f}".format(size)).encode("ascii") + b" Tf " +
+            ("{:.3f} {:.3f} {:.3f} rg {:.2f} {:.2f} Td (".format(
+                colour[0], colour[1], colour[2], x, PAGE_H - y)
+             ).encode("ascii") + _pdf_text(text) + b") Tj ET")
+
+    def line(self, x1, y1, x2, y2, width=0.5, colour=(0.6, 0.65, 0.7)):
+        self.current.append((
+            "{:.3f} {:.3f} {:.3f} RG {:.2f} w {:.2f} {:.2f} m {:.2f} {:.2f} "
+            "l S".format(colour[0], colour[1], colour[2], width, x1,
+                         PAGE_H - y1, x2, PAGE_H - y2)).encode("ascii"))
+
+    def box(self, x, y, w, h, colour):
+        self.current.append((
+            "{:.3f} {:.3f} {:.3f} rg {:.2f} {:.2f} {:.2f} {:.2f} re f".format(
+                colour[0], colour[1], colour[2], x, PAGE_H - y - h, w, h)
+        ).encode("ascii"))
+
+    def save(self, path):
+        objects = []                         # bytes of objects 1..n
+
+        def add(body):
+            objects.append(body)
+            return len(objects)
+
+        font_regular = add(b"<< /Type /Font /Subtype /Type1 /BaseFont "
+                           b"/Helvetica /Encoding /WinAnsiEncoding >>")
+        font_bold = add(b"<< /Type /Font /Subtype /Type1 /BaseFont "
+                        b"/Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+        pages_id = add(b"")                  # filled in below
+        page_ids = []
+        for commands in self.pages:
+            stream = b"\n".join(commands)
+            content = add(("<< /Length {} >>\nstream\n".format(len(stream))
+                           ).encode("ascii") + stream + b"\nendstream")
+            page_ids.append(add((
+                "<< /Type /Page /Parent {} 0 R /MediaBox [0 0 {:.2f} {:.2f}] "
+                "/Resources << /Font << /F1 {} 0 R /F2 {} 0 R >> >> "
+                "/Contents {} 0 R >>".format(
+                    pages_id, PAGE_W, PAGE_H, font_regular, font_bold,
+                    content)).encode("ascii")))
+        objects[pages_id - 1] = ("<< /Type /Pages /Kids [{}] /Count {} >>"
+                                 .format(" ".join("{} 0 R".format(item)
+                                                  for item in page_ids),
+                                         len(page_ids))).encode("ascii")
+        catalog = add(("<< /Type /Catalog /Pages {} 0 R >>".format(pages_id)
+                       ).encode("ascii"))
+        output_bytes = [b"%PDF-1.4\n"]
+        offsets = []
+        position = len(output_bytes[0])
+        for index, body in enumerate(objects):
+            offsets.append(position)
+            chunk = ("{} 0 obj\n".format(index + 1)).encode("ascii") + body \
+                + b"\nendobj\n"
+            output_bytes.append(chunk)
+            position += len(chunk)
+        xref = ["xref", "0 {}".format(len(objects) + 1),
+                "0000000000 65535 f "]
+        xref += ["{:010d} 00000 n ".format(offset) for offset in offsets]
+        output_bytes.append(("\n".join(xref) + "\ntrailer\n<< /Size {} /Root "
+                             "{} 0 R >>\nstartxref\n{}\n%%EOF\n".format(
+                                 len(objects) + 1, catalog, position)
+                             ).encode("ascii"))
+        stream = open(path, "wb")
+        try:
+            stream.write(b"".join(output_bytes))
+        finally:
+            stream.close()
+        return path
+
+
+PDF_COLUMNS = (            # (title, width, align, row value index)
+    (u"Board / isolator", 250.0, "left", None),
+    (u"Type", 70.0, "left", 2),
+    (u"Fed from", 110.0, "left", 3),
+    (u"Circuit", 50.0, "left", 4),
+    (u"Level", 70.0, "left", 5),
+    (u"Comments", 160.0, "left", 6),
+    (u"Tray", 52.0, "right", 8),
+    (u"Riser", 52.0, "right", 9),
+    (u"Branch", 52.0, "right", 10),
+    (u"Cable (m)", 62.0, "right", 12),
+    (u"From MDB (m)", 80.0, "right", 13),
+    (u"Note", 0.0, "left", 14),
+)
+ROW_H = 13.0
+INDENT = 12.0
+
+
+def write_tree_pdf(path, nodes, rows, title, summary_lines):
+    pdf = PdfDocument()
+    widths = []
+    used = sum(column[1] for column in PDF_COLUMNS)
+    for column in PDF_COLUMNS:
+        widths.append(column[1] or (PAGE_W - 2 * MARGIN - used))
+    page_number = [0]
+
+    def header(first):
+        pdf.new_page()
+        page_number[0] += 1
+        y = MARGIN
+        if first:
+            pdf.text(MARGIN, y + 14, title, 16, True, (0.12, 0.23, 0.54))
+            y += 24
+            for line in summary_lines:
+                pdf.text(MARGIN, y + 10, line, 9, False, (0.2, 0.25, 0.33))
+                y += 13
+            y += 6
+        pdf.box(MARGIN, y, PAGE_W - 2 * MARGIN, ROW_H + 3,
+                (0.12, 0.23, 0.54))
+        x = MARGIN
+        for (name, _, align, _), width in zip(PDF_COLUMNS, widths):
+            tx = x + 3 if align == "left" else \
+                x + width - 3 - _text_width(name, 8)
+            pdf.text(tx, y + ROW_H - 1.5, name, 8, True, (1, 1, 1))
+            x += width
+        pdf.text(PAGE_W - MARGIN - 60, PAGE_H - 18,
+                 u"Page {}".format(page_number[0]), 8, False,
+                 (0.4, 0.45, 0.5))
+        pdf.text(MARGIN, PAGE_H - 18, title, 8, False, (0.4, 0.45, 0.5))
+        return y + ROW_H + 3
+
+    y = header(True)
+    bottom = PAGE_H - MARGIN - 10
+    for node, row in zip(nodes, rows):
+        if y + ROW_H > bottom:
+            y = header(False)
+        if node.kind == "main":
+            pdf.box(MARGIN, y, PAGE_W - 2 * MARGIN, ROW_H,
+                    (0.86, 0.92, 1.0))
+        elif node.kind == "panel":
+            pdf.box(MARGIN, y, PAGE_W - 2 * MARGIN, ROW_H,
+                    (0.95, 0.97, 1.0))
+        # tree lines
+        ancestors = node.ancestors()
+        for depth in range(1, node.depth):
+            # an ancestor with siblings still to come keeps its line going
+            if not ancestors[depth].last:
+                lx = MARGIN + 6 + (depth - 1) * INDENT
+                pdf.line(lx, y, lx, y + ROW_H)
+        if node.depth > 0:
+            lx = MARGIN + 6 + (node.depth - 1) * INDENT
+            pdf.line(lx, y, lx, y + (ROW_H / 2.0 if node.last else ROW_H))
+            pdf.line(lx, y + ROW_H / 2.0, lx + INDENT - 3, y + ROW_H / 2.0)
+        x = MARGIN
+        for index, ((name, _, align, value_index), width) in enumerate(
+                zip(PDF_COLUMNS, widths)):
+            if value_index is None:
+                tx = MARGIN + 4 + node.depth * INDENT
+                text = _fit(node.name, width - (tx - x) - 4, 8)
+                pdf.text(tx, y + ROW_H - 3.5, text, 8,
+                         node.kind != "isolator",
+                         (0.06, 0.09, 0.16) if node.kind != "isolator"
+                         else (0.35, 0.2, 0.55))
+            else:
+                value = row[value_index]
+                text = u"{:.2f}".format(value) if isinstance(value, float) \
+                    else u"{}".format(value)
+                text = _fit(text, width - 6, 7.5)
+                tx = x + 3 if align == "left" else \
+                    x + width - 3 - _text_width(text, 7.5)
+                warn = name == u"Note" and text.startswith((u"CHECK", u"no "))
+                pdf.text(tx, y + ROW_H - 3.5, text, 7.5,
+                         name == u"Cable (m)",
+                         (0.73, 0.11, 0.11) if warn else (0.12, 0.16, 0.23))
+            x += width
+        pdf.line(MARGIN, y + ROW_H, PAGE_W - MARGIN, y + ROW_H, 0.3,
+                 (0.85, 0.88, 0.92))
+        y += ROW_H
+    return pdf.save(path)
+
+
+def open_file(path):
+    try:
+        from System.Diagnostics import Process
+        Process.Start(path)
+    except Exception:
+        pass
+
+
+def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
+    by_panel = collect_circuits()
+    roots = find_main_boards(panels, by_panel)
+    if not roots:
+        forms.alert("No main board (MDB) was found: no electrical equipment "
+                    "is named MDB, and no board feeds others through Revit "
+                    "circuits.", title=TITLE)
+        return
+    nodes = build_tree(roots, by_panel, isolators_by_id)
+    if len(nodes) <= len(roots):
+        forms.alert(u"The main board(s) {} feed no boards or isolators "
+                    u"through Revit circuits.".format(
+                        u", ".join(get_name(root) for root in roots)),
+                    title=TITLE)
+        return
+    bands = LevelBands(detail_line_heights(detail_lines))
+    network = build_network(values, detail_lines, bands)
+    measure_tree(nodes, network, values, bands)
+
+    path = None
+    try:
+        path = forms.save_file(
+            file_ext="xlsx",
+            default_name=u"{} - distribution tree.xlsx".format(
+                (doc.Title or u"Model").replace(u":", u"-")))
+    except Exception:
+        path = None
+    if not path:
+        return
+    if not path.lower().endswith(".xlsx"):
+        path += ".xlsx"
+    pdf_path = path[:-5] + ".pdf"
+
+    rows = tree_rows(nodes)
+    boards = [node for node in nodes if node.kind == "panel"]
+    isolators = [node for node in nodes if node.kind == "isolator"]
+    measured = [node for node in nodes if node.route is not None]
+    missing = [node for node in nodes
+               if node.parent is not None and node.route is None]
+    total = sum(node.route["total"] for node in measured)
+    summary_lines = [
+        u"Model: {}    Main board(s): {}".format(
+            doc.Title, u", ".join(get_name(root) for root in roots)),
+        u"{} board(s) / DB(s) and {} isolator(s) fed from the main board(s); "
+        u"{} connection(s) measured, total cable {:.1f} m{}.".format(
+            len(boards), len(isolators), len(measured), metres(total),
+            u"; {} NOT measured".format(len(missing)) if missing else u""),
+        u"Cable = tray route + level difference (through the nearest shaft) "
+        u"+ branch from the tray{}. Distance from MDB adds up every cable "
+        u"above it. No allowance added.".format(
+            u" + vertical drops" if values.get("add_drops") else u""),
+    ]
+    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 14, 40)
+    bold = set(index for index, node in enumerate(nodes)
+               if node.kind != "isolator")
+    sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
+    if missing:
+        sheets.append((u"Not measured",
+                       (u"Board / isolator", u"Fed from", u"Reason"),
+                       [(node.name, node.parent.name, node.problem)
+                        for node in missing], (40, 30, 90), ()))
+    errors = []
+    try:
+        write_xlsx(path, sheets)
+    except Exception as error:
+        errors.append(u"Excel: {}".format(error))
+    try:
+        write_tree_pdf(pdf_path, nodes, rows,
+                       u"Distribution tree and cable lengths - {}".format(
+                           doc.Title), summary_lines)
+    except Exception as error:
+        errors.append(u"PDF: {}".format(error))
+
+    output.print_md(u"# Distribution tree")
+    for line in summary_lines:
+        output.print_md(u"- {}".format(line))
+    output.print_md(u"| Board / isolator | Type | Circuit | Cable (m) | "
+                    u"From MDB (m) | Note |")
+    output.print_md(u"|---|---|---|---:|---:|---|")
+    for node, row in zip(nodes, rows):
+        try:
+            link = output.linkify(node.element.Id, title=node.name)
+        except Exception:
+            link = node.name
+        output.print_md(u"| {}{} | {} | {} | {} | {} | {} |".format(
+            u"&nbsp;&nbsp;&nbsp;&nbsp;" * node.depth, link, row[2],
+            row[4] or u"-", row[12], row[13],
+            u"{}".format(row[14]).replace(u"|", u"/")))
+    if not errors:
+        open_file(path)
+        open_file(pdf_path)
+    forms.alert(u"Distribution tree written:\n\n{}\n{}{}".format(
+        path, pdf_path,
+        u"\n\nProblems:\n" + u"\n".join(errors) if errors else u""),
+        title=TITLE)
+
+
 def main():
     can_draw = True     # lines go in each level's plan view
 
@@ -3186,6 +3895,10 @@ def main():
     if values is None:
         return
     save_settings(user_config, values_to_settings(values))
+
+    if values.get("tree"):
+        run_distribution_tree(values, panels, isolators_by_id, detail_lines)
+        return
 
     if values["pick"]:
         connections = pick_connections()
