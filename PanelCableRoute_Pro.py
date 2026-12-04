@@ -3357,6 +3357,7 @@ TREE_HEADER = (
     u"Model level", u"Comments", u"Family : type", u"Tray route (m)",
     u"Level difference / riser (m)", u"Branch (m)", u"Vertical drops (m)",
     u"Cable length (m)", u"Distance from MDB (m)", u"Note",
+    u"Level change",
 )
 
 
@@ -3380,6 +3381,7 @@ def tree_rows(nodes):
             metres_or_blank(route["total"]) if route else u"",
             metres_or_blank(node.from_main()) if node.parent else u"",
             (route["note"] if route else node.problem) or u"",
+            level_change(node) if hasattr(node, "level_name") else u"",
         ))
     return rows
 
@@ -3726,11 +3728,105 @@ SLD_BLUE = (0.12, 0.23, 0.54)
 SLD_PURPLE = (0.35, 0.2, 0.55)
 SLD_GREY = (0.33, 0.37, 0.43)
 SLD_RED = (0.73, 0.11, 0.11)
+SLD_LEVEL_W = 86.0          # level column at the left of the diagram
+LEVEL_COLOURS = (
+    (0.11, 0.47, 0.71), (0.85, 0.37, 0.0), (0.17, 0.55, 0.3),
+    (0.75, 0.1, 0.45), (0.45, 0.3, 0.7), (0.0, 0.5, 0.55),
+    (0.6, 0.42, 0.05), (0.4, 0.4, 0.45),
+)
+NO_LEVEL = u"(no level)"
+
+
+def level_elevation(element):
+    level_id = get_element_level_id(element)
+    if level_id is None:
+        return None
+    try:
+        level = doc.GetElement(ElementId(level_id))
+    except Exception:
+        return None
+    for name in ("ProjectElevation", "Elevation"):
+        try:
+            return float(getattr(level, name))
+        except Exception:
+            continue
+    return None
+
+
+def _tint(colour, amount=0.85):
+    return tuple(part + (1.0 - part) * amount for part in colour)
+
+
+def assign_levels(nodes):
+    """Give every node its level name, height and colour (colours go up
+    the building in order). Returns the levels, highest first, as
+    [{"name", "colour", "boards", "isolators"}]."""
+    heights = {}
+    for node in nodes:
+        if not hasattr(node, "level_name"):
+            node.level_name = get_level_name(node.element) or NO_LEVEL
+            node.level_height = level_elevation(node.element)
+        known = heights.get(node.level_name)
+        if node.level_height is not None and (
+                known is None or node.level_height < known):
+            heights[node.level_name] = node.level_height
+        else:
+            heights.setdefault(node.level_name, None)
+    ordered = sorted(heights, key=lambda name: (
+        heights[name] is None, heights[name] or 0.0, name.lower()))
+    colours = {}
+    levels = []
+    for index, name in enumerate(ordered):
+        colours[name] = LEVEL_COLOURS[index % len(LEVEL_COLOURS)]
+        levels.append({"name": name, "colour": colours[name],
+                       "boards": 0, "isolators": 0})
+    by_name = dict((level["name"], level) for level in levels)
+    for node in nodes:
+        node.level_colour = colours[node.level_name]
+        by_name[node.level_name]["isolators" if node.kind == "isolator"
+                                 else "boards"] += 1
+    levels.reverse()
+    return levels
+
+
+def level_change(node):
+    """'up from Level 1' when the feeder comes from another level."""
+    parent = node.parent
+    if parent is None or parent.level_name == node.level_name:
+        return u""
+    if node.level_height is not None and parent.level_height is not None:
+        word = u"up" if node.level_height > parent.level_height else u"down"
+        return u"{} from {}".format(word, parent.level_name)
+    return u"from {}".format(parent.level_name)
+
+
+def sld_level_key(levels, width):
+    """The level key: every level, highest first, with its colour and how
+    many boards and isolators are on it. Returns (items, height)."""
+    items = [("text", 0, 8, u"Levels (top to bottom):", SLD_SMALL, True,
+              SLD_GREY)]
+    x, y = 92.0, 0.0
+    for level in levels:
+        name = _fit(level["name"], 110, SLD_SMALL)
+        count = u"{} board(s), {} isolator(s)".format(level["boards"],
+                                                      level["isolators"])
+        pill = _text_width(name, SLD_SMALL) + 10
+        needed = pill + 6 + _text_width(count, SLD_SMALL) + 18
+        if x + needed > width and x > 92.0:
+            x, y = 92.0, y + 15
+        items.append(("box", x, y, pill, 11, _tint(level["colour"]),
+                      level["colour"]))
+        items.append(("text", x + 5, y + 8, name, SLD_SMALL, True,
+                      level["colour"]))
+        items.append(("text", x + pill + 5, y + 8, count, SLD_SMALL, False,
+                      SLD_GREY))
+        x += needed
+    return items, y + 15
 
 
 def sld_column_width(nodes, page_width):
     deepest = max([node.depth for node in nodes] + [1])
-    room = page_width - SLD_BOX_W - SLD_INFO_W
+    room = page_width - SLD_LEVEL_W - SLD_BOX_W - SLD_INFO_W
     return max(70.0, min(150.0, room / float(deepest)))
 
 
@@ -3773,11 +3869,13 @@ def sld_row(node, top, column):
                       colour))
 
     from_main = node.from_main() if node.parent is not None else None
-    info = get_level_name(node.element)
     if from_main is not None:
-        info = u"{}   {:.1f} m from MDB".format(info, metres(from_main))
+        info = u"{:.1f} m from MDB".format(metres(from_main))
     elif node.parent is not None:
-        info = u"{}   (distance from MDB unknown)".format(info)
+        info = u"distance from MDB unknown"
+    else:
+        info = u""
+    change = level_change(node)
 
     if node.kind == "isolator":
         radius = 2.2
@@ -3797,15 +3895,31 @@ def sld_row(node, top, column):
         items.append(("box", x0, middle - SLD_BOX_H / 2.0, SLD_BOX_W,
                       SLD_BOX_H, SLD_BLUE if main else (0.86, 0.92, 1.0),
                       SLD_BLUE))
-        items.append(("text", x0 + 4, middle + 2.6,
-                      _fit(node.name, SLD_BOX_W - 8, SLD_TEXT), SLD_TEXT,
+        items.append(("box", x0, middle - SLD_BOX_H / 2.0, 5, SLD_BOX_H,
+                      node.level_colour, node.level_colour))   # level stripe
+        items.append(("text", x0 + 9, middle + 2.6,
+                      _fit(node.name, SLD_BOX_W - 13, SLD_TEXT), SLD_TEXT,
                       True, (1, 1, 1) if main else (0.06, 0.09, 0.16)))
         if node.children:                       # this board's bus starts
             items.append(("line", bus_x(depth), middle + SLD_BOX_H / 2.0,
                           bus_x(depth), bottom, SLD_BLUE, 1.0))
         info_x = x0 + SLD_BOX_W + 6
-    items.append(("text", info_x, middle + 2.4, info, SLD_SMALL, False,
-                  SLD_GREY))
+    if info:
+        items.append(("text", info_x, middle + 2.4, info, SLD_SMALL, False,
+                      SLD_GREY))
+        info_x += _text_width(info, SLD_SMALL) + 10
+    if change:
+        items.append(("text", info_x, middle + 2.4, change, SLD_SMALL, True,
+                      node.level_colour))
+    # everything moves right of the level column
+    items = [(item[0],) + _shift(item, SLD_LEVEL_W, 0) for item in items]
+    name = _fit(node.level_name, SLD_LEVEL_W - 20, SLD_SMALL)
+    items.insert(0, ("box", 0, middle - 6, SLD_LEVEL_W - 12, 12,
+                     _tint(node.level_colour), node.level_colour))
+    items.insert(1, ("text", 5, middle + 2.4, name, SLD_SMALL, True,
+                     node.level_colour))
+    items.insert(2, ("line", SLD_LEVEL_W - 4, top, SLD_LEVEL_W - 4, bottom,
+                     (0.8, 0.83, 0.87), 0.5))
     return items
 
 
@@ -3821,7 +3935,9 @@ def sld_legend():
              ("line", 180, 5, 240, 5, SLD_BLUE, 1.0),
              ("text", 184, 2, u"Cct 3  12.5 m", SLD_SMALL, False, SLD_GREY),
              ("text", 246, 7.5, u"Feeder: circuit and cable length (tray + "
-              u"level difference + branch)", SLD_SMALL, False, SLD_GREY)]
+              u"level difference + branch).   Left column and coloured "
+              u"stripe: the level each board / isolator is on", SLD_SMALL,
+              False, SLD_GREY)]
     return items
 
 
@@ -3846,6 +3962,7 @@ def _pdf_draw(pdf, items, dx, dy):
 def add_sld_pages(pdf, nodes, title):
     """The single-line diagram, paginated by rows, appended to the PDF."""
     width = PAGE_W - 2 * MARGIN
+    levels = assign_levels(nodes)
     column = sld_column_width(nodes, width)
     bottom = PAGE_H - MARGIN - 16
     index = 0
@@ -3858,7 +3975,10 @@ def add_sld_pages(pdf, nodes, title):
                      16, True, SLD_BLUE)
             y += 26
             _pdf_draw(pdf, sld_legend(), MARGIN, y)
-            y += 22
+            y += 20
+            key, height = sld_level_key(levels, width)
+            _pdf_draw(pdf, key, MARGIN, y)
+            y += height + 8
         else:
             parent = nodes[index].parent
             if parent is not None:
@@ -3886,7 +4006,10 @@ def sld_layout(nodes, title):
     items = [("text", 0, 14, u"Single-line diagram - {}".format(title), 14,
               True, SLD_BLUE)]
     items += [(item[0],) + _shift(item, 0, 26) for item in sld_legend()]
-    top = 52.0
+    key, height = sld_level_key(assign_levels(nodes),
+                                PAGE_W - 2 * MARGIN)
+    items += [(item[0],) + _shift(item, 0, 46) for item in key]
+    top = 46.0 + height + 10
     for node in nodes:
         items += [(item[0],) + _shift(item, 0, top)
                   for item in sld_row(node, 0, column)]
@@ -4163,6 +4286,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         path += ".xlsx"
     pdf_path = path[:-5] + ".pdf"
 
+    levels = assign_levels(nodes)
     rows = tree_rows(nodes)
     boards = [node for node in nodes if node.kind == "panel"]
     isolators = [node for node in nodes if node.kind == "isolator"]
@@ -4177,12 +4301,16 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         u"{} connection(s) measured, total cable {:.1f} m{}.".format(
             len(boards), len(isolators), len(measured), metres(total),
             u"; {} NOT measured".format(len(missing)) if missing else u""),
+        u"Levels (top to bottom): " + u";  ".join(
+            u"{} - {} board(s), {} isolator(s)".format(
+                level["name"], level["boards"], level["isolators"])
+            for level in levels) + u".",
         u"Cable = tray route + level difference (through the nearest shaft) "
         u"+ branch from the tray{}. Distance from MDB adds up every cable "
         u"above it. No allowance added.".format(
             u" + vertical drops" if values.get("add_drops") else u""),
     ]
-    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 14, 40)
+    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 14, 40, 22)
     bold = set(index for index, node in enumerate(nodes)
                if node.kind != "isolator")
     sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
