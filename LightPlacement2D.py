@@ -12,7 +12,12 @@ __doc__ = (
 # =============================================================================
 # LIGHT PLACEMENT 2D
 #   Run              -> choose THIS VIEW ONLY or levels, and one 2D family:
-#     * this view  : first entry of the floor list when a plan view is open.
+#     * views      : "CHOOSE VIEWS..." - pick any plan views in the model
+#                    (e.g. every cropped area view at once). Each view gets
+#                    the symbols for the linked fixtures inside ITS crop
+#                    region; a fixture in two chosen views gets a 2D symbol
+#                    in each. Same rules as "this view" below, per view.
+#     * this view  : entry of the floor list when a plan view is open.
 #                    Only linked fixtures INSIDE the open view's crop region
 #                    (any crop shape) on its level are processed; view-
 #                    specific symbols are placed in THIS view. Symbols drawn
@@ -929,6 +934,11 @@ try:
         active_plan_level = active_view.GenLevel
 except Exception:
     active_plan_level = None
+level_options.append(Option(
+    u"CHOOSE VIEWS...  (cropped area views anywhere in the model - each "
+    u"view gets the symbols inside its own crop region)",
+    "VIEWS"
+))
 if active_plan_level is not None:
     level_options.append(Option(
         u"THIS VIEW ONLY: '{}' - {}{}".format(
@@ -960,18 +970,59 @@ selected_levels = forms.SelectFromList.show(
 )
 if not selected_levels:
     script.exit()
-view_only = any(option.value == "VIEW" for option in selected_levels)
+PLAN_KINDS = ("FloorPlan", "CeilingPlan", "EngineeringPlan")
+
+
+class ViewOption(object):
+    def __init__(self, plan_view):
+        self.value = plan_view
+        level = plan_view.GenLevel
+        try:
+            crop = u"crop ON" if plan_view.CropBoxActive else u"crop OFF - whole level"
+        except Exception:
+            crop = u"crop ?"
+        self.sort_key = (elev(level), plan_view.Name.lower())
+        self.name = u"{}  |  {}  |  {}  ({})".format(
+            level.Name, plan_view.Name, plan_view.ViewType.ToString(), crop)
+
+
+chosen_views = []
+if any(option.value == "VIEWS" for option in selected_levels):
+    view_options = []
+    for plan_view in FilteredElementCollector(doc).OfClass(ViewPlan):
+        try:
+            if plan_view.IsTemplate or plan_view.GenLevel is None or \
+                    plan_view.ViewType.ToString() not in PLAN_KINDS:
+                continue
+            view_options.append(ViewOption(plan_view))
+        except Exception:
+            continue
+    view_options.sort(key=lambda option: option.sort_key)
+    picked_views = forms.SelectFromList.show(
+        view_options, name_attr="name", multiselect=True,
+        title="Views to annotate - each gets the symbols inside its crop "
+              "region (search by level or view name)",
+        button_name="Use these views")
+    if not picked_views:
+        script.exit()
+    chosen_views = [option.value for option in picked_views]
+elif any(option.value == "VIEW" for option in selected_levels):
+    chosen_views = [active_view]
+
+view_only = bool(chosen_views)           # "area" mode: views, not levels
+chosen_view_ids = set(id_value(v.Id) for v in chosen_views)
+chosen_level_ids = set(id_value(v.GenLevel.Id) for v in chosen_views)
 if view_only:
-    # the linked levels that map onto the open plan's level
+    # the linked levels that map onto the chosen views' levels
     selected_level_ids = set(
         link_id for link_id, host in host_level_by_link_id.items()
-        if host.Id == active_plan_level.Id)
+        if id_value(host.Id) in chosen_level_ids)
 elif any(option.value == "ALL" for option in selected_levels):
     selected_level_ids = set(level_counts.keys())
 else:
     selected_level_ids = set(id_value(option.value.Id)
                              for option in selected_levels
-                             if option.value not in ("ALL", "VIEW"))
+                             if option.value not in ("ALL", "VIEW", "VIEWS"))
 selected_level_names = sorted(
     u"{} -> {}".format(
         level.Name,
@@ -982,8 +1033,8 @@ selected_level_names = sorted(
     if id_value(level.Id) in selected_level_ids
 )
 if view_only:
-    selected_level_names = [u"THIS VIEW ONLY: '{}' ({})".format(
-        active_view.Name, active_plan_level.Name)]
+    selected_level_names = [u"view '{}' ({})".format(v.Name, v.GenLevel.Name)
+                            for v in chosen_views]
 
 
 # ---- the open view's crop region, in model coordinates (plan only) ----
@@ -1033,17 +1084,18 @@ def _inside_polygon(x, y, polygon):
     return inside
 
 
-view_crop = _crop_polygons(active_view) if view_only else None
+view_crops = dict((id_value(v.Id), _crop_polygons(v)) for v in chosen_views)
 
 
-def in_view_area(point):
-    """True when a point is inside the open view's crop region (plan)."""
-    if not view_only or point is None:
+def in_view_area(point, plan_view):
+    """True when a point is inside this view's crop region (plan)."""
+    if point is None:
         return True
-    if view_crop is None:
-        return True
+    polygons = view_crops.get(id_value(plan_view.Id))
+    if polygons is None:
+        return True                        # crop off: the whole level
     return any(_inside_polygon(point.X, point.Y, polygon)
-               for polygon in view_crop)
+               for polygon in polygons)
 
 # -----------------------------------------------------------------------------
 # Fixtures that physically sit on a selected floor are processed with it, even
@@ -1072,7 +1124,10 @@ def floor_band(level):
 
 
 if view_only:
-    selected_floors = [active_plan_level]
+    selected_floors = []
+    for plan_view in chosen_views:
+        if all(f.Id != plan_view.GenLevel.Id for f in selected_floors):
+            selected_floors.append(plan_view.GenLevel)
 floor_bands = [(floor, floor_band(floor)) for floor in selected_floors]
 band_included_from = {}            # linked level name -> count
 for item in items:
@@ -1094,16 +1149,28 @@ for item in items:
         )
 
 if view_only:
+    import copy
+    extra_items = []
     for item in items:
         if not item.in_selection:
             continue
-        if item.target_level is None or \
-                item.target_level.Id != active_plan_level.Id or \
-                not in_view_area(item.point):
-            item.in_selection = False      # outside this view: left alone
+        views_here = [v for v in chosen_views
+                      if item.target_level is not None
+                      and v.GenLevel.Id == item.target_level.Id
+                      and in_view_area(item.point, v)]
+        if not views_here:
+            item.in_selection = False      # outside every chosen view
             item.band_included = False
             continue
-        item.target_view = active_view     # view-specific symbols go HERE
+        item.target_view = views_here[0]
+        if view_based:
+            # a 2D annotation belongs to ONE view: a fixture shown in two
+            # chosen views (overlapping crops, plan + RCP) gets one in each
+            for plan_view in views_here[1:]:
+                twin = copy.copy(item)
+                twin.target_view = plan_view
+                extra_items.append(twin)
+    items.extend(extra_items)
 
 # -----------------------------------------------------------------------------
 # Existing symbols: a 2D symbol within 350 mm (plan, same floor) of a linked
@@ -1143,15 +1210,16 @@ for instance in FilteredElementCollector(doc).OfClass(FamilyInstance):
         continue
 
 if view_only:
-    # Only symbols in THIS view's area count: view-specific symbols drawn in
-    # OTHER views (other cropped areas of the same level) are not this view's
-    # symbols - they must not block placing here, nor be aligned or deleted.
+    # Only symbols in the chosen views' areas count: a view-specific symbol
+    # counts only in its OWN view (and inside its crop); symbols drawn in
+    # other views are left alone - not counted, aligned or deleted.
     def _ours(record):
         owner = record[2]
-        if owner is not None and owner != ElementId.InvalidElementId \
-                and owner != active_view.Id:
-            return False
-        return in_view_area(record[0])
+        if owner is not None and owner != ElementId.InvalidElementId:
+            if id_value(owner) not in chosen_view_ids:
+                return False
+            return in_view_area(record[0], doc.GetElement(owner))
+        return any(in_view_area(record[0], v) for v in chosen_views)
     existing = [record for record in existing if _ours(record)]
     tilted_records = [record for record in tilted_records if _ours(record)]
 
@@ -1160,6 +1228,9 @@ def on_item_floor(record, item):
     """True when the existing symbol belongs to the linked fixture's floor."""
     point, instance, owner_view_id = record[0], record[1], record[2]
     if owner_view_id is not None and owner_view_id != ElementId.InvalidElementId:
+        if view_only and item.target_view is not None:
+            # views mode: a 2D symbol only counts in its own view
+            return owner_view_id == item.target_view.Id
         # view-specific symbol (detail item / annotation): its plan view's level
         return plan_view_for_level(owner_view_id, item.target_level) is not None
     try:
@@ -1290,20 +1361,24 @@ used_existing = set()
 #    for the NEAREST such symbol, and only when it is close to the fixture
 #    (otherwise copies far away were dragged across the plan onto it).
 COMMENT_MATCH_RADIUS = 1500.0 / 304.8     # 1.5 m in feet
-by_fixture_id = dict((id_value(i.fixture.Id), i) for i in eligible)
+by_fixture_id = {}
+for _item in eligible:
+    by_fixture_id.setdefault(id_value(_item.fixture.Id), []).append(_item)
 comment_candidates = {}
 for record in existing:
     source_link_id, source_fixture_id = record[3], record[4]
     if source_fixture_id is None or (source_link_id is not None and source_link_id != id_value(link.Id)):
         continue
-    item = by_fixture_id.get(source_fixture_id)
-    if item is None:
+    for item in by_fixture_id.get(source_fixture_id, []):
+        distance = point_distance(record[0], item.point, True)
+        if distance <= COMMENT_MATCH_RADIUS and on_item_floor(record, item):
+            comment_candidates.setdefault(id(item), (item, []))[1].append(
+                (distance, record))
+for _key, (item, candidates) in comment_candidates.items():
+    candidates = [c for c in candidates
+                  if id_value(c[1][1].Id) not in used_existing]
+    if not candidates:
         continue
-    distance = point_distance(record[0], item.point, True)
-    if distance <= COMMENT_MATCH_RADIUS and on_item_floor(record, item):
-        comment_candidates.setdefault(source_fixture_id, []).append((distance, record))
-for source_fixture_id, candidates in comment_candidates.items():
-    item = by_fixture_id[source_fixture_id]
     distance, record = min(candidates, key=lambda c: c[0])
     item.existing_instance, item.existing_id = record[1], record[1].Id
     item.existing_distance = distance
