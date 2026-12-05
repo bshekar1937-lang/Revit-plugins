@@ -1976,7 +1976,12 @@ def current_style_hint(template):
 
 def ask_formatting(font_hint, size_hint, style_names):
     from pyrevit.forms import FlexForm, Label, ComboBox, TextBox, CheckBox, \
-        Button, Separator
+        Button
+    try:
+        from pyrevit.forms import Separator
+    except ImportError:             # not in every pyRevit version
+        def Separator():
+            return Label(u"")
     on_off = [KEEP, "On", "Off"]
     components = [
         Label("Sections:"),

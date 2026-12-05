@@ -340,6 +340,16 @@ def setup_printer(doc, settings, result):
     return manager
 
 
+def as_list(chosen):
+    """SelectFromList result as a list of plain names, whatever comes back
+    (a list, one item, or TemplateListItem wrappers)."""
+    if chosen is None:
+        return []
+    if not isinstance(chosen, (list, tuple)):
+        chosen = [chosen]
+    return [getattr(c, "item", c) for c in chosen]
+
+
 def ensure_folder(path):
     if not os.path.isdir(path):
         os.makedirs(path)
@@ -461,7 +471,7 @@ def choose_links(paths):
         button_name=u"Use these links", width=600, height=500)
     if chosen is None:
         return None, None
-    chosen = [getattr(c, "item", c) for c in chosen]
+    chosen = as_list(chosen)
     config.links = u"|".join(chosen)
     script.save_config()
     return u"some", [link_key(c) for c in chosen]
@@ -484,103 +494,137 @@ def choose_sets(doc):
         width=600, height=500)
     if not chosen:
         return None
-    chosen = [getattr(c, "item", c) for c in chosen]
+    chosen = as_list(chosen)
     config.sets = u"|".join(chosen)
     script.save_config()
     return chosen
 
 
-def choose_options(doc):
-    config = script.get_config()
-    try:
-        setups = list(DB.ExportDWGSettings.ListNames(doc))
-    except Exception:
-        setups = []
-    setups = [DWG_DEFAULT] + sorted(setups, key=lambda n: n.lower())
-    last_setup = config.get_option("dwg_setup", DWG_DEFAULT)
-    last_mode = config.get_option("pdf_mode", PDF_PER_SHEET)
-    printers, default_printer = installed_printers()
-    last_printer = config.get_option("printer", default_printer)
-    if last_printer not in printers:
-        last_printer = default_printer if default_printer in printers \
-            else (printers[0] if printers else None)
-    setting_names = [PRINT_CURRENT] + sorted(print_settings(doc).keys(),
-                                             key=lambda n: n.lower())
-    last_setting = config.get_option("print_setting", PRINT_CURRENT)
-    if last_setting not in setting_names:
-        last_setting = PRINT_CURRENT
-    print_part = []
-    if printers:
-        print_part = [
-            forms.Separator(),
-            forms.Label(u"PRINT"),
-            forms.CheckBox("print", u"Send to printer",
-                           default=config.get_option("send_to_printer", False)),
-            forms.Label(u"Printer:"),
-            forms.ComboBox("printer", printers, default=last_printer),
-            forms.Label(u"Print setting (paper size, zoom, colour):"),
-            forms.ComboBox("print_setting", setting_names,
-                           default=last_setting),
-            forms.Label(u"Copies:"),
-            forms.TextBox("copies", Text=str(config.get_option("copies", 1))),
-        ]
-    components = [
-        forms.Label(u"PDF"),
-        forms.CheckBox("pdf", u"Export PDF",
-                       default=config.get_option("pdf", True)),
-        forms.ComboBox("pdf_mode", [PDF_PER_SHEET, PDF_PER_SET],
-                       default=last_mode if last_mode in
-                       (PDF_PER_SHEET, PDF_PER_SET) else PDF_PER_SHEET),
-        forms.Separator(),
-        forms.Label(u"DWG (CAD)"),
-        forms.CheckBox("dwg", u"Export DWG",
-                       default=config.get_option("dwg", True)),
-        forms.Label(u"DWG export setup:"),
-        forms.ComboBox("dwg_setup", setups,
-                       default=last_setup if last_setup in setups
-                       else DWG_DEFAULT),
-    ] + print_part + [
-        forms.Separator(),
-        forms.Button(u"Next"),
-    ]
-    form = forms.FlexForm(TITLE, components)
-    form.show()
-    values = form.values
-    if not values or not (values.get("pdf") or values.get("dwg")
-                          or values.get("print")):
+LAST = u"  (last used)"
+
+
+def pick_one(options, last, title):
+    """One choice from a list; last used shown first. Uses only the
+    pyRevit dialogs that every version has (no FlexForm)."""
+    options = list(options)
+    if not options:
+        return None
+    if last in options:
+        options.remove(last)
+        options.insert(0, last)
+    labels = [o + (LAST if o == last else u"") for o in options]
+    if len(labels) <= 10:
+        chosen = forms.CommandSwitchWindow.show(labels, message=title)
+    else:
+        chosen = forms.SelectFromList.show(labels, title=title,
+                                           multiselect=False,
+                                           button_name=u"Select",
+                                           width=600, height=500)
+    if not chosen:
+        return None
+    return options[labels.index(chosen)]
+
+
+def ask_copies(last):
+    text = forms.ask_for_string(default=str(last or 1), prompt=u"Copies:",
+                                title=TITLE)
+    if text is None:
         return None
     try:
-        copies = max(1, int(values.get("copies") or 1))
+        return max(1, int(text))
     except Exception:
-        copies = 1
-    folder = None
-    if values.get("pdf") or values.get("dwg"):
-        folder = forms.pick_folder(title=u"Output folder for PDF / DWG")
-        if not folder:
+        return 1
+
+
+def choose_printer(doc, config):
+    """Printer, print setting, copies - returns dict or None (cancelled)."""
+    printers, default_printer = installed_printers()
+    if not printers:
+        forms.alert(u"No printers are installed on this PC.", title=TITLE)
+        return None
+    last = config.get_option("printer", default_printer)
+    printer = pick_one(printers, last if last in printers
+                       else default_printer, u"Printer:")
+    if not printer:
+        return None
+    setting_names = [PRINT_CURRENT] + sorted(print_settings(doc).keys(),
+                                             key=lambda n: n.lower())
+    setting = pick_one(setting_names,
+                       config.get_option("print_setting", PRINT_CURRENT),
+                       u"Print setting (paper size, zoom, colour):")
+    if not setting:
+        return None
+    copies = ask_copies(config.get_option("copies", 1))
+    if copies is None:
+        return None
+    config.printer = printer
+    config.print_setting = setting
+    config.copies = copies
+    script.save_config()
+    return {"printer": printer, "print_setting": setting, "copies": copies}
+
+
+def choose_options(doc):
+    config = script.get_config()
+    picked, switches = forms.CommandSwitchWindow.show(
+        [u"Next"],
+        switches={u"PDF": config.get_option("pdf", True),
+                  u"DWG (CAD)": config.get_option("dwg", True),
+                  u"Print": config.get_option("send_to_printer", False)},
+        message=u"What should be made? (switch on / off, then Next)")
+    if not picked:
+        return None
+    want_pdf = bool(switches.get(u"PDF"))
+    want_dwg = bool(switches.get(u"DWG (CAD)"))
+    want_print = bool(switches.get(u"Print"))
+    if not (want_pdf or want_dwg or want_print):
+        return None
+    settings = {"pdf": want_pdf, "dwg": want_dwg, "print": want_print,
+                "pdf_mode": PDF_PER_SHEET, "dwg_setup": DWG_DEFAULT,
+                "printer": None, "print_setting": PRINT_CURRENT,
+                "copies": 1, "folder": None}
+    if want_pdf:
+        settings["pdf_mode"] = pick_one(
+            [PDF_PER_SHEET, PDF_PER_SET],
+            config.get_option("pdf_mode", PDF_PER_SHEET), u"PDF files:")
+        if not settings["pdf_mode"]:
             return None
-    if values.get("print"):
+    if want_dwg:
+        try:
+            setups = sorted(DB.ExportDWGSettings.ListNames(doc),
+                            key=lambda n: n.lower())
+        except Exception:
+            setups = []
+        settings["dwg_setup"] = pick_one(
+            [DWG_DEFAULT] + list(setups),
+            config.get_option("dwg_setup", DWG_DEFAULT),
+            u"DWG export setup:")
+        if not settings["dwg_setup"]:
+            return None
+    if want_print:
+        chosen = choose_printer(doc, config)
+        if not chosen:
+            return None
+        settings.update(chosen)
+    if want_pdf or want_dwg:
+        settings["folder"] = forms.pick_folder(
+            title=u"Output folder for PDF / DWG")
+        if not settings["folder"]:
+            return None
+    if want_print:
         if not forms.alert(
                 u"Send the chosen sheet sets to\n{}\nusing '{}', {} copy(ies)"
-                u"?".format(values.get("printer"),
-                            values.get("print_setting"), copies),
+                u"?".format(settings["printer"], settings["print_setting"],
+                            settings["copies"]),
                 title=TITLE, yes=True, no=True):
             return None
-    # (not config.print - "print" is a reserved word in IronPython 2.7)
-    config.send_to_printer = bool(values.get("print"))
-    config.printer = values.get("printer")
-    config.print_setting = values.get("print_setting")
-    config.copies = copies
-    config.pdf = bool(values.get("pdf"))
-    config.dwg = bool(values.get("dwg"))
-    config.pdf_mode = values.get("pdf_mode")
-    config.dwg_setup = values.get("dwg_setup")
+    config.pdf = want_pdf
+    config.dwg = want_dwg
+    config.send_to_printer = want_print
+    config.pdf_mode = settings["pdf_mode"]
+    config.dwg_setup = settings["dwg_setup"]
     script.save_config()
-    return {"pdf": bool(values.get("pdf")), "dwg": bool(values.get("dwg")),
-            "pdf_mode": values.get("pdf_mode"),
-            "dwg_setup": values.get("dwg_setup"), "folder": folder,
-            "print": bool(values.get("print")),
-            "printer": values.get("printer"),
-            "print_setting": values.get("print_setting"), "copies": copies}
+    return settings
 
 
 # =============================================================================
@@ -735,34 +779,11 @@ def change_print(doc, current):
     sets = choose_sets(doc)
     if not sets:
         return None
-    form = forms.FlexForm(u"Quick Print", [
-        forms.Label(u"Printer:"),
-        forms.ComboBox("printer", current["printers"],
-                       default=current["printer"]),
-        forms.Label(u"Print setting (paper size, zoom, colour):"),
-        forms.ComboBox("print_setting", current["setting_names"],
-                       default=current["print_setting"]),
-        forms.Label(u"Copies:"),
-        forms.TextBox("copies", Text=str(current["copies"])),
-        forms.Separator(),
-        forms.Button(u"Next"),
-    ])
-    form.show()
-    values = form.values
-    if not values:
+    chosen = choose_printer(doc, script.get_config())
+    if not chosen:
         return None
-    try:
-        copies = max(1, int(values.get("copies") or 1))
-    except Exception:
-        copies = 1
-    config = script.get_config()
-    config.printer = values.get("printer")
-    config.print_setting = values.get("print_setting")
-    config.copies = copies
-    script.save_config()
-    current.update({"printer": values.get("printer"),
-                    "print_setting": values.get("print_setting"),
-                    "copies": copies, "sets": sets})
+    current.update(chosen)
+    current["sets"] = sets
     return current
 
 
