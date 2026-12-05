@@ -17,8 +17,9 @@ __doc__ = "Make DB / SMDB panel schedules look like your MDB one: fonts, text co
 #     horizontal / vertical alignment               (Alignment)
 #     cell border line styles                       (Borders)
 # Cell contents are never touched: texts, parameters, combined parameters,
-# calculated values (formulas), merged cells, column widths and row heights
-# all stay exactly as they are in each target.
+# calculated values (formulas) and merged cells stay exactly as they are in
+# each target. Column widths and row heights change only with "Fit text"
+# (on by default), which stops labels wrapping - see FIT_* below.
 #
 # The tables do not need the same layout - every target cell finds its
 # matching source cell, best match first:
@@ -64,7 +65,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-05 v2 (JR standard)"
+VERSION = u"2026-12-06 v3 (fit text)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -628,6 +629,302 @@ def jr_table(data, groups, size=None, line=None):
 
 
 # =============================================================================
+# Fit text - labels that wrap onto a second line
+# =============================================================================
+# Each text cell (label / heading) is measured in its own font and size.
+# One that is too wide for its cell is fixed in this order:
+#   1. wider cell   - width is borrowed from columns of the same section that
+#                     have room to spare (e.g. a ':' column or a wide value
+#                     column); the table keeps its total width. Not in the
+#                     header, so header and circuit columns stay lined up.
+#   2. smaller text - only if FIT_MIN_RATIO (80 %) of the size is enough
+#   3. taller row   - room for the wrapped lines, so text no longer runs
+#                     over the cell lines (not for circuit rows)
+# Value columns keep FIT_PARAM_KEEP (85 %) of their width, as their values
+# are not known in a template.
+FIT_SWITCH = u"Fit text - no wrapped / cut labels (wider cells, else " \
+             u"slightly smaller text or taller rows)"
+MODE_FIT = u"Fit text only  (labels that wrap onto 2 lines or run over the " \
+           u"cell lines)"
+FIT_MIN_RATIO = 0.8     # smallest text when shrinking to fit
+FIT_PAD_PT = 5.0        # space left + right inside a cell (points)
+FIT_PAD_V_PT = 3.0      # space top + bottom inside a cell (points)
+FIT_LINE = 1.2          # line height / text size
+FIT_SPARE = 1.06        # safety margin on the measured text width
+FIT_PARAM_KEEP = 0.85   # value columns keep at least this part of their width
+FIT_MIN_COL_PT = 6.0
+FIT_PARAM_SAMPLE = u"00000.00"
+PT_PER_FT = 864.0       # 12 in x 72 pt
+
+# Arial widths (1/1000 em) when .NET text measuring is not available
+_EM = dict(zip(u"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+               [667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556,
+                833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+                667, 611]))
+_EM.update(zip(u"abcdefghijklmnopqrstuvwxyz",
+               [556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222,
+                833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500,
+                500, 500]))
+_EM.update({u" ": 278, u".": 278, u",": 278, u":": 278, u";": 278,
+            u"(": 333, u")": 333, u"-": 333, u"/": 278, u"%": 889,
+            u"&": 667, u"#": 556, u"'": 191, u"\"": 355})
+_GFX = []
+_FONTS = {}
+
+
+def _graphics():
+    if not _GFX:
+        try:
+            import clr
+            clr.AddReference("System.Drawing")
+            from System.Drawing import Bitmap, Graphics, GraphicsUnit
+            g = Graphics.FromImage(Bitmap(1, 1))
+            g.PageUnit = GraphicsUnit.Point
+            _GFX.append(g)
+        except Exception:
+            _GFX.append(None)
+    return _GFX[0]
+
+
+def text_width_pt(text, font, size, bold):
+    """Width of one line of text in points."""
+    if not text:
+        return 0.0
+    g = _graphics()
+    if g is not None:
+        try:
+            from System.Drawing import Font, FontStyle, GraphicsUnit, \
+                StringFormat
+            key = (font, size, bold)
+            if key not in _FONTS:
+                _FONTS[key] = Font(font or u"Arial", float(size),
+                                   FontStyle.Bold if bold
+                                   else FontStyle.Regular, GraphicsUnit.Point)
+            return float(g.MeasureString(text, _FONTS[key], 100000,
+                                         StringFormat.GenericTypographic)
+                         .Width)
+        except Exception:
+            pass
+    em = sum(_EM.get(ch, 556) for ch in text) / 1000.0
+    return em * size * (1.08 if bold else 1.0)
+
+
+def size_pt(style):
+    """Text size in points (TextSize may be points or feet)."""
+    try:
+        size = float(style.TextSize)
+    except Exception:
+        return 8.0
+    if size <= 0:
+        return 8.0
+    return size * PT_PER_FT if size < 0.5 else size
+
+
+class FitCell(object):
+    def __init__(self, section, r, c, view_text):
+        self.r = r
+        self.top, self.left, self.bottom, self.right = \
+            merged_area(section, r, c)
+        self.kind = cell_class(section, r, c)
+        self.text = text_of(section, r, c) if self.kind == u"text" else \
+            (view_text or u"")
+        try:
+            style = section.GetTableCellStyle(r, c)
+            self.font, self.bold = style.FontName, bool(style.IsFontBold)
+            self.size = size_pt(style)
+        except Exception:
+            self.font, self.bold, self.size = JR_FONT, False, 8.0
+        self.need = self.width_for(self.size)
+
+    def width_for(self, size):
+        if self.kind == u"blank":
+            return 0.0
+        texts = self.text.split(u"\n") if self.text.strip() else []
+        if self.kind == u"param":
+            texts.append(FIT_PARAM_SAMPLE)
+        widest = max([text_width_pt(t.strip(), self.font, size, self.bold)
+                      for t in texts] or [0.0])
+        return widest * FIT_SPARE + FIT_PAD_PT
+
+    def lines(self, width, size):
+        count = 0
+        for line in self.text.split(u"\n"):
+            words, current, n = line.split(), u"", 1
+            for word in words:
+                trial = (current + u" " + word).strip()
+                if current and text_width_pt(trial, self.font, size,
+                                             self.bold) * FIT_SPARE + \
+                        FIT_PAD_PT > width:
+                    n += 1
+                    current = word
+                else:
+                    current = trial
+            count += n
+        return max(1, count)
+
+
+def fit_section(section, name, section_type, view, counts):
+    def shown(r, c):
+        if view is None:
+            return u""
+        try:
+            return view.GetCellText(section_type, r, c) or u""
+        except Exception:
+            return u""
+
+    cells = [FitCell(section, r, c, shown(r, c))
+             for r in rows(section) for c in cols(section)
+             if not is_child(section, r, c)]
+    widths = dict((c, section.GetColumnWidth(c) * PT_PER_FT)
+                  for c in cols(section))
+    start = dict(widths)
+
+    def avail(cell, table=widths):
+        return sum(table[c] for c in range(cell.left, cell.right + 1))
+
+    def reserve(cell):
+        if cell.kind == u"param":
+            return max(cell.need, FIT_PARAM_KEEP * avail(cell, start))
+        return cell.need
+
+    def short(cell):
+        return cell.kind == u"text" and cell.need > avail(cell) + 0.05
+
+    # 1. wider cells, width borrowed from columns with room to spare
+    if name != "Header":
+        for cell in sorted([x for x in cells if short(x)],
+                           key=lambda x: avail(x) - x.need):
+            receiver = cell.left
+
+            def capacity(d):
+                room = widths[d] - FIT_MIN_COL_PT
+                for other in cells:
+                    if other.left <= d <= other.right and \
+                            not other.left <= receiver <= other.right:
+                        room = min(room, avail(other) - reserve(other))
+                return max(0.0, room)
+
+            # every donor gives its share of the room it has to spare
+            deficit = cell.need - avail(cell)
+            if deficit <= 0.05:            # fits now (an earlier cell)
+                continue
+            rooms = [(d, capacity(d)) for d in cols(section)
+                     if not cell.left <= d <= cell.right]
+            spare = sum(room for _, room in rooms)
+            if spare <= 0.05:
+                continue
+            part = min(1.0, deficit / spare)
+            for d, room in rooms:
+                widths[d] -= room * part
+                widths[receiver] += room * part
+        changed = [c for c in widths if abs(widths[c] - start[c]) > 0.05]
+        try:
+            for c in changed:
+                section.SetColumnWidth(c, widths[c] / PT_PER_FT)
+            widened = [x for x in cells if x.kind == u"text" and
+                       x.need > avail(x, start) + 0.05]
+            counts[u"wider"] += len([x for x in widened if not short(x)])
+        except Exception:
+            for c in changed:
+                try:
+                    section.SetColumnWidth(c, start[c] / PT_PER_FT)
+                except Exception:
+                    pass
+            widths.update(start)
+            counts[u"failed"] += 1
+
+    # 2. smaller text, 3. taller rows
+    for cell in cells:
+        if cell.kind != u"text":
+            continue
+        size = cell.size
+        if short(cell):
+            ratio = (avail(cell) - FIT_PAD_PT) / max(0.1, cell.need -
+                                                     FIT_PAD_PT)
+            if ratio >= FIT_MIN_RATIO and set_size(section, cell, ratio):
+                counts[u"smaller"] += 1
+                size = cell.size * ratio
+                continue
+        lines = cell.lines(avail(cell), size)
+        need_h = lines * size * FIT_LINE + FIT_PAD_V_PT
+        try:
+            heights = [section.GetRowHeight(r) * PT_PER_FT
+                       for r in range(cell.top, cell.bottom + 1)]
+        except Exception:
+            continue
+        have = sum(heights)
+        # one line: only when clearly cut (estimates are not exact)
+        if have >= need_h or (lines == 1 and have >= need_h * 0.9):
+            continue
+        if name == "Body" and row_kind(section, cell.top) != u"heading":
+            counts[u"wraps"] += 1          # circuit rows: leave the height
+            continue
+        try:
+            section.SetRowHeight(cell.bottom, (heights[-1] + need_h - have)
+                                 / PT_PER_FT)
+            counts[u"taller"] += 1
+        except Exception:
+            counts[u"wraps"] += 1
+
+
+def set_size(section, cell, ratio):
+    try:
+        if not section.AllowOverrideCellStyle(cell.top, cell.left):
+            return False
+    except Exception:
+        pass
+    try:
+        style = section.GetTableCellStyle(cell.top, cell.left)
+        options = style.GetCellStyleOverrideOptions()
+        size = float(style.TextSize)
+        if size >= 0.5:                      # points: whole / half sizes
+            new = int(size * ratio * 2) / 2.0
+        else:
+            new = size * ratio * 0.98
+        if new <= 0:
+            return False
+        style.TextSize = new
+        options.FontSize = True
+        style.SetCellStyleOverrideOptions(options)
+        section.SetCellStyle(cell.top, cell.left, style)
+        return True
+    except Exception:
+        return False
+
+
+def fit_table(element):
+    """Fit the texts of one template / schedule. -> counts"""
+    counts = {u"wider": 0, u"smaller": 0, u"taller": 0, u"wraps": 0,
+              u"failed": 0}
+    view = None
+    try:
+        if not element.IsPanelScheduleTemplate():
+            view = element
+    except Exception:
+        pass
+    data = element.GetTableData()
+    for name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        fit_section(section, name, section_type, view, counts)
+    return counts
+
+
+def print_fit(fits):
+    if not fits:
+        return
+    output.print_md(u"### Fit text")
+    output.print_table(
+        [[label, f[u"wider"], f[u"smaller"], f[u"taller"],
+          f[u"wraps"] + f[u"failed"]] for label, f in fits],
+        columns=[u"Table", u"Wider cells", u"Smaller text", u"Taller rows",
+                 u"Still wraps"])
+    output.print_md(u"*Still wraps* = circuit-row labels or cells Revit "
+                    u"would not resize - widen those columns by hand.")
+
+
+# =============================================================================
 # Run
 # =============================================================================
 class Item(object):
@@ -660,39 +957,98 @@ def all_items():
         [Item(v, False) for v in schedules]
 
 
-def ask_groups():
+def ask_groups(fit_only=False):
+    """-> (groups, also schedules, fit text) or (None, None, None)"""
     config = script.get_config()
     switches = {}
-    for group in GROUP_ORDER:
-        switches[group] = bool(config.get_option("copy_" + group.lower(),
-                                                 True))
+    if not fit_only:
+        for group in GROUP_ORDER:
+            switches[group] = bool(config.get_option(
+                "copy_" + group.lower(), True))
+        switches[FIT_SWITCH] = bool(config.get_option("fit_text", True))
     switches[ALSO_SCHEDULES] = bool(config.get_option("also_schedules", True))
     result = forms.CommandSwitchWindow.show(
-        [u"Copy format"], switches=switches,
-        message=u"What to copy (cell contents, formulas and widths are "
-                u"never changed):")
+        [u"Fit text" if fit_only else u"Copy format"], switches=switches,
+        message=u"Cell contents and formulas are never changed:")
     if not result:
-        return None, None
+        return None, None, None
     choice, values = result if isinstance(result, tuple) else (result,
                                                                switches)
     if not choice:
-        return None, None
+        return None, None, None
     groups = [g for g in GROUP_ORDER if values.get(g)]
-    for group in GROUP_ORDER:
-        setattr(config, "copy_" + group.lower(), bool(values.get(group)))
+    fit = fit_only or bool(values.get(FIT_SWITCH))
+    if not fit_only:
+        for group in GROUP_ORDER:
+            setattr(config, "copy_" + group.lower(), bool(values.get(group)))
+        config.fit_text = fit
+        if not groups and not fit:
+            return None, None, None
     config.also_schedules = bool(values.get(ALSO_SCHEDULES))
     script.save_config()
-    return groups, bool(values.get(ALSO_SCHEDULES))
+    return groups, bool(values.get(ALSO_SCHEDULES)), fit
 
 
 def run():
     bind()
     mode = forms.CommandSwitchWindow.show(
-        [MODE_JR, MODE_COPY], message=u"Copy Format - " + VERSION)
+        [MODE_JR, MODE_COPY, MODE_FIT], message=u"Copy Format - " + VERSION)
     if mode == MODE_JR:
         run_jr()
     elif mode == MODE_COPY:
         run_copy()
+    elif mode == MODE_FIT:
+        run_fit()
+
+
+def fit_step(label, element, fits, problems):
+    try:
+        fits.append((label, fit_table(element)))
+    except Exception as error:
+        problems.append(u"{}: fit text failed - {}".format(label, error))
+
+
+def run_fit():
+    items = all_items()
+    if not items:
+        forms.alert(u"No panel schedule templates in this project.",
+                    title=TITLE)
+        return
+    targets = forms.SelectFromList.show(
+        items, name_attr="display", multiselect=True,
+        title=u"Fit text - tick the templates / schedules with wrapped "
+              u"labels", button_name=u"Next", width=760, height=600)
+    if not targets:
+        return
+    if not isinstance(targets, list):
+        targets = [targets]
+    _, also, _ = ask_groups(fit_only=True)
+    if also is None:
+        return
+    fits, problems = [], []
+    transaction = DB.Transaction(doc, u"Copy format: fit text")
+    transaction.Start()
+    try:
+        for label, element in with_schedules(items, targets, also):
+            fit_step(label, element, fits, problems)
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    output.print_md(u"## Copy Format - fit text - " + VERSION)
+    print_fit(fits)
+    if problems:
+        output.print_md(u"### Not done")
+        for line in problems:
+            output.print_md(u"- " + line)
+    fixed = sum(f[u"wider"] + f[u"smaller"] + f[u"taller"] for _, f in fits)
+    left = sum(f[u"wraps"] for _, f in fits)
+    forms.alert(u"{} label(s) fitted in {} table(s).{}\n\nOne undo step "
+                u"(Ctrl+Z). Details in the output window."
+                .format(fixed, len(fits), u"\n{} still wrap - see the "
+                        u"output window.".format(left) if left else u""),
+                title=TITLE)
 
 
 def with_schedules(items, targets, also):
@@ -733,11 +1089,11 @@ def run_jr():
         return
     if not isinstance(targets, list):
         targets = [targets]
-    groups, also = ask_groups()
-    if not groups:
+    groups, also, fit = ask_groups()
+    if groups is None:
         return
     tables = with_schedules(items, targets, also)
-    results, problems = [], []
+    results, problems, fits = [], [], []
     transaction = DB.Transaction(doc, u"Copy format: JR standard")
     transaction.Start()
     try:
@@ -747,20 +1103,24 @@ def run_jr():
                                                 groups)))
             except Exception as error:
                 problems.append(u"{}: failed - {}".format(label, error))
+            if fit:
+                fit_step(label, element, fits, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
     output.print_md(u"## Copy Format - JR standard - " + VERSION)
-    output.print_md(u"Changed: {}  \nCell contents, formulas, merged cells "
-                    u"and widths were not changed.".format(u", ".join(groups)))
+    output.print_md(u"Changed: {}  \nCell contents, formulas and merged "
+                    u"cells were not changed.".format(
+                        u", ".join(groups + ([u"Fit text"] if fit else []))))
     output.print_table(
         [[label, c[u"title"], c[u"heading"], c[u"label"], c[u"value"],
           c[u"total"], c[u"locked"] + c[u"no match"]]
          for label, c in results],
         columns=[u"Table", u"Titles", u"Headings", u"Info labels",
                  u"Values", u"Totals", u"Left as is"])
+    print_fit(fits)
     if problems:
         output.print_md(u"### Not done")
         for line in problems:
@@ -795,12 +1155,12 @@ def run_copy():
         return
     if not isinstance(targets, list):
         targets = [targets]
-    groups, also = ask_groups()
-    if not groups:
+    groups, also, fit = ask_groups()
+    if groups is None:
         return
     tables = with_schedules(items, targets, also)
     source = Source(source_item.element.GetTableData())
-    results, problems = [], []
+    results, problems, fits = [], [], []
     transaction = DB.Transaction(doc, u"Copy format: " +
                                  element_name(source_item.element))
     transaction.Start()
@@ -811,19 +1171,22 @@ def run_copy():
                 results.append((label, counts))
             except Exception as error:
                 problems.append(u"{}: failed - {}".format(label, error))
+            if fit:
+                fit_step(label, element, fits, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
-    report(source_item, groups, results, problems)
+    report(source_item, groups, results, problems, fits)
 
 
-def report(source_item, groups, results, problems):
+def report(source_item, groups, results, problems, fits=()):
     output.print_md(u"## Copy Format - " + VERSION)
     output.print_md(u"Source: **{}**  \nCopied: {}  \nCell contents, "
-                    u"formulas, merged cells and widths were not changed."
-                    .format(source_item.display, u", ".join(groups)))
+                    u"formulas and merged cells were not changed."
+                    .format(source_item.display, u", ".join(
+                        groups + ([u"Fit text"] if fits else []))))
     rows_out = []
     for label, c in results:
         rows_out.append([label, c[u"text"], c[u"parameter"] + c[u"label"],
@@ -835,6 +1198,7 @@ def report(source_item, groups, results, problems):
     output.print_md(u"*By kind of cell* = no matching heading / parameter "
                     u"in the source - the look most source cells of that "
                     u"kind have was used. Check those areas once.")
+    print_fit(list(fits))
     if problems:
         output.print_md(u"### Not done")
         for line in problems:

@@ -13,7 +13,7 @@ reload pyRevit.
 | Bulk Delete Templates.pushbutton | Delete templates (skip or reassign used ones) |
 | Load Calcs.pushbutton | Formulas from an Excel sheet written to parameters |
 | MDB Review Fixes.pushbutton | Applies the MDB review mark-up: headings, location, voltage, IP, incomer busbar, alignment, blank spare/space rows, fault duty |
-| Copy Format.pushbutton | Copies only the look (fonts, text colours, fills, alignment, borders) from one panel schedule template or schedule to many others - contents and formulas unchanged |
+| Copy Format.pushbutton | Copies only the look (fonts, text colours, fills, alignment, borders) from one panel schedule template or schedule to many others, a JR standard look, and Fit text for labels that wrap - contents and formulas unchanged |
 | Batch Export.pushbutton | JR Tools window with live preview: exports PDF, DWG and prints from many models in the background: pick links to load and saved sheet sets |
 | Quick Print.pushbutton | Pick the model(s) and print with the last used printer, print setting and sheet sets (one confirmation) |
 
