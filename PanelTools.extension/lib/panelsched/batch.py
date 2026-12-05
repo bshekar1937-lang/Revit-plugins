@@ -42,7 +42,7 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v8 2026-12-05"        # shown in every window title
+VERSION = u"v9 2026-12-05"        # shown in every window title
 TITLE = u"Batch Export PDF / DWG / Print - " + VERSION
 QP_TITLE = u"Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
@@ -55,6 +55,9 @@ SOURCE_FILES = u"Model files (.rvt on this PC / ACCDocs)"
 SOURCE_CLOUD = u"ACC cloud models - opened from ACC, links load from ACC"
 CLOUD_PASTE = u"Paste an ACC link (new model)"
 CLOUD_SAVED = u"Choose from ACC models used before"
+CLOUD_CACHE = u"ACC models opened on this PC before"
+GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 # ACC data regions tried in this order when a link is resolved
 CLOUD_REGIONS = [u"US", u"EMEA", u"AUS", u"CAN", u"DEU", u"IND", u"JPN",
                  u"GBR"]
@@ -155,6 +158,82 @@ def saved_cloud_models():
     return sorted(entries, key=lambda e: cloud_parts(e)[0].lower())
 
 
+def revit_version():
+    try:
+        return u"{} ({})".format(app().VersionName, app().VersionBuild)
+    except Exception:
+        return u"?"
+
+
+def cache_folders():
+    """Revit's own cloud model cache folders on this PC (newest Revit
+    version first). Revit fills them whenever an ACC model is opened."""
+    base = os.path.join(os.environ.get("LOCALAPPDATA", u""), u"Autodesk",
+                        u"Revit")
+    found = []
+    try:
+        current = u"{}".format(app().VersionNumber)
+    except Exception:
+        current = u""
+    try:
+        names = sorted(os.listdir(base), reverse=True)
+    except Exception:
+        return found
+    names.sort(key=lambda n: 0 if current and current in n else 1)
+    for name in names:
+        folder = os.path.join(base, name, u"CollaborationCache")
+        if os.path.isdir(folder):
+            found.append(folder)
+    return found
+
+
+def cached_model_name(path):
+    """Model name from the cached file's central path (cloud path such as
+    'Autodesk Docs://Project/Model.rvt'); None when not readable."""
+    try:
+        central = DB.BasicFileInfo.Extract(path).CentralPath or u""
+    except Exception:
+        return None
+    last = central.replace(u"\\", u"/").rstrip(u"/").split(u"/")[-1]
+    if last.lower().endswith(u".rvt"):
+        last = last[:-4]
+    return last or None
+
+
+def cached_cloud_models():
+    """ACC models this PC has opened: ...\\CollaborationCache\\<user>\\
+    <project guid>\\<model guid>.rvt -> cloud entries (region found when
+    the model is opened). Read-only."""
+    entries, seen = [], set()
+    for root in cache_folders():
+        try:
+            users = os.listdir(root)
+        except Exception:
+            continue
+        for user in users:
+            user_dir = os.path.join(root, user)
+            if not os.path.isdir(user_dir):
+                continue
+            for project in os.listdir(user_dir):
+                project_dir = os.path.join(user_dir, project)
+                if not GUID_RE.match(project) or \
+                        not os.path.isdir(project_dir):
+                    continue
+                for file_name in os.listdir(project_dir):
+                    model = file_name[:-4]
+                    if not file_name.lower().endswith(u".rvt") or \
+                            not GUID_RE.match(model) or \
+                            model.lower() in seen:
+                        continue
+                    seen.add(model.lower())
+                    name = cached_model_name(
+                        os.path.join(project_dir, file_name)) or \
+                        u"Model " + model[:8]
+                    entries.append(u"|".join([u"ACC", name.replace(u"|", u"_"),
+                                              u"?", project, model]))
+    return sorted(entries, key=lambda e: cloud_parts(e)[0].lower())
+
+
 def open_docs_by_path():
     found = {}
     try:
@@ -217,9 +296,17 @@ def open_background(path, keep_links=False):
     if is_cloud(path):
         from System import Guid
         name, region, project, model = cloud_parts(path)
-        where = DB.ModelPathUtils.ConvertCloudGUIDsToCloudPath(
-            region, Guid(project), Guid(model))
-        try:
+        regions = [r for r in CLOUD_REGIONS if r != region]
+        if region != u"?":
+            regions.insert(0, region)       # known region first
+        last_error = None
+        for try_region in regions:
+            try:
+                where = DB.ModelPathUtils.ConvertCloudGUIDsToCloudPath(
+                    try_region, Guid(project), Guid(model))
+            except Exception as error:
+                last_error = error
+                continue
             detached = DB.OpenOptions()
             if not keep_links:
                 try:
@@ -230,9 +317,17 @@ def open_background(path, keep_links=False):
                 DB.DetachFromCentralOption.DetachAndPreserveWorksets
             detached.SetOpenWorksetsConfiguration(DB.WorksetConfiguration(
                 DB.WorksetConfigurationOption.OpenAllWorksets))
-            return app().OpenDocumentFile(where, detached)
-        except Exception:
-            return app().OpenDocumentFile(where, options)  # not workshared
+            for opts in (detached, options):    # options: not workshared
+                try:
+                    opened_doc = app().OpenDocumentFile(where, opts)
+                    if try_region != region:
+                        remember_cloud(u"|".join([u"ACC", name, try_region,
+                                                  project, model]))
+                    return opened_doc
+                except Exception as error:
+                    last_error = error
+        raise Exception(u"could not open '{}' from ACC: {}".format(
+            name, last_error))
     try:
         info = DB.BasicFileInfo.Extract(path)
         if info.IsWorkshared:
@@ -896,6 +991,21 @@ def guid_pair(result):
 def resolve_acc_model(project_id, folder_urn, name):
     """ACC project + folder + model name -> cloud entry, or (None, reason).
     Revit looks the model up on ACC; nothing is downloaded here."""
+    if not hasattr(app(), "GetCloudGUIDsByCloudModelInfo"):
+        # older Revit: look the name up among the ACC models this PC has
+        # opened (Revit's cloud cache), preferring the link's project
+        want = name[:-4] if name.lower().endswith(u".rvt") else name
+        hits = [e for e in cached_cloud_models()
+                if cloud_parts(e)[0].lower() == want.lower()]
+        same_project = [e for e in hits
+                        if cloud_parts(e)[2].lower() == project_id.lower()]
+        hits = same_project or hits
+        if hits:
+            return hits[0], None
+        return None, (u"This Revit ({}) cannot look models up from an ACC "
+                      u"link, and '{}' has not been opened on this PC yet. "
+                      u"Open it once from Revit Home - after that it is "
+                      u"found automatically.".format(revit_version(), want))
     names = [name]
     if name.lower().endswith(u".rvt"):
         names.append(name[:-4])
@@ -925,8 +1035,8 @@ def remember_cloud(entry):
     config = script.get_config()
     entries = [e for e in (config.get_option("cloud_models", u"") or u"")
                .split(u";;") if is_cloud(e) and len(e.split(u"|")) == 5]
-    if doc_key(entry) not in set(doc_key(e) for e in entries):
-        entries.append(entry)
+    entries = [e for e in entries if doc_key(e) != doc_key(entry)]
+    entries.append(entry)
     config.cloud_models = u";;".join(entries)
     script.save_config()
 
@@ -960,10 +1070,9 @@ def add_from_links():
             break
         entry, reason = resolve_acc_model(parsed[0], parsed[1], name.strip())
         if not entry:
-            forms.alert(u"Could not find '{}' in that ACC folder.\n{}\n\n"
-                        u"Check the name, that the link is the folder holding "
-                        u"the model, and that Revit is signed in to Autodesk."
-                        .format(name, reason), title=TITLE)
+            forms.alert(u"Could not find '{}'.\n\n{}\n\nAlso check the "
+                        u"name matches ACC exactly and Revit is signed in to "
+                        u"Autodesk.".format(name, reason), title=TITLE)
             continue
         remember_cloud(entry)
         added.append(entry)
@@ -976,9 +1085,9 @@ def add_from_links():
 
 def pick_cloud_models():
     entries = saved_cloud_models()
-    options = [CLOUD_PASTE]
+    options = [CLOUD_CACHE, CLOUD_PASTE]
     if entries:
-        options.append(CLOUD_SAVED)
+        options.insert(1, CLOUD_SAVED)
     how = forms.CommandSwitchWindow.show(
         options, message=u"ACC cloud models: {} remembered".format(
             len(entries)))
@@ -986,7 +1095,18 @@ def pick_cloud_models():
         return []
     if how == CLOUD_PASTE:
         return add_from_links()
-    labels = [cloud_parts(e)[0] for e in entries]
+    if how == CLOUD_CACHE:
+        entries = cached_cloud_models()
+        if not entries:
+            forms.alert(u"No ACC models found in Revit's cache on this PC "
+                        u"(folders checked: {}).\n\nOpen a model once from "
+                        u"Revit Home and it will be listed.".format(
+                            u", ".join(cache_folders()) or u"none"),
+                        title=TITLE)
+            return []
+    names = [cloud_parts(e)[0] for e in entries]
+    labels = [n if names.count(n) == 1 else u"{}  [project {}]".format(
+        n, cloud_parts(e)[2][:8]) for n, e in zip(names, entries)]
     chosen = as_list(forms.SelectFromList.show(
         labels, title=u"ACC cloud models (tick the ones to use)",
         multiselect=True, button_name=u"Use these models",
@@ -1213,6 +1333,7 @@ def report(results, settings, link_mode):
     output.print_md(u"## Batch export {} - {} model(s)".format(VERSION, len(results)))
     output.print_md(u"Folder: `{}`  \nSheet sets: {}  \nLinks: {}".format(
         settings["folder"] or u"-", u", ".join(settings["sets"]), link_mode))
+    output.print_md(u"Revit: {}".format(revit_version()))
     if settings.get("print"):
         output.print_md(u"Printer: {} - {} - {} copy(ies)".format(
             settings["printer"], settings["print_setting"],
