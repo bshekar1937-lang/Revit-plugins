@@ -488,7 +488,7 @@ def choose_options(doc):
             forms.Separator(),
             forms.Label(u"PRINT"),
             forms.CheckBox("print", u"Send to printer",
-                           default=config.get_option("print", False)),
+                           default=config.get_option("send_to_printer", False)),
             forms.Label(u"Printer:"),
             forms.ComboBox("printer", printers, default=last_printer),
             forms.Label(u"Print setting (paper size, zoom, colour):"),
@@ -538,7 +538,8 @@ def choose_options(doc):
                             values.get("print_setting"), copies),
                 title=TITLE, yes=True, no=True):
             return None
-    config.print = bool(values.get("print"))
+    # (not config.print - "print" is a reserved word in IronPython 2.7)
+    config.send_to_printer = bool(values.get("print"))
     config.printer = values.get("printer")
     config.print_setting = values.get("print_setting")
     config.copies = copies
@@ -559,7 +560,21 @@ def choose_options(doc):
 # Run
 # =============================================================================
 def run():
+    """Entry point: any error is shown in full instead of failing quietly."""
     bind()
+    try:
+        _run()
+    except Exception:
+        import traceback
+        details = traceback.format_exc()
+        output.print_md(u"## Batch export stopped with an error")
+        output.print_code(details)
+        forms.alert(u"Batch export stopped with an error. Please send a "
+                    u"photo of the output window.\n\n" +
+                    details.strip().split(u"\n")[-1], title=TITLE)
+
+
+def _run():
     paths = forms.pick_file(file_ext="rvt", multi_file=True,
                             title=u"Revit models to export")
     if not paths:
