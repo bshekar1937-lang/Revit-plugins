@@ -5,9 +5,9 @@
 # -----------------------------------------------------------------------------
 #   1. Pick the .rvt files (one building or many).
 #   2. Links: load all, choose which, or none. The list is read from the
-#      files themselves before they are opened. Models are opened WITHOUT
-#      links and only the links you tick are loaded - faster, and you
-#      decide what shows on the sheets.
+#      files themselves before they are opened. After a model opens, the
+#      links you tick are loaded and the others unloaded (only in memory -
+#      the file is never saved), so you decide what shows on the sheets.
 #   3. Sheet sets: pick from the sets saved in the first model (or "all
 #      sheets"). The same set names are used in every model.
 #   4. Options: PDF (one file per sheet or one per sheet set), DWG (your
@@ -120,10 +120,18 @@ def links_in_file(path):
 
 
 def open_background(path):
-    """Open a model without UI and without links, detached from central."""
+    """Open a model without UI, detached from central. Links are skipped
+    at open where this Revit supports it (OpenOptions.DoNotLoadLinks);
+    otherwise they open as saved and apply_links sorts them out after."""
     options = DB.OpenOptions()
-    options.DoNotLoadLinks = True
-    options.Audit = False
+    try:
+        options.DoNotLoadLinks = True
+    except Exception:
+        pass                        # not in this Revit version - fine
+    try:
+        options.Audit = False
+    except Exception:
+        pass
     try:
         info = DB.BasicFileInfo.Extract(path)
         if info.IsWorkshared:
@@ -143,24 +151,37 @@ def link_key(name):
     return (name[:at + 4] if at >= 0 else name).strip()
 
 
-def load_links(doc, wanted, log):
-    """Load the Revit links whose file name is in `wanted` (lower case)."""
+def apply_links(doc, wanted, log):
+    """Ticked links (file name in `wanted`, lower case) are loaded, all
+    other top-level links unloaded. Only used on models this script opened,
+    which are closed without saving, so the files keep their link state."""
     loaded = []
     for link_type in DB.FilteredElementCollector(doc).OfClass(
             DB.RevitLinkType):
-        name = element_name(link_type)
-        key = link_key(name)
-        if key not in wanted:
-            continue
         try:
-            if DB.RevitLinkType.IsLoaded(doc, link_type.Id):
+            if link_type.IsNestedLink:
+                continue            # nested links follow their parent
+        except Exception:
+            pass
+        name = element_name(link_type)
+        try:
+            is_loaded = DB.RevitLinkType.IsLoaded(doc, link_type.Id)
+        except Exception:
+            is_loaded = False
+        if link_key(name) in wanted:
+            try:
+                if not is_loaded:
+                    link_type.Load()
                 loaded.append(name)
-                continue
-            link_type.Load()
-            loaded.append(name)
-        except Exception as error:
-            log.append(u"link '{}' could not be loaded: {}".format(
-                name, error))
+            except Exception as error:
+                log.append(u"link '{}' could not be loaded: {}".format(
+                    name, error))
+        elif is_loaded:
+            try:
+                link_type.Unload(None)
+            except Exception as error:
+                log.append(u"link '{}' could not be unloaded (it will show "
+                           u"on the sheets): {}".format(name, error))
     return loaded
 
 
@@ -626,8 +647,8 @@ def _run():
             results.append(result)
             try:
                 doc, ours = get_doc(path)
-                if ours and wanted_links:
-                    result["links"] = load_links(doc, wanted_links,
+                if ours:
+                    result["links"] = apply_links(doc, wanted_links or [],
                                                  result["problems"])
                 elif not ours:
                     result["problems"].append(
