@@ -11,11 +11,10 @@ __doc__ = "Pick the model(s) and print: all links loaded, last used printer, pri
 # BATCH EXPORT - PDF, DWG and PRINT from Revit models without opening them
 # on screen
 # -----------------------------------------------------------------------------
-#   1. Pick the .rvt files (one building or many).
-#   2. Links: load all, choose which, or none. The list is read from the
-#      files themselves before they are opened. After a model opens, the
-#      links you tick are loaded and the others unloaded (only in memory -
-#      the file is never saved), so you decide what shows on the sheets.
+#   1. Pick the models: ACC cloud models or .rvt files (one or many).
+#   2. Links: a tick list of the first model's links. Ticked links are
+#      loaded (ACC links from ACC), unticked ones unloaded, in every model
+#      - only in memory, the file is never saved. Remembered for next time.
 #   3. Sheet sets: pick from the sets saved in the first model (or "all
 #      sheets"). The same set names are used in every model.
 #   4. Options: PDF (one file per sheet or one per sheet set), DWG (your
@@ -32,13 +31,12 @@ __doc__ = "Pick the model(s) and print: all links loaded, last used printer, pri
 # has. The printer must be installed on this PC.
 #
 # QUICK PRINT button (quick_print): pick the model(s), one confirmation,
-# printed - all links loaded (found in the project folders if their saved
-# path does not work), printer / print setting / copies /
-# sheet sets as last used here ("Change settings" on the confirmation to
+# printed - links, printer / print setting / copies / sheet sets as last
+# used here ("Change settings" on the confirmation to
 # pick others; with no sheet set remembered it prints all sheets).
 #
-# Output:  <folder>\<model>\PDF\<sheet no> - <sheet name>.pdf
-#          <folder>\<model>\DWG\<sheet no> - <sheet name>.dwg
+# Output:  <folder>\<model>\PDF\<file name pattern>.pdf
+#          <folder>\<model>\DWG\<file name pattern>.dwg
 # A report lists every model, sheet set and file, and anything that failed.
 # Your choices are remembered for next time. Nothing in the models is
 # changed. Revit 2024 (PDF export needs Revit 2022 or later), pyRevit.
@@ -50,7 +48,7 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v11 2026-12-05"        # shown in every window title
+VERSION = u"v12 2026-12-05"        # shown in every window title
 TITLE = u"Batch Export PDF / DWG / Print - " + VERSION
 QP_TITLE = u"Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
@@ -79,9 +77,6 @@ ALL_SHEETS = u"(All sheets in the model)"
 DWG_DEFAULT = u"(Revit default DWG settings)"
 PDF_PER_SHEET = u"One PDF per sheet"
 PDF_PER_SET = u"One combined PDF per sheet set"
-LINKS_ALL = u"Load all links"
-LINKS_CHOOSE = u"Choose which links to load"
-LINKS_NONE = u"Load no links (fastest)"
 
 output = script.get_output()
 
@@ -264,33 +259,6 @@ def open_docs_by_path():
     except Exception:
         pass
     return found
-
-
-def links_in_file(path):
-    """Revit link file names stored in a model - read without opening it."""
-    names = []
-    if is_cloud(path):
-        return names                # not readable before opening
-    try:
-        data = DB.TransmissionData.ReadTransmissionData(model_path(path))
-    except Exception:
-        data = None
-    if data is None:
-        return names
-    for ref_id in data.GetAllExternalFileReferenceIds():
-        try:
-            ref = data.GetLastSavedReferenceData(ref_id)
-            if ref.ExternalFileReferenceType != \
-                    DB.ExternalFileReferenceType.RevitLink:
-                continue
-            link_path = DB.ModelPathUtils.ConvertModelPathToUserVisiblePath(
-                ref.GetPath())
-            name = os.path.basename(link_path.replace(u"/", u"\\"))
-            if name and name not in names:
-                names.append(name)
-        except Exception:
-            pass
-    return names
 
 
 def open_background(path, keep_links=False):
@@ -484,11 +452,71 @@ def load_one_link(doc, link_type, host_path, log):
     return False
 
 
-def apply_links(doc, wanted, log, host_path=None):
-    """wanted = link file names (lower case) to load, all other top-level
-    links unloaded; wanted None = load every link. Only used on models this
-    script opened, which are closed without saving, so the files keep their
-    link state."""
+def model_links(doc):
+    """Top-level Revit links of a model: [(name, key)], sorted, unique."""
+    found = {}
+    for link_type in DB.FilteredElementCollector(doc).OfClass(
+            DB.RevitLinkType):
+        try:
+            if link_type.IsNestedLink:
+                continue
+        except Exception:
+            pass
+        name = element_name(link_type)
+        found.setdefault(link_key(name), name)
+    return sorted(((n, k) for k, n in found.items()),
+                  key=lambda r: r[0].lower())
+
+
+def links_off():
+    """Link file names (lower case) the user unticked - remembered."""
+    text = script.get_config().get_option("links_off", u"") or u""
+    return set(k for k in text.split(u"|") if k)
+
+
+def link_summary(doc, skip):
+    links = model_links(doc)
+    if not links:
+        return u"none in this model"
+    off = [n for n, k in links if k in skip]
+    if not off:
+        return u"all {} loaded".format(len(links))
+    return u"{} of {} loaded (not: {})".format(len(links) - len(off),
+                                              len(links), u", ".join(off))
+
+
+def choose_links(doc):
+    """Tick list of the model's links; unticked ones are not loaded in any
+    model. Returns the set of skipped link keys, or None when cancelled."""
+    links = model_links(doc)
+    off = links_off()
+    if not links:
+        return off
+    items = []
+    for name, key in links:
+        try:
+            items.append(forms.TemplateListItem(name, checked=key not in off))
+        except Exception:
+            items.append(name)
+    chosen = forms.SelectFromList.show(
+        items, title=u"Links to load - tick the ones needed on the sheets",
+        multiselect=True, button_name=u"Load ticked links",
+        width=600, height=500)
+    if chosen is None:
+        return None
+    ticked = set(link_key(c) for c in as_list(chosen))
+    model_keys = set(k for _, k in links)
+    off = (off - model_keys) | (model_keys - ticked)
+    config = script.get_config()
+    config.links_off = u"|".join(sorted(off))
+    script.save_config()
+    return off
+
+
+def apply_links(doc, skip, log, host_path=None):
+    """Load every top-level link whose file name is not in `skip`, unload
+    the ones in it. Only used on models this script opened, which are
+    closed without saving, so the files keep their link state."""
     loaded = []
     for link_type in DB.FilteredElementCollector(doc).OfClass(
             DB.RevitLinkType):
@@ -498,7 +526,7 @@ def apply_links(doc, wanted, log, host_path=None):
         except Exception:
             pass
         name = element_name(link_type)
-        if wanted is None or link_key(name) in wanted:
+        if link_key(name) not in skip:
             if is_link_loaded(doc, link_type) or \
                     load_one_link(doc, link_type, host_path, log):
                 loaded.append(name)
@@ -824,46 +852,6 @@ def export_model(doc, model_name, settings, result):
 # =============================================================================
 # Dialogs
 # =============================================================================
-def choose_links(paths):
-    names = []
-    for path in paths:
-        for name in links_in_file(path):
-            if name not in names:
-                names.append(name)
-    if not names:
-        # list not readable before opening (e.g. Autodesk Docs files) -
-        # load every link rather than none
-        return u"all (link list not readable before opening)", None
-    mode = forms.CommandSwitchWindow.show(
-        [LINKS_ALL, LINKS_CHOOSE, LINKS_NONE],
-        message=u"{} Revit link(s) found in the chosen models. Which should "
-                u"be loaded for the export?".format(len(names)))
-    if not mode:
-        return None, None
-    if mode == LINKS_NONE:
-        return u"none", []
-    if mode == LINKS_ALL:
-        return u"all", None
-    config = script.get_config()
-    remembered = (config.get_option("links", u"") or u"").lower().split(u"|")
-    items = []
-    for name in sorted(names, key=lambda n: n.lower()):
-        try:
-            items.append(forms.TemplateListItem(
-                name, checked=name.lower() in remembered or not remembered[0]))
-        except Exception:
-            items.append(name)
-    chosen = forms.SelectFromList.show(
-        items, title=u"Links to load (ticked = loaded)", multiselect=True,
-        button_name=u"Use these links", width=600, height=500)
-    if chosen is None:
-        return None, None
-    chosen = as_list(chosen)
-    config.links = u"|".join(chosen)
-    script.save_config()
-    return u"some", [link_key(c) for c in chosen]
-
-
 def choose_sets(doc):
     names = sorted(sheet_sets(doc).keys(), key=lambda n: n.lower())
     config = script.get_config()
@@ -1386,8 +1374,8 @@ class Opener(object):
             self.close(path)
 
 
-def process(paths, settings, opener, wanted_links):
-    """Export / print every model. wanted_links None = load all links."""
+def process(paths, settings, opener, skip_links):
+    """Export / print every model; links in skip_links not loaded."""
     results = []
     with forms.ProgressBar(title=u"Model {value} of {max_value}",
                            cancellable=True) as progress:
@@ -1406,7 +1394,7 @@ def process(paths, settings, opener, wanted_links):
                         u"already open in Revit - used as it is (links "
                         u"not changed)")
                 else:
-                    result["links"] = apply_links(doc, wanted_links,
+                    result["links"] = apply_links(doc, skip_links,
                                                  result["problems"], path)
                 export_model(doc, name, settings, result)
             except Exception as error:
@@ -1422,9 +1410,6 @@ def _run():
     paths = pick_models()
     if not paths:
         return
-    link_mode, wanted_links = choose_links(paths)
-    if link_mode is None:
-        return
     opener = Opener()
     # first model: read sheet sets, DWG setups and print settings
     try:
@@ -1432,6 +1417,10 @@ def _run():
     except Exception as error:
         forms.alert(u"Cannot open {}:\n{}".format(model_name(paths[0]), error),
                     title=TITLE)
+        return
+    skip_links = choose_links(first_doc)
+    if skip_links is None:
+        opener.close_all()
         return
     sets = choose_sets(first_doc)
     if not sets:
@@ -1442,8 +1431,9 @@ def _run():
         opener.close_all()
         return
     settings["sets"] = sets
-    results = process(paths, settings, opener, wanted_links)
-    report(results, settings, link_mode)
+    link_text = link_summary(first_doc, skip_links)
+    results = process(paths, settings, opener, skip_links)
+    report(results, settings, link_text)
 
 
 # =============================================================================
@@ -1479,6 +1469,10 @@ def change_print(doc, current):
     sets = choose_sets(doc)
     if not sets:
         return None
+    skip = choose_links(doc)
+    if skip is None:
+        return None
+    current["skip_links"] = skip
     chosen = choose_printer(doc, script.get_config())
     if not chosen:
         return None
@@ -1496,14 +1490,15 @@ def count_sheets(doc, sets):
 
 
 def quick_print():
-    """Pick model(s) -> one confirmation -> printed. All links loaded; printer, print setting, copies and sheet sets as last used."""
+    """Pick model(s) -> one confirmation -> printed. Links, printer, print
+    setting, copies and sheet sets as last used ('Change settings')."""
     bind()
     opener = None
     try:
         paths = pick_models()
         if not paths:
             return
-        opener = Opener(keep_links=True)
+        opener = Opener()
         try:
             first_doc, _ = opener.get(paths[0])
         except Exception as error:
@@ -1511,6 +1506,7 @@ def quick_print():
                         title=QP_TITLE)
             return
         current = print_defaults(first_doc)
+        current["skip_links"] = links_off()
         if not current["printers"]:
             forms.alert(u"No printers are installed on this PC.",
                         title=QP_TITLE)
@@ -1519,12 +1515,14 @@ def quick_print():
         while True:
             sheets = count_sheets(first_doc, current["sets"])
             answer = forms.alert(
-                u"Print {} sheet(s){}\n\nSheet sets: {}\nPrinter: {}\n"
-                u"Print setting: {}\nCopies: {}".format(
+                u"Print {} sheet(s){}\n\nSheet sets: {}\nLinks: {}\n"
+                u"Printer: {}\nPrint setting: {}\nCopies: {}".format(
                     sheets, u" per model, {} models".format(len(paths))
                     if len(paths) > 1 else u"",
-                    u", ".join(current["sets"]), current["printer"],
-                    current["print_setting"], current["copies"]),
+                    u", ".join(current["sets"]),
+                    link_summary(first_doc, current["skip_links"]),
+                    current["printer"], current["print_setting"],
+                    current["copies"]),
                 title=QP_TITLE,
                 options=[u"Print", u"Change settings", u"Cancel"])
             if answer == u"Print":
@@ -1540,8 +1538,9 @@ def quick_print():
                     "print": True, "printer": current["printer"],
                     "print_setting": current["print_setting"],
                     "copies": current["copies"], "sets": current["sets"]}
-        results = process(paths, settings, opener, None)
-        report(results, settings, u"all links in the model")
+        link_text = link_summary(first_doc, current["skip_links"])
+        results = process(paths, settings, opener, current["skip_links"])
+        report(results, settings, link_text)
     except Exception:
         if opener is not None:
             opener.close_all()
