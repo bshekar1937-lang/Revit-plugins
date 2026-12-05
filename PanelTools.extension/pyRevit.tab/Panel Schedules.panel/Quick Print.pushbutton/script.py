@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 __title__ = "Quick\nPrint"
-__doc__ = ("Pick the Revit model(s) and print. Links as saved in the model; "
+__doc__ = ("Pick the Revit model(s) and print. All links loaded; "
            "last used printer, print setting, copies and sheet sets. One "
            "confirmation first, with 'Change settings' to pick others.")
 

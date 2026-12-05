@@ -50,7 +50,7 @@ SIMPLE = [
      "screen: choose links to load and your saved sheet sets.",
      "batch", "run()"),
     ("Quick Print", "Quick\\nPrint",
-     "Pick the model(s) and print: links as saved, last used printer, "
+     "Pick the model(s) and print: all links loaded, last used printer, "
      "print setting, copies and sheet sets. One confirmation first.",
      "batch", "quick_print()"),
 ]

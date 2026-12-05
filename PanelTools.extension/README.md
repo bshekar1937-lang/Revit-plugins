@@ -29,7 +29,7 @@ and prefer an own tab, rename the folder `pyRevit.tab` to e.g.
 | Load Calcs | Your formulas from an Excel sheet, written to panel / circuit parameters |
 | MDB Review Fixes | Applies the MDB review mark-up to templates and schedules in one go (settings at the top of lib/panelsched/review.py) |
 | Batch Export | Exports PDF, DWG and prints from many models without opening them on screen; choose links to load and saved sheet sets |
-| Quick Print | Pick the model(s) and print; links as saved, last used printer / print setting / sheet sets, one confirmation |
+| Quick Print | Pick the model(s) and print; all links loaded, last used printer / print setting / sheet sets, one confirmation |
 
 All buttons share the code in `lib/panelsched/`:
 
