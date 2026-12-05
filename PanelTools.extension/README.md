@@ -28,7 +28,7 @@ and prefer an own tab, rename the folder `pyRevit.tab` to e.g.
 | Bulk Delete Templates | Delete templates, skip or reassign used ones |
 | Load Calcs | Your formulas from an Excel sheet, written to panel / circuit parameters |
 | MDB Review Fixes | Applies the MDB review mark-up to templates and schedules in one go (settings at the top of lib/panelsched/review.py) |
-| Batch Export | Exports PDF and DWG from many models without opening them on screen; choose links to load and saved sheet sets |
+| Batch Export | Exports PDF, DWG and prints from many models without opening them on screen; choose links to load and saved sheet sets |
 
 All buttons share the code in `lib/panelsched/`:
 

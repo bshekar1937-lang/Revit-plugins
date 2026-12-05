@@ -46,8 +46,8 @@ SIMPLE = [
      "incomer busbar cells, alignment, blank spare/space rows, fault duty.",
      "review", "show_menu()"),
     ("Batch Export", "Batch\\nExport",
-     "Export PDF and DWG from many models without opening them on screen: "
-     "choose links to load and your saved sheet sets.",
+     "Export PDF, DWG and print from many models without opening them on "
+     "screen: choose links to load and your saved sheet sets.",
      "batch", "run()"),
 ]
 

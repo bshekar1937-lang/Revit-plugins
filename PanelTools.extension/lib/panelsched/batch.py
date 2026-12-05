@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # =============================================================================
-# BATCH EXPORT - PDF and DWG from Revit models without opening them on screen
+# BATCH EXPORT - PDF, DWG and PRINT from Revit models without opening them
+# on screen
 # -----------------------------------------------------------------------------
 #   1. Pick the .rvt files (one building or many).
 #   2. Links: load all, choose which, or none. The list is read from the
@@ -10,10 +11,17 @@
 #   3. Sheet sets: pick from the sets saved in the first model (or "all
 #      sheets"). The same set names are used in every model.
 #   4. Options: PDF (one file per sheet or one per sheet set), DWG (your
-#      saved DWG export setup), output folder.
+#      saved DWG export setup), PRINT (printer + saved print setting +
+#      copies), output folder. Tick any mix of the three.
 #   5. Every model is opened in the background (detached from central,
 #      all worksets open, links not loaded), exported, and closed WITHOUT
 #      saving. Models already open in Revit are used as they are.
+#
+# Printing: each sheet is sent to the printer in sheet-number order, using
+# the print setting you pick (paper size, orientation, zoom, colour are in
+# that setting - make one per paper size in Revit's Print Setup and save it
+# in the model). "(Model's current print setting)" uses whatever the model
+# has. The printer must be installed on this PC.
 #
 # Output:  <folder>\<model>\PDF\<sheet no> - <sheet name>.pdf
 #          <folder>\<model>\DWG\<sheet no> - <sheet name>.dwg
@@ -28,7 +36,8 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-TITLE = "Batch Export PDF / DWG"
+TITLE = "Batch Export PDF / DWG / Print"
+PRINT_CURRENT = u"(Model's current print setting)"
 ALL_SHEETS = u"(All sheets in the model)"
 DWG_DEFAULT = u"(Revit default DWG settings)"
 PDF_PER_SHEET = u"One PDF per sheet"
@@ -236,6 +245,66 @@ def dwg_options(doc, setup_name):
     return options
 
 
+def installed_printers():
+    try:
+        import clr
+        clr.AddReference("System.Drawing")
+        from System.Drawing.Printing import PrinterSettings
+        names = [p for p in PrinterSettings.InstalledPrinters]
+        try:
+            default = PrinterSettings().PrinterName
+        except Exception:
+            default = None
+        return names, default
+    except Exception:
+        return [], None
+
+
+def print_settings(doc):
+    return dict((element_name(s), s) for s in
+                DB.FilteredElementCollector(doc).OfClass(DB.PrintSetting))
+
+
+def view_set(views):
+    found = DB.ViewSet()
+    for view in views:
+        found.Insert(view)
+    return found
+
+
+def setup_printer(doc, settings, result):
+    """Point the model's print manager at the chosen printer and setting.
+    Done in a transaction; the model is closed without saving anyway."""
+    manager = doc.PrintManager
+    manager.SelectNewPrintDriver(settings["printer"])
+    transaction = DB.Transaction(doc, u"Batch print setup")
+    transaction.Start()
+    try:
+        name = settings.get("print_setting")
+        if name and name != PRINT_CURRENT:
+            found = print_settings(doc).get(name)
+            if found is None:
+                result["problems"].append(
+                    u"print setting '{}' not in this model - model's current"
+                    u" setting used".format(name))
+            else:
+                manager.PrintSetup.CurrentPrintSetting = found
+        manager.PrintRange = DB.PrintRange.Select
+        manager.PrintToFile = False
+        manager.CombinedFile = False
+        try:
+            manager.CopyNumber = max(1, int(settings.get("copies") or 1))
+        except Exception:
+            pass
+        manager.Apply()
+        transaction.Commit()
+    except Exception:
+        if transaction.HasStarted() and not transaction.HasEnded():
+            transaction.RollBack()
+        raise
+    return manager
+
+
 def ensure_folder(path):
     if not os.path.isdir(path):
         os.makedirs(path)
@@ -246,8 +315,16 @@ def ensure_folder(path):
 # Export one model
 # =============================================================================
 def export_model(doc, model_name, settings, result):
-    root = os.path.join(settings["folder"], safe_name(model_name))
-    done_pdf, done_dwg = set(), set()     # a sheet in two sets: once only
+    root = os.path.join(settings["folder"] or u"", safe_name(model_name))
+    done_pdf, done_dwg, done_print = set(), set(), set()   # once per sheet
+    printer_ready = False
+    if settings.get("print"):
+        try:
+            setup_printer(doc, settings, result)
+            printer_ready = True
+        except Exception as error:
+            result["problems"].append(u"printer '{}' could not be set up: {}"
+                                      .format(settings["printer"], error))
     for set_name in settings["sets"]:
         views = views_of_set(doc, set_name)
         if views is None:
@@ -298,6 +375,19 @@ def export_model(doc, model_name, settings, result):
                             u"DWG not written: " + file_name)
                 except Exception as error:
                     result["problems"].append(u"DWG {}: {}".format(
+                        file_name, error))
+        # ---- PRINT --------------------------------------------------------
+        if printer_ready:
+            for view in views:          # one job per sheet keeps the order
+                file_name = view_file_name(view)
+                if file_name in done_print:
+                    continue
+                done_print.add(file_name)
+                try:
+                    doc.Print(view_set([view]), True)
+                    result["printed"] += 1
+                except Exception as error:
+                    result["problems"].append(u"print {}: {}".format(
                         file_name, error))
 
 
@@ -374,6 +464,31 @@ def choose_options(doc):
     setups = [DWG_DEFAULT] + sorted(setups, key=lambda n: n.lower())
     last_setup = config.get_option("dwg_setup", DWG_DEFAULT)
     last_mode = config.get_option("pdf_mode", PDF_PER_SHEET)
+    printers, default_printer = installed_printers()
+    last_printer = config.get_option("printer", default_printer)
+    if last_printer not in printers:
+        last_printer = default_printer if default_printer in printers \
+            else (printers[0] if printers else None)
+    setting_names = [PRINT_CURRENT] + sorted(print_settings(doc).keys(),
+                                             key=lambda n: n.lower())
+    last_setting = config.get_option("print_setting", PRINT_CURRENT)
+    if last_setting not in setting_names:
+        last_setting = PRINT_CURRENT
+    print_part = []
+    if printers:
+        print_part = [
+            forms.Separator(),
+            forms.Label(u"PRINT"),
+            forms.CheckBox("print", u"Send to printer",
+                           default=config.get_option("print", False)),
+            forms.Label(u"Printer:"),
+            forms.ComboBox("printer", printers, default=last_printer),
+            forms.Label(u"Print setting (paper size, zoom, colour):"),
+            forms.ComboBox("print_setting", setting_names,
+                           default=last_setting),
+            forms.Label(u"Copies:"),
+            forms.TextBox("copies", Text=str(config.get_option("copies", 1))),
+        ]
     components = [
         forms.Label(u"PDF"),
         forms.CheckBox("pdf", u"Export PDF",
@@ -389,17 +504,36 @@ def choose_options(doc):
         forms.ComboBox("dwg_setup", setups,
                        default=last_setup if last_setup in setups
                        else DWG_DEFAULT),
+    ] + print_part + [
         forms.Separator(),
-        forms.Button(u"Next - choose output folder"),
+        forms.Button(u"Next"),
     ]
     form = forms.FlexForm(TITLE, components)
     form.show()
     values = form.values
-    if not values or not (values.get("pdf") or values.get("dwg")):
+    if not values or not (values.get("pdf") or values.get("dwg")
+                          or values.get("print")):
         return None
-    folder = forms.pick_folder(title=u"Output folder for PDF / DWG")
-    if not folder:
-        return None
+    try:
+        copies = max(1, int(values.get("copies") or 1))
+    except Exception:
+        copies = 1
+    folder = None
+    if values.get("pdf") or values.get("dwg"):
+        folder = forms.pick_folder(title=u"Output folder for PDF / DWG")
+        if not folder:
+            return None
+    if values.get("print"):
+        if not forms.alert(
+                u"Send the chosen sheet sets to\n{}\nusing '{}', {} copy(ies)"
+                u"?".format(values.get("printer"),
+                            values.get("print_setting"), copies),
+                title=TITLE, yes=True, no=True):
+            return None
+    config.print = bool(values.get("print"))
+    config.printer = values.get("printer")
+    config.print_setting = values.get("print_setting")
+    config.copies = copies
     config.pdf = bool(values.get("pdf"))
     config.dwg = bool(values.get("dwg"))
     config.pdf_mode = values.get("pdf_mode")
@@ -407,7 +541,10 @@ def choose_options(doc):
     script.save_config()
     return {"pdf": bool(values.get("pdf")), "dwg": bool(values.get("dwg")),
             "pdf_mode": values.get("pdf_mode"),
-            "dwg_setup": values.get("dwg_setup"), "folder": folder}
+            "dwg_setup": values.get("dwg_setup"), "folder": folder,
+            "print": bool(values.get("print")),
+            "printer": values.get("printer"),
+            "print_setting": values.get("print_setting"), "copies": copies}
 
 
 # =============================================================================
@@ -468,7 +605,8 @@ def run():
                 break
             progress.update_progress(index, len(paths))
             name = os.path.splitext(os.path.basename(path))[0]
-            result = {"model": name, "pdf": 0, "dwg": 0, "links": [],
+            result = {"model": name, "pdf": 0, "dwg": 0, "printed": 0,
+                      "links": [],
                       "problems": []}
             results.append(result)
             try:
@@ -505,12 +643,17 @@ def close_all(opened):
 def report(results, settings, link_mode):
     output.print_md(u"## Batch export - {} model(s)".format(len(results)))
     output.print_md(u"Folder: `{}`  \nSheet sets: {}  \nLinks: {}".format(
-        settings["folder"], u", ".join(settings["sets"]), link_mode))
-    rows = [[r["model"], r["pdf"], r["dwg"],
+        settings["folder"] or u"-", u", ".join(settings["sets"]), link_mode))
+    if settings.get("print"):
+        output.print_md(u"Printer: {} - {} - {} copy(ies)".format(
+            settings["printer"], settings["print_setting"],
+            settings["copies"]))
+    rows = [[r["model"], r["pdf"], r["dwg"], r["printed"],
              u", ".join(r["links"]) or u"-", len(r["problems"])]
             for r in results]
     output.print_table(rows, columns=[u"Model", u"PDF files", u"DWG files",
-                                      u"Links loaded", u"Problems"])
+                                      u"Sheets printed", u"Links loaded",
+                                      u"Problems"])
     for r in results:
         if r["problems"]:
             output.print_md(u"### {}".format(r["model"]))
@@ -518,12 +661,17 @@ def report(results, settings, link_mode):
                 output.print_md(u"- " + line)
     total_pdf = sum(r["pdf"] for r in results)
     total_dwg = sum(r["dwg"] for r in results)
+    total_print = sum(r["printed"] for r in results)
     problems = sum(len(r["problems"]) for r in results)
-    answer = forms.alert(
-        u"{} PDF and {} DWG file(s) written for {} model(s).\n{} problem(s) "
-        u"- see the output window.".format(total_pdf, total_dwg,
-                                           len(results), problems),
-        title=TITLE, options=[u"Open folder", u"Close"])
+    message = (u"{} PDF and {} DWG file(s) written, {} sheet(s) sent to the "
+               u"printer, for {} model(s).\n{} problem(s) - see the output "
+               u"window.".format(total_pdf, total_dwg, total_print,
+                                 len(results), problems))
+    if not settings["folder"]:
+        forms.alert(message, title=TITLE)
+        return
+    answer = forms.alert(message, title=TITLE,
+                         options=[u"Open folder", u"Close"])
     if answer == u"Open folder":
         try:
             os.startfile(settings["folder"])
