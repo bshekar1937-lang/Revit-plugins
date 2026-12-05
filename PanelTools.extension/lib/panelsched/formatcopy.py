@@ -8,10 +8,11 @@
 #     text colour and cell fill                     (Colours)
 #     horizontal / vertical alignment               (Alignment)
 #     cell border line styles                       (Borders)
-# Cell contents are never touched: texts, parameters, combined parameters,
-# calculated values (formulas) and merged cells stay exactly as they are in
-# each target. Column widths and row heights change only with "Fit text"
-# (on by default), which stops labels wrapping - see FIT_* below.
+# Parameters, combined parameters, calculated values (formulas) and merged
+# cells stay exactly as they are in each target. Column widths and row
+# heights change only with "Fit text" (on by default), which stops labels
+# wrapping - see FIT_* below. Label / heading texts change only with
+# "CAPITAL letters" (on by default; units like kW, kVA, mm kept - CAPS_KEEP).
 #
 # The tables do not need the same layout - every target cell finds its
 # matching source cell, best match first:
@@ -57,7 +58,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v3 (fit text)"
+VERSION = u"2026-12-06 v4 (capitals)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -103,12 +104,19 @@ JR_INFO_LABELS = ("paneltagno", "paneltag", "panelname", "panellocation",
                   "voltagev", "spdtypeatincomer", "spdtype", "busbarrating",
                   "faultrating", "iprating", "noofways", "ways", "phase",
                   "phases", "wires", "mains", "mainsrating", "enclosure",
-                  "mounting", "frequency", "earthing", "remarks")
+                  "mounting", "frequency", "earthing")
 JR_KEY_LABELS = ("totalconnectedload", "totaldiversifiedload",
                  "maximumdemandload", "busbar")
 JR_LEFT_COLUMNS = ("loadname", "description", "loaddescription",
-                   "circuitdescription", "remarks", "notes", "feeder",
+                   "circuitdescription", "feeder",
                    "feedername", "servicedescription")
+# CAPITAL letters for labels and headings (static text cells only - never
+# parameters or circuit rows). Words written exactly like these stay as
+# they are, so units keep their meaning:
+CAPS_SWITCH = u"CAPITAL letters for labels and headings (units like kW, " \
+              u"kVA, mm stay as written)"
+CAPS_KEEP = ("kW", "kVA", "kVAr", "kWh", "kA", "mA", "mm", "mm2", "sqmm",
+             "Hz", "kV", "mV")
 MODE_JR = u"JR standard look  (navy / light blue / amber - for your MDB " \
           u"template)"
 MODE_COPY = u"Copy the look of a template or schedule to others  (MDB -> " \
@@ -621,6 +629,39 @@ def jr_table(data, groups, size=None, line=None):
 
 
 # =============================================================================
+# Capital letters
+# =============================================================================
+def to_caps(text):
+    return re.sub(u"[A-Za-z]+", lambda m: m.group(0) if m.group(0) in
+                  CAPS_KEEP else m.group(0).upper(), text)
+
+
+def caps_table(data):
+    """Labels / headings in capitals. -> number of cells changed"""
+    changed = 0
+    for name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        for r in rows(section):
+            if name == "Body" and row_kind(section, r) != u"heading":
+                continue                   # circuit rows: never
+            for c in cols(section):
+                if is_child(section, r, c) or \
+                        cell_type(section, r, c) != u"Text":
+                    continue
+                text = text_of(section, r, c)
+                new = to_caps(text)
+                if new != text:
+                    try:
+                        section.SetCellText(r, c, new)
+                        changed += 1
+                    except Exception:
+                        pass
+    return changed
+
+
+# =============================================================================
 # Fit text - labels that wrap onto a second line
 # =============================================================================
 # Each text cell (label / heading) is measured in its own font and size.
@@ -950,7 +991,7 @@ def all_items():
 
 
 def ask_groups(fit_only=False):
-    """-> (groups, also schedules, fit text) or (None, None, None)"""
+    """-> (groups, also schedules, fit text, capitals) or Nones"""
     config = script.get_config()
     switches = {}
     if not fit_only:
@@ -958,27 +999,30 @@ def ask_groups(fit_only=False):
             switches[group] = bool(config.get_option(
                 "copy_" + group.lower(), True))
         switches[FIT_SWITCH] = bool(config.get_option("fit_text", True))
+        switches[CAPS_SWITCH] = bool(config.get_option("capitals", True))
     switches[ALSO_SCHEDULES] = bool(config.get_option("also_schedules", True))
     result = forms.CommandSwitchWindow.show(
         [u"Fit text" if fit_only else u"Copy format"], switches=switches,
-        message=u"Cell contents and formulas are never changed:")
+        message=u"Parameters and formulas are never changed:")
     if not result:
-        return None, None, None
+        return None, None, None, None
     choice, values = result if isinstance(result, tuple) else (result,
                                                                switches)
     if not choice:
-        return None, None, None
+        return None, None, None, None
     groups = [g for g in GROUP_ORDER if values.get(g)]
     fit = fit_only or bool(values.get(FIT_SWITCH))
+    caps = not fit_only and bool(values.get(CAPS_SWITCH))
     if not fit_only:
         for group in GROUP_ORDER:
             setattr(config, "copy_" + group.lower(), bool(values.get(group)))
         config.fit_text = fit
-        if not groups and not fit:
-            return None, None, None
+        config.capitals = caps
+        if not groups and not fit and not caps:
+            return None, None, None, None
     config.also_schedules = bool(values.get(ALSO_SCHEDULES))
     script.save_config()
-    return groups, bool(values.get(ALSO_SCHEDULES)), fit
+    return groups, bool(values.get(ALSO_SCHEDULES)), fit, caps
 
 
 def run():
@@ -991,6 +1035,13 @@ def run():
         run_copy()
     elif mode == MODE_FIT:
         run_fit()
+
+
+def caps_step(label, element, caps_done, problems):
+    try:
+        caps_done[0] += caps_table(element.GetTableData())
+    except Exception as error:
+        problems.append(u"{}: capitals failed - {}".format(label, error))
 
 
 def fit_step(label, element, fits, problems):
@@ -1014,7 +1065,7 @@ def run_fit():
         return
     if not isinstance(targets, list):
         targets = [targets]
-    _, also, _ = ask_groups(fit_only=True)
+    _, also, _, _ = ask_groups(fit_only=True)
     if also is None:
         return
     fits, problems = [], []
@@ -1081,11 +1132,11 @@ def run_jr():
         return
     if not isinstance(targets, list):
         targets = [targets]
-    groups, also, fit = ask_groups()
+    groups, also, fit, caps = ask_groups()
     if groups is None:
         return
     tables = with_schedules(items, targets, also)
-    results, problems, fits = [], [], []
+    results, problems, fits, caps_done = [], [], [], [0]
     transaction = DB.Transaction(doc, u"Copy format: JR standard")
     transaction.Start()
     try:
@@ -1095,6 +1146,8 @@ def run_jr():
                                                 groups)))
             except Exception as error:
                 problems.append(u"{}: failed - {}".format(label, error))
+            if caps:
+                caps_step(label, element, caps_done, problems)
             if fit:
                 fit_step(label, element, fits, problems)
         transaction.Commit()
@@ -1103,9 +1156,11 @@ def run_jr():
             transaction.RollBack()
         raise
     output.print_md(u"## Copy Format - JR standard - " + VERSION)
-    output.print_md(u"Changed: {}  \nCell contents, formulas and merged "
+    output.print_md(u"Changed: {}  \nParameters, formulas and merged "
                     u"cells were not changed.".format(
-                        u", ".join(groups + ([u"Fit text"] if fit else []))))
+                        u", ".join(groups + ([u"Fit text"] if fit else []) +
+                                   ([u"Capitals ({} texts)".format(
+                                       caps_done[0])] if caps else []))))
     output.print_table(
         [[label, c[u"title"], c[u"heading"], c[u"label"], c[u"value"],
           c[u"total"], c[u"locked"] + c[u"no match"]]
@@ -1147,12 +1202,12 @@ def run_copy():
         return
     if not isinstance(targets, list):
         targets = [targets]
-    groups, also, fit = ask_groups()
+    groups, also, fit, caps = ask_groups()
     if groups is None:
         return
     tables = with_schedules(items, targets, also)
     source = Source(source_item.element.GetTableData())
-    results, problems, fits = [], [], []
+    results, problems, fits, caps_done = [], [], [], [0]
     transaction = DB.Transaction(doc, u"Copy format: " +
                                  element_name(source_item.element))
     transaction.Start()
@@ -1163,6 +1218,8 @@ def run_copy():
                 results.append((label, counts))
             except Exception as error:
                 problems.append(u"{}: failed - {}".format(label, error))
+            if caps:
+                caps_step(label, element, caps_done, problems)
             if fit:
                 fit_step(label, element, fits, problems)
         transaction.Commit()
@@ -1170,13 +1227,16 @@ def run_copy():
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
+    if caps:
+        groups = groups + [u"Capitals ({} texts)".format(caps_done[0])]
     report(source_item, groups, results, problems, fits)
 
 
 def report(source_item, groups, results, problems, fits=()):
     output.print_md(u"## Copy Format - " + VERSION)
     output.print_md(u"Source: **{}**  \nCopied: {}  \nCell contents, "
-                    u"formulas and merged cells were not changed."
+                    u"formulas and merged cells were not changed (texts "
+                    u"only in capitals if chosen)."
                     .format(source_item.display, u", ".join(
                         groups + ([u"Fit text"] if fits else []))))
     rows_out = []
