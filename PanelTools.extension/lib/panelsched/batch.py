@@ -40,7 +40,7 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v15 2026-12-05"        # shown in every window title
+VERSION = u"v16 2026-12-05"        # shown in every window title
 TITLE = u"JR Tools - Batch Export / Print - " + VERSION
 QP_TITLE = u"JR Tools - Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
@@ -1797,7 +1797,7 @@ JR_XAML = u"""
                           Click="browse_click"/>
                 </WrapPanel>
                 <Button x:Name="load_btn" Click="load_click"
-                        Content="Read links and sheet sets from the first ticked model"
+                        Content="Read links and sheet sets from ALL ticked models"
                         Background="#DCE8F6" HorizontalAlignment="Stretch"
                         Margin="0,2,0,0" Padding="10,6"/>
               </StackPanel>
@@ -1985,7 +1985,7 @@ JR_XAML = u"""
                 </StackPanel>
               </Border>
             </UniformGrid>
-            <TextBlock Text="FILE NAMES (first model)" Style="{StaticResource Sub}"/>
+            <TextBlock Text="FILE NAMES (all ticked models)" Style="{StaticResource Sub}"/>
             <ListBox x:Name="names_list" Height="210" FontFamily="Consolas"
                      FontSize="11.5" BorderBrush="#C9D6E8"/>
             <TextBlock Text="FOLDERS" Style="{StaticResource Sub}"/>
@@ -2032,6 +2032,8 @@ class JRBatchWindow(forms.WPFWindow):
         self.first_doc = None
         self.first_entry = None
         self.sheets_by_set = {}
+        self.docs = []                  # [(entry, doc)] read with load_click
+        self.sheets_by_model = {}       # entry -> {set name: [ViewSheet]}
         self.param_rows = []
         self.model_checks = {}          # entry/path -> CheckBox
         self.ticked = set(e for e in (self.config.get_option(
@@ -2222,48 +2224,97 @@ class JRBatchWindow(forms.WPFWindow):
         if not models:
             forms.alert(u"Tick at least one model first.", title=self.Title)
             return
-        self.status(u"Opening {} in the background - this can take a few "
-                    u"minutes for ACC models...".format(model_name(models[0])))
+        # free models that were read before but are no longer ticked
+        for entry, _ in self.docs:
+            if entry not in models:
+                self.opener.close(entry)
+        docs, failed = [], []
+        progress = None
         try:
-            doc, _ = self.opener.get(models[0])
-        except Exception as error:
-            self.status(u"Could not open {}: {}".format(model_name(models[0]),
-                                                       error))
-            forms.alert(u"Could not open {}:\n{}".format(
-                model_name(models[0]), error), title=self.Title)
+            progress = forms.ProgressBar(
+                title=u"Opening model {value} of {max_value} in the "
+                      u"background...", cancellable=True)
+            progress.__enter__()
+        except Exception:
+            progress = None
+        try:
+            for index, entry in enumerate(models):
+                if progress is not None:
+                    if progress.cancelled:
+                        break
+                    progress.update_progress(index, len(models))
+                self.status(u"Opening {} ({} of {})...".format(
+                    model_name(entry), index + 1, len(models)))
+                try:
+                    doc, _ = self.opener.get(entry)
+                    docs.append((entry, doc))
+                except Exception as error:
+                    failed.append(u"{}: {}".format(model_name(entry), error))
+        finally:
+            if progress is not None:
+                try:
+                    progress.__exit__(None, None, None)
+                except Exception:
+                    pass
+        if failed:
+            forms.alert(u"Could not open:\n" + u"\n".join(failed),
+                        title=self.Title)
+        if not docs:
+            self.status(u"No model could be opened.")
             return
-        self.first_doc, self.first_entry = doc, models[0]
-        self.fill_from_doc(doc)
-        self.status(u"Read from {} - tick links and sheet sets, check the "
-                    u"preview, then Export.".format(model_name(models[0])))
+        self.docs = docs
+        self.first_entry, self.first_doc = docs[0]
+        self.fill_from_docs(docs)
+        self.status(u"Read {} model(s) - tick links and sheet sets, check the "
+                    u"preview, then Export.".format(len(docs)))
 
-    def fill_from_doc(self, doc):
+    def fill_from_docs(self, docs):
         self._busy = True
-        # links
+        count = len(docs)
+        # links: every top-level link of every model, once
         self.links_panel.Children.Clear()
         self.link_checks = {}
         off = links_off()
-        for name, key in model_links(doc):
-            box = self.make_check(name, key not in off, link_tag(name))
+        names, used_by = {}, {}
+        for entry, doc in docs:
+            for name, key in model_links(doc):
+                names.setdefault(key, name)
+                used_by.setdefault(key, set()).add(entry)
+        for key in sorted(names, key=lambda k: names[k].lower()):
+            tag = link_tag(names[key])
+            if count > 1:
+                tag = u"{}  {}/{}".format(tag, len(used_by[key]), count)
+            box = self.make_check(names[key], key not in off, tag)
             self.link_checks[key] = box
             self.links_panel.Children.Add(box)
-        # sheet sets
+        # sheet sets: by name, across the models
         self.sets_panel.Children.Clear()
         self.set_checks = {}
         remembered = set((self.config.get_option("sets", u"") or u"")
                          .split(u"|"))
-        self.sheets_by_set = {}
-        names = sorted(sheet_sets(doc).keys(), key=lambda n: n.lower()) + \
-            [ALL_SHEETS]
-        for name in names:
-            views = [v for v in (views_of_set(doc, name) or [])
-                     if isinstance(v, DB.ViewSheet)]
-            self.sheets_by_set[name] = views
-            box = self.make_check(name, name in remembered,
-                                  u"{} sheets".format(len(views)))
+        self.sheets_by_model = {}
+        set_names = set()
+        for entry, doc in docs:
+            by_set = {}
+            for name in list(sheet_sets(doc).keys()) + [ALL_SHEETS]:
+                by_set[name] = [v for v in (views_of_set(doc, name) or [])
+                                if isinstance(v, DB.ViewSheet)]
+                set_names.add(name)
+            self.sheets_by_model[entry] = by_set
+        self.sheets_by_set = self.sheets_by_model[docs[0][0]]
+        ordered = sorted((n for n in set_names if n != ALL_SHEETS),
+                         key=lambda n: n.lower()) + [ALL_SHEETS]
+        for name in ordered:
+            counts = [len(self.sheets_by_model[e][name]) for e, _ in docs
+                      if name in self.sheets_by_model[e]]
+            tag = u"{} sheets".format(sum(counts))
+            if count > 1:
+                tag += u"  in {}/{}".format(len(counts), count)
+            box = self.make_check(name, name in remembered, tag)
             self.set_checks[name] = box
             self.sets_panel.Children.Add(box)
-        # DWG setups / print settings
+        # DWG setups / print settings / parameters: from the first model
+        doc = docs[0][1]
         try:
             setups = sorted(DB.ExportDWGSettings.ListNames(doc),
                             key=lambda n: n.lower())
@@ -2278,13 +2329,15 @@ class JRBatchWindow(forms.WPFWindow):
         last = self.config.get_option("print_setting", PRINT_CURRENT)
         self.print_setting_combo.SelectedItem = last if last in settings \
             else PRINT_CURRENT
-        # parameters for the file name
         sheets = all_sheets(doc)
         self.param_rows = sheet_parameters(doc, sheets[0]) if sheets else []
         self._busy = False
         self.show_params()
         self.update_counts()
         self.update_preview()
+
+    def fill_from_doc(self, doc):
+        self.fill_from_docs([(self.first_entry, doc)])
 
     # ---- output options ----------------------------------------------------
     def option_changed(self, sender, args):
@@ -2387,18 +2440,25 @@ class JRBatchWindow(forms.WPFWindow):
     def chosen_sets(self):
         return [n for n, c in self.set_checks.items() if c.IsChecked]
 
-    def chosen_sheets(self):
+    def chosen_sheets(self, entry=None):
+        """Ticked sheets of one model (default: the first read model)."""
+        by_set = self.sheets_by_model.get(entry) if entry is not None \
+            else self.sheets_by_set
         seen, sheets = set(), []
-        order = sorted(self.sheets_by_set.keys(), key=lambda n: n.lower())
-        for name in order:
+        for name in sorted((by_set or {}).keys(), key=lambda n: n.lower()):
             box = self.set_checks.get(name)
             if not box or not box.IsChecked:
                 continue
-            for view in self.sheets_by_set[name]:
+            for view in by_set[name]:
                 if id_int(view) not in seen:
                     seen.add(id_int(view))
                     sheets.append(view)
         return sorted(sheets, key=lambda v: v.SheetNumber)
+
+    def read_entries(self):
+        """Ticked models that were read, in order."""
+        ticked = self.ticked_models()
+        return [e for e, _ in self.docs if e in ticked]
 
     def update_counts(self):
         rows = self.model_rows()
@@ -2408,14 +2468,15 @@ class JRBatchWindow(forms.WPFWindow):
             self.links_count.Text = u"{} of {}{}".format(
                 len([1 for c in self.link_checks.values() if c.IsChecked]),
                 len(self.link_checks),
-                u"  -  from ACC" if self.first_entry and
+                u"  -  {} model(s)".format(len(self.docs))
+                if len(self.docs) > 1 else u"  -  from ACC" if self.first_entry and
                 is_cloud(self.first_entry) else u"")
         else:
-            self.links_count.Text = u"read from the first model" \
+            self.links_count.Text = u"read from the ticked models" \
                 if self.first_doc is None else u"no links"
         self.sets_count.Text = u"{} of {}".format(
             len(self.chosen_sets()), len(self.set_checks)) \
-            if self.set_checks else u"read from the first model"
+            if self.set_checks else u"read from the ticked models"
 
     def update_preview(self):
         if getattr(self, "_busy", True):
@@ -2430,31 +2491,39 @@ class JRBatchWindow(forms.WPFWindow):
         self.stat_models.Text = u"{}".format(len(models))
         NAME_PATTERN[0] = (self.pattern_box.Text or u"").strip() or \
             DEFAULT_NAME_PATTERN
-        sheets = self.chosen_sheets() if self.first_doc is not None else []
+        read = self.read_entries() if self.first_doc is not None else []
+        sheets = []
+        for entry in read:
+            sheets.extend(self.chosen_sheets(entry))
         if self.first_doc is None:
             self.stat_sheets.Text = u"-"
             self.stat_total.Text = u"-"
             self.names_list.ItemsSource = [
                 u"Click 'Read links and sheet sets'", u"to see the file names."]
         else:
-            count = len(sheets)
-            per_model = (len(self.chosen_sets()) if per_set else count) * pdf \
-                + count * dwg + count * prn
-            self.stat_sheets.Text = u"{}".format(count)
-            self.stat_total.Text = u"{}".format(per_model * len(models))
+            sets = len(self.chosen_sets())
+            total, names = 0, []
             ext = (u".pdf" if pdf and not per_set else u"") + \
                 (u" .dwg" if dwg else u"")
-            names, used = [], set()
-            for view in sheets:
-                names.append(u"{}   {}".format(
-                    unique_name(view_file_name(view), used), ext.strip()))
-            if per_set and pdf:
-                label = u"{} - {}.pdf".format(model_name(self.first_entry),
-                                              u", ".join(self.chosen_sets()))
-                names.insert(0, label)
-            self.names_list.ItemsSource = names[:60] + (
-                [u"... {} more".format(len(names) - 60)]
-                if len(names) > 60 else [])
+            for entry in read:
+                model_sheets = self.chosen_sheets(entry)
+                n = len(model_sheets)
+                total += (sets if per_set else n) * pdf + n * dwg + n * prn
+                if len(read) > 1:
+                    names.append(u"--- {}  ({} sheets) ---".format(
+                        model_name(entry), n))
+                if per_set and pdf:
+                    names.append(u"{} - {}.pdf".format(
+                        model_name(entry), u", ".join(self.chosen_sets())))
+                used = set()
+                for view in model_sheets:
+                    names.append(u"{}   {}".format(
+                        unique_name(view_file_name(view), used), ext.strip()))
+            self.stat_sheets.Text = u"{}".format(len(sheets))
+            self.stat_total.Text = u"{}".format(total)
+            self.names_list.ItemsSource = names[:200] + (
+                [u"... {} more".format(len(names) - 200)]
+                if len(names) > 200 else [])
         # folders
         folder = (self.folder_box.Text or u"").strip()
         if pdf or dwg:
@@ -2474,8 +2543,19 @@ class JRBatchWindow(forms.WPFWindow):
         if (pdf or dwg) and not folder:
             warnings.append(u"Choose an output folder.")
         if models and self.first_doc is None:
-            warnings.append(u"Click 'Read links and sheet sets' to load the "
-                            u"first model.")
+            warnings.append(u"Click 'Read links and sheet sets' to open the "
+                            u"ticked models.")
+        unread = [e for e in models if e not in set(x for x, _ in self.docs)]
+        if self.first_doc is not None and unread:
+            warnings.append(u"{} ticked model(s) not read yet - click 'Read "
+                            u"links and sheet sets' again (or they use the "
+                            u"same sets by name).".format(len(unread)))
+        for entry in read:
+            missing = [n for n in self.chosen_sets()
+                       if n not in self.sheets_by_model.get(entry, {})]
+            if missing:
+                warnings.append(u"{}: no set {}".format(
+                    model_name(entry), u", ".join(missing)))
         if self.first_doc is not None and not self.chosen_sets():
             warnings.append(u"Tick at least one sheet set.")
         if sheets and u"{current revision}" in NAME_PATTERN[0].lower():
@@ -2485,8 +2565,11 @@ class JRBatchWindow(forms.WPFWindow):
                 warnings.append(u"{} sheet(s) have no revision - their names "
                                 u"skip it.".format(empty))
         if sheets:
-            raw = [view_file_name(v).lower() for v in sheets]
-            clash = len(raw) - len(set(raw))
+            clash = 0
+            for entry in read:
+                raw = [view_file_name(v).lower()
+                       for v in self.chosen_sheets(entry)]
+                clash += len(raw) - len(set(raw))
             if clash:
                 warnings.append(u"{} sheet(s) get the same name - '(2)' is "
                                 u"added. Add a parameter like Sheet "
@@ -2498,7 +2581,7 @@ class JRBatchWindow(forms.WPFWindow):
         # printer
         if prn:
             self.printer_text.Text = u"{}  |  {}  |  {} copy(ies)\n{} sheet(s) " \
-                u"per model, in sheet-number order".format(
+                u"in total, in sheet-number order".format(
                     self.printer_combo.SelectedItem or u"(no printer)",
                     self.print_setting_combo.SelectedItem or PRINT_CURRENT,
                     self.copies(), len(sheets) if sheets else u"-")
@@ -2546,9 +2629,11 @@ class JRBatchWindow(forms.WPFWindow):
                     "folder": folder if (pdf or dwg) else None,
                     "name_pattern": pattern, "sets": self.chosen_sets()}
         if prn and not forms.alert(
-                u"Send {} sheet(s) per model ({} model(s)) to\n{}\nusing "
+                u"Send {} sheet(s) from {} model(s) to\n{}\nusing "
                 u"'{}', {} copy(ies)?".format(
-                    len(self.chosen_sheets()), len(models),
+                    sum(len(self.chosen_sheets(e)) for e in
+                        self.read_entries()) or len(self.chosen_sheets()),
+                    len(models),
                     settings["printer"], settings["print_setting"],
                     settings["copies"]), title=self.Title, yes=True, no=True):
             return None
@@ -2643,6 +2728,8 @@ def run_window():
         window.opener.close_all()
         return
     models, settings, skip = window.result
-    link_text = link_summary(window.first_doc, skip)
+    link_text = u"; ".join(u"{}: {}".format(model_name(e), link_summary(d, skip))
+                           for e, d in window.docs) or \
+        link_summary(window.first_doc, skip)
     results = process(models, settings, window.opener, skip)
     report(results, settings, link_text)
