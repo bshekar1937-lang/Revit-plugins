@@ -66,7 +66,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v7 (changes saved to templates)"
+VERSION = u"2026-12-06 v8 (re-apply to schedules)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -92,6 +92,11 @@ GROUPS = {
 }
 GROUP_ORDER = [u"Font", u"Colours", u"Alignment", u"Borders"]
 ALSO_SCHEDULES = u"Also the panel schedules that use the chosen templates"
+REAPPLY = u"Re-apply the template to its schedules afterwards (like Revit's " \
+          u"template change - circuit data stays, cell edits made in a " \
+          u"schedule are lost)"
+OPTIONS = {"reapply": False}
+KEPT = []                  # (table, cells Revit did not keep) per save
 PARAM_TYPES = ("Parameter", "Inherited", "CombinedParameter",
                "CalculatedValue")
 
@@ -1266,6 +1271,11 @@ def run_rows():
                     title=TITLE)
         return
     config.rows_text_size = size_text
+    OPTIONS["reapply"] = bool(forms.alert(
+        u"Also re-apply the template to the schedules that use it, so they "
+        u"get the new rows too?\n\n(Like Revit's template change - circuit "
+        u"data stays, cell edits made in a schedule are lost.)",
+        title=TITLE, yes=True, no=True))
     script.save_config()
     source = SourceRows(header, [x.row for x in rows_picked])
     source.signatures = [row_signature(header, r) for r in source.chosen]
@@ -1288,11 +1298,13 @@ def run_rows():
             except Exception as error:
                 problems.append(u"{}: failed - {}".format(target.display,
                                                           error))
+        regen = reapply_step(items, targets, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
+    report_saved(regen)
     output.print_md(u"## Copy Format - top rows - " + VERSION)
     output.print_md(u"Source: **{}**  \nRows: {}  \nText size: {}".format(
         source_item.display, u", ".join(x.display for x in rows_picked),
@@ -1434,7 +1446,8 @@ def run_tidy():
     switches = {
         CAPS_SWITCH: bool(config.get_option("capitals", True)),
         FIT_SWITCH: bool(config.get_option("fit_text", True)),
-        ALSO_SCHEDULES: bool(config.get_option("also_schedules", True))}
+        ALSO_SCHEDULES: bool(config.get_option("also_schedules", True)),
+        REAPPLY: bool(config.get_option("reapply", False))}
     result = forms.CommandSwitchWindow.show(
         [u"Tidy text"], switches=switches,
         message=u"Same font, size, bold and alignment for every cell of a "
@@ -1448,6 +1461,7 @@ def run_tidy():
     caps, fit = bool(values.get(CAPS_SWITCH)), bool(values.get(FIT_SWITCH))
     also = bool(values.get(ALSO_SCHEDULES))
     config.capitals, config.fit_text, config.also_schedules = caps, fit, also
+    OPTIONS["reapply"] = config.reapply = bool(values.get(REAPPLY))
     script.save_config()
     tidied, fits, problems, caps_done = [], [], [], [0]
     transaction = DB.Transaction(doc, u"Copy format: tidy text")
@@ -1464,11 +1478,13 @@ def run_tidy():
             if fit:
                 fit_step(label, element, data, fits, problems)
             save_table(label, element, data, problems)
+        regen = reapply_step(items, targets, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
+    report_saved(regen)
     output.print_md(u"## Copy Format - tidy text - " + VERSION)
     output.print_table([[t, n] for t, n in tidied],
                        columns=[u"Table", u"Cells made the same"])
@@ -1528,6 +1544,7 @@ def ask_groups(fit_only=False):
         switches[FIT_SWITCH] = bool(config.get_option("fit_text", True))
         switches[CAPS_SWITCH] = bool(config.get_option("capitals", True))
     switches[ALSO_SCHEDULES] = bool(config.get_option("also_schedules", True))
+    switches[REAPPLY] = bool(config.get_option("reapply", False))
     result = forms.CommandSwitchWindow.show(
         [u"Fit text" if fit_only else u"Copy format"], switches=switches,
         message=u"Parameters and formulas are never changed:")
@@ -1548,12 +1565,15 @@ def ask_groups(fit_only=False):
         if not groups and not fit and not caps:
             return None, None, None, None
     config.also_schedules = bool(values.get(ALSO_SCHEDULES))
+    OPTIONS["reapply"] = config.reapply = bool(values.get(REAPPLY))
     script.save_config()
     return groups, bool(values.get(ALSO_SCHEDULES)), fit, caps
 
 
 def run():
     bind()
+    del KEPT[:]
+    OPTIONS["reapply"] = False
     mode = forms.CommandSwitchWindow.show(
         [MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT],
         message=u"Copy Format - " + VERSION)
@@ -1601,13 +1621,79 @@ def get_table(element):
 
 def save_table(label, element, data, problems):
     """GetTableData() of a template is a COPY - changes only reach the
-    template with SetTableData."""
-    if isinstance(data, LiveTable) or not hasattr(element, "SetTableData"):
-        return
+    template with SetTableData. Then read back what Revit kept."""
+    if not isinstance(data, LiveTable) and hasattr(element, "SetTableData"):
+        try:
+            element.SetTableData(data)
+        except Exception as error:
+            problems.append(u"{}: not saved - {}".format(label, error))
+    KEPT.append((label, element, lost_cells(element, data)))
+
+
+def lost_cells(element, data):
+    """Cells whose look / text differ between what was set and what Revit
+    gives back now. None = could not check."""
     try:
-        element.SetTableData(data)
-    except Exception as error:
-        problems.append(u"{}: not saved - {}".format(label, error))
+        fresh = element.GetTableData()
+    except Exception:
+        return None
+    lost = 0
+    for _, section_type in SECTIONS:
+        a = data.GetSectionData(section_type)
+        b = fresh.GetSectionData(section_type)
+        if a is None or b is None:
+            continue
+        if a.NumberOfRows != b.NumberOfRows:
+            lost += abs(a.NumberOfRows - b.NumberOfRows)
+            continue
+        for r in rows(a):
+            for c in cols(a):
+                try:
+                    if signature(a.GetTableCellStyle(r, c)) != \
+                            signature(b.GetTableCellStyle(r, c)) or \
+                            text_of(a, r, c) != text_of(b, r, c):
+                        lost += 1
+                except Exception:
+                    pass
+    return lost
+
+
+def reapply_step(items, targets, problems):
+    """Rebuild the schedules of the chosen templates from them. -> count"""
+    if not OPTIONS.get("reapply"):
+        return None
+    ids = set(id_value(t.element.Id) for t in targets if t.is_template)
+    done = 0
+    for item in items:
+        if item.is_template:
+            continue
+        try:
+            template_id = item.element.GetTemplate()
+            if id_value(template_id) in ids:
+                item.element.GenerateInstanceFromTemplate(template_id)
+                done += 1
+        except Exception as error:
+            problems.append(u"{}: template not re-applied - {}".format(
+                item.display, error))
+    return done
+
+
+def report_saved(regen):
+    """What Revit kept, and schedules re-applied."""
+    if regen is not None:
+        output.print_md(u"**{} schedule(s) rebuilt from their template.**"
+                        .format(regen))
+    bad = [(label, lost) for label, _, lost in KEPT if lost]
+    if bad:
+        output.print_md(u"### Not kept by Revit")
+        output.print_table([[label, lost] for label, lost in bad],
+                           columns=[u"Table", u"Cells not kept"])
+        output.print_md(u"Schedules keep their own copy of the template - "
+                        u"run again with **Re-apply the template to its "
+                        u"schedules** ticked to update them.")
+    elif KEPT:
+        output.print_md(u"Checked: every change was kept by Revit "
+                        u"({} table(s)).".format(len(KEPT)))
 
 
 def caps_step(label, data, caps_done, problems):
@@ -1649,11 +1735,13 @@ def run_fit():
             data = get_table(element)
             fit_step(label, element, data, fits, problems)
             save_table(label, element, data, problems)
+        regen = reapply_step(items, targets, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
+    report_saved(regen)
     output.print_md(u"## Copy Format - fit text - " + VERSION)
     print_fit(fits)
     if problems:
@@ -1671,8 +1759,8 @@ def run_fit():
 
 def with_schedules(items, targets, also):
     tables = [(t.display, t.element) for t in targets]
-    if not also:
-        return tables
+    if not also or OPTIONS.get("reapply"):
+        return tables              # re-applied schedules get it anyway
     template_ids = set(id_value(t.element.Id) for t in targets
                        if t.is_template)
     chosen_ids = set(id_value(t.element.Id) for t in targets)
@@ -1726,11 +1814,13 @@ def run_jr():
             if fit:
                 fit_step(label, element, data, fits, problems)
             save_table(label, element, data, problems)
+        regen = reapply_step(items, targets, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
+    report_saved(regen)
     output.print_md(u"## Copy Format - JR standard - " + VERSION)
     output.print_md(u"Changed: {}  \nParameters, formulas and merged "
                     u"cells were not changed.".format(
@@ -1800,11 +1890,13 @@ def run_copy():
             if fit:
                 fit_step(label, element, data, fits, problems)
             save_table(label, element, data, problems)
+        regen = reapply_step(items, targets, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
+    report_saved(regen)
     if caps:
         groups = groups + [u"Capitals ({} texts)".format(caps_done[0])]
     report(source_item, groups, results, problems, fits)
