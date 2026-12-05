@@ -41,7 +41,9 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-TITLE = "Batch Export PDF / DWG / Print"
+VERSION = u"v5 2026-12-05"        # shown in every window title
+TITLE = u"Batch Export PDF / DWG / Print - " + VERSION
+QP_TITLE = u"Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
 ALL_SHEETS = u"(All sheets in the model)"
 DWG_DEFAULT = u"(Revit default DWG settings)"
@@ -801,12 +803,12 @@ def quick_print():
             first_doc, _ = opener.get(paths[0])
         except Exception as error:
             forms.alert(u"Cannot open {}:\n{}".format(paths[0], error),
-                        title=u"Quick Print")
+                        title=QP_TITLE)
             return
         current = print_defaults(first_doc)
         if not current["printers"]:
             forms.alert(u"No printers are installed on this PC.",
-                        title=u"Quick Print")
+                        title=QP_TITLE)
             opener.close_all()
             return
         while True:
@@ -818,7 +820,7 @@ def quick_print():
                     if len(paths) > 1 else u"",
                     u", ".join(current["sets"]), current["printer"],
                     current["print_setting"], current["copies"]),
-                title=u"Quick Print",
+                title=QP_TITLE,
                 options=[u"Print", u"Change settings", u"Cancel"])
             if answer == u"Print":
                 break
@@ -844,11 +846,11 @@ def quick_print():
         output.print_code(details)
         forms.alert(u"Quick Print stopped with an error. Please send a "
                     u"photo of the output window.\n\n" +
-                    details.strip().split(u"\n")[-1], title=u"Quick Print")
+                    details.strip().split(u"\n")[-1], title=QP_TITLE)
 
 
 def report(results, settings, link_mode):
-    output.print_md(u"## Batch export - {} model(s)".format(len(results)))
+    output.print_md(u"## Batch export {} - {} model(s)".format(VERSION, len(results)))
     output.print_md(u"Folder: `{}`  \nSheet sets: {}  \nLinks: {}".format(
         settings["folder"] or u"-", u", ".join(settings["sets"]), link_mode))
     if settings.get("print"):
