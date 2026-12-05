@@ -58,7 +58,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v6 (tidy text)"
+VERSION = u"2026-12-06 v7 (changes saved to templates)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -925,7 +925,7 @@ def set_size(section, cell, ratio):
         return False
 
 
-def fit_table(element):
+def fit_table(element, data):
     """Fit the texts of one template / schedule. -> counts"""
     counts = {u"wider": 0, u"smaller": 0, u"taller": 0, u"wraps": 0,
               u"failed": 0}
@@ -935,7 +935,6 @@ def fit_table(element):
             view = element
     except Exception:
         pass
-    data = element.GetTableData()
     for name, section_type in SECTIONS:
         section = data.GetSectionData(section_type)
         if section is None or section.NumberOfRows == 0:
@@ -1269,8 +1268,11 @@ def run_rows():
     try:
         for target in targets:
             try:
-                added, skipped = source.place(target.element.GetTableData(),
-                                              size_text)
+                data = get_table(target.element)
+                added, skipped = source.place(data, size_text)
+                if added is not None:
+                    save_table(target.display, target.element, data,
+                               problems)
                 results.append((target.display,
                                 u"already there" if added is None
                                 else u"{} row(s) added".format(added),
@@ -1444,14 +1446,16 @@ def run_tidy():
     transaction.Start()
     try:
         for label, element in with_schedules(items, targets, also):
+            data = get_table(element)
             try:
-                tidied.append((label, tidy_table(element.GetTableData())))
+                tidied.append((label, tidy_table(data)))
             except Exception as error:
                 problems.append(u"{}: failed - {}".format(label, error))
             if caps:
-                caps_step(label, element, caps_done, problems)
+                caps_step(label, data, caps_done, problems)
             if fit:
-                fit_step(label, element, fits, problems)
+                fit_step(label, element, data, fits, problems)
+            save_table(label, element, data, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
@@ -1557,16 +1561,57 @@ def run():
         run_fit()
 
 
-def caps_step(label, element, caps_done, problems):
+class LiveTable(object):
+    """A schedule's sections, edited in place (view.GetSectionData)."""
+
+    def __init__(self, view):
+        self.view = view
+        self.data = view.GetTableData()
+
+    def GetSectionData(self, section_type):
+        try:
+            return self.view.GetSectionData(section_type)
+        except Exception:
+            return self.data.GetSectionData(section_type)
+
+
+def is_template(element):
     try:
-        caps_done[0] += caps_table(element.GetTableData())
+        return isinstance(element, PanelScheduleTemplate) or \
+            bool(element.IsPanelScheduleTemplate())
+    except Exception:
+        return False
+
+
+def get_table(element):
+    """Table to edit: a template's data copy (saved with save_table), or a
+    schedule's live sections."""
+    if is_template(element) or not hasattr(element, "GetSectionData"):
+        return element.GetTableData()
+    return LiveTable(element)
+
+
+def save_table(label, element, data, problems):
+    """GetTableData() of a template is a COPY - changes only reach the
+    template with SetTableData."""
+    if isinstance(data, LiveTable) or not hasattr(element, "SetTableData"):
+        return
+    try:
+        element.SetTableData(data)
+    except Exception as error:
+        problems.append(u"{}: not saved - {}".format(label, error))
+
+
+def caps_step(label, data, caps_done, problems):
+    try:
+        caps_done[0] += caps_table(data)
     except Exception as error:
         problems.append(u"{}: capitals failed - {}".format(label, error))
 
 
-def fit_step(label, element, fits, problems):
+def fit_step(label, element, data, fits, problems):
     try:
-        fits.append((label, fit_table(element)))
+        fits.append((label, fit_table(element, data)))
     except Exception as error:
         problems.append(u"{}: fit text failed - {}".format(label, error))
 
@@ -1593,7 +1638,9 @@ def run_fit():
     transaction.Start()
     try:
         for label, element in with_schedules(items, targets, also):
-            fit_step(label, element, fits, problems)
+            data = get_table(element)
+            fit_step(label, element, data, fits, problems)
+            save_table(label, element, data, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
@@ -1661,15 +1708,16 @@ def run_jr():
     transaction.Start()
     try:
         for label, element in tables:
+            data = get_table(element)
             try:
-                results.append((label, jr_table(element.GetTableData(),
-                                                groups)))
+                results.append((label, jr_table(data, groups)))
             except Exception as error:
                 problems.append(u"{}: failed - {}".format(label, error))
             if caps:
-                caps_step(label, element, caps_done, problems)
+                caps_step(label, data, caps_done, problems)
             if fit:
-                fit_step(label, element, fits, problems)
+                fit_step(label, element, data, fits, problems)
+            save_table(label, element, data, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
@@ -1733,15 +1781,17 @@ def run_copy():
     transaction.Start()
     try:
         for label, element in tables:
+            data = get_table(element)
             try:
-                counts = format_table(source, element.GetTableData(), groups)
+                counts = format_table(source, data, groups)
                 results.append((label, counts))
             except Exception as error:
                 problems.append(u"{}: failed - {}".format(label, error))
             if caps:
-                caps_step(label, element, caps_done, problems)
+                caps_step(label, data, caps_done, problems)
             if fit:
-                fit_step(label, element, fits, problems)
+                fit_step(label, element, data, fits, problems)
+            save_table(label, element, data, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
