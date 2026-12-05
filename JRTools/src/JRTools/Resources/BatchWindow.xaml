@@ -1,0 +1,380 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="JR Tools - Batch Export &amp; Print" Width="1290" Height="880"
+        MinWidth="1000" MinHeight="640" WindowStartupLocation="CenterScreen"
+        ResizeMode="CanResizeWithGrip"
+        Background="#F4F7FB" FontFamily="Segoe UI" FontSize="12.5"
+        Foreground="#22324D">
+  <Window.Resources>
+    <SolidColorBrush x:Key="Ink" Color="#1F3864"/>
+    <SolidColorBrush x:Key="Head" Color="#DCE8F6"/>
+    <SolidColorBrush x:Key="Line" Color="#C9D6E8"/>
+    <SolidColorBrush x:Key="Muted" Color="#5B6B84"/>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Margin" Value="0,0,0,10"/>
+    </Style>
+    <Style x:Key="CardHead" TargetType="Border">
+      <Setter Property="Background" Value="#DCE8F6"/>
+      <Setter Property="CornerRadius" Value="6,6,0,0"/>
+      <Setter Property="Padding" Value="10,7"/>
+    </Style>
+    <Style x:Key="HeadText" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+    </Style>
+    <Style x:Key="HeadNote" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#5B6B84"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Num" TargetType="Border">
+      <Setter Property="Background" Value="#1F3864"/>
+      <Setter Property="Width" Value="20"/>
+      <Setter Property="Height" Value="20"/>
+      <Setter Property="CornerRadius" Value="10"/>
+    </Style>
+    <Style x:Key="NumText" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Sub" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="Margin" Value="0,8,0,4"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="Margin" Value="0,0,6,6"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button">
+      <Setter Property="Background" Value="#1F3864"/>
+      <Setter Property="BorderBrush" Value="#1F3864"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Padding" Value="20,8"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="Padding" Value="5,3"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+  </Window.Resources>
+
+  <DockPanel>
+    <!-- header -->
+    <Grid DockPanel.Dock="Top" Margin="18,14,18,10">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+        <Grid Width="44" Height="44">
+          <Border Background="#1F3864" CornerRadius="9"/>
+          <TextBlock Text="JR" Foreground="White" FontSize="18"
+                     FontWeight="ExtraBold" HorizontalAlignment="Center"
+                     VerticalAlignment="Center"/>
+          <Border Background="#F2C14E" Width="9" Height="9" CornerRadius="2"
+                  HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                  Margin="0,0,5,5"/>
+        </Grid>
+        <StackPanel Margin="10,0,16,0" VerticalAlignment="Center">
+          <TextBlock Text="JR TOOLS" FontSize="17" FontWeight="Bold"
+                     Foreground="#1F3864"/>
+          <TextBlock Text="FOR REVIT" FontSize="10.5" Foreground="#5B6B84"/>
+        </StackPanel>
+        <Border Width="1" Background="#C9D6E8" Margin="0,2,16,2"/>
+      </StackPanel>
+      <StackPanel Grid.Column="1" VerticalAlignment="Center">
+        <TextBlock Text="BATCH EXPORT &amp; PRINT" FontSize="21"
+                   FontWeight="Bold" Foreground="#1F3864"/>
+        <TextBlock x:Name="subtitle_text" Foreground="#5B6B84"
+                   Text="PDF  |  DWG  |  PRINTER   -   models open in the background, never saved"/>
+      </StackPanel>
+      <StackPanel Grid.Column="2" Orientation="Horizontal"
+                  VerticalAlignment="Center">
+        <Button x:Name="src_cloud_btn" Content="ACC CLOUD MODELS" Margin="0" Padding="14,7"/>
+        <Button x:Name="src_files_btn" Content=".RVT FILES" Margin="0" Padding="14,7"/>
+      </StackPanel>
+    </Grid>
+
+    <!-- footer -->
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#C9D6E8"
+            BorderThickness="0,1,0,0" Padding="18,10">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <Button x:Name="cancel_btn" Content="Cancel" Margin="0"
+                  Padding="18,8"/>
+          <Button x:Name="print_only_btn" Content="Print only"
+                  Margin="8,0,0,0" Padding="18,8"/>
+          <Button x:Name="go_btn" Content="EXPORT &amp; PRINT" Style="{StaticResource Primary}"/>
+        </StackPanel>
+        <TextBlock x:Name="status_text" VerticalAlignment="Center"
+                   Foreground="#5B6B84" TextWrapping="Wrap"/>
+      </DockPanel>
+    </Border>
+
+    <!-- main -->
+    <Grid Margin="18,0,18,8">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="430"/>
+      </Grid.ColumnDefinitions>
+
+      <!-- column 1: models, links, sheet sets -->
+      <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto"
+                    Margin="0,0,10,0">
+        <StackPanel>
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}">
+                <DockPanel>
+                  <TextBlock x:Name="models_count" DockPanel.Dock="Right"
+                             Style="{StaticResource HeadNote}"/>
+                  <Border Style="{StaticResource Num}">
+                    <TextBlock Text="1" Style="{StaticResource NumText}"/>
+                  </Border>
+                  <TextBlock Text="MODELS" Style="{StaticResource HeadText}"/>
+                </DockPanel>
+              </Border>
+              <StackPanel Margin="10,8">
+                <TextBox x:Name="model_filter"
+                         Margin="0,0,0,6" ToolTip="Type to filter models"/>
+                <ScrollViewer MaxHeight="190" VerticalScrollBarVisibility="Auto">
+                  <StackPanel x:Name="models_panel"/>
+                </ScrollViewer>
+                <WrapPanel Margin="0,8,0,0">
+                  <Button x:Name="paste_btn" Content="+ Paste ACC link"/>
+                  <Button x:Name="cache_btn" Content="Models opened on this PC"/>
+                  <Button x:Name="browse_btn" Content="+ Add .rvt files"/>
+                </WrapPanel>
+                <Button x:Name="load_btn"
+                        Content="Read links and sheet sets from ALL ticked models"
+                        Background="#DCE8F6" HorizontalAlignment="Stretch"
+                        Margin="0,2,0,0" Padding="10,6"/>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}">
+                <DockPanel>
+                  <TextBlock x:Name="links_count" DockPanel.Dock="Right"
+                             Style="{StaticResource HeadNote}"/>
+                  <Border Style="{StaticResource Num}">
+                    <TextBlock Text="2" Style="{StaticResource NumText}"/>
+                  </Border>
+                  <TextBlock Text="LINKS TO LOAD" Style="{StaticResource HeadText}"/>
+                </DockPanel>
+              </Border>
+              <ScrollViewer MaxHeight="160" Margin="10,8"
+                            VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="links_panel"/>
+              </ScrollViewer>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}">
+                <DockPanel>
+                  <TextBlock x:Name="sets_count" DockPanel.Dock="Right"
+                             Style="{StaticResource HeadNote}"/>
+                  <Border Style="{StaticResource Num}">
+                    <TextBlock Text="3" Style="{StaticResource NumText}"/>
+                  </Border>
+                  <TextBlock Text="SHEET SETS" Style="{StaticResource HeadText}"/>
+                </DockPanel>
+              </Border>
+              <ScrollViewer MaxHeight="170" Margin="10,8"
+                            VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="sets_panel"/>
+              </ScrollViewer>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- column 2: output, file name -->
+      <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto"
+                    Margin="0,0,10,0">
+        <StackPanel>
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}">
+                <DockPanel>
+                  <Border Style="{StaticResource Num}">
+                    <TextBlock Text="4" Style="{StaticResource NumText}"/>
+                  </Border>
+                  <TextBlock Text="OUTPUT" Style="{StaticResource HeadText}"/>
+                </DockPanel>
+              </Border>
+              <Grid Margin="10,8">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="78"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <CheckBox x:Name="pdf_check" Content="PDF" FontWeight="Bold" Margin="0,4"/>
+                <ComboBox x:Name="pdf_mode" Grid.Column="1" Margin="0,3"/>
+                <CheckBox x:Name="dwg_check" Grid.Row="1" Content="DWG"
+                          FontWeight="Bold" Margin="0,4"/>
+                <ComboBox x:Name="dwg_setup" Grid.Row="1" Grid.Column="1"
+                          Margin="0,3"/>
+                <CheckBox x:Name="print_check" Grid.Row="2" Content="PRINT"
+                          FontWeight="Bold" Margin="0,4"/>
+                <ComboBox x:Name="printer_combo" Grid.Row="2" Grid.Column="1"
+                          Margin="0,3"/>
+                <DockPanel Grid.Row="3" Grid.Column="1" Margin="0,3">
+                  <TextBox x:Name="copies_box" DockPanel.Dock="Right" Width="42" ToolTip="Copies"/>
+                  <TextBlock DockPanel.Dock="Right" Text="copies" Margin="8,0,6,0"
+                             VerticalAlignment="Center" Foreground="#5B6B84"/>
+                  <ComboBox x:Name="print_setting_combo"/>
+                </DockPanel>
+                <TextBlock Grid.Row="4" Text="FOLDER" FontWeight="Bold"
+                           VerticalAlignment="Center" Margin="2,4"/>
+                <DockPanel Grid.Row="4" Grid.Column="1" Margin="0,3">
+                  <Button x:Name="folder_btn" DockPanel.Dock="Right" Content="..." Margin="6,0,0,0" Padding="10,2"/>
+                  <TextBox x:Name="folder_box"/>
+                </DockPanel>
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}">
+                <DockPanel>
+                  <TextBlock DockPanel.Dock="Right" Style="{StaticResource HeadNote}"
+                             Text="click a parameter to add it"/>
+                  <Border Style="{StaticResource Num}">
+                    <TextBlock Text="5" Style="{StaticResource NumText}"/>
+                  </Border>
+                  <TextBlock Text="FILE NAME" Style="{StaticResource HeadText}"/>
+                </DockPanel>
+              </Border>
+              <StackPanel Margin="10,8">
+                <Border BorderBrush="#C9D6E8" BorderThickness="1"
+                        CornerRadius="4" Background="#FAFCFE" Padding="6"
+                        MinHeight="38">
+                  <WrapPanel x:Name="chips_panel"/>
+                </Border>
+                <TextBox x:Name="pattern_box" Margin="0,6,0,6"
+                         FontFamily="Consolas"
+                         ToolTip="The pattern - you can also type here"/>
+                <WrapPanel>
+                  <TextBlock Text="Separator" VerticalAlignment="Center"
+                             Margin="0,0,4,6" Foreground="#5B6B84"/>
+                  <TextBox x:Name="sep_box" Width="30" Text="-"
+                           Margin="0,0,10,6" TextAlignment="Center"/>
+                  <TextBox x:Name="fixed_box" Width="90" Margin="0,0,4,6"
+                           ToolTip="Fixed text, e.g. A4 or DWG-IS-FR"/>
+                  <Button x:Name="add_text_btn" Content="+ Text"/>
+                  <Button x:Name="undo_btn" Content="Remove last"/>
+                  <Button x:Name="clear_btn" Content="Clear"/>
+                </WrapPanel>
+                <TextBox x:Name="param_filter"
+                         Margin="0,2,0,6" ToolTip="Search parameters"/>
+                <ListBox x:Name="param_list" Height="230" BorderBrush="#C9D6E8"/>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- column 3: preview -->
+      <Border Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
+        <StackPanel>
+          <Border Background="#1F3864" CornerRadius="6,6,0,0" Padding="12,8">
+            <TextBlock Text="PREVIEW" Foreground="White" FontWeight="Bold"/>
+          </Border>
+          <StackPanel Margin="12,10">
+            <UniformGrid Columns="3">
+              <Border Background="#F4F7FB" BorderBrush="#C9D6E8"
+                      BorderThickness="1" CornerRadius="6" Margin="0,0,6,0"
+                      Padding="6">
+                <StackPanel>
+                  <TextBlock x:Name="stat_models" Text="0" FontSize="21"
+                             FontWeight="Bold" Foreground="#1F3864"
+                             HorizontalAlignment="Center"/>
+                  <TextBlock Text="models" Foreground="#5B6B84" FontSize="11"
+                             HorizontalAlignment="Center"/>
+                </StackPanel>
+              </Border>
+              <Border Background="#F4F7FB" BorderBrush="#C9D6E8"
+                      BorderThickness="1" CornerRadius="6" Margin="3,0"
+                      Padding="6">
+                <StackPanel>
+                  <TextBlock x:Name="stat_sheets" Text="-" FontSize="21"
+                             FontWeight="Bold" Foreground="#1F3864"
+                             HorizontalAlignment="Center"/>
+                  <TextBlock Text="sheets" Foreground="#5B6B84"
+                             FontSize="11" HorizontalAlignment="Center"/>
+                </StackPanel>
+              </Border>
+              <Border Background="#FFF6D9" BorderBrush="#EBD9A3"
+                      BorderThickness="1" CornerRadius="6" Margin="6,0,0,0"
+                      Padding="6">
+                <StackPanel>
+                  <TextBlock x:Name="stat_total" Text="-" FontSize="21"
+                             FontWeight="Bold" Foreground="#5C4400"
+                             HorizontalAlignment="Center"/>
+                  <TextBlock Text="files + prints" Foreground="#5C4400"
+                             FontSize="11" HorizontalAlignment="Center"/>
+                </StackPanel>
+              </Border>
+            </UniformGrid>
+            <TextBlock Text="FILE NAMES (all ticked models)" Style="{StaticResource Sub}"/>
+            <ListBox x:Name="names_list" Height="210" FontFamily="Consolas"
+                     FontSize="11.5" BorderBrush="#C9D6E8"/>
+            <TextBlock Text="FOLDERS" Style="{StaticResource Sub}"/>
+            <Border Background="#F4F7FB" BorderBrush="#C9D6E8"
+                    BorderThickness="1" CornerRadius="4" Padding="8,5">
+              <TextBlock x:Name="folders_text" FontFamily="Consolas"
+                         FontSize="11.5" TextWrapping="Wrap"/>
+            </Border>
+            <Border x:Name="warn_border" Background="#FFF6D9" BorderBrush="#EBD9A3"
+                    BorderThickness="1" CornerRadius="4" Padding="8,5"
+                    Margin="0,8,0,0">
+              <TextBlock x:Name="warn_text" Foreground="#5C4400"
+                         TextWrapping="Wrap"/>
+            </Border>
+            <TextBlock Text="ON THE PRINTER" Style="{StaticResource Sub}"/>
+            <Border Background="#F4F7FB" BorderBrush="#C9D6E8"
+                    BorderThickness="1" CornerRadius="4" Padding="8,5">
+              <TextBlock x:Name="printer_text" FontFamily="Consolas"
+                         FontSize="11.5" TextWrapping="Wrap"/>
+            </Border>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </Grid>
+  </DockPanel>
+</Window>

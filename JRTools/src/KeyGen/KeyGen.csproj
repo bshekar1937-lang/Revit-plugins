@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- net48: the .exe you run on Windows (every Windows 10/11 has .NET 4.8).
+       net8.0: lets the build machine make keys too. -->
+  <PropertyGroup>
+    <TargetFrameworks>net48;net8.0</TargetFrameworks>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>JRTools-KeyGen</AssemblyName>
+    <RootNamespace>JRTools.KeyGen</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <Version>1.0.0</Version>
+    <Product>JR Tools key generator</Product>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/LicenceKey.cs" Link="LicenceKey.cs" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+</Project>

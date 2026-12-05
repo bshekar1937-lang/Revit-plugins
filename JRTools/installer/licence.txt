@@ -1,0 +1,19 @@
+JR Tools for Revit - licence agreement
+
+1. JR Tools is licensed, not sold. You may use it on the PCs your product
+   key allows, for as long as your product key is valid. A trial key gives
+   a limited number of days from the day it is activated on each PC.
+
+2. You may not copy, share, decompile, modify or resell JR Tools or its
+   product keys, or try to get round the licence check.
+
+3. JR Tools opens Revit models in the background to export and print them
+   and closes them without saving. Always check exported and printed
+   drawings before you issue them.
+
+4. JR Tools is provided "as is", without warranty of any kind. To the
+   extent allowed by law, the authors are not liable for any loss or
+   damage arising from its use.
+
+5. Autodesk and Revit are trademarks of Autodesk, Inc. JR Tools is not
+   made, endorsed or supported by Autodesk.
