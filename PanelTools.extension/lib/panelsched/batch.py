@@ -42,7 +42,7 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v10 2026-12-05"        # shown in every window title
+VERSION = u"v11 2026-12-05"        # shown in every window title
 TITLE = u"Batch Export PDF / DWG / Print - " + VERSION
 QP_TITLE = u"Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
@@ -943,6 +943,104 @@ def choose_printer(doc, config):
     return {"printer": printer, "print_setting": setting, "copies": copies}
 
 
+BUILT_IN_FIELDS = [u"Sheet Number", u"Sheet Name", u"Current Revision",
+                   u"Model"]
+B_ADD_PARAM = u"Add a parameter"
+B_ADD_TEXT = u"Add fixed text (e.g. A4, DWG)"
+B_SEPARATOR = u"Separator between parameters"
+B_UNDO = u"Remove last part"
+B_CLEAR = u"Start again (empty)"
+B_DONE = u"Done"
+
+
+def sheet_parameters(doc, sheet):
+    """[(field, label with example value)] - built-ins, then every sheet
+    parameter, then Project Information parameters, sorted by name."""
+    rows = []
+    for field in BUILT_IN_FIELDS:
+        rows.append((field, u"{}  =  {}".format(
+            field, name_field(sheet, field) or u"(empty)")))
+    seen = set(f.lower() for f in BUILT_IN_FIELDS)
+    for source, element in ((u"Sheet", sheet),
+                            (u"Project Info", doc.ProjectInformation)):
+        found = []
+        for param in element.Parameters:
+            try:
+                name = param.Definition.Name
+            except Exception:
+                continue
+            if not name or name.lower() in seen or u"{" in name \
+                    or u"}" in name:
+                continue
+            seen.add(name.lower())
+            value = param_value(element, name)
+            found.append((name, u"{}  =  {}   [{}]".format(
+                name, value if value else u"(empty)", source)))
+        rows.extend(sorted(found, key=lambda r: r[0].lower()))
+    return rows
+
+
+def print_sheet_parameters(rows, sheet):
+    output.print_md(u"### Parameters for file names (values from sheet {})"
+                    .format(sheet.SheetNumber))
+    output.print_table([[r[1].split(u"  =  ")[0],
+                         r[1].split(u"  =  ", 1)[1]] for r in rows],
+                       columns=[u"Parameter", u"Value on this sheet"])
+
+
+def build_pattern(doc, sheet, pattern):
+    """Pick parameters / text one at a time with a live preview."""
+    rows = sheet_parameters(doc, sheet)
+    print_sheet_parameters(rows, sheet)
+    labels = [r[1] for r in rows]
+    separator = u"-"
+    parts = re.findall(r"\{[^{}]+\}|[^{}]+", pattern) if pattern else []
+    while True:
+        current = u"".join(parts)
+        NAME_PATTERN[0] = current or u"{Sheet Number}"
+        preview = view_file_name(sheet) if current else u"(empty)"
+        choice = forms.CommandSwitchWindow.show(
+            [B_ADD_PARAM, B_ADD_TEXT, B_SEPARATOR, B_UNDO, B_CLEAR, B_DONE],
+            message=u"Pattern:  {}\nGives:  {}.pdf\nSeparator added between "
+                    u"parts: '{}'".format(current or u"(empty)", preview,
+                                          separator))
+        if not choice:
+            return None
+        if choice == B_DONE:
+            return current or None
+        if choice == B_UNDO:
+            if parts:
+                parts.pop()
+            if parts and parts[-1] == separator:
+                parts.pop()
+        elif choice == B_CLEAR:
+            parts = []
+        elif choice == B_SEPARATOR:
+            text = forms.ask_for_string(
+                default=separator, title=TITLE,
+                prompt=u"Separator put between parts (e.g. -  _  or a space;"
+                       u" empty for none):")
+            if text is not None:
+                separator = text
+        else:
+            if choice == B_ADD_PARAM:
+                picked = as_list(forms.SelectFromList.show(
+                    labels, title=u"Pick a parameter (value from sheet {})"
+                    .format(sheet.SheetNumber), multiselect=False,
+                    button_name=u"Add", width=700, height=600))
+                if not picked:
+                    continue
+                part = u"{" + rows[labels.index(picked[0])][0] + u"}"
+            else:
+                part = forms.ask_for_string(default=u"", title=TITLE,
+                                            prompt=u"Fixed text to add:")
+                if not part:
+                    continue
+            if parts and separator:
+                parts.append(separator)
+            parts.append(part)
+
+
 def choose_name_pattern(doc, config):
     """File name pattern with a live example from the model's first sheet."""
     pattern = config.get_option("name_pattern", DEFAULT_NAME_PATTERN) or \
@@ -955,16 +1053,22 @@ def choose_name_pattern(doc, config):
             example = u"\n\nNow gives:  {}.pdf  (sheet {})".format(
                 view_file_name(sheets[0]), sheets[0].SheetNumber)
         answer = forms.alert(
-            u"PDF / DWG file names:\n\n    {}{}\n\nUse any sheet or Project "
-            u"Information parameter in {{ }}, e.g. {{Sheet Number}}, "
-            u"{{Current Revision}}, {{Sheet Name}}, {{Model}}.".format(
-                pattern, example),
-            title=TITLE, options=[u"Use this", u"Change", u"Cancel"])
+            u"PDF / DWG file names:\n\n    {}{}".format(pattern, example),
+            title=TITLE, options=[u"Use this", u"Build from sheet parameters",
+                                  u"Type pattern", u"Cancel"])
         if answer == u"Use this":
             config.name_pattern = pattern
             script.save_config()
             return pattern
-        if answer != u"Change":
+        if answer == u"Build from sheet parameters":
+            if not sheets:
+                forms.alert(u"This model has no sheets.", title=TITLE)
+                continue
+            built = build_pattern(doc, sheets[0], pattern)
+            if built:
+                pattern = built
+            continue
+        if answer != u"Type pattern":
             return None
         text = forms.ask_for_string(
             default=pattern, title=TITLE,
