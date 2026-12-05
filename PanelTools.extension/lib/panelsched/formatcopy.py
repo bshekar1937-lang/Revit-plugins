@@ -30,6 +30,21 @@
 # template keep their own copy of it, so you can format the schedules that
 # use the chosen templates as well (formatting only - nothing regenerated,
 # circuit data and cell edits stay). One undoable step (Ctrl+Z).
+# JR STANDARD (first choice in the menu) gives the chosen templates the JR
+# Tools house style instead of copying from a source - e.g. on your MDB
+# template; then copy the MDB look to DB / SMDB with the second choice:
+#   title rows / INCOMING / OUTGOING  navy fill, white bold, centred
+#   column headings                   light blue fill, navy bold, centred
+#   panel info labels                 light blue fill, navy bold, left
+#   panel info values                 white, black, left
+#   circuit rows                      white / pale blue every other row,
+#                                     black, centred (load name / remarks
+#                                     columns left)
+#   footer labels + values            light blue labels, bold values;
+#                                     key totals (TCL, total diversified
+#                                     load, busbar) amber
+#   one font and one text size for the whole table (bigger titles kept)
+# Colours and font are set in JR_* below.
 # Same Revit project only (Transfer Project Standards > Panel Schedule
 # Templates brings a template into another project first).
 # Revit 2024, pyRevit (IronPython or CPython engine).
@@ -41,7 +56,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-05 v1"
+VERSION = u"2026-12-05 v2 (JR standard)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -69,6 +84,34 @@ GROUP_ORDER = [u"Font", u"Colours", u"Alignment", u"Borders"]
 ALSO_SCHEDULES = u"Also the panel schedules that use the chosen templates"
 PARAM_TYPES = ("Parameter", "Inherited", "CombinedParameter",
                "CalculatedValue")
+
+
+# ---- JR standard ------------------------------------------------------------
+JR_FONT = u"Arial"
+JR_NAVY = u"#1F3864"       # title fill, heading / label text
+JR_HEAD = u"#DCE8F6"       # heading + label fill
+JR_ZEBRA = u"#F4F7FB"      # every other circuit row (u"" = all white)
+JR_WHITE = u"#FFFFFF"
+JR_BLACK = u"#000000"
+JR_KEY_FILL = u"#FFF6D9"   # key totals
+JR_KEY_TEXT = u"#5C4400"
+JR_TITLES = ("incoming", "outgoing", "panelschedule", "distributionboard",
+             "mainDistributionboard".lower(), "loadschedule")
+JR_INFO_LABELS = ("paneltagno", "paneltag", "panelname", "panellocation",
+                  "location", "fedfrom", "suppliedfrom", "voltage",
+                  "voltagev", "spdtypeatincomer", "spdtype", "busbarrating",
+                  "faultrating", "iprating", "noofways", "ways", "phase",
+                  "phases", "wires", "mains", "mainsrating", "enclosure",
+                  "mounting", "frequency", "earthing", "remarks")
+JR_KEY_LABELS = ("totalconnectedload", "totaldiversifiedload",
+                 "maximumdemandload", "busbar")
+JR_LEFT_COLUMNS = ("loadname", "description", "loaddescription",
+                   "circuitdescription", "remarks", "notes", "feeder",
+                   "feedername", "servicedescription")
+MODE_JR = u"JR standard look  (navy / light blue / amber - for your MDB " \
+          u"template)"
+MODE_COPY = u"Copy the look of a template or schedule to others  (MDB -> " \
+            u"DB / SMDB ...)"
 
 
 def bind():
@@ -382,6 +425,201 @@ def format_table(source, data, groups):
 
 
 # =============================================================================
+# JR standard look
+# =============================================================================
+def to_color(text):
+    text = text.lstrip(u"#")
+    return DB.Color(int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16))
+
+
+def common_size(data):
+    """Text size most value cells use (one size for the whole table)."""
+    counts = {}
+    for _, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        for r in rows(section):
+            for c in cols(section):
+                if is_child(section, r, c) or \
+                        cell_class(section, r, c) == u"blank":
+                    continue
+                try:
+                    size = round(section.GetTableCellStyle(r, c).TextSize, 9)
+                except Exception:
+                    continue
+                counts[size] = counts.get(size, 0) + 1
+    return max(counts, key=counts.get) if counts else None
+
+
+def common_line(data):
+    counts, looks = {}, {}
+    for _, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        for r in rows(section):
+            for c in cols(section):
+                try:
+                    line = section.GetTableCellStyle(r, c).BorderBottomLineStyle
+                    key = id_value(line)
+                except Exception:
+                    continue
+                if key is None or key < 0:
+                    continue
+                counts[key] = counts.get(key, 0) + 1
+                looks[key] = line
+    return looks[max(counts, key=counts.get)] if counts else None
+
+
+def is_title(name, section, r, c, kind, text):
+    """A JR title cell: a known title word, or a wide merged cell on the
+    first row of the header."""
+    if not text:
+        return False
+    if text in JR_TITLES:
+        return True
+    if name != "Header" or kind != u"heading" or \
+            r != section.FirstRowNumber:
+        return False
+    area = merged_area(section, r, c)
+    width = section.LastColumnNumber - section.FirstColumnNumber
+    return area[3] - area[1] >= max(2, width // 2)
+
+
+def jr_look(name, section, r, c, kind, headings, left_cols):
+    """{property: value} of the JR look for one cell, or None."""
+    klass = cell_class(section, r, c)
+    text = norm(text_of(section, r, c))
+    heading = dict(fill=JR_HEAD, text=JR_NAVY, bold=True, h=u"Center")
+    if is_title(name, section, r, c, kind, text):
+        return dict(fill=JR_NAVY, text=JR_WHITE, bold=True, h=u"Center",
+                    title=True)
+    if name in ("Summary", "Footer"):
+        if klass == u"text":
+            return dict(fill=JR_HEAD, text=JR_NAVY, bold=True, h=u"Left")
+        if klass == u"param":
+            label = label_left(section, r, c) or u""
+            if any(label.startswith(k) for k in JR_KEY_LABELS):
+                return dict(fill=JR_KEY_FILL, text=JR_KEY_TEXT, bold=True,
+                            h=u"Center")
+            return dict(fill=JR_WHITE, text=JR_BLACK, bold=True,
+                        h=u"Center")
+        return dict(fill=JR_WHITE)
+    if klass == u"text" and (text in JR_INFO_LABELS or
+                             (kind == u"value" and name == "Header")):
+        return dict(fill=JR_HEAD, text=JR_NAVY, bold=True, h=u"Left")
+    if kind == u"heading":
+        return heading                    # blank cells too: continuous band
+    if klass == u"param" or (klass == u"text" and kind == u"value"):
+        if name == "Body":
+            zebra = JR_ZEBRA and (r - section.FirstRowNumber) % 2 == 1
+            return dict(fill=JR_ZEBRA if zebra else JR_WHITE, text=JR_BLACK,
+                        bold=False,
+                        h=u"Left" if headings.get(c) in left_cols
+                        else u"Center")
+        label = label_left(section, r, c) or u""
+        if label.startswith("busbar"):
+            return dict(fill=JR_KEY_FILL, text=JR_KEY_TEXT, bold=True,
+                        h=u"Left")
+        return dict(fill=JR_WHITE, text=JR_BLACK, bold=False, h=u"Left")
+    return dict(fill=JR_WHITE) if kind == u"value" else None
+
+
+def apply_look(section, r, c, look, groups, size, line):
+    try:
+        if not section.AllowOverrideCellStyle(r, c):
+            return False
+    except Exception:
+        pass
+    style = section.GetTableCellStyle(r, c)
+    options = style.GetCellStyleOverrideOptions()
+    if u"Font" in groups:
+        style.FontName = JR_FONT
+        options.Font = True
+        if look.get("bold") is not None:
+            style.IsFontBold = look["bold"]
+            options.Bold = True
+        style.IsFontItalic = False
+        options.Italics = True
+        style.IsFontUnderline = False
+        options.Underline = True
+        try:
+            keep = look.get("title") and size and style.TextSize > size
+        except Exception:
+            keep = False
+        if size and not keep:
+            style.TextSize = size
+            options.FontSize = True
+    if u"Colours" in groups:
+        if look.get("fill"):
+            style.BackgroundColor = to_color(look["fill"])
+            options.BackgroundColor = True
+        if look.get("text"):
+            style.TextColor = to_color(look["text"])
+            options.FontColor = True
+    if u"Alignment" in groups and look.get("h"):
+        style.FontHorizontalAlignment = getattr(
+            DB.HorizontalAlignmentStyle, look["h"])
+        style.FontVerticalAlignment = DB.VerticalAlignmentStyle.Middle
+        options.HorizontalAlignment = True
+        options.VerticalAlignment = True
+    if u"Borders" in groups and line is not None:
+        for side in ("Top", "Bottom", "Left", "Right"):
+            try:
+                setattr(style, "Border{}LineStyle".format(side), line)
+                setattr(options, "Border{}LineStyle".format(side), True)
+            except Exception:
+                pass
+    style.SetCellStyleOverrideOptions(options)
+    section.SetCellStyle(r, c, style)
+    return True
+
+
+def jr_table(data, groups, size=None, line=None):
+    """Give one table the JR look. -> counts"""
+    counts = {u"title": 0, u"heading": 0, u"label": 0, u"value": 0,
+              u"total": 0, u"locked": 0, u"no match": 0}
+    size = size or common_size(data)
+    line = line if line is not None else common_line(data)
+    headings = body_headings(data)
+    left_cols = set(JR_LEFT_COLUMNS)
+    for name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        for r in rows(section):
+            kind = row_kind(section, r)
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                look = jr_look(name, section, r, c, kind, headings,
+                               left_cols)
+                if look is None:
+                    counts[u"no match"] += 1
+                    continue
+                try:
+                    if not apply_look(section, r, c, look, groups, size,
+                                      line):
+                        counts[u"locked"] += 1
+                        continue
+                except Exception:
+                    counts[u"locked"] += 1
+                    continue
+                if look.get("title"):
+                    counts[u"title"] += 1
+                elif name in ("Summary", "Footer"):
+                    counts[u"total"] += 1
+                elif look.get("h") == u"Left" and look.get("fill") == JR_HEAD:
+                    counts[u"label"] += 1
+                elif look.get("fill") == JR_HEAD:
+                    counts[u"heading"] += 1
+                else:
+                    counts[u"value"] += 1
+    return counts
+
+
+# =============================================================================
 # Run
 # =============================================================================
 class Item(object):
@@ -441,6 +679,92 @@ def ask_groups():
 
 def run():
     bind()
+    mode = forms.CommandSwitchWindow.show(
+        [MODE_JR, MODE_COPY], message=u"Copy Format - " + VERSION)
+    if mode == MODE_JR:
+        run_jr()
+    elif mode == MODE_COPY:
+        run_copy()
+
+
+def with_schedules(items, targets, also):
+    tables = [(t.display, t.element) for t in targets]
+    if not also:
+        return tables
+    template_ids = set(id_value(t.element.Id) for t in targets
+                       if t.is_template)
+    chosen_ids = set(id_value(t.element.Id) for t in targets)
+    for item in items:
+        if item.is_template or id_value(item.element.Id) in chosen_ids:
+            continue
+        try:
+            if id_value(item.element.GetTemplate()) in template_ids:
+                tables.append((item.display + u"  - uses a chosen template",
+                               item.element))
+        except Exception:
+            pass
+    return tables
+
+
+def run_jr():
+    items = all_items()
+    if not items:
+        forms.alert(u"No panel schedule templates in this project.",
+                    title=TITLE)
+        return
+    # switchboard / MDB templates first
+    items.sort(key=lambda i: (not i.is_template,
+                              u"switchboard" not in i.display.lower() and
+                              u"mdb" not in i.display.lower(),
+                              i.display.lower()))
+    targets = forms.SelectFromList.show(
+        items, name_attr="display", multiselect=True,
+        title=u"JR standard - tick the MDB template (and any others) to get "
+              u"the JR look", button_name=u"Next", width=760, height=600)
+    if not targets:
+        return
+    if not isinstance(targets, list):
+        targets = [targets]
+    groups, also = ask_groups()
+    if not groups:
+        return
+    tables = with_schedules(items, targets, also)
+    results, problems = [], []
+    transaction = DB.Transaction(doc, u"Copy format: JR standard")
+    transaction.Start()
+    try:
+        for label, element in tables:
+            try:
+                results.append((label, jr_table(element.GetTableData(),
+                                                groups)))
+            except Exception as error:
+                problems.append(u"{}: failed - {}".format(label, error))
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    output.print_md(u"## Copy Format - JR standard - " + VERSION)
+    output.print_md(u"Changed: {}  \nCell contents, formulas, merged cells "
+                    u"and widths were not changed.".format(u", ".join(groups)))
+    output.print_table(
+        [[label, c[u"title"], c[u"heading"], c[u"label"], c[u"value"],
+          c[u"total"], c[u"locked"] + c[u"no match"]]
+         for label, c in results],
+        columns=[u"Table", u"Titles", u"Headings", u"Info labels",
+                 u"Values", u"Totals", u"Left as is"])
+    if problems:
+        output.print_md(u"### Not done")
+        for line in problems:
+            output.print_md(u"- " + line)
+    forms.alert(u"JR standard look applied to {} table(s).\n\nNext: run Copy "
+                u"Format again, choose 'Copy the look...', pick the MDB "
+                u"template as source and your DB / SMDB templates as "
+                u"targets.\n\nOne undo step (Ctrl+Z)."
+                .format(len(results)), title=TITLE)
+
+
+def run_copy():
     items = all_items()
     if not items:
         forms.alert(u"No panel schedule templates or schedules in this "
@@ -466,21 +790,7 @@ def run():
     groups, also = ask_groups()
     if not groups:
         return
-    # schedules that use a chosen template
-    tables = [(t.display, t.element) for t in targets]
-    if also:
-        template_ids = set(id_value(t.element.Id) for t in targets
-                           if t.is_template)
-        chosen_ids = set(id_value(t.element.Id) for t in targets)
-        for item in items:
-            if item.is_template or id_value(item.element.Id) in chosen_ids:
-                continue
-            try:
-                if id_value(item.element.GetTemplate()) in template_ids:
-                    tables.append((item.display + u"  - uses a chosen "
-                                   u"template", item.element))
-            except Exception:
-                pass
+    tables = with_schedules(items, targets, also)
     source = Source(source_item.element.GetTableData())
     results, problems = [], []
     transaction = DB.Transaction(doc, u"Copy format: " +
