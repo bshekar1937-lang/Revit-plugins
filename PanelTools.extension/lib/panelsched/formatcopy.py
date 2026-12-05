@@ -58,7 +58,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v4 (capitals)"
+VERSION = u"2026-12-06 v5 (top rows)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -958,6 +958,357 @@ def print_fit(fits):
 
 
 # =============================================================================
+# Copy top rows - e.g. <Project Name> / <Project Code> title rows of the MDB
+# =============================================================================
+# Chosen header rows of a source template are added at the top of each
+# target's header: texts, parameters (with their category), combined
+# parameters, merged cells and the cell look (fill, font, borders). Target
+# columns differ, so each source cell goes to the target columns at the same
+# position across the table width. Text size can be set for the new rows
+# (ROWS_TEXT_SIZE, asked each time; blank = as in the source) - row heights
+# follow the size. Targets that already have the same rows at the top are
+# skipped, so running it twice does no harm.
+MODE_ROWS = u"Copy top rows to other templates  (<Project Name>, <Project " \
+            u"Code> ... from the MDB to DB / SMDB)"
+ROWS_TEXT_SIZE = u"7"
+
+
+def param_name(param_id):
+    value = id_value(param_id)
+    try:
+        if value < 0:
+            import System
+            return DB.LabelUtils.GetLabelFor(
+                System.Enum.ToObject(DB.BuiltInParameter, value))
+        return element_name(doc.GetElement(param_id))
+    except Exception:
+        return u"parameter"
+
+
+def cell_content(section, r, c):
+    item = {"kind": cell_type(section, r, c), "text": u"", "param": None,
+            "cat": None, "combined": None, "enum": None}
+    try:
+        item["enum"] = section.GetCellType(r, c)
+    except Exception:
+        pass
+    if item["kind"] == u"Text":
+        item["text"] = text_of(section, r, c)
+    elif item["kind"] in PARAM_TYPES:
+        try:
+            item["param"] = section.GetCellParamId(r, c)
+            item["cat"] = section.GetCellCategoryId(r, c)
+        except Exception:
+            pass
+        if item["kind"] == u"CombinedParameter":
+            try:
+                item["combined"] = section.GetCellCombinedParameters(r, c)
+            except Exception:
+                pass
+    return item
+
+
+def describe(item):
+    if item["kind"] == u"Text":
+        return item["text"].strip()
+    if item["kind"] == u"CombinedParameter":
+        return u"<combined parameter>"
+    if item["param"] is not None:
+        return u"<{}>".format(param_name(item["param"]))
+    return u""
+
+
+def row_signature(section, r):
+    sig = []
+    for c in cols(section):
+        if is_child(section, r, c):
+            continue
+        item = cell_content(section, r, c)
+        if item["kind"] == u"Text" and norm(item["text"]):
+            sig.append(u"t:" + norm(item["text"]))
+        elif item["param"] is not None:
+            sig.append(u"p:{}".format(id_value(item["param"])))
+    return tuple(sorted(sig))
+
+
+def edges(section):
+    x, out = 0.0, [0.0]
+    for c in cols(section):
+        x += section.GetColumnWidth(c)
+        out.append(x)
+    total = out[-1] or 1.0
+    return [e / total for e in out]
+
+
+def nearest(values, x):
+    return min(range(len(values)), key=lambda i: abs(values[i] - x))
+
+
+class SourceRows(object):
+    """Chosen header rows of the source, ready to place anywhere."""
+
+    def __init__(self, section, chosen):
+        self.chosen = sorted(chosen)
+        self.edges = edges(section)
+        first = section.FirstColumnNumber
+        self.heights, self.cells = [], []
+        new = dict((r, k) for k, r in enumerate(self.chosen))
+        for k, r in enumerate(self.chosen):
+            try:
+                self.heights.append(section.GetRowHeight(r))
+            except Exception:
+                self.heights.append(None)
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                top, left, bottom, right = merged_area(section, r, c)
+                last = k                  # rows down, while still chosen
+                while last + 1 < len(self.chosen) and \
+                        self.chosen[last + 1] == self.chosen[last] + 1 and \
+                        self.chosen[last + 1] <= bottom:
+                    last += 1
+                item = cell_content(section, r, c)
+                try:
+                    style = section.GetTableCellStyle(r, c)
+                except Exception:
+                    style = None
+                self.cells.append(dict(
+                    row=k, rows=last - k + 1, item=item, style=style,
+                    x0=self.edges[left - first],
+                    x1=self.edges[right + 1 - first],
+                    size=size_pt(style) if style is not None else None))
+        self.sizes = {}
+        for cell in self.cells:
+            if cell["size"]:
+                k = cell["row"]
+                self.sizes[k] = max(self.sizes.get(k, 0), cell["size"])
+        self.signatures = None
+
+    def place(self, data, size_text):
+        """Insert the rows at the top of data's header. -> (added, skipped)"""
+        section = data.GetSectionData(DB.SectionType.Header)
+        if section is None:
+            raise Exception(u"no header section")
+        top = section.FirstRowNumber
+        if section.NumberOfRows > 0:
+            have = set(row_signature(section, r) for r in
+                       range(top, min(section.LastRowNumber,
+                                      top + len(self.chosen) + 2) + 1))
+            if all(s in have for s in self.signatures if s):
+                return None, 0
+        sample = None
+        for _, section_type in SECTIONS:
+            other = data.GetSectionData(section_type)
+            if other is not None and other.NumberOfRows > 0:
+                try:
+                    sample = float(other.GetTableCellStyle(
+                        other.FirstRowNumber, other.FirstColumnNumber)
+                        .TextSize)
+                    break
+                except Exception:
+                    pass
+        for _ in self.chosen:
+            section.InsertRow(top)
+        target_edges = edges(section)
+        first = section.FirstColumnNumber
+        count = len(target_edges) - 1
+        taken, skipped = set(), 0
+        order = sorted(self.cells, key=lambda x: (
+            x["item"]["kind"] not in PARAM_TYPES and
+            not norm(x["item"]["text"]), x["x0"]))
+        for cell in order:
+            t0 = nearest(target_edges, cell["x0"])
+            t1 = nearest(target_edges, cell["x1"])
+            if t1 <= t0:
+                t1 = min(count, t0 + 1)
+                t0 = t1 - 1
+            r0 = top + cell["row"]
+            area = set((r, c) for r in range(r0, r0 + cell["rows"])
+                       for c in range(first + t0, first + t1))
+            if area & taken:
+                if describe(cell["item"]):
+                    skipped += 1
+                continue
+            taken |= area
+            put_cell(section, r0, first + t0, cell["item"])
+            style_cell(section, r0, first + t0, cell, size_text, sample)
+            if cell["rows"] > 1 or t1 - t0 > 1:
+                try:
+                    section.MergeCells(DB.TableMergedCell(
+                        r0, first + t0, r0 + cell["rows"] - 1, first + t1 - 1))
+                except Exception:
+                    pass
+        for k, height in enumerate(self.heights):
+            if height is None:
+                continue
+            want = height
+            new_size = text_size_pt(size_text)
+            if new_size and self.sizes.get(k):
+                want = max(height * new_size / self.sizes[k],
+                           (new_size * FIT_LINE + FIT_PAD_V_PT) / PT_PER_FT)
+            try:
+                section.SetRowHeight(top + k, want)
+            except Exception:
+                pass
+        return len(self.chosen), skipped
+
+
+def text_size_pt(size_text):
+    try:
+        size = float(size_text)
+        return size if size > 0 else None
+    except Exception:
+        return None
+
+
+def put_cell(section, r, c, item):
+    if item["enum"] is not None:
+        try:
+            section.SetCellType(r, c, item["enum"])
+        except Exception:
+            pass
+    if item["kind"] == u"Text":
+        if item["text"]:
+            section.SetCellText(r, c, item["text"])
+    elif item["kind"] == u"CombinedParameter" and item["combined"]:
+        section.SetCellCombinedParameters(r, c, item["combined"])
+    elif item["param"] is not None:
+        section.SetCellParamIdAndCategoryId(r, c, item["param"], item["cat"])
+
+
+def style_cell(section, r, c, cell, size_text, sample):
+    style = cell["style"]
+    if style is None:
+        return
+    new_size = text_size_pt(size_text)
+    if new_size:
+        try:
+            options = style.GetCellStyleOverrideOptions()
+            # same unit as the target uses (points, or feet if tiny)
+            style.TextSize = new_size / PT_PER_FT \
+                if sample is not None and 0 < sample < 0.5 else new_size
+            options.FontSize = True
+            style.SetCellStyleOverrideOptions(options)
+        except Exception:
+            pass
+    try:
+        section.SetCellStyle(r, c, style)
+    except Exception:
+        pass
+
+
+def run_rows():
+    items = all_items()
+    if not items:
+        forms.alert(u"No panel schedule templates in this project.",
+                    title=TITLE)
+        return
+    items.sort(key=lambda i: (not i.is_template,
+                              u"switchboard" not in i.display.lower() and
+                              u"mdb" not in i.display.lower(),
+                              i.display.lower()))
+    picked = forms.SelectFromList.show(
+        items, name_attr="display", multiselect=False,
+        title=u"1/4  SOURCE - the template with the rows to copy (MDB)",
+        button_name=u"Next", width=760, height=600)
+    if not picked:
+        return
+    source_item = picked[0] if isinstance(picked, list) else picked
+    header = source_item.element.GetTableData().GetSectionData(
+        DB.SectionType.Header)
+    if header is None or header.NumberOfRows == 0:
+        forms.alert(u"That template has no header rows.", title=TITLE)
+        return
+    choices = []
+    for r in rows(header):
+        texts = [describe(cell_content(header, r, c)) for c in cols(header)
+                 if not is_child(header, r, c)]
+        texts = [t for t in texts if t]
+        if texts:
+            choices.append(RowChoice(r, u"Row {}:   {}".format(
+                r - header.FirstRowNumber + 1, u"  |  ".join(texts)[:150])))
+    rows_picked = forms.SelectFromList.show(
+        choices, name_attr="display", multiselect=True,
+        title=u"2/4  Tick the rows to copy (e.g. the first two: Project "
+              u"Name, Project Code)", button_name=u"Next",
+        width=900, height=500)
+    if not rows_picked:
+        return
+    if not isinstance(rows_picked, list):
+        rows_picked = [rows_picked]
+    targets = forms.SelectFromList.show(
+        [i for i in items if i.element.Id != source_item.element.Id],
+        name_attr="display", multiselect=True,
+        title=u"3/4  TARGETS - templates to get these rows at the top "
+              u"(DB, SMDB ...)", button_name=u"Next", width=760, height=600)
+    if not targets:
+        return
+    if not isinstance(targets, list):
+        targets = [targets]
+    config = script.get_config()
+    size_text = forms.ask_for_string(
+        default=config.get_option("rows_text_size", ROWS_TEXT_SIZE),
+        prompt=u"4/4  Text size for the new rows (blank = same as in the "
+               u"source).\nShading, font, bold and borders are copied as "
+               u"they are.", title=TITLE)
+    if size_text is None:
+        return
+    size_text = size_text.strip()
+    if size_text and text_size_pt(size_text) is None:
+        forms.alert(u"'{}' is not a text size.".format(size_text),
+                    title=TITLE)
+        return
+    config.rows_text_size = size_text
+    script.save_config()
+    source = SourceRows(header, [x.row for x in rows_picked])
+    source.signatures = [row_signature(header, r) for r in source.chosen]
+    results, problems = [], []
+    transaction = DB.Transaction(doc, u"Copy format: top rows from " +
+                                 element_name(source_item.element))
+    transaction.Start()
+    try:
+        for target in targets:
+            try:
+                added, skipped = source.place(target.element.GetTableData(),
+                                              size_text)
+                results.append((target.display,
+                                u"already there" if added is None
+                                else u"{} row(s) added".format(added),
+                                skipped))
+            except Exception as error:
+                problems.append(u"{}: failed - {}".format(target.display,
+                                                          error))
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    output.print_md(u"## Copy Format - top rows - " + VERSION)
+    output.print_md(u"Source: **{}**  \nRows: {}  \nText size: {}".format(
+        source_item.display, u", ".join(x.display for x in rows_picked),
+        size_text or u"as in the source"))
+    output.print_table([[t, a, s] for t, a, s in results],
+                       columns=[u"Target", u"Result",
+                                u"Cells with no room (fewer columns)"])
+    if problems:
+        output.print_md(u"### Not done")
+        for line in problems:
+            output.print_md(u"- " + line)
+    forms.alert(u"Top rows copied to {} template(s).\n\nSchedules made from "
+                u"them keep their own copy - to update a schedule, pick "
+                u"it as a target too, or reapply the template to it.\n\nOne "
+                u"undo step (Ctrl+Z).".format(
+                    len([r for r in results if r[1] != u"already there"])),
+                title=TITLE)
+
+
+class RowChoice(object):
+    def __init__(self, row, display):
+        self.row = row
+        self.display = display
+
+
+# =============================================================================
 # Run
 # =============================================================================
 class Item(object):
@@ -1028,11 +1379,14 @@ def ask_groups(fit_only=False):
 def run():
     bind()
     mode = forms.CommandSwitchWindow.show(
-        [MODE_JR, MODE_COPY, MODE_FIT], message=u"Copy Format - " + VERSION)
+        [MODE_JR, MODE_COPY, MODE_ROWS, MODE_FIT],
+        message=u"Copy Format - " + VERSION)
     if mode == MODE_JR:
         run_jr()
     elif mode == MODE_COPY:
         run_copy()
+    elif mode == MODE_ROWS:
+        run_rows()
     elif mode == MODE_FIT:
         run_fit()
 

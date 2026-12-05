@@ -28,7 +28,7 @@ and prefer an own tab, rename the folder `pyRevit.tab` to e.g.
 | Bulk Delete Templates | Delete templates, skip or reassign used ones |
 | Load Calcs | Your formulas from an Excel sheet, written to panel / circuit parameters |
 | MDB Review Fixes | Applies the MDB review mark-up to templates and schedules in one go (settings at the top of lib/panelsched/review.py) |
-| Copy Format | Makes DB / SMDB / other panel schedules look like your MDB one: copies fonts, text colours, fills, alignment and borders from one template or schedule to many (matched by heading text, parameter and column heading). Also a JR standard look for the MDB template, and Fit text: labels that wrap get a wider cell (width borrowed from columns with room), else slightly smaller text or a taller row. Contents and formulas are not changed |
+| Copy Format | Makes DB / SMDB / other panel schedules look like your MDB one: copies fonts, text colours, fills, alignment and borders from one template or schedule to many (matched by heading text, parameter and column heading). Also a JR standard look for the MDB template, Copy top rows (e.g. the <Project Name> / <Project Code> title rows of the MDB added to the top of DB / SMDB templates, text size of your choice), and Fit text: labels that wrap get a wider cell (width borrowed from columns with room), else slightly smaller text or a taller row. Contents and formulas are not changed |
 | Batch Export | JR Tools window with live preview; exports PDF, DWG and prints from many models without opening them on screen; choose links to load and saved sheet sets |
 | Quick Print | Pick the model(s) and print; all links loaded, last used printer / print setting / sheet sets, one confirmation |
 
