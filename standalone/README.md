@@ -14,6 +14,7 @@ reload pyRevit.
 | Load Calcs.pushbutton | Formulas from an Excel sheet written to parameters |
 | MDB Review Fixes.pushbutton | Applies the MDB review mark-up: headings, location, voltage, IP, incomer busbar, alignment, blank spare/space rows, fault duty |
 | Batch Export.pushbutton | Exports PDF, DWG and prints from many models in the background: pick links to load and saved sheet sets |
+| Quick Print.pushbutton | Pick the model(s) and print with the last used printer, print setting and sheet sets (one confirmation) |
 
 `Panel load formulas (starter).csv` is the sample formula sheet for Load
 Calcs / the Calculations tab.

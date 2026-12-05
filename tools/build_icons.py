@@ -142,6 +142,18 @@ def icon_batch_export(d, t):
     line(d, [(46, 78), (52, 84), (46, 90)], BLUE, 5)
 
 
+def icon_quick_print(d, t):
+    # printer with a sheet coming out and a green go dot
+    box(d, 22, 8, 66, 34, fill=t["paper"], outline=t["ink"], w=3, r=2)
+    box(d, 8, 30, 80, 64, fill=t["line"], outline=t["ink"], w=3, r=6)
+    box(d, 22, 54, 66, 88, fill=t["paper"], outline=t["ink"], w=3, r=2)
+    for y in (64, 72, 80):
+        line(d, [(30, y), (58, y)], t["line"], 2)
+    d.ellipse([px(62), px(60), px(92), px(90)], fill=GREEN)
+    d.polygon([(px(72), px(67)), (px(72), px(83)), (px(85), px(75))],
+              fill=(255, 255, 255))
+
+
 ICONS = {
     "Panel Tools": icon_panel_tools,
     "Template Editor": icon_template_editor,
@@ -151,6 +163,7 @@ ICONS = {
     "Load Calcs": icon_load_calcs,
     "MDB Review Fixes": icon_review_fixes,
     "Batch Export": icon_batch_export,
+    "Quick Print": icon_quick_print,
 }
 
 FOLDERS = [

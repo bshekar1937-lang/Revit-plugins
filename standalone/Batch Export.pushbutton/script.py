@@ -31,6 +31,11 @@ __doc__ = "Export PDF, DWG and print from many models without opening them on sc
 # in the model). "(Model's current print setting)" uses whatever the model
 # has. The printer must be installed on this PC.
 #
+# QUICK PRINT button (quick_print): pick the model(s), one confirmation,
+# printed - links as saved in the model, printer / print setting / copies /
+# sheet sets as last used here ("Change settings" on the confirmation to
+# pick others; with no sheet set remembered it prints all sheets).
+#
 # Output:  <folder>\<model>\PDF\<sheet no> - <sheet name>.pdf
 #          <folder>\<model>\DWG\<sheet no> - <sheet name>.dwg
 # A report lists every model, sheet set and file, and anything that failed.
@@ -127,15 +132,16 @@ def links_in_file(path):
     return names
 
 
-def open_background(path):
+def open_background(path, keep_links=False):
     """Open a model without UI, detached from central. Links are skipped
     at open where this Revit supports it (OpenOptions.DoNotLoadLinks);
     otherwise they open as saved and apply_links sorts them out after."""
     options = DB.OpenOptions()
-    try:
-        options.DoNotLoadLinks = True
-    except Exception:
-        pass                        # not in this Revit version - fine
+    if not keep_links:
+        try:
+            options.DoNotLoadLinks = True
+        except Exception:
+            pass                    # not in this Revit version - fine
     try:
         options.Audit = False
     except Exception:
@@ -595,54 +601,51 @@ def run():
                     details.strip().split(u"\n")[-1], title=TITLE)
 
 
-def _run():
+def pick_models():
     paths = forms.pick_file(file_ext="rvt", multi_file=True,
-                            title=u"Revit models to export")
+                            title=u"Revit models")
     if not paths:
-        return
+        return []
     if isinstance(paths, str) or not isinstance(paths, (list, tuple)):
         try:
             paths = list(paths)
         except Exception:
             paths = [paths]
-    paths = [p for p in paths if p.lower().endswith(u".rvt")]
-    if not paths:
-        return
+    return [p for p in paths if p.lower().endswith(u".rvt")]
 
-    link_mode, wanted_links = choose_links(paths)
-    if link_mode is None:
-        return
 
-    already_open = open_docs_by_path()
-    opened = {}             # path -> document opened by this script
+class Opener(object):
+    """Opens models in the background once; reuses models already open."""
 
-    def get_doc(path):
+    def __init__(self, keep_links=False):
+        self.already_open = open_docs_by_path()
+        self.opened = {}            # path -> document opened by this script
+        self.keep_links = keep_links
+
+    def get(self, path):
         key = os.path.normcase(os.path.abspath(path))
-        if key in already_open:
-            return already_open[key], False
-        if path not in opened:
-            opened[path] = open_background(path)
-        return opened[path], True
+        if key in self.already_open:
+            return self.already_open[key], False
+        if path not in self.opened:
+            self.opened[path] = open_background(path, self.keep_links)
+        return self.opened[path], True
 
-    # first model: read sheet sets and DWG setups
-    try:
-        first_doc, _ = get_doc(paths[0])
-    except Exception as error:
-        forms.alert(u"Cannot open {}:\n{}".format(paths[0], error),
-                    title=TITLE)
-        return
-    sets = choose_sets(first_doc)
-    if not sets:
-        close_all(opened)
-        return
-    settings = choose_options(first_doc)
-    if not settings:
-        close_all(opened)
-        return
-    settings["sets"] = sets
+    def close(self, path):
+        if path in self.opened:
+            try:
+                self.opened.pop(path).Close(False)      # never saved
+            except Exception:
+                pass
 
+    def close_all(self):
+        for path in list(self.opened):
+            self.close(path)
+
+
+def process(paths, settings, opener, wanted_links):
+    """Export / print every model. wanted_links None = links as saved."""
     results = []
-    with forms.ProgressBar(title=u"Exporting {value} of {max_value}",
+    with forms.ProgressBar(title=u"Model {value} of {max_value}",
                            cancellable=True) as progress:
         for index, path in enumerate(paths):
             if progress.cancelled:
@@ -650,38 +653,185 @@ def _run():
             progress.update_progress(index, len(paths))
             name = os.path.splitext(os.path.basename(path))[0]
             result = {"model": name, "pdf": 0, "dwg": 0, "printed": 0,
-                      "links": [],
-                      "problems": []}
+                      "links": [], "problems": []}
             results.append(result)
             try:
-                doc, ours = get_doc(path)
-                if ours:
-                    result["links"] = apply_links(doc, wanted_links or [],
-                                                 result["problems"])
-                elif not ours:
+                doc, ours = opener.get(path)
+                if not ours:
                     result["problems"].append(
-                        u"already open in Revit - exported as it is (links "
+                        u"already open in Revit - used as it is (links "
                         u"not changed)")
+                elif wanted_links is not None:
+                    result["links"] = apply_links(doc, wanted_links,
+                                                 result["problems"])
                 export_model(doc, name, settings, result)
             except Exception as error:
                 result["problems"].append(u"failed: {}".format(error))
             finally:
-                if path in opened:
-                    try:
-                        opened.pop(path).Close(False)   # never saved
-                    except Exception:
-                        pass
+                opener.close(path)
         progress.update_progress(len(paths), len(paths))
-    close_all(opened)
+    opener.close_all()
+    return results
+
+
+def _run():
+    paths = pick_models()
+    if not paths:
+        return
+    link_mode, wanted_links = choose_links(paths)
+    if link_mode is None:
+        return
+    opener = Opener()
+    # first model: read sheet sets, DWG setups and print settings
+    try:
+        first_doc, _ = opener.get(paths[0])
+    except Exception as error:
+        forms.alert(u"Cannot open {}:\n{}".format(paths[0], error),
+                    title=TITLE)
+        return
+    sets = choose_sets(first_doc)
+    if not sets:
+        opener.close_all()
+        return
+    settings = choose_options(first_doc)
+    if not settings:
+        opener.close_all()
+        return
+    settings["sets"] = sets
+    results = process(paths, settings, opener, wanted_links or [])
     report(results, settings, link_mode)
 
 
-def close_all(opened):
-    for path in list(opened):
+# =============================================================================
+# QUICK PRINT - pick the model(s), confirm, print
+# =============================================================================
+def print_defaults(doc):
+    """Last used printer / print setting / copies / sheet sets, checked
+    against this model and this PC."""
+    config = script.get_config()
+    printers, default_printer = installed_printers()
+    printer = config.get_option("printer", default_printer)
+    if printer not in printers:
+        printer = default_printer if default_printer in printers \
+            else (printers[0] if printers else None)
+    setting_names = [PRINT_CURRENT] + sorted(print_settings(doc).keys(),
+                                             key=lambda n: n.lower())
+    setting = config.get_option("print_setting", PRINT_CURRENT)
+    if setting not in setting_names:
+        setting = PRINT_CURRENT
+    try:
+        copies = max(1, int(config.get_option("copies", 1)))
+    except Exception:
+        copies = 1
+    in_model = set(sheet_sets(doc).keys()) | set([ALL_SHEETS])
+    sets = [n for n in (config.get_option("sets", u"") or u"").split(u"|")
+            if n in in_model] or [ALL_SHEETS]
+    return {"printers": printers, "printer": printer,
+            "setting_names": setting_names, "print_setting": setting,
+            "copies": copies, "sets": sets}
+
+
+def change_print(doc, current):
+    sets = choose_sets(doc)
+    if not sets:
+        return None
+    form = forms.FlexForm(u"Quick Print", [
+        forms.Label(u"Printer:"),
+        forms.ComboBox("printer", current["printers"],
+                       default=current["printer"]),
+        forms.Label(u"Print setting (paper size, zoom, colour):"),
+        forms.ComboBox("print_setting", current["setting_names"],
+                       default=current["print_setting"]),
+        forms.Label(u"Copies:"),
+        forms.TextBox("copies", Text=str(current["copies"])),
+        forms.Separator(),
+        forms.Button(u"Next"),
+    ])
+    form.show()
+    values = form.values
+    if not values:
+        return None
+    try:
+        copies = max(1, int(values.get("copies") or 1))
+    except Exception:
+        copies = 1
+    config = script.get_config()
+    config.printer = values.get("printer")
+    config.print_setting = values.get("print_setting")
+    config.copies = copies
+    script.save_config()
+    current.update({"printer": values.get("printer"),
+                    "print_setting": values.get("print_setting"),
+                    "copies": copies, "sets": sets})
+    return current
+
+
+def count_sheets(doc, sets):
+    names = set()
+    for set_name in sets:
+        for view in views_of_set(doc, set_name) or []:
+            names.add(view_file_name(view))
+    return len(names)
+
+
+def quick_print():
+    """Pick model(s) -> one confirmation -> printed. Links as saved in the
+    model; printer, print setting, copies and sheet sets as last used."""
+    bind()
+    opener = None
+    try:
+        paths = pick_models()
+        if not paths:
+            return
+        opener = Opener(keep_links=True)
         try:
-            opened.pop(path).Close(False)
-        except Exception:
-            pass
+            first_doc, _ = opener.get(paths[0])
+        except Exception as error:
+            forms.alert(u"Cannot open {}:\n{}".format(paths[0], error),
+                        title=u"Quick Print")
+            return
+        current = print_defaults(first_doc)
+        if not current["printers"]:
+            forms.alert(u"No printers are installed on this PC.",
+                        title=u"Quick Print")
+            opener.close_all()
+            return
+        while True:
+            sheets = count_sheets(first_doc, current["sets"])
+            answer = forms.alert(
+                u"Print {} sheet(s){}\n\nSheet sets: {}\nPrinter: {}\n"
+                u"Print setting: {}\nCopies: {}".format(
+                    sheets, u" per model, {} models".format(len(paths))
+                    if len(paths) > 1 else u"",
+                    u", ".join(current["sets"]), current["printer"],
+                    current["print_setting"], current["copies"]),
+                title=u"Quick Print",
+                options=[u"Print", u"Change settings", u"Cancel"])
+            if answer == u"Print":
+                break
+            if answer != u"Change settings":
+                opener.close_all()
+                return
+            if change_print(first_doc, current) is None:
+                opener.close_all()
+                return
+        settings = {"folder": None, "pdf": False, "dwg": False,
+                    "pdf_mode": PDF_PER_SHEET, "dwg_setup": DWG_DEFAULT,
+                    "print": True, "printer": current["printer"],
+                    "print_setting": current["print_setting"],
+                    "copies": current["copies"], "sets": current["sets"]}
+        results = process(paths, settings, opener, None)
+        report(results, settings, u"as saved in the model")
+    except Exception:
+        if opener is not None:
+            opener.close_all()
+        import traceback
+        details = traceback.format_exc()
+        output.print_md(u"## Quick Print stopped with an error")
+        output.print_code(details)
+        forms.alert(u"Quick Print stopped with an error. Please send a "
+                    u"photo of the output window.\n\n" +
+                    details.strip().split(u"\n")[-1], title=u"Quick Print")
 
 
 def report(results, settings, link_mode):
