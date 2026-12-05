@@ -80,22 +80,24 @@ REAPPLY_TO_SCHEDULES = True         # existing schedules keep their own copy of
                                     # are replaced by the template)
 
 # Colours (hex). COLOURS = False leaves all colours as they are.
-# Option C: one pale blue for headings, yellow only for key values, light
-# green for cells you type in yourself.
+# Blue headings; value cells keep the shading your template already has
+# (tan / grey input columns); yellow only for key values.
 COLOURS = True
-HEADING_FILL = u"#E9F1FA"    # headings, INCOMING / OUTGOING, total row
+HEADING_FILL = u"#DCE8F6"    # headings, INCOMING / OUTGOING, footer labels
 HEADING_TEXT = u"#1F3864"
 WHITE = u"#FFFFFF"
 VALUE_TEXT = u"#000000"
-LABEL_FILL = u"#F4F8FC"      # panel info labels, INCOMER labels
+LABEL_FILL = u"#EEF4FB"      # panel info labels, INCOMER labels
 LABEL_TEXT = u"#1F3864"
-INCOMER_FILL = WHITE         # incomer values filled by Revit
-HIGHLIGHT_FILL = u"#FFF6D9"  # key values: BUSBAR cells and the total
+INCOMER_FILL = WHITE         # unshaded incomer values
+HIGHLIGHT_FILL = u"#FFF6D9"  # key values: BUSBAR cells, TCL, total diversified
 HIGHLIGHT_TEXT = u"#5C4400"
-MARK_MANUAL = True           # colour the cells you type in yourself
-MANUAL_FILL = u"#EEF7E9"     # light green
-# Column groups - all the same blue in Option C; give them their own colour
-# here if you ever want the groups to stand out.
+KEEP_TEMPLATE_SHADING = True # value cells already shaded in the template
+                             # (tan, grey ...) keep their colour
+FOOTER_SAME_LINES = True     # footer total block gets the line style most
+                             # of the table uses ("check the line type")
+MARK_MANUAL = False          # True = cells you type in turn MANUAL_FILL
+MANUAL_FILL = u"#EEF7E9"     # (unless the template already shades them)
 CABLE_GROUP = CABLE_SUB = HEADING_FILL
 CABLE_TEXT = HEADING_TEXT
 LOAD_GROUP = LOAD_SUB = HEADING_FILL
@@ -162,6 +164,18 @@ UNIT_WORDS = dict((w.lower(), w) for w in (     # kept in capitals mode
     u"kW", u"kVA", u"kA", u"kWh", u"kVAR", u"mm", u"mm\u00b2"))
 SMALL_WORDS = (u"of", u"in", u"and", u"or", u"at", u"to", u"for")
 SECTION_TITLES = ("incoming", "outgoing")
+FOOTER_LABELS = ("totalconnectedload", "demandfactor", "maximumdemandload",
+                 "overalldiversityfactor", "diversityfactor",
+                 "totaldiversifiedload")
+KEY_FOOTER_LABELS = ("totalconnectedload", "totaldiversifiedload")
+# Fills written by earlier versions of this script - reset to white, they
+# are not your template's own shading.
+OLD_SCRIPT_FILLS = set(c.upper() for c in (
+    "#1F3864", "#D6DCE4", "#F2F5FA", "#FFF2CC", "#7F4F00", "#A66A00",
+    "#375623", "#548235", "#3A3A3A", "#595959", "#DDEBF7", "#F7FAFD",
+    "#FCE4D6", "#FDF0E8", "#E2EFDA", "#EFF6EA", "#E7E6E6", "#EEF5FC",
+    "#F8F8F8", "#FBFDFF", "#FFF9E6", "#FEF2EB", "#FFF8F4", "#F1F8ED",
+    "#F8FCF5", "#FAFAFA", "#E9F1FA", "#F4F8FC", "#EEF7E9"))
 LOAD_PARAMS = ("RBS_ELEC_APPARENT_LOAD", "RBS_ELEC_APPARENT_LOAD_PHASEA",
                "RBS_ELEC_APPARENT_LOAD_PHASEB", "RBS_ELEC_APPARENT_LOAD_PHASEC")
 
@@ -560,7 +574,8 @@ def apply_case(data, note):
                     continue
                 if kind in ("heading", "title") or (
                         kind == "info" and key in INFO_LABELS) or key.startswith(
-                        "incomer") or key.startswith("totalconnectedload"):
+                        "incomer") or any(
+                        key.startswith(k) for k in FOOTER_LABELS):
                     new = recase(text)
                     if new != text:
                         section.SetCellText(r, c, new)
@@ -704,7 +719,7 @@ def to_color(text):
     return DB.Color(int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16))
 
 
-def paint(section, r, c, fill=None, text=None, bold=None):
+def paint(section, r, c, fill=None, text=None, bold=None, line=None):
     try:
         if not section.AllowOverrideCellStyle(r, c):
             return False
@@ -721,9 +736,69 @@ def paint(section, r, c, fill=None, text=None, bold=None):
     if bold is not None:
         style.IsFontBold = bold
         options.Bold = True
+    if line is not None:
+        for side in ("Top", "Bottom", "Left", "Right"):
+            try:
+                setattr(style, "Border{}LineStyle".format(side), line)
+                setattr(options, "Border{}LineStyle".format(side), True)
+            except Exception:
+                pass
     style.SetCellStyleOverrideOptions(options)
     section.SetCellStyle(r, c, style)
     return True
+
+
+def fill_hex(section, r, c):
+    """'#RRGGBB' of the cell's own fill, None when it has none. Revit
+    reports unfilled cells as black - treated as no fill."""
+    try:
+        color = section.GetTableCellStyle(r, c).BackgroundColor
+        if color is None or (hasattr(color, "IsValid") and not color.IsValid):
+            return None
+        value = u"#{:02X}{:02X}{:02X}".format(color.Red, color.Green,
+                                               color.Blue)
+    except Exception:
+        return None
+    return None if value in (u"#000000", u"#FFFFFF") else value
+
+
+def value_look(section, r, c, default_fill, text=None, manual=False):
+    """(fill, text) for a value cell: own template shading is kept, fills
+    from earlier versions of this script go back to white."""
+    own = fill_hex(section, r, c)
+    if own is not None and own not in OLD_SCRIPT_FILLS and \
+            KEEP_TEMPLATE_SHADING:
+        return None, text or VALUE_TEXT
+    if manual:
+        return MANUAL_FILL, text or VALUE_TEXT
+    return default_fill, text or VALUE_TEXT
+
+
+def common_line_style(data):
+    """Line style most borders of the circuit table use."""
+    body = data.GetSectionData(DB.SectionType.Body)
+    counts, by_value = {}, {}
+    if body is None or body.NumberOfRows == 0:
+        return None
+    for r in rows(body):
+        for c in cols(body):
+            try:
+                style = body.GetTableCellStyle(r, c)
+            except Exception:
+                continue
+            for side in ("Top", "Bottom", "Left", "Right"):
+                try:
+                    line = getattr(style, "Border{}LineStyle".format(side))
+                except Exception:
+                    continue
+                if not is_valid(line):
+                    continue
+                key = id_value(line)
+                counts[key] = counts.get(key, 0) + 1
+                by_value[key] = line
+    if not counts:
+        return None
+    return by_value[max(counts, key=counts.get)]
 
 
 CABLE_GROUP_KEYS = ("busbarcablesize", "eccsize", "cablesize")
@@ -859,6 +934,7 @@ class ManualCheck(object):
 def colour(data, note, template=None):
     count = 0
     manual = ManualCheck(template)
+    line = common_line_style(data) if FOOTER_SAME_LINES else None
     body_load = columns_for(body_columns_by_heading(data), LOAD_SUB_KEYS)
     for section_name, section_type in SECTIONS:
         section = data.GetSectionData(section_type)
@@ -869,22 +945,31 @@ def colour(data, note, template=None):
         for r in rows(section):
             kind = row_kind(section, r)
             texts = [norm(text_of(section, r, c)) for c in cols(section)]
-            total_row = any(t.startswith("totalconnectedload") for t in texts)
+            total_row = any(t.startswith(k) for t in texts
+                            for k in FOOTER_LABELS)
             incomer = any(t.startswith("incomer") for t in texts)
-            value_after = None
+            value_after, is_key = None, False
             for c in cols(section):
                 if is_child(section, r, c):
                     continue
                 key = norm(text_of(section, r, c))
                 fill, text, bold = None, None, None
+                border = None
                 if total_row:
-                    if key.startswith("totalconnectedload"):
+                    if any(key.startswith(k) for k in FOOTER_LABELS):
                         fill, text, bold = HEADING_FILL, HEADING_TEXT, True
                         value_after = merged_area(section, r, c)[3] + 1
+                        is_key = any(key.startswith(k)
+                                     for k in KEY_FOOTER_LABELS)
+                        border = line
                     elif value_after is not None and c == value_after:
-                        fill, text, bold = HIGHLIGHT_FILL, HIGHLIGHT_TEXT, True
+                        if is_key:
+                            fill, text = HIGHLIGHT_FILL, HIGHLIGHT_TEXT
+                        else:
+                            fill, text = value_look(section, r, c, WHITE)
+                        bold, border = True, line
                     else:
-                        fill, text = HEADING_FILL, HEADING_TEXT
+                        continue
                 elif kind == "heading":
                     fill, text = heading_colour(key)
                     bold = True
@@ -893,10 +978,10 @@ def colour(data, note, template=None):
                 elif kind == "info":
                     if key in INFO_LABELS:
                         fill, text = LABEL_FILL, LABEL_TEXT
-                    elif manual(section_name, section, r, c):
-                        fill, text = MANUAL_FILL, VALUE_TEXT
                     else:
-                        fill, text = WHITE, VALUE_TEXT
+                        fill, text = value_look(
+                            section, r, c, WHITE,
+                            manual=manual(section_name, section, r, c))
                 elif incomer:
                     if key.startswith("incomer"):
                         fill, text = LABEL_FILL, LABEL_TEXT
@@ -904,28 +989,29 @@ def colour(data, note, template=None):
                             section.GetCellType(r, c) == \
                             DB.CellType.CombinedParameter:
                         fill, text, bold = HIGHLIGHT_FILL, HIGHLIGHT_TEXT, True
-                    elif c in own_load:
-                        fill, text = INCOMER_FILL, LOAD_TEXT
-                    elif manual(section_name, section, r, c):
-                        fill, text = MANUAL_FILL, VALUE_TEXT
                     else:
-                        fill, text = INCOMER_FILL, VALUE_TEXT
+                        fill, text = value_look(
+                            section, r, c, INCOMER_FILL,
+                            LOAD_TEXT if c in own_load else None,
+                            manual=c not in own_load and
+                            manual(section_name, section, r, c))
                 elif kind == "value":
                     if c in own_load:
-                        fill, text = WHITE, LOAD_TEXT
+                        fill, text = value_look(section, r, c, WHITE,
+                                                LOAD_TEXT)
                     elif merged_area(section, r, c)[3] > c and \
                             section.GetCellType(r, c) == \
                             DB.CellType.CombinedParameter and \
                             section_name != "Body":
                         fill, text, bold = HIGHLIGHT_FILL, HIGHLIGHT_TEXT, True
-                    elif manual(section_name, section, r, c):
-                        fill, text = MANUAL_FILL, VALUE_TEXT
                     else:
-                        fill, text = WHITE, VALUE_TEXT
+                        fill, text = value_look(
+                            section, r, c, WHITE,
+                            manual=manual(section_name, section, r, c))
                 else:
                     continue
                 try:
-                    if paint(section, r, c, fill, text, bold):
+                    if paint(section, r, c, fill, text, bold, border):
                         count += 1
                 except Exception:
                     pass
