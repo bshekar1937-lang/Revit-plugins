@@ -92,6 +92,8 @@ namespace JRTools
             catch (Exception)
             {
             }
+            Quiet.UiApp = data.Application;
+            Quiet.Reset();
             try
             {
                 if (!LicenceWindow.Ensure())

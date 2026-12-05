@@ -48,7 +48,7 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v16 2026-12-05"        # shown in every window title
+VERSION = u"v17 2026-12-05"        # shown in every window title
 TITLE = u"JR Tools - Batch Export / Print - " + VERSION
 QP_TITLE = u"JR Tools - Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
@@ -1161,6 +1161,7 @@ def choose_options(doc):
 def run():
     """Entry point: any error is shown in full instead of failing quietly."""
     bind()
+    quiet_reset()
     try:
         try:
             run_window()
@@ -1368,6 +1369,125 @@ def pick_models():
     return [p for p in paths if p.lower().endswith(u".rvt")]
 
 
+# =============================================================================
+# No pop-ups while models are processed: Revit warnings (e.g. "tag host
+# missing" after links load / unload) are deleted before Revit shows its
+# Messages dialog, errors take Revit's default fix, and any other dialog gets
+# its OK / Close / Continue answer. Only switched on while models are being
+# opened, exported and printed - never while the tool's own windows are up.
+# Models are closed without saving, so nothing is changed in the files.
+# =============================================================================
+QUIET_LOG = {"warnings": 0, "errors": 0, "dialogs": {}}
+_QUIET = {"depth": 0}
+UNRESOLVED_REFS = u"TaskDialog_Unresolved_References"
+
+
+def quiet_reset():
+    QUIET_LOG["warnings"] = 0
+    QUIET_LOG["errors"] = 0
+    QUIET_LOG["dialogs"] = {}
+
+
+def _on_failures(sender, args):
+    try:
+        accessor = args.GetFailuresAccessor()
+        messages = list(accessor.GetFailureMessages())
+        if not messages:
+            return
+        resolved = False
+        for message in messages:
+            try:
+                severity = message.GetSeverity()
+            except Exception:
+                continue
+            if severity == DB.FailureSeverity.Warning:
+                accessor.DeleteWarning(message)
+                QUIET_LOG["warnings"] += 1
+            elif message.HasResolutions():
+                accessor.ResolveFailure(message)
+                QUIET_LOG["errors"] += 1
+                resolved = True
+        if resolved:
+            args.SetProcessingResult(
+                DB.FailureProcessingResult.ProceedWithCommit)
+        else:
+            args.SetProcessingResult(DB.FailureProcessingResult.Continue)
+    except Exception:
+        pass
+
+
+def _on_dialog(sender, args):
+    try:
+        dialog_id = u"{}".format(args.DialogId or u"dialog")
+        text = u""
+        try:
+            text = u"{}".format(args.Message or u"")
+        except Exception:
+            pass
+        key = dialog_id + (u": " + text[:90].replace(u"\n", u" ")
+                           if text else u"")
+        QUIET_LOG["dialogs"][key] = QUIET_LOG["dialogs"].get(key, 0) + 1
+        if dialog_id == UNRESOLVED_REFS:
+            args.OverrideResult(1002)       # ignore and continue opening
+            return
+        for code in (1, 8, 6, 1001):        # OK, Close, Yes, first choice
+            try:
+                done = args.OverrideResult(code)
+            except Exception:
+                continue
+            if done is not False:
+                return
+    except Exception:
+        pass
+
+
+class Quiet(object):
+    """with Quiet(): ...  - no Revit pop-ups inside the block."""
+
+    def __enter__(self):
+        if _QUIET["depth"] == 0:
+            try:
+                app().FailuresProcessing += _on_failures
+                _QUIET["failures"] = True
+            except Exception:
+                _QUIET["failures"] = False
+            try:
+                HOST_APP.uiapp.DialogBoxShowing += _on_dialog
+                _QUIET["dialogs"] = True
+            except Exception:
+                _QUIET["dialogs"] = False
+        _QUIET["depth"] += 1
+        return self
+
+    def __exit__(self, *exc):
+        _QUIET["depth"] -= 1
+        if _QUIET["depth"] == 0:
+            if _QUIET.get("failures"):
+                try:
+                    app().FailuresProcessing -= _on_failures
+                except Exception:
+                    pass
+            if _QUIET.get("dialogs"):
+                try:
+                    HOST_APP.uiapp.DialogBoxShowing -= _on_dialog
+                except Exception:
+                    pass
+        return False
+
+
+def quiet_summary():
+    dialogs = QUIET_LOG["dialogs"]
+    if not (QUIET_LOG["warnings"] or QUIET_LOG["errors"] or dialogs):
+        return None
+    lines = [u"Closed automatically (no pop-ups): {} Revit warning(s), {} "
+             u"error(s) fixed with Revit's default, {} other dialog(s)."
+             .format(QUIET_LOG["warnings"], QUIET_LOG["errors"],
+                     sum(dialogs.values()))]
+    for key in sorted(dialogs):
+        lines.append(u"- {}  (x{})".format(key, dialogs[key]))
+    return lines
+
+
 class Opener(object):
     """Opens models in the background once; reuses models already open."""
 
@@ -1381,13 +1501,15 @@ class Opener(object):
         if key in self.already_open:
             return self.already_open[key], False
         if path not in self.opened:
-            self.opened[path] = open_background(path, self.keep_links)
+            with Quiet():
+                self.opened[path] = open_background(path, self.keep_links)
         return self.opened[path], True
 
     def close(self, path):
         if path in self.opened:
             try:
-                self.opened.pop(path).Close(False)      # never saved
+                with Quiet():
+                    self.opened.pop(path).Close(False)      # never saved
             except Exception:
                 pass
 
@@ -1400,7 +1522,7 @@ def process(paths, settings, opener, skip_links):
     """Export / print every model; links in skip_links not loaded."""
     results = []
     with forms.ProgressBar(title=u"Model {value} of {max_value}",
-                           cancellable=True) as progress:
+                           cancellable=True) as progress, Quiet():
         for index, path in enumerate(paths):
             if progress.cancelled:
                 break
@@ -1515,6 +1637,7 @@ def quick_print():
     """Pick model(s) -> one confirmation -> printed. Links, printer, print
     setting, copies and sheet sets as last used ('Change settings')."""
     bind()
+    quiet_reset()
     opener = None
     try:
         paths = pick_models()
@@ -1581,6 +1704,9 @@ def report(results, settings, link_mode):
     output.print_md(u"Folder: `{}`  \nSheet sets: {}  \nLinks: {}".format(
         settings["folder"] or u"-", u", ".join(settings["sets"]), link_mode))
     output.print_md(u"Revit: {}".format(revit_version()))
+    quiet = quiet_summary()
+    if quiet:
+        output.print_md(u"  \n".join(quiet))
     if settings.get("print"):
         output.print_md(u"Printer: {} - {} - {} copy(ies)".format(
             settings["printer"], settings["print_setting"],

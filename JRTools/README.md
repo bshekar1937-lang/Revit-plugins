@@ -12,7 +12,7 @@ and Quick Print tools in `PanelTools.extension`.
 
 ## For the team: installing
 
-1. Run `JRTools-Setup-1.0.0.exe`. It needs administrator rights and Revit closed.
+1. Run `JRTools-Setup-1.0.1.exe`. It needs administrator rights and Revit closed.
    - It ticks the Revit versions it finds on the PC.
    - It installs to `C:\Program Files\JR Tools\<year>\JRTools.dll`.
    - The add-in manifest goes to `C:\ProgramData\Autodesk\Revit\Addins\<year>\JRTools.addin`.

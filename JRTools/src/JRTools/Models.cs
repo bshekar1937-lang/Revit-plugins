@@ -321,7 +321,8 @@ namespace JRTools
             ours = true;
             if (!_opened.TryGetValue(entry, out doc))
             {
-                doc = OpenBackground(entry);
+                using (new Quiet())
+                    doc = OpenBackground(entry);
                 _opened[entry] = doc;
             }
             return doc;
@@ -341,7 +342,8 @@ namespace JRTools
                 _opened.Remove(entry);
                 try
                 {
-                    doc.Close(false);       // never saved
+                    using (new Quiet())
+                        doc.Close(false);       // never saved
                 }
                 catch (Exception)
                 {

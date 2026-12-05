@@ -486,6 +486,7 @@ namespace JRTools
         {
             var results = new List<ModelResult>();
             var progress = new UI.ProgressWindow("JR Tools - working");
+            var quiet = new Quiet();
             try
             {
                 for (int i = 0; i < entries.Count; i++)
@@ -528,8 +529,9 @@ namespace JRTools
             }
             finally
             {
-                progress.Close();
                 opener.CloseAll();
+                quiet.Dispose();
+                progress.Close();
             }
             return results;
         }
@@ -544,6 +546,9 @@ namespace JRTools
             sb.AppendLine("Folder: " + (settings.Folder ?? "-"));
             sb.AppendLine("Sheet sets: " + string.Join(", ", settings.Sets));
             sb.AppendLine("Links: " + linkText);
+            string quiet = Quiet.Summary();
+            if (quiet != null)
+                sb.AppendLine(quiet);
             if (settings.Print)
                 sb.AppendLine(string.Format("Printer: {0} - {1} - {2} copy(ies)",
                     settings.Printer, settings.PrintSetting, settings.Copies));
