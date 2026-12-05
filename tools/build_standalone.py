@@ -46,8 +46,8 @@ SIMPLE = [
      "incomer busbar cells, alignment, blank spare/space rows, fault duty.",
      "review", "show_menu()"),
     ("Batch Export", "Batch\\nExport",
-     "Export PDF, DWG and print from many models without opening them on "
-     "screen: choose links to load and your saved sheet sets.",
+     "JR Tools - one window: models (ACC or files), links, sheet sets, "
+     "PDF / DWG / print, file names from parameters, live preview.",
      "batch", "run()"),
     ("Quick Print", "Quick\\nPrint",
      "Pick the model(s) and print: all links loaded, last used printer, "
