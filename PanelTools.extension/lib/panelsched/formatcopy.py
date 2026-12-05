@@ -58,7 +58,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v5 (top rows)"
+VERSION = u"2026-12-06 v6 (tidy text)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -1309,6 +1309,170 @@ class RowChoice(object):
 
 
 # =============================================================================
+# Tidy text - one size / font / bold / alignment per kind of cell
+# =============================================================================
+# Cells are grouped by kind: section (header, circuit table, load summary,
+# footer), heading row or value row, and label text / value / ':' . Every
+# cell of a kind gets the font, text size, bold and horizontal alignment
+# most cells of that kind already have, and middle vertical alignment - so
+# e.g. all footer totals labels (TOTAL CONNECTED LOAD, DEMAND FACTOR ...)
+# end up the same. Colours and borders are not changed. Title rows (big
+# merged first row, INCOMING / OUTGOING) keep their own size.
+MODE_TIDY = u"Tidy text  (same size / font / alignment for all labels of a " \
+            u"kind - e.g. footer totals in different sizes)"
+
+
+def tidy_kind(name, section, r, c, kind):
+    klass = cell_class(section, r, c)
+    if klass == u"blank":
+        return None
+    if klass == u"text":
+        text = text_of(section, r, c)
+        if is_title(name, section, r, c, kind, norm(text)):
+            return None
+        if not norm(text):
+            klass = u"mark"                # ':' '-' and the like
+    return (name, kind, klass)
+
+
+def _mode(values):
+    counts = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    return max(counts, key=counts.get) if counts else None
+
+
+def tidy_table(data):
+    """-> number of cells changed"""
+    kinds = {}
+    for name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        for r in rows(section):
+            row = row_kind(section, r)
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                key = tidy_kind(name, section, r, c, row)
+                if key is None:
+                    continue
+                try:
+                    style = section.GetTableCellStyle(r, c)
+                except Exception:
+                    continue
+                kinds.setdefault(key, []).append((section, r, c, style))
+    changed = 0
+    for key, cells in kinds.items():
+        if len(cells) < 2:
+            continue
+        font = _mode([s.FontName for _, _, _, s in cells])
+        size = _mode([round(s.TextSize, 9) for _, _, _, s in cells])
+        bold = _mode([bool(s.IsFontBold) for _, _, _, s in cells])
+        align = _mode([u"{}".format(s.FontHorizontalAlignment)
+                       for _, _, _, s in cells])
+        for section, r, c, style in cells:
+            same = style.FontName == font and \
+                round(style.TextSize, 9) == size and \
+                bool(style.IsFontBold) == bold and \
+                u"{}".format(style.FontHorizontalAlignment) == align and \
+                u"{}".format(style.FontVerticalAlignment) == u"Middle"
+            if same:
+                continue
+            try:
+                if not section.AllowOverrideCellStyle(r, c):
+                    continue
+            except Exception:
+                pass
+            try:
+                options = style.GetCellStyleOverrideOptions()
+                style.FontName = font
+                style.TextSize = size
+                style.IsFontBold = bold
+                options.Font = options.FontSize = options.Bold = True
+                try:
+                    style.FontHorizontalAlignment = getattr(
+                        DB.HorizontalAlignmentStyle, align)
+                    options.HorizontalAlignment = True
+                except Exception:
+                    pass
+                style.FontVerticalAlignment = DB.VerticalAlignmentStyle.Middle
+                options.VerticalAlignment = True
+                style.SetCellStyleOverrideOptions(options)
+                section.SetCellStyle(r, c, style)
+                changed += 1
+            except Exception:
+                pass
+    return changed
+
+
+def run_tidy():
+    items = all_items()
+    if not items:
+        forms.alert(u"No panel schedule templates in this project.",
+                    title=TITLE)
+        return
+    targets = forms.SelectFromList.show(
+        items, name_attr="display", multiselect=True,
+        title=u"Tidy text - tick the templates / schedules", button_name=
+        u"Next", width=760, height=600)
+    if not targets:
+        return
+    if not isinstance(targets, list):
+        targets = [targets]
+    config = script.get_config()
+    switches = {
+        CAPS_SWITCH: bool(config.get_option("capitals", True)),
+        FIT_SWITCH: bool(config.get_option("fit_text", True)),
+        ALSO_SCHEDULES: bool(config.get_option("also_schedules", True))}
+    result = forms.CommandSwitchWindow.show(
+        [u"Tidy text"], switches=switches,
+        message=u"Same font, size, bold and alignment for every cell of a "
+                u"kind. Parameters and formulas are never changed:")
+    if not result:
+        return
+    choice, values = result if isinstance(result, tuple) else (result,
+                                                               switches)
+    if not choice:
+        return
+    caps, fit = bool(values.get(CAPS_SWITCH)), bool(values.get(FIT_SWITCH))
+    also = bool(values.get(ALSO_SCHEDULES))
+    config.capitals, config.fit_text, config.also_schedules = caps, fit, also
+    script.save_config()
+    tidied, fits, problems, caps_done = [], [], [], [0]
+    transaction = DB.Transaction(doc, u"Copy format: tidy text")
+    transaction.Start()
+    try:
+        for label, element in with_schedules(items, targets, also):
+            try:
+                tidied.append((label, tidy_table(element.GetTableData())))
+            except Exception as error:
+                problems.append(u"{}: failed - {}".format(label, error))
+            if caps:
+                caps_step(label, element, caps_done, problems)
+            if fit:
+                fit_step(label, element, fits, problems)
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    output.print_md(u"## Copy Format - tidy text - " + VERSION)
+    output.print_table([[t, n] for t, n in tidied],
+                       columns=[u"Table", u"Cells made the same"])
+    if caps:
+        output.print_md(u"Capitals: {} text(s)".format(caps_done[0]))
+    print_fit(fits)
+    if problems:
+        output.print_md(u"### Not done")
+        for line in problems:
+            output.print_md(u"- " + line)
+    forms.alert(u"{} cell(s) tidied in {} table(s).\n\nOne undo step "
+                u"(Ctrl+Z). Details in the output window.".format(
+                    sum(n for _, n in tidied), len(tidied)), title=TITLE)
+
+
+# =============================================================================
 # Run
 # =============================================================================
 class Item(object):
@@ -1379,7 +1543,7 @@ def ask_groups(fit_only=False):
 def run():
     bind()
     mode = forms.CommandSwitchWindow.show(
-        [MODE_JR, MODE_COPY, MODE_ROWS, MODE_FIT],
+        [MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT],
         message=u"Copy Format - " + VERSION)
     if mode == MODE_JR:
         run_jr()
@@ -1387,6 +1551,8 @@ def run():
         run_copy()
     elif mode == MODE_ROWS:
         run_rows()
+    elif mode == MODE_TIDY:
+        run_tidy()
     elif mode == MODE_FIT:
         run_fit()
 
