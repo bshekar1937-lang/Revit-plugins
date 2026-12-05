@@ -62,12 +62,13 @@ __doc__ = "Make DB / SMDB panel schedules look like your MDB one: fonts, text co
 
 import difflib
 import re
+import traceback
 
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v9 (same colours by meaning)"
+VERSION = u"2026-12-06 v10 (one window with preview)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -1623,9 +1624,27 @@ def ask_groups(fit_only=False):
 
 
 def run():
+    """Open the Copy Format window (the step-by-step menus if it fails)."""
     bind()
     del KEPT[:]
     OPTIONS["reapply"] = False
+    try:
+        window = CopyFormatWindow()
+    except Exception:
+        output.print_md(u"Copy Format window could not open - using the "
+                        u"step-by-step menus instead.")
+        output.print_code(traceback.format_exc())
+        run_menu()
+        return
+    try:
+        window.ShowDialog()
+    except Exception:
+        output.print_md(u"### Copy Format stopped with an error")
+        output.print_code(traceback.format_exc())
+        raise
+
+
+def run_menu():
     mode = forms.CommandSwitchWindow.show(
         [MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT],
         message=u"Copy Format - " + VERSION)
@@ -1984,6 +2003,904 @@ def report(source_item, groups, results, problems, fits=()):
                 u"step (Ctrl+Z). Details in the output window."
                 .format(len(results), element_name(source_item.element),
                         formatted), title=TITLE)
+
+
+# =============================================================================
+# One window: everything above, with a live preview
+# =============================================================================
+# Left: what to do, source, targets, options. Right: preview of the source
+# and of one target before / after - the "after" is worked out in a Revit
+# transaction that is rolled back, so nothing changes until Apply.
+PREVIEW_BODY_ROWS = 14        # circuit rows shown in the preview
+PREVIEW_WIDTH_PX = 860.0      # widest section is drawn this wide
+
+MODES = [  # key, radio button name
+    (u"jr", u"mode_jr"), (u"copy", u"mode_copy"), (u"rows", u"mode_rows"),
+    (u"tidy", u"mode_tidy"), (u"fit", u"mode_fit")]
+MODE_NOTES = {
+    u"jr": u"Gives the ticked templates the JR house look: navy titles, light "
+           u"blue headings and labels, zebra circuit rows, amber key totals.",
+    u"copy": u"Copies the look of the source (e.g. your MDB) to the ticked "
+             u"templates - matched by text, meaning, parameter and column.",
+    u"rows": u"Adds the ticked header rows of the source (e.g. Project Name / "
+             u"Project Code) at the top of each ticked template.",
+    u"tidy": u"Same font, size, bold and alignment for every cell of a kind - "
+             u"e.g. footer totals labels in different sizes.",
+    u"fit": u"Labels that wrap or run over the cell lines get a wider cell, "
+            u"else slightly smaller text or a taller row."}
+
+CF_XAML = u"""
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="JR Tools - Copy Format" Width="1420" Height="900"
+        MinWidth="1100" MinHeight="660" WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False" ResizeMode="CanResizeWithGrip"
+        Background="#F4F7FB" FontFamily="Segoe UI" FontSize="12.5"
+        Foreground="#22324D">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Margin" Value="0,0,0,10"/>
+    </Style>
+    <Style x:Key="CardHead" TargetType="Border">
+      <Setter Property="Background" Value="#DCE8F6"/>
+      <Setter Property="CornerRadius" Value="6,6,0,0"/>
+      <Setter Property="Padding" Value="10,7"/>
+    </Style>
+    <Style x:Key="HeadText" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+    </Style>
+    <Style x:Key="Note" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#5B6B84"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style x:Key="Num" TargetType="Border">
+      <Setter Property="Background" Value="#1F3864"/>
+      <Setter Property="Width" Value="20"/>
+      <Setter Property="Height" Value="20"/>
+      <Setter Property="CornerRadius" Value="10"/>
+    </Style>
+    <Style x:Key="NumText" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="Margin" Value="0,0,6,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button">
+      <Setter Property="Background" Value="#1F3864"/>
+      <Setter Property="BorderBrush" Value="#1F3864"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Padding" Value="22,8"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Margin" Value="0,3,0,3"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="RadioButton">
+      <Setter Property="Margin" Value="0,3,0,3"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Tab" TargetType="RadioButton">
+      <Setter Property="Margin" Value="0,0,4,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="b" Background="White" BorderBrush="#C9D6E8"
+                    BorderThickness="1" CornerRadius="4" Padding="12,4">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="b" Property="Background" Value="#1F3864"/>
+                <Setter Property="Foreground" Value="White"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Background="#1F3864" Padding="16,10">
+      <DockPanel>
+        <TextBlock x:Name="version_text" DockPanel.Dock="Right"
+                   Foreground="#C9D6E8" VerticalAlignment="Center"/>
+        <TextBlock Text="JR Tools  |  Copy Format" Foreground="White"
+                   FontSize="17" FontWeight="Bold"/>
+      </DockPanel>
+    </Border>
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#C9D6E8"
+            BorderThickness="0,1,0,0" Padding="14,10">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <Button Content="Close" Click="close_click" IsCancel="True"/>
+          <Button x:Name="apply_button" Content="Apply" Style="{StaticResource Primary}"
+                  Click="apply_click"/>
+        </StackPanel>
+        <TextBlock x:Name="status_text" VerticalAlignment="Center"
+                   TextWrapping="Wrap" Foreground="#5B6B84"
+                   Text="Nothing is changed until you click Apply. One undo step (Ctrl+Z)."/>
+      </DockPanel>
+    </Border>
+    <Grid Margin="12">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="400"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto"
+                    Margin="0,0,12,0">
+        <StackPanel>
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="1" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="What to do" Style="{StaticResource HeadText}"/>
+              </StackPanel></Border>
+              <StackPanel Margin="12,8">
+                <RadioButton x:Name="mode_copy" GroupName="mode" Checked="mode_changed"
+                             Content="Copy the look of a source (MDB &#8594; DB / SMDB / lighting)"/>
+                <RadioButton x:Name="mode_jr" GroupName="mode" Checked="mode_changed"
+                             Content="JR standard look (navy / light blue / amber)"/>
+                <RadioButton x:Name="mode_rows" GroupName="mode" Checked="mode_changed"
+                             Content="Copy top rows (Project Name, Project Code ...)"/>
+                <RadioButton x:Name="mode_tidy" GroupName="mode" Checked="mode_changed"
+                             Content="Tidy text (same size for labels of a kind)"/>
+                <RadioButton x:Name="mode_fit" GroupName="mode" Checked="mode_changed"
+                             Content="Fit text only (labels that wrap)"/>
+                <TextBlock x:Name="mode_note" Style="{StaticResource Note}" Margin="0,6,0,0"/>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+          <Border x:Name="source_card" Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="2" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="Source - the one that already looks right" Style="{StaticResource HeadText}"/>
+              </StackPanel></Border>
+              <StackPanel Margin="12,8">
+                <ComboBox x:Name="source_box" SelectionChanged="source_changed"/>
+                <StackPanel x:Name="rows_card" Margin="0,8,0,0">
+                  <TextBlock Text="Rows to copy:" FontWeight="SemiBold" Foreground="#1F3864"/>
+                  <Border BorderBrush="#C9D6E8" BorderThickness="1" Margin="0,4,0,0" MaxHeight="150">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                      <StackPanel x:Name="rows_panel" Margin="6,2"/>
+                    </ScrollViewer>
+                  </Border>
+                  <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                    <TextBlock Text="Text size for the new rows:" VerticalAlignment="Center"/>
+                    <TextBox x:Name="size_box" Width="50" Margin="6,0,0,0" LostFocus="option_changed"/>
+                    <TextBlock Text="(blank = as source)" Style="{StaticResource Note}"
+                               VerticalAlignment="Center" Margin="6,0,0,0"/>
+                  </StackPanel>
+                </StackPanel>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="3" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="Templates / schedules to change" Style="{StaticResource HeadText}"/>
+              </StackPanel></Border>
+              <StackPanel Margin="12,8">
+                <DockPanel>
+                  <Button DockPanel.Dock="Right" Content="None" Click="none_click" Margin="6,0,0,0"/>
+                  <Button DockPanel.Dock="Right" Content="All shown" Click="all_click" Margin="6,0,0,0"/>
+                  <TextBox x:Name="search_box" TextChanged="search_changed" Padding="5,3"
+                           ToolTip="Search (e.g. DB, SMDB, lighting)"/>
+                </DockPanel>
+                <CheckBox x:Name="templates_only" Content="Templates only" IsChecked="True"
+                          Click="search_changed"/>
+                <Border BorderBrush="#C9D6E8" BorderThickness="1" Height="220">
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="targets_panel" Margin="6,2"/>
+                  </ScrollViewer>
+                </Border>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="4" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="Options" Style="{StaticResource HeadText}"/>
+              </StackPanel></Border>
+              <StackPanel Margin="12,8">
+                <WrapPanel x:Name="groups_panel">
+                  <CheckBox x:Name="opt_font" Content="Font / size" Margin="0,3,14,3" Click="option_changed"/>
+                  <CheckBox x:Name="opt_colours" Content="Colours / shading" Margin="0,3,14,3" Click="option_changed"/>
+                  <CheckBox x:Name="opt_align" Content="Alignment" Margin="0,3,14,3" Click="option_changed"/>
+                  <CheckBox x:Name="opt_borders" Content="Borders" Margin="0,3,14,3" Click="option_changed"/>
+                </WrapPanel>
+                <CheckBox x:Name="opt_caps" Content="CAPITAL letters for labels / headings (kW, kVA, mm kept)" Click="option_changed"/>
+                <CheckBox x:Name="opt_fit" Content="Fit text - no wrapped labels" Click="option_changed"/>
+                <CheckBox x:Name="opt_also" Content="Also the schedules that use the ticked templates" Click="option_changed"/>
+                <CheckBox x:Name="opt_reapply" Click="option_changed"
+                          Content="Re-apply the template to its schedules afterwards"/>
+                <TextBlock Style="{StaticResource Note}" Margin="20,0,0,0"
+                           Text="Like Revit's template change: placed schedules get the new look. Circuit data stays; cell edits typed in a schedule are lost."/>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+      <Border Grid.Column="1" Style="{StaticResource Card}" Margin="0">
+        <DockPanel>
+          <Border DockPanel.Dock="Top" Style="{StaticResource CardHead}">
+            <DockPanel>
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <RadioButton x:Name="tab_source" Style="{StaticResource Tab}" GroupName="tab" Content="Source" Checked="tab_changed"/>
+                <RadioButton x:Name="tab_before" Style="{StaticResource Tab}" GroupName="tab" Content="Before" Checked="tab_changed"/>
+                <RadioButton x:Name="tab_after" Style="{StaticResource Tab}" GroupName="tab" Content="After" Checked="tab_changed" IsChecked="True"/>
+              </StackPanel>
+              <StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="5" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="Preview" Style="{StaticResource HeadText}"/>
+                <ComboBox x:Name="preview_box" Width="380" Margin="12,0,0,0"
+                          SelectionChanged="preview_changed"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+          <TextBlock DockPanel.Dock="Bottom" x:Name="preview_note" Style="{StaticResource Note}"
+                     Margin="12,6"/>
+          <ScrollViewer x:Name="preview_scroll" HorizontalScrollBarVisibility="Auto"
+                        VerticalScrollBarVisibility="Auto" Background="#F4F7FB">
+            <ContentControl x:Name="preview_host" Margin="12"/>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+    </Grid>
+  </DockPanel>
+</Window>
+"""
+
+
+class Settings(object):
+    def __init__(self):
+        self.mode = u"copy"
+        self.source = None
+        self.groups = list(GROUP_ORDER)
+        self.caps = self.fit = self.also = True
+        self.reapply = False
+        self.rows = []
+        self.size_text = ROWS_TEXT_SIZE
+
+
+def look_cells(counts):
+    if isinstance(counts, dict):
+        return sum(v for k, v in counts.items()
+                   if k not in (u"locked", u"no match"))
+    return counts or 0
+
+
+def process(element, data, s, prep):
+    """Run the chosen mode (+ capitals, fit) on one table's data.
+    -> {look, caps, fit, rows}"""
+    out = {u"look": None, u"caps": None, u"fit": None, u"rows": None}
+    if s.mode == u"rows":
+        added, skipped = prep["rows"].place(data, s.size_text)
+        out[u"rows"] = u"already there" if added is None else \
+            u"{} added{}".format(added, u", {} cell(s) no room".format(
+                skipped) if skipped else u"")
+        return out
+    if s.mode == u"jr" and s.groups:
+        out[u"look"] = look_cells(jr_table(data, s.groups))
+    elif s.mode == u"copy" and s.groups:
+        out[u"look"] = look_cells(format_table(prep["source"], data,
+                                               s.groups))
+    elif s.mode == u"tidy":
+        out[u"look"] = tidy_table(data)
+    if s.caps and s.mode in (u"jr", u"copy", u"tidy"):
+        out[u"caps"] = caps_table(data)
+    if s.fit or s.mode == u"fit":
+        out[u"fit"] = fit_table(element, data)
+    return out
+
+
+def prepare(s):
+    prep = {}
+    if s.mode == u"copy":
+        prep["source"] = Source(s.source.element.GetTableData())
+    if s.mode == u"rows":
+        header = s.source.element.GetTableData().GetSectionData(
+            DB.SectionType.Header)
+        prep["rows"] = SourceRows(header, s.rows)
+        prep["rows"].signatures = [row_signature(header, r)
+                                   for r in prep["rows"].chosen]
+    return prep
+
+
+# ---- preview drawing --------------------------------------------------------
+_BRUSHES = {}
+_PARAM_NAMES = {}
+
+
+def wpf_brush(rgb):
+    from System.Windows.Media import Color, SolidColorBrush
+    if rgb not in _BRUSHES:
+        brush = SolidColorBrush(Color.FromRgb(rgb[0], rgb[1], rgb[2]))
+        brush.Freeze()
+        _BRUSHES[rgb] = brush
+    return _BRUSHES[rgb]
+
+
+def rgb_of(color):
+    try:
+        if color is not None and color.IsValid:
+            return (int(color.Red), int(color.Green), int(color.Blue))
+    except Exception:
+        pass
+    return None
+
+
+def drawn_colors(style):
+    """(fill, text) as Revit draws them; an unset fill reads as black."""
+    fill, text = rgb_of(style.BackgroundColor), rgb_of(style.TextColor)
+    try:
+        if not style.GetCellStyleOverrideOptions().BackgroundColor:
+            fill = None if fill is None or sum(fill) < 60 else fill
+    except Exception:
+        pass
+    if fill is not None and sum(fill) < 60 and \
+            not (text and sum(text) > 480):
+        fill = None
+    return fill or (255, 255, 255), text or (0, 0, 0)
+
+
+def shown_text(section, section_type, r, c, view):
+    kind = cell_type(section, r, c)
+    if kind == u"Text":
+        return text_of(section, r, c)
+    if kind not in PARAM_TYPES:
+        return u""
+    if view is not None:
+        try:
+            text = view.GetCellText(section_type, r, c)
+            if text:
+                return text
+        except Exception:
+            pass
+    if kind == u"CombinedParameter":
+        return u"<combined>"
+    if kind == u"CalculatedValue":
+        return u"<formula>"
+    pid = param_key(section, r, c)
+    if pid is None:
+        return u"<value>"
+    if pid not in _PARAM_NAMES:
+        try:
+            _PARAM_NAMES[pid] = u"<{}>".format(
+                param_name(section.GetCellParamId(r, c)))
+        except Exception:
+            _PARAM_NAMES[pid] = u"<value>"
+    return _PARAM_NAMES[pid]
+
+
+def draw_table(data, view=None):
+    """WPF picture of a panel schedule table (all sections)."""
+    from System.Windows import (GridLength, Thickness, TextAlignment,
+                                VerticalAlignment, HorizontalAlignment,
+                                FontWeights, FontStyles, TextWrapping,
+                                TextTrimming)
+    from System.Windows.Controls import (Grid, ColumnDefinition,
+                                         RowDefinition, Border, TextBlock,
+                                         StackPanel)
+    from System.Windows.Media import FontFamily
+    widest = 0.0
+    sections = []
+    for name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        width = sum(section.GetColumnWidth(c) for c in cols(section))
+        widest = max(widest, width)
+        sections.append((name, section_type, section))
+    panel = StackPanel()
+    if not sections:
+        note = TextBlock()
+        note.Text = u"(empty table)"
+        panel.Children.Add(note)
+        return panel
+    px_per_ft = PREVIEW_WIDTH_PX / (widest or 1.0)
+    zoom = px_per_ft / 1152.0                    # 96 px per inch
+    line = wpf_brush((150, 165, 190))
+    labels = {"Header": u"HEADER", "Body": u"CIRCUIT TABLE",
+              "Summary": u"LOAD SUMMARY", "Footer": u"FOOTER"}
+    for name, section_type, section in sections:
+        last = section.LastRowNumber
+        extra = 0
+        if name == "Body" and section.NumberOfRows > PREVIEW_BODY_ROWS:
+            last = section.FirstRowNumber + PREVIEW_BODY_ROWS - 1
+            extra = section.LastRowNumber - last
+        title = TextBlock()
+        title.Text = labels.get(name, name) + (
+            u"   (first {} rows of {})".format(PREVIEW_BODY_ROWS,
+                                               section.NumberOfRows)
+            if extra else u"")
+        title.FontSize = 10
+        title.FontWeight = FontWeights.Bold
+        title.Foreground = wpf_brush((91, 107, 132))
+        title.Margin = Thickness(0, 8, 0, 2)
+        panel.Children.Add(title)
+        grid = Grid()
+        grid.HorizontalAlignment = HorizontalAlignment.Left
+        first_c = section.FirstColumnNumber
+        first_r = section.FirstRowNumber
+        for c in cols(section):
+            column = ColumnDefinition()
+            column.Width = GridLength(max(4.0, section.GetColumnWidth(c) *
+                                          px_per_ft))
+            grid.ColumnDefinitions.Add(column)
+        for r in range(first_r, last + 1):
+            row = RowDefinition()
+            try:
+                height = section.GetRowHeight(r) * px_per_ft
+            except Exception:
+                height = 16
+            row.Height = GridLength(max(12.0, min(90.0, height)))
+            grid.RowDefinitions.Add(row)
+        for r in range(first_r, last + 1):
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                top, left, bottom, right = merged_area(section, r, c)
+                try:
+                    style = section.GetTableCellStyle(r, c)
+                except Exception:
+                    continue
+                fill, ink = drawn_colors(style)
+                cell = Border()
+                cell.Background = wpf_brush(fill)
+                cell.BorderBrush = line
+                cell.BorderThickness = Thickness(0.5)
+                text = TextBlock()
+                text.Text = shown_text(section, section_type, r, c, view)
+                text.Foreground = wpf_brush(ink)
+                try:
+                    text.FontFamily = FontFamily(style.FontName or u"Arial")
+                except Exception:
+                    pass
+                text.FontSize = max(6.0, min(30.0, size_pt(style) * 1.333 *
+                                             zoom * 1.0))
+                if style.IsFontBold:
+                    text.FontWeight = FontWeights.Bold
+                if style.IsFontItalic:
+                    text.FontStyle = FontStyles.Italic
+                h = u"{}".format(style.FontHorizontalAlignment)
+                text.TextAlignment = TextAlignment.Center if h == u"Center" \
+                    else (TextAlignment.Right if h == u"Right"
+                          else TextAlignment.Left)
+                v = u"{}".format(style.FontVerticalAlignment)
+                text.VerticalAlignment = VerticalAlignment.Center \
+                    if v == u"Middle" else (VerticalAlignment.Bottom
+                                            if v == u"Bottom"
+                                            else VerticalAlignment.Top)
+                text.TextWrapping = TextWrapping.Wrap
+                text.TextTrimming = TextTrimming.CharacterEllipsis
+                text.Margin = Thickness(2, 0, 2, 0)
+                cell.Child = text
+                Grid.SetRow(cell, r - first_r)
+                Grid.SetColumn(cell, c - first_c)
+                Grid.SetRowSpan(cell, max(1, min(bottom, last) - r + 1))
+                Grid.SetColumnSpan(cell, max(1, right - c + 1))
+                grid.Children.Add(cell)
+        panel.Children.Add(grid)
+        if extra:
+            more = TextBlock()
+            more.Text = u"... {} more circuit rows".format(extra)
+            more.FontSize = 10
+            more.Foreground = wpf_brush((91, 107, 132))
+            panel.Children.Add(more)
+    return panel
+
+
+def message_block(text):
+    from System.Windows.Controls import TextBlock
+    from System.Windows import TextWrapping
+    block = TextBlock()
+    block.Text = text
+    block.TextWrapping = TextWrapping.Wrap
+    block.Foreground = wpf_brush((91, 107, 132))
+    block.FontSize = 13
+    return block
+
+
+class CopyFormatWindow(forms.WPFWindow):
+    def __init__(self):
+        self._ready = False
+        forms.WPFWindow.__init__(self, CF_XAML, literal_string=True)
+        self.version_text.Text = VERSION
+        self.config = script.get_config()
+        self.items = all_items()
+        self.target_checks = []            # (CheckBox, Item)
+        self.row_checks = []               # (CheckBox, row)
+        self.applied = 0
+        cfg = self.config
+        sources = sorted(self.items, key=lambda i: (
+            not i.is_template, u"mdb" not in i.display.lower() and
+            u"switchboard" not in i.display.lower(), i.display.lower()))
+        self.source_items = sources
+        self.source_box.ItemsSource = [i.display for i in sources]
+        last_source = cfg.get_option("last_source", u"")
+        names = [i.display for i in sources]
+        self.source_box.SelectedIndex = names.index(last_source) \
+            if last_source in names else (0 if names else -1)
+        for item in self.items:
+            from System.Windows.Controls import CheckBox
+            check = CheckBox()
+            check.Content = item.display
+            check.Click += self.targets_changed
+            self.target_checks.append((check, item))
+            self.targets_panel.Children.Add(check)
+        self.opt_font.IsChecked = bool(cfg.get_option("copy_font", True))
+        self.opt_colours.IsChecked = bool(cfg.get_option("copy_colours",
+                                                          True))
+        self.opt_align.IsChecked = bool(cfg.get_option("copy_alignment",
+                                                        True))
+        self.opt_borders.IsChecked = bool(cfg.get_option("copy_borders",
+                                                          True))
+        self.opt_caps.IsChecked = bool(cfg.get_option("capitals", True))
+        self.opt_fit.IsChecked = bool(cfg.get_option("fit_text", True))
+        self.opt_also.IsChecked = bool(cfg.get_option("also_schedules",
+                                                       True))
+        self.opt_reapply.IsChecked = bool(cfg.get_option("reapply", False))
+        self.size_box.Text = cfg.get_option("rows_text_size", ROWS_TEXT_SIZE)
+        mode = cfg.get_option("last_mode", u"copy")
+        getattr(self, dict(MODES).get(mode, u"mode_copy")).IsChecked = True
+        self._ready = True
+        self.fill_rows()
+        self.search_changed(None, None)
+        self.mode_changed(None, None)
+
+    # ---- reading the controls ------------------------------------------
+    def mode(self):
+        for key, name in MODES:
+            if getattr(self, name).IsChecked:
+                return key
+        return u"copy"
+
+    def source_item(self):
+        index = self.source_box.SelectedIndex
+        return self.source_items[index] if 0 <= index < \
+            len(self.source_items) else None
+
+    def ticked(self):
+        return [item for check, item in self.target_checks if check.IsChecked]
+
+    def settings(self):
+        s = Settings()
+        s.mode = self.mode()
+        s.source = self.source_item()
+        s.groups = [g for g, box in ((u"Font", self.opt_font),
+                                     (u"Colours", self.opt_colours),
+                                     (u"Alignment", self.opt_align),
+                                     (u"Borders", self.opt_borders))
+                    if box.IsChecked]
+        s.caps = bool(self.opt_caps.IsChecked)
+        s.fit = bool(self.opt_fit.IsChecked)
+        s.also = bool(self.opt_also.IsChecked)
+        s.reapply = bool(self.opt_reapply.IsChecked)
+        s.rows = [r for check, r in self.row_checks if check.IsChecked]
+        s.size_text = (self.size_box.Text or u"").strip()
+        return s
+
+    def problem(self, s):
+        if s.mode in (u"copy", u"rows") and s.source is None:
+            return u"Pick a source."
+        if s.mode == u"rows" and not s.rows:
+            return u"Tick the source rows to copy."
+        if s.mode == u"rows" and s.size_text and \
+                text_size_pt(s.size_text) is None:
+            return u"'{}' is not a text size.".format(s.size_text)
+        if s.mode in (u"jr", u"copy") and not (s.groups or s.caps or s.fit):
+            return u"Tick at least one option."
+        return None
+
+    # ---- events ------------------------------------------------------------
+    def mode_changed(self, sender, args):
+        if not self._ready:
+            return
+        mode = self.mode()
+        self.mode_note.Text = MODE_NOTES.get(mode, u"")
+        uses_source = mode in (u"copy", u"rows")
+        self.source_card.IsEnabled = uses_source
+        self.source_card.Opacity = 1.0 if uses_source else 0.45
+        from System.Windows import Visibility
+        self.rows_card.Visibility = Visibility.Visible if mode == u"rows" \
+            else Visibility.Collapsed
+        self.groups_panel.IsEnabled = mode in (u"jr", u"copy")
+        self.opt_caps.IsEnabled = mode in (u"jr", u"copy", u"tidy")
+        self.opt_fit.IsEnabled = mode in (u"jr", u"copy", u"tidy")
+        self.tab_source.IsEnabled = uses_source
+        if not uses_source and self.tab_source.IsChecked:
+            self.tab_after.IsChecked = True
+        self.refresh()
+
+    def source_changed(self, sender, args):
+        if not self._ready:
+            return
+        self.fill_rows()
+        self.refresh()
+
+    def fill_rows(self):
+        from System.Windows.Controls import CheckBox
+        self.rows_panel.Children.Clear()
+        self.row_checks = []
+        item = self.source_item()
+        if item is None:
+            return
+        try:
+            header = item.element.GetTableData().GetSectionData(
+                DB.SectionType.Header)
+        except Exception:
+            header = None
+        if header is None or header.NumberOfRows == 0:
+            return
+        for r in rows(header):
+            texts = [describe(cell_content(header, r, c))
+                     for c in cols(header) if not is_child(header, r, c)]
+            texts = [t for t in texts if t]
+            if not texts:
+                continue
+            check = CheckBox()
+            check.Content = u"Row {}:  {}".format(
+                r - header.FirstRowNumber + 1, u"  |  ".join(texts)[:90])
+            check.IsChecked = len(self.row_checks) < 2   # first two rows
+            check.Click += self.option_changed
+            self.row_checks.append((check, r))
+            self.rows_panel.Children.Add(check)
+
+    def search_changed(self, sender, args):
+        if not self._ready:
+            return
+        from System.Windows import Visibility
+        text = (self.search_box.Text or u"").strip().lower()
+        only = bool(self.templates_only.IsChecked)
+        for check, item in self.target_checks:
+            show = (not text or text in item.display.lower()) and \
+                (item.is_template or not only)
+            check.Visibility = Visibility.Visible if show \
+                else Visibility.Collapsed
+
+    def all_click(self, sender, args):
+        from System.Windows import Visibility
+        source = self.source_item()
+        for check, item in self.target_checks:
+            if check.Visibility == Visibility.Visible and \
+                    (source is None or item is not source or
+                     self.mode() not in (u"copy", u"rows")):
+                check.IsChecked = True
+        self.targets_changed(None, None)
+
+    def none_click(self, sender, args):
+        for check, _ in self.target_checks:
+            check.IsChecked = False
+        self.targets_changed(None, None)
+
+    def targets_changed(self, sender, args):
+        if not self._ready:
+            return
+        current = self.preview_box.SelectedItem
+        names = [item.display for item in self.ticked()]
+        self._ready = False
+        self.preview_box.ItemsSource = names
+        if current in names:
+            self.preview_box.SelectedItem = current
+        elif names:
+            self.preview_box.SelectedIndex = 0
+        self._ready = True
+        self.refresh()
+
+    def preview_changed(self, sender, args):
+        if self._ready:
+            self.refresh()
+
+    def option_changed(self, sender, args):
+        if self._ready:
+            self.refresh()
+
+    def tab_changed(self, sender, args):
+        if getattr(self, "_ready", False):
+            self.refresh()
+
+    # ---- preview ---------------------------------------------------------
+    def preview_item(self):
+        name = self.preview_box.SelectedItem
+        for item in self.items:
+            if item.display == name:
+                return item
+        return None
+
+    def refresh(self):
+        if not self._ready:
+            return
+        s = self.settings()
+        try:
+            if self.tab_source.IsChecked:
+                self.show_source(s)
+            elif self.tab_before.IsChecked:
+                self.show_before()
+            else:
+                self.show_after(s)
+        except Exception as error:
+            self.preview_host.Content = message_block(
+                u"Preview failed: {}\n\n{}".format(error,
+                                                   traceback.format_exc()))
+
+    def show_source(self, s):
+        if s.source is None:
+            self.preview_host.Content = message_block(u"Pick a source.")
+            return
+        element = s.source.element
+        self.preview_host.Content = draw_table(
+            element.GetTableData(), None if is_template(element) else element)
+        self.preview_note.Text = u"Source: " + s.source.display
+
+    def show_before(self):
+        item = self.preview_item()
+        if item is None:
+            self.preview_host.Content = message_block(
+                u"Tick a template on the left to see it here.")
+            return
+        element = item.element
+        self.preview_host.Content = draw_table(
+            element.GetTableData(), None if is_template(element) else element)
+        self.preview_note.Text = u"Now: " + item.display
+
+    def show_after(self, s):
+        item = self.preview_item()
+        if item is None:
+            self.preview_host.Content = message_block(
+                u"Tick a template on the left - the preview shows how it "
+                u"will look.")
+            return
+        trouble = self.problem(s)
+        if trouble:
+            self.preview_host.Content = message_block(trouble)
+            return
+        element = item.element
+        transaction = DB.Transaction(doc, u"Copy format preview")
+        transaction.Start()
+        try:
+            data = element.GetTableData()
+            out = process(element, data, s, prepare(s))
+            self.preview_host.Content = draw_table(
+                data, None if is_template(element) else element)
+        finally:
+            transaction.RollBack()
+        self.preview_note.Text = u"After (not applied yet): {}   -   {}" \
+            .format(item.display, summary_text(out))
+
+    # ---- apply -------------------------------------------------------------
+    def apply_click(self, sender, args):
+        s = self.settings()
+        trouble = self.problem(s)
+        targets = self.ticked()
+        if s.mode in (u"copy", u"rows") and s.source is not None:
+            targets = [t for t in targets if t is not s.source]
+        if not trouble and not targets:
+            trouble = u"Tick the templates to change."
+        if trouble:
+            forms.alert(trouble, title=TITLE)
+            return
+        self.save_choices(s)
+        try:
+            done = apply_settings(self.items, targets, s)
+        except Exception as error:
+            output.print_md(u"### Copy Format stopped with an error")
+            output.print_code(traceback.format_exc())
+            forms.alert(u"Stopped with an error - nothing was changed:\n\n{}"
+                        u"\n\nThe full error is in the output window."
+                        .format(error), title=TITLE)
+            return
+        self.applied += done
+        self.status_text.Text = (u"Done - {} table(s) changed. Details in "
+                                 u"the output window. Ctrl+Z after closing "
+                                 u"undoes it.".format(done))
+        self.tab_before.IsChecked = True
+        self.refresh()
+
+    def save_choices(self, s):
+        cfg = self.config
+        cfg.last_mode = s.mode
+        cfg.last_source = s.source.display if s.source else u""
+        for group in GROUP_ORDER:
+            setattr(cfg, "copy_" + group.lower(), group in s.groups)
+        cfg.capitals, cfg.fit_text = s.caps, s.fit
+        cfg.also_schedules, cfg.reapply = s.also, s.reapply
+        if s.mode == u"rows":
+            cfg.rows_text_size = s.size_text
+        script.save_config()
+
+    def close_click(self, sender, args):
+        self.Close()
+
+
+def summary_text(out):
+    parts = []
+    if out.get(u"look") is not None:
+        parts.append(u"{} cells styled".format(out[u"look"]))
+    if out.get(u"caps"):
+        parts.append(u"{} texts in capitals".format(out[u"caps"]))
+    fit = out.get(u"fit")
+    if fit:
+        bits = [u"{} {}".format(fit[k], name) for k, name in (
+            (u"wider", u"wider"), (u"smaller", u"smaller text"),
+            (u"taller", u"taller rows"), (u"wraps", u"still wrap"))
+            if fit.get(k)]
+        parts.append(u"fit: " + (u", ".join(bits) if bits else u"all fit"))
+    if out.get(u"rows"):
+        parts.append(u"rows: " + out[u"rows"])
+    return u"; ".join(parts) or u"no change"
+
+
+def apply_settings(items, targets, s):
+    """Do it for real: one transaction, report in the output window.
+    -> number of tables changed"""
+    del KEPT[:]
+    OPTIONS["reapply"] = s.reapply
+    prep = prepare(s)
+    tables = with_schedules(items, targets, s.also)
+    results, problems = [], []
+    transaction = DB.Transaction(doc, u"Copy format")
+    transaction.Start()
+    try:
+        for label, element in tables:
+            data = get_table(element)
+            try:
+                out = process(element, data, s, prep)
+            except Exception as error:
+                problems.append(u"{}: {}".format(label, error))
+                continue
+            save_table(label, element, data, problems)
+            results.append((label, out))
+        regen = reapply_step(items, targets, problems)
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    titles = {u"jr": u"JR standard look", u"copy": u"copy the look",
+              u"rows": u"copy top rows", u"tidy": u"tidy text",
+              u"fit": u"fit text"}
+    output.print_md(u"## Copy Format - {} - {}".format(titles[s.mode],
+                                                       VERSION))
+    if s.source is not None and s.mode in (u"copy", u"rows"):
+        output.print_md(u"Source: **{}**".format(s.source.display))
+    kept = dict((label, lost) for label, _, lost in KEPT)
+    output.print_table(
+        [[label, summary_text(out),
+          u"yes" if not kept.get(label) else
+          u"NO - {} cells".format(kept[label])]
+         for label, out in results],
+        columns=[u"Table", u"Changes", u"Kept by Revit"])
+    report_saved(regen)
+    if problems:
+        output.print_md(u"### Not done")
+        for line in problems:
+            output.print_md(u"- " + line)
+    return len(results)
 
 
 run()
