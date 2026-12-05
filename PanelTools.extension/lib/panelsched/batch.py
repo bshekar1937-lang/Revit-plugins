@@ -42,10 +42,17 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v6 2026-12-05"        # shown in every window title
+VERSION = u"v7 2026-12-05"        # shown in every window title
 TITLE = u"Batch Export PDF / DWG / Print - " + VERSION
 QP_TITLE = u"Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
+
+# ACC cloud links are loaded straight from ACC. Searching the PC's folders
+# for local copies of link files is slow on Autodesk Docs folders - off.
+SEARCH_LOCAL_COPIES = False
+CLOUD_PREFIX = u"ACC|"      # cloud model entry: ACC|name|region|project|model
+SOURCE_FILES = u"Model files (.rvt on this PC / ACCDocs)"
+SOURCE_CLOUD = u"ACC cloud models - opened from ACC, links load from ACC"
 ALL_SHEETS = u"(All sheets in the model)"
 DWG_DEFAULT = u"(Revit default DWG settings)"
 PDF_PER_SHEET = u"One PDF per sheet"
@@ -87,12 +94,71 @@ def app():
         return HOST_APP.app
 
 
+def is_cloud(path):
+    return path.startswith(CLOUD_PREFIX)
+
+
+def cloud_parts(path):
+    """ACC|name|region|project guid|model guid -> (name, region, p, m)"""
+    parts = path.split(u"|")
+    return parts[1], parts[2], parts[3], parts[4]
+
+
+def model_name(path):
+    if is_cloud(path):
+        return cloud_parts(path)[0]
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def doc_key(path):
+    if is_cloud(path):
+        return u"acc:" + cloud_parts(path)[3].lower()
+    return os.path.normcase(os.path.abspath(path))
+
+
+def cloud_entry(open_doc):
+    """ACC entry for a cloud model open in Revit, or None."""
+    try:
+        if not open_doc.IsModelInCloud or open_doc.IsLinked:
+            return None
+        cloud = open_doc.GetCloudModelPath()
+        return u"|".join([u"ACC", open_doc.Title.replace(u"|", u"_"),
+                          u"{}".format(cloud.Region),
+                          u"{}".format(cloud.GetProjectGUID()),
+                          u"{}".format(cloud.GetModelGUID())])
+    except Exception:
+        return None
+
+
+def saved_cloud_models():
+    """Cloud models remembered here, plus any cloud model open in Revit
+    now (open a model once from Revit Home and it is added)."""
+    config = script.get_config()
+    entries = [e for e in (config.get_option("cloud_models", u"") or u"")
+               .split(u";;") if is_cloud(e) and len(e.split(u"|")) == 5]
+    known = set(doc_key(e) for e in entries)
+    try:
+        for open_doc in app().Documents:
+            entry = cloud_entry(open_doc)
+            if entry and doc_key(entry) not in known:
+                entries.append(entry)
+                known.add(doc_key(entry))
+    except Exception:
+        pass
+    config.cloud_models = u";;".join(entries)
+    script.save_config()
+    return sorted(entries, key=lambda e: cloud_parts(e)[0].lower())
+
+
 def open_docs_by_path():
     found = {}
     try:
         for open_doc in app().Documents:
             try:
-                if open_doc.PathName:
+                entry = cloud_entry(open_doc)
+                if entry:
+                    found[doc_key(entry)] = open_doc
+                elif open_doc.PathName:
                     found[os.path.normcase(os.path.abspath(
                         open_doc.PathName))] = open_doc
             except Exception:
@@ -105,6 +171,8 @@ def open_docs_by_path():
 def links_in_file(path):
     """Revit link file names stored in a model - read without opening it."""
     names = []
+    if is_cloud(path):
+        return names                # not readable before opening
     try:
         data = DB.TransmissionData.ReadTransmissionData(model_path(path))
     except Exception:
@@ -141,6 +209,25 @@ def open_background(path, keep_links=False):
         options.Audit = False
     except Exception:
         pass
+    if is_cloud(path):
+        from System import Guid
+        name, region, project, model = cloud_parts(path)
+        where = DB.ModelPathUtils.ConvertCloudGUIDsToCloudPath(
+            region, Guid(project), Guid(model))
+        try:
+            detached = DB.OpenOptions()
+            if not keep_links:
+                try:
+                    detached.DoNotLoadLinks = True
+                except Exception:
+                    pass
+            detached.DetachFromCentralOption = \
+                DB.DetachFromCentralOption.DetachAndPreserveWorksets
+            detached.SetOpenWorksetsConfiguration(DB.WorksetConfiguration(
+                DB.WorksetConfigurationOption.OpenAllWorksets))
+            return app().OpenDocumentFile(where, detached)
+        except Exception:
+            return app().OpenDocumentFile(where, options)  # not workshared
     try:
         info = DB.BasicFileInfo.Extract(path)
         if info.IsWorkshared:
@@ -230,18 +317,40 @@ def load_result_text(result):
 
 
 def load_one_link(doc, link_type, host_path, log):
-    """Load from the saved path; if Revit cannot find it there (models
-    from Autodesk Docs often point at the cloud or another PC), load the
-    file with the same name found in the project folders."""
+    """ACC cloud link: loaded straight from ACC (its cloud reference).
+    Otherwise from its saved path. Local folder search only when
+    SEARCH_LOCAL_COPIES is on."""
     name = element_name(link_type)
     reason = u""
+    cloud_ref = None
+    try:
+        if not link_type.IsFromLocalPath():
+            cloud_ref = link_type.GetExternalResourceReference(
+                DB.ExternalResourceTypes.BuiltInExternalResourceTypes
+                .RevitLink)
+    except Exception:
+        cloud_ref = None
+    if cloud_ref is not None:
+        try:
+            reason = load_result_text(link_type.LoadFrom(
+                cloud_ref, DB.WorksetConfiguration()))
+        except Exception as error:
+            reason = u"{}".format(error)
+        if is_link_loaded(doc, link_type):
+            return True
     try:
         reason = load_result_text(link_type.Load())
     except Exception as error:
         reason = u"{}".format(error)
     if is_link_loaded(doc, link_type):
         return True
-    path = find_link_file(name, host_path) if host_path else None
+    if not SEARCH_LOCAL_COPIES:
+        log.append(u"link '{}' NOT loaded ({}){}".format(
+            name, reason, u" - check you are signed in to Autodesk in Revit"
+            if cloud_ref is not None else u""))
+        return False
+    path = find_link_file(name, host_path) \
+        if host_path and not is_cloud(host_path) else None
     if path:
         try:
             result = link_type.LoadFrom(model_path(path),
@@ -736,7 +845,29 @@ def run():
                     details.strip().split(u"\n")[-1], title=TITLE)
 
 
+def pick_cloud_models():
+    entries = saved_cloud_models()
+    if not entries:
+        forms.alert(u"No ACC cloud models known yet.\n\nOpen each model "
+                    u"once in Revit from Revit Home / ACC (as you normally "
+                    u"do) and run this button while it is open - it is "
+                    u"remembered and listed here from then on.", title=TITLE)
+        return []
+    labels = [cloud_parts(e)[0] for e in entries]
+    chosen = as_list(forms.SelectFromList.show(
+        labels, title=u"ACC cloud models (tick the ones to use)",
+        multiselect=True, button_name=u"Use these models",
+        width=600, height=500))
+    return [entries[labels.index(c)] for c in chosen if c in labels]
+
+
 def pick_models():
+    source = forms.CommandSwitchWindow.show(
+        [SOURCE_CLOUD, SOURCE_FILES], message=u"Where are the models?")
+    if not source:
+        return []
+    if source == SOURCE_CLOUD:
+        return pick_cloud_models()
     paths = forms.pick_file(file_ext="rvt", multi_file=True,
                             title=u"Revit models")
     if not paths:
@@ -758,7 +889,7 @@ class Opener(object):
         self.keep_links = keep_links
 
     def get(self, path):
-        key = os.path.normcase(os.path.abspath(path))
+        key = doc_key(path)
         if key in self.already_open:
             return self.already_open[key], False
         if path not in self.opened:
@@ -786,7 +917,7 @@ def process(paths, settings, opener, wanted_links):
             if progress.cancelled:
                 break
             progress.update_progress(index, len(paths))
-            name = os.path.splitext(os.path.basename(path))[0]
+            name = model_name(path)
             result = {"model": name, "pdf": 0, "dwg": 0, "printed": 0,
                       "links": [], "problems": []}
             results.append(result)
@@ -821,7 +952,7 @@ def _run():
     try:
         first_doc, _ = opener.get(paths[0])
     except Exception as error:
-        forms.alert(u"Cannot open {}:\n{}".format(paths[0], error),
+        forms.alert(u"Cannot open {}:\n{}".format(model_name(paths[0]), error),
                     title=TITLE)
         return
     sets = choose_sets(first_doc)
@@ -898,7 +1029,7 @@ def quick_print():
         try:
             first_doc, _ = opener.get(paths[0])
         except Exception as error:
-            forms.alert(u"Cannot open {}:\n{}".format(paths[0], error),
+            forms.alert(u"Cannot open {}:\n{}".format(model_name(paths[0]), error),
                         title=QP_TITLE)
             return
         current = print_defaults(first_doc)
