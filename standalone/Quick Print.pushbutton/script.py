@@ -48,7 +48,7 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v13 2026-12-05"        # shown in every window title
+VERSION = u"v14 2026-12-05"        # shown in every window title
 TITLE = u"Batch Export PDF / DWG / Print - " + VERSION
 QP_TITLE = u"Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
@@ -1074,16 +1074,27 @@ def choose_name_pattern(doc, config):
             pattern = text.strip()
 
 
+FILE_NAMES_BUTTON = u"File names (sheet parameters)"
+
+
 def choose_options(doc):
     config = script.get_config()
-    picked, switches = forms.CommandSwitchWindow.show(
-        [u"Next"],
-        switches={u"PDF": config.get_option("pdf", True),
-                  u"DWG (CAD)": config.get_option("dwg", True),
-                  u"Print": config.get_option("send_to_printer", False)},
-        message=u"What should be made? (switch on / off, then Next)")
-    if not picked:
-        return None
+    switches = {u"PDF": config.get_option("pdf", True),
+                u"DWG (CAD)": config.get_option("dwg", True),
+                u"Print": config.get_option("send_to_printer", False)}
+    name_set = False
+    while True:
+        picked, switches = forms.CommandSwitchWindow.show(
+            [u"Next", FILE_NAMES_BUTTON], switches=switches,
+            message=u"What should be made? (switch on / off, then Next)   "
+                    u"File names now: {}".format(config.get_option(
+                        "name_pattern", DEFAULT_NAME_PATTERN)))
+        if not picked:
+            return None
+        if picked != FILE_NAMES_BUTTON:
+            break
+        if choose_name_pattern(doc, config):
+            name_set = True
     want_pdf = bool(switches.get(u"PDF"))
     want_dwg = bool(switches.get(u"DWG (CAD)"))
     want_print = bool(switches.get(u"Print"))
@@ -1101,7 +1112,9 @@ def choose_options(doc):
         if not settings["pdf_mode"]:
             return None
     if want_pdf or want_dwg:
-        settings["name_pattern"] = choose_name_pattern(doc, config)
+        settings["name_pattern"] = config.get_option(
+            "name_pattern", DEFAULT_NAME_PATTERN) if name_set \
+            else choose_name_pattern(doc, config)
         if not settings["name_pattern"]:
             return None
     if want_dwg:
