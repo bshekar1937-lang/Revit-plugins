@@ -40,7 +40,7 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v12 2026-12-05"        # shown in every window title
+VERSION = u"v13 2026-12-05"        # shown in every window title
 TITLE = u"Batch Export PDF / DWG / Print - " + VERSION
 QP_TITLE = u"Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
@@ -1040,10 +1040,10 @@ def choose_name_pattern(doc, config):
             NAME_PATTERN[0] = pattern
             example = u"\n\nNow gives:  {}.pdf  (sheet {})".format(
                 view_file_name(sheets[0]), sheets[0].SheetNumber)
-        answer = forms.alert(
-            u"PDF / DWG file names:\n\n    {}{}".format(pattern, example),
-            title=TITLE, options=[u"Use this", u"Build from sheet parameters",
-                                  u"Type pattern", u"Cancel"])
+        answer = forms.CommandSwitchWindow.show(
+            [u"Use this", u"Build from sheet parameters", u"Type pattern"],
+            message=u"File names:  {}{}".format(
+                pattern, example.replace(u"\n\n", u"   ->   ")))
         if answer == u"Use this":
             config.name_pattern = pattern
             script.save_config()
@@ -1088,8 +1088,13 @@ def choose_options(doc):
     if want_pdf:
         settings["pdf_mode"] = pick_one(
             [PDF_PER_SHEET, PDF_PER_SET],
-            config.get_option("pdf_mode", PDF_PER_SHEET), u"PDF files:")
+            config.get_option("pdf_mode", PDF_PER_SHEET),
+            u"PDF files (file name from sheet parameters - next step):")
         if not settings["pdf_mode"]:
+            return None
+    if want_pdf or want_dwg:
+        settings["name_pattern"] = choose_name_pattern(doc, config)
+        if not settings["name_pattern"]:
             return None
     if want_dwg:
         try:
@@ -1112,9 +1117,6 @@ def choose_options(doc):
         settings["folder"] = forms.pick_folder(
             title=u"Output folder for PDF / DWG")
         if not settings["folder"]:
-            return None
-        settings["name_pattern"] = choose_name_pattern(doc, config)
-        if not settings["name_pattern"]:
             return None
     if want_print:
         if not forms.alert(
