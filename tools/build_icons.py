@@ -154,7 +154,18 @@ def icon_quick_print(d, t):
               fill=(255, 255, 255))
 
 
+def icon_copy_format(d, t):
+    # paint brush carrying blue/amber format from one schedule to another
+    sheet(d, t, 4, 8, 44, 52, cols=2, rows=3)
+    sheet(d, t, 48, 40, 92, 88, cols=2, rows=3)
+    box(d, 52, 56, 88, 64, fill=AMBER, r=1)
+    line(d, [(24, 62), (40, 80), (56, 84)], t["ink"], 3)
+    box(d, 14, 54, 34, 66, fill=AMBER, outline=t["ink"], w=2, r=2)
+    line(d, [(24, 66), (24, 84)], t["ink"], 5)
+
+
 ICONS = {
+    "Copy Format": icon_copy_format,
     "Panel Tools": icon_panel_tools,
     "Template Editor": icon_template_editor,
     "Schedule Manager": icon_schedule_manager,

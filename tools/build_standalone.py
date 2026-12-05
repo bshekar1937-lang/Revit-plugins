@@ -45,6 +45,10 @@ SIMPLE = [
      "Applies the MDB schedule review: headings, location, voltage, IP, "
      "incomer busbar cells, alignment, blank spare/space rows, fault duty.",
      "review", "show_menu()"),
+    ("Copy Format", "Copy\\nFormat",
+     "Make DB / SMDB panel schedules look like your MDB one: fonts, text "
+     "colours, fills, alignment, borders - contents and formulas unchanged.",
+     "formatcopy", "run()"),
     ("Batch Export", "Batch\\nExport",
      "JR Tools - one window: models (ACC or files), links, sheet sets, "
      "PDF / DWG / print, file names from parameters, live preview.",
