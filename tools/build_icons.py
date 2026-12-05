@@ -128,6 +128,20 @@ def icon_review_fixes(d, t):
     line(d, [(60, 72), (68, 80), (82, 62)], (255, 255, 255), 6)
 
 
+def icon_batch_export(d, t):
+    # stack of sheets with a blue export arrow and red/blue file tabs
+    for k in (2, 1, 0):
+        o = k * 6
+        box(d, 8 + o, 6 + o, 52 + o, 66 + o, fill=t["paper"],
+            outline=t["ink"], w=3, r=3)
+    for y in (32, 42, 52, 62):
+        line(d, [(26, y), (54, y)], t["line"], 2)
+    box(d, 58, 46, 90, 62, fill=RED, r=3)
+    box(d, 58, 68, 90, 84, fill=BLUE, r=3)
+    line(d, [(40, 84), (52, 84)], BLUE, 5)
+    line(d, [(46, 78), (52, 84), (46, 90)], BLUE, 5)
+
+
 ICONS = {
     "Panel Tools": icon_panel_tools,
     "Template Editor": icon_template_editor,
@@ -136,6 +150,7 @@ ICONS = {
     "Bulk Delete Templates": icon_bulk_delete,
     "Load Calcs": icon_load_calcs,
     "MDB Review Fixes": icon_review_fixes,
+    "Batch Export": icon_batch_export,
 }
 
 FOLDERS = [
