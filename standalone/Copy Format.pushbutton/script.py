@@ -60,13 +60,14 @@ __doc__ = "Make DB / SMDB panel schedules look like your MDB one: fonts, text co
 # Revit 2024, pyRevit (IronPython or CPython engine).
 # =============================================================================
 
+import difflib
 import re
 
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v8 (re-apply to schedules)"
+VERSION = u"2026-12-06 v9 (same colours by meaning)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -286,6 +287,57 @@ def body_headings(data):
     return found
 
 
+# Labels that mean the same thing in different wording, so they get the
+# same colours: (key, words that must all be in the label - letters and
+# digits only, lower case). First match wins.
+SAME_MEANING = [
+    (u"tdl", (u"diversifiedload",)),
+    (u"odf", (u"diversityfactor",)),
+    (u"mdl", (u"maximumdemand",)), (u"mdl", (u"maxdemand",)),
+    (u"mdl", (u"mdl",)),
+    (u"perphase", (u"loadperphase",)),
+    (u"tcl", (u"connectedload", u"total")), (u"tcl", (u"tcl",)),
+    (u"df", (u"demandfactor",)),
+    (u"busbar", (u"busbar",)), (u"spd", (u"spd",)),
+    (u"fedfrom", (u"fedfrom",)), (u"fedfrom", (u"suppliedfrom",)),
+    (u"ways", (u"ways",)), (u"ip", (u"iprating",)), (u"ip", (u"ingress",)),
+    (u"voltage", (u"voltage",)), (u"tag", (u"tagno",)),
+]
+CLOSE_TEXT = 0.8           # 0..1 - how alike two labels must be otherwise
+
+
+def meaning(text):
+    for key, words in SAME_MEANING:
+        if all(w in text for w in words):
+            return key
+    return None
+
+
+def find_alike(table, name, text):
+    """Style for text from {(section, text): style}: same text, same
+    meaning, then the closest text (CLOSE_TEXT) - same section first."""
+    if not text:
+        return None
+    for scope in (name, u"*"):
+        style = table.get((scope, text))
+        if style is not None:
+            return style
+    key = meaning(text)
+    if key:
+        for scope in (name, u"*"):
+            for (where, other), style in table.items():
+                if where == scope and meaning(other) == key:
+                    return style
+    best, best_style = CLOSE_TEXT, None
+    for (where, other), style in table.items():
+        if where != name:
+            continue
+        ratio = difflib.SequenceMatcher(None, text, other).ratio()
+        if ratio >= best:
+            best, best_style = ratio, style
+    return best_style
+
+
 # =============================================================================
 # Source: every look worth copying, indexed several ways
 # =============================================================================
@@ -347,6 +399,7 @@ class Source(object):
                         label = label_left(section, r, c)
                         if label:
                             self.by_label.setdefault((name, label), style)
+                            self.by_label.setdefault((u"*", label), style)
                     if name == "Body" and klass != u"text" and \
                             c in headings:
                         looks = self.by_heading.setdefault(headings[c], [])
@@ -367,8 +420,7 @@ def match(source, name, section, r, c, kind, headings):
     klass = cell_class(section, r, c)
     text = norm(text_of(section, r, c))
     if text:
-        style = source.by_text.get((name, text)) or \
-            source.by_text.get((u"*", text))
+        style = find_alike(source.by_text, name, text)
         if style is not None:
             return style, u"text"
     pid = param_key(section, r, c)
@@ -378,7 +430,7 @@ def match(source, name, section, r, c, kind, headings):
             return style, u"parameter"
     if klass == u"param" and name != "Body":
         label = label_left(section, r, c)
-        style = source.by_label.get((name, label)) if label else None
+        style = find_alike(source.by_label, name, label)
         if style is not None:
             return style, u"label"
     if name == "Body" and klass != u"text" and c in headings:
