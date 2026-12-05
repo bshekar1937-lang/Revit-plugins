@@ -42,10 +42,16 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v9 2026-12-05"        # shown in every window title
+VERSION = u"v10 2026-12-05"        # shown in every window title
 TITLE = u"Batch Export PDF / DWG / Print - " + VERSION
 QP_TITLE = u"Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
+
+# PDF / DWG file names: any sheet or project information parameter in {}.
+# e.g. {Sheet Number}-{Current Revision}  ->  R04H04-...-FR-11102-T0
+# Changed in the export dialog (remembered); this is the first default.
+DEFAULT_NAME_PATTERN = u"{Sheet Number}-{Current Revision}"
+NAME_PATTERN = [DEFAULT_NAME_PATTERN]
 
 # ACC cloud links are loaded straight from ACC. Searching the PC's folders
 # for local copies of link files is slow on Autodesk Docs folders - off.
@@ -521,10 +527,77 @@ def views_of_set(doc, set_name):
         else (1, element_name(v)))
 
 
+def param_value(element, name):
+    try:
+        param = element.LookupParameter(name)
+    except Exception:
+        param = None
+    if param is None or not param.HasValue:
+        return None
+    text = param.AsString()
+    if text is None:
+        text = param.AsValueString()
+    return text
+
+
+def name_field(view, field):
+    """Value of one {field} for a sheet: built-ins, then the sheet's own
+    parameters, then Project Information. Empty when not found."""
+    key = field.strip().lower()
+    if key == u"sheet number":
+        return view.SheetNumber
+    if key == u"sheet name":
+        return view.Name
+    if key == u"model":
+        return view.Document.Title
+    if key == u"current revision":
+        try:
+            text = view.get_Parameter(
+                DB.BuiltInParameter.SHEET_CURRENT_REVISION).AsString()
+            if text is not None:
+                return text
+        except Exception:
+            pass
+    for element in (view, view.Document.ProjectInformation):
+        text = param_value(element, field.strip())
+        if text is not None:
+            return text
+    return u""
+
+
+def apply_pattern(view, pattern):
+    text = re.sub(r"\{([^{}]+)\}",
+                  lambda m: name_field(view, m.group(1)) or u"", pattern)
+    text = re.sub(r"([-_.])[-_. ]*(?=[-_.])", u"", text)  # empty fields
+    return text.strip(u" -_.")
+
+
 def view_file_name(view):
     if isinstance(view, DB.ViewSheet):
-        return safe_name(u"{} - {}".format(view.SheetNumber, view.Name))
+        try:
+            name = apply_pattern(view, NAME_PATTERN[0])
+        except Exception:
+            name = u""
+        return safe_name(name or u"{} - {}".format(view.SheetNumber,
+                                                    view.Name))
     return safe_name(element_name(view))
+
+
+def id_int(element):
+    try:
+        return element.Id.Value            # Revit 2024+
+    except Exception:
+        return element.Id.IntegerValue
+
+
+def unique_name(name, used):
+    """Same name for two sheets -> 'name (2)' for the second."""
+    final, n = name, 1
+    while final.lower() in used:
+        n += 1
+        final = u"{} ({})".format(name, n)
+    used.add(final.lower())
+    return final
 
 
 def id_list(views):
@@ -660,6 +733,8 @@ def ensure_folder(path):
 def export_model(doc, model_name, settings, result):
     root = os.path.join(settings["folder"] or u"", safe_name(model_name))
     done_pdf, done_dwg, done_print = set(), set(), set()   # once per sheet
+    used_pdf, used_dwg = set(), set()           # file names already written
+    NAME_PATTERN[0] = settings.get("name_pattern") or DEFAULT_NAME_PATTERN
     printer_ready = False
     if settings.get("print"):
         try:
@@ -686,9 +761,13 @@ def export_model(doc, model_name, settings, result):
                 batches = [(safe_name(u"{} - {}".format(model_name, label)),
                             views)]
             else:
-                batches = [(view_file_name(v), [v]) for v in views
-                           if view_file_name(v) not in done_pdf]
-                done_pdf.update(name for name, _ in batches)
+                batches = []
+                for v in views:
+                    if id_int(v) in done_pdf:
+                        continue
+                    done_pdf.add(id_int(v))
+                    batches.append((unique_name(view_file_name(v), used_pdf),
+                                    [v]))
             for file_name, batch in batches:
                 try:
                     if doc.Export(folder, id_list(batch),
@@ -705,10 +784,10 @@ def export_model(doc, model_name, settings, result):
             folder = ensure_folder(os.path.join(root, u"DWG"))
             options = dwg_options(doc, settings["dwg_setup"])
             for view in views:
-                file_name = view_file_name(view)
-                if file_name in done_dwg:
+                if id_int(view) in done_dwg:
                     continue
-                done_dwg.add(file_name)
+                done_dwg.add(id_int(view))
+                file_name = unique_name(view_file_name(view), used_dwg)
                 try:
                     if doc.Export(folder, file_name, id_list([view]),
                                   options):
@@ -722,10 +801,10 @@ def export_model(doc, model_name, settings, result):
         # ---- PRINT --------------------------------------------------------
         if printer_ready:
             for view in views:          # one job per sheet keeps the order
-                file_name = view_file_name(view)
-                if file_name in done_print:
+                if id_int(view) in done_print:
                     continue
-                done_print.add(file_name)
+                done_print.add(id_int(view))
+                file_name = view_file_name(view)
                 try:
                     doc.Print(view_set([view]), True)
                     result["printed"] += 1
@@ -864,6 +943,37 @@ def choose_printer(doc, config):
     return {"printer": printer, "print_setting": setting, "copies": copies}
 
 
+def choose_name_pattern(doc, config):
+    """File name pattern with a live example from the model's first sheet."""
+    pattern = config.get_option("name_pattern", DEFAULT_NAME_PATTERN) or \
+        DEFAULT_NAME_PATTERN
+    sheets = all_sheets(doc)
+    while True:
+        example = u""
+        if sheets:
+            NAME_PATTERN[0] = pattern
+            example = u"\n\nNow gives:  {}.pdf  (sheet {})".format(
+                view_file_name(sheets[0]), sheets[0].SheetNumber)
+        answer = forms.alert(
+            u"PDF / DWG file names:\n\n    {}{}\n\nUse any sheet or Project "
+            u"Information parameter in {{ }}, e.g. {{Sheet Number}}, "
+            u"{{Current Revision}}, {{Sheet Name}}, {{Model}}.".format(
+                pattern, example),
+            title=TITLE, options=[u"Use this", u"Change", u"Cancel"])
+        if answer == u"Use this":
+            config.name_pattern = pattern
+            script.save_config()
+            return pattern
+        if answer != u"Change":
+            return None
+        text = forms.ask_for_string(
+            default=pattern, title=TITLE,
+            prompt=u"File name pattern - parameters in { }, e.g. "
+                   u"{Sheet Number}-{Current Revision}")
+        if text:
+            pattern = text.strip()
+
+
 def choose_options(doc):
     config = script.get_config()
     picked, switches = forms.CommandSwitchWindow.show(
@@ -910,6 +1020,9 @@ def choose_options(doc):
         settings["folder"] = forms.pick_folder(
             title=u"Output folder for PDF / DWG")
         if not settings["folder"]:
+            return None
+        settings["name_pattern"] = choose_name_pattern(doc, config)
+        if not settings["name_pattern"]:
             return None
     if want_print:
         if not forms.alert(
@@ -1263,11 +1376,11 @@ def change_print(doc, current):
 
 
 def count_sheets(doc, sets):
-    names = set()
+    ids = set()
     for set_name in sets:
         for view in views_of_set(doc, set_name) or []:
-            names.add(view_file_name(view))
-    return len(names)
+            ids.add(id_int(view))
+    return len(ids)
 
 
 def quick_print():
