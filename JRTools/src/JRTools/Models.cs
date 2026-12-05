@@ -321,11 +321,22 @@ namespace JRTools
             ours = true;
             if (!_opened.TryGetValue(entry, out doc))
             {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
                 using (new Quiet())
                     doc = OpenBackground(entry);
+                _seconds[entry] = watch.Elapsed.TotalSeconds;
                 _opened[entry] = doc;
             }
             return doc;
+        }
+
+        readonly Dictionary<string, double> _seconds = new Dictionary<string, double>();
+
+        /// <summary>Seconds it took to open a model here (0 = already open).</summary>
+        public double Seconds(string entry)
+        {
+            double s;
+            return _seconds.TryGetValue(entry, out s) ? s : 0;
         }
 
         public bool IsOpen(string entry)

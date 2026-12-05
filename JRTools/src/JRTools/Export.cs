@@ -33,6 +33,15 @@ namespace JRTools
         public int PdfFiles, DwgFiles, Printed;
         public List<string> LinksLoaded = new List<string>();
         public List<string> Problems = new List<string>();
+        /// <summary>seconds per phase: open, links, pdf, dwg, print</summary>
+        public Dictionary<string, double> Times = new Dictionary<string, double>();
+
+        public void Clock(string phase, System.Diagnostics.Stopwatch watch)
+        {
+            double before;
+            Times.TryGetValue(phase, out before);
+            Times[phase] = before + watch.Elapsed.TotalSeconds;
+        }
     }
 
     public static class Sheets
@@ -352,6 +361,136 @@ namespace JRTools
             return e.Id.Value;
         }
 
+        // ---- fast export: one call per set, then renamed ------------------------
+        /// <summary>All sheets of a set in ONE PDF / DWG call (into a temporary
+        /// folder), then renamed to the file name pattern. Sheets that cannot be
+        /// matched to a file are exported one by one as before.</summary>
+        public static bool FastExport = true;
+
+        static string Norm(string text)
+        {
+            return Regex.Replace((text ?? "").ToLowerInvariant(), "[^0-9a-z]", "");
+        }
+
+        static string TempFolder(string folder)
+        {
+            string path = Path.Combine(folder, "_jrtools_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(path);
+            return path;
+        }
+
+        static void MoveTo(string source, string folder, string name, string ext)
+        {
+            string target = Path.Combine(folder, name + ext);
+            if (File.Exists(target))
+                File.Delete(target);
+            File.Move(source, target);
+        }
+
+        /// <summary>Exported files -> sheets by sheet number.</summary>
+        static Dictionary<long, string> SheetFiles(string tmp, string ext, List<ViewSheet> sheets,
+                                                   Func<string, IEnumerable<string>> parts)
+        {
+            var byNorm = new Dictionary<string, List<ViewSheet>>();
+            foreach (ViewSheet sheet in sheets)
+            {
+                string key = Norm(sheet.SheetNumber);
+                if (!byNorm.ContainsKey(key)) byNorm[key] = new List<ViewSheet>();
+                byNorm[key].Add(sheet);
+            }
+            var found = new Dictionary<long, string>();
+            foreach (string file in Directory.GetFiles(tmp, "*" + ext))
+            {
+                string stem = Path.GetFileNameWithoutExtension(file);
+                List<ViewSheet> hits = null;
+                foreach (string part in parts(stem))
+                    if (byNorm.TryGetValue(Norm(part), out hits) && hits.Count == 1)
+                        break;
+                    else
+                        hits = null;
+                if (hits == null)
+                {
+                    string text = Norm(stem);
+                    string best = byNorm.Keys.Where(k => k != "" && text.Contains(k))
+                        .OrderByDescending(k => k.Length).FirstOrDefault();
+                    hits = best != null ? byNorm[best] : null;
+                }
+                if (hits != null && hits.Count == 1 && !found.ContainsKey(IdOf(hits[0])))
+                    found[IdOf(hits[0])] = file;
+            }
+            return found;
+        }
+
+        static List<ViewSheet> FastPdf(Document doc, string folder, List<ViewSheet> sheets,
+                                       string pattern, HashSet<string> used, ModelResult result)
+        {
+            string tmp = TempFolder(folder);
+            try
+            {
+                PDFExportOptions options = PdfOptions("sheets");
+                options.Combine = false;
+                TableCellCombinedParameterData cell = TableCellCombinedParameterData.Create();
+                cell.CategoryId = new ElementId(BuiltInCategory.OST_Sheets);
+                cell.ParamId = new ElementId(BuiltInParameter.SHEET_NUMBER);
+                cell.Prefix = "";
+                cell.Suffix = "";
+                cell.Separator = "";
+                options.SetNamingRule(new List<TableCellCombinedParameterData> { cell });
+                doc.Export(tmp, sheets.Select(v => v.Id).ToList(), options);
+                var files = SheetFiles(tmp, ".pdf", sheets, stem => new[] { stem });
+                var left = new List<ViewSheet>();
+                foreach (ViewSheet sheet in sheets)
+                {
+                    string file;
+                    if (!files.TryGetValue(IdOf(sheet), out file)) { left.Add(sheet); continue; }
+                    MoveTo(file, folder, Unique(FileName(sheet, pattern), used), ".pdf");
+                    result.PdfFiles++;
+                }
+                return left;
+            }
+            catch (Exception error)
+            {
+                result.Problems.Add("fast PDF export not possible (" + error.Message
+                                    + ") - sheets exported one by one");
+                return sheets;
+            }
+            finally
+            {
+                try { Directory.Delete(tmp, true); } catch (Exception) { }
+            }
+        }
+
+        static List<ViewSheet> FastDwg(Document doc, string folder, List<ViewSheet> sheets,
+                                       ExportSettings settings, HashSet<string> used, ModelResult result)
+        {
+            string tmp = TempFolder(folder);
+            try
+            {
+                doc.Export(tmp, "JRT", sheets.Select(v => v.Id).ToList(), DwgOptions(doc, settings.DwgSetup));
+                var files = SheetFiles(tmp, ".dwg", sheets,
+                    stem => stem.Split(new[] { " - " }, StringSplitOptions.None));
+                var left = new List<ViewSheet>();
+                foreach (ViewSheet sheet in sheets)
+                {
+                    string file;
+                    if (!files.TryGetValue(IdOf(sheet), out file)) { left.Add(sheet); continue; }
+                    MoveTo(file, folder, Unique(FileName(sheet, settings.Pattern), used), ".dwg");
+                    result.DwgFiles++;
+                }
+                return left;
+            }
+            catch (Exception error)
+            {
+                result.Problems.Add("fast DWG export not possible (" + error.Message
+                                    + ") - sheets exported one by one");
+                return sheets;
+            }
+            finally
+            {
+                try { Directory.Delete(tmp, true); } catch (Exception) { }
+            }
+        }
+
         // ---- one model ---------------------------------------------------------
         public static void ExportModel(Document doc, string modelName,
                                        ExportSettings settings, ModelResult result)
@@ -397,6 +536,7 @@ namespace JRTools
                 }
                 if (settings.Pdf)
                 {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
                     string folder = Path.Combine(root, "PDF");
                     Directory.CreateDirectory(folder);
                     var batches = new List<KeyValuePair<string, List<View>>>();
@@ -408,11 +548,18 @@ namespace JRTools
                     }
                     else
                     {
-                        foreach (View v in views)
-                            if (donePdf.Add(IdOf(v)))
-                                batches.Add(new KeyValuePair<string, List<View>>(
-                                    Unique(FileName(v, settings.Pattern), usedPdf),
-                                    new List<View> { v }));
+                        var todo = views.Where(v => donePdf.Add(IdOf(v))).ToList();
+                        var sheets = todo.OfType<ViewSheet>().ToList();
+                        if (FastExport && sheets.Count > 1)
+                        {
+                            var left = new HashSet<long>(FastPdf(doc, folder, sheets,
+                                settings.Pattern, usedPdf, result).Select(IdOf));
+                            todo = todo.Where(v => !(v is ViewSheet) || left.Contains(IdOf(v))).ToList();
+                        }
+                        foreach (View v in todo)
+                            batches.Add(new KeyValuePair<string, List<View>>(
+                                Unique(FileName(v, settings.Pattern), usedPdf),
+                                new List<View> { v }));
                     }
                     foreach (var batch in batches)
                     {
@@ -430,16 +577,24 @@ namespace JRTools
                                 batch.Key, error.Message));
                         }
                     }
+                    result.Clock("pdf", watch);
                 }
                 if (settings.Dwg)
                 {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
                     string folder = Path.Combine(root, "DWG");
                     Directory.CreateDirectory(folder);
-                    DWGExportOptions options = DwgOptions(doc, settings.DwgSetup);
-                    foreach (View view in views)
+                    var todo = views.Where(v => doneDwg.Add(IdOf(v))).ToList();
+                    var sheets = todo.OfType<ViewSheet>().ToList();
+                    if (FastExport && sheets.Count > 1)
                     {
-                        if (!doneDwg.Add(IdOf(view)))
-                            continue;
+                        var left = new HashSet<long>(FastDwg(doc, folder, sheets, settings,
+                            usedDwg, result).Select(IdOf));
+                        todo = todo.Where(v => !(v is ViewSheet) || left.Contains(IdOf(v))).ToList();
+                    }
+                    DWGExportOptions options = DwgOptions(doc, settings.DwgSetup);
+                    foreach (View view in todo)
+                    {
                         string name = Unique(FileName(view, settings.Pattern),
                                              usedDwg);
                         try
@@ -456,9 +611,11 @@ namespace JRTools
                                                               name, error.Message));
                         }
                     }
+                    result.Clock("dwg", watch);
                 }
                 if (printerReady)
                 {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
                     foreach (View view in views)    // one job per sheet keeps order
                     {
                         if (!donePrint.Add(IdOf(view)))
@@ -476,6 +633,7 @@ namespace JRTools
                                 FileName(view, settings.Pattern), error.Message));
                         }
                     }
+                    result.Clock("print", watch);
                 }
             }
         }
@@ -506,12 +664,16 @@ namespace JRTools
                     {
                         bool ours;
                         Document doc = opener.Get(entry, out ours);
+                        result.Times["open"] = opener.Seconds(entry);
                         if (!ours)
                             result.Problems.Add("already open in Revit - used as "
                                 + "it is (links not changed)");
                         else
-                            result.LinksLoaded = Links.Apply(doc, skipLinks,
-                                                             result.Problems);
+                        {
+                            var watch = System.Diagnostics.Stopwatch.StartNew();
+                            result.LinksLoaded = Links.Apply(doc, skipLinks, result.Problems);
+                            result.Clock("links", watch);
+                        }
                         progress.Update(i, entries.Count, string.Format(
                             "Model {0} of {1}: {2} - exporting...", i + 1,
                             entries.Count, result.Model));
@@ -534,6 +696,14 @@ namespace JRTools
                 progress.Close();
             }
             return results;
+        }
+
+        static string Duration(double seconds)
+        {
+            if (seconds <= 0)
+                return "-";
+            int s = (int)Math.Round(seconds);
+            return string.Format("{0}:{1:00}", s / 60, s % 60);
         }
 
         public static string Report(List<ModelResult> results,
@@ -562,6 +732,19 @@ namespace JRTools
                 foreach (string p in r.Problems)
                     sb.AppendLine("   ! " + p);
             }
+            sb.AppendLine();
+            sb.AppendLine("Where the time went (minutes:seconds):");
+            string[] phases = { "open", "links", "pdf", "dwg", "print" };
+            sb.AppendLine(string.Format("   {0,-44}{1,7}{2,7}{3,7}{4,7}{5,7}{6,8}", "Model", "Open",
+                                        "Links", "PDF", "DWG", "Print", "Total"));
+            foreach (ModelResult r in results)
+            {
+                var cells = phases.Select(k => Duration(r.Times.ContainsKey(k) ? r.Times[k] : 0)).ToList();
+                string name = r.Model.Length > 42 ? r.Model.Substring(0, 42) : r.Model;
+                sb.AppendLine(string.Format("   {0,-44}{1,7}{2,7}{3,7}{4,7}{5,7}{6,8}", name, cells[0],
+                    cells[1], cells[2], cells[3], cells[4], Duration(r.Times.Values.Sum())));
+            }
+            sb.AppendLine("   (Open includes opening by 'Read links and sheet sets'; '-' = already open)");
             sb.AppendLine();
             sb.AppendLine(string.Format("Total: {0} PDF and {1} DWG file(s), {2} "
                 + "sheet(s) printed, {3} model(s), {4} problem(s).",

@@ -44,11 +44,14 @@ __doc__ = "JR Tools - one window: models (ACC or files), links, sheet sets, PDF 
 
 import os
 import re
+import shutil
+import time
+import uuid
 
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v17 2026-12-05"        # shown in every window title
+VERSION = u"v18 2026-12-05"        # shown in every window title
 TITLE = u"JR Tools - Batch Export / Print - " + VERSION
 QP_TITLE = u"JR Tools - Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
@@ -74,6 +77,10 @@ GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
 CLOUD_REGIONS = [u"US", u"EMEA", u"AUS", u"CAN", u"DEU", u"IND", u"JPN",
                  u"GBR"]
 ALL_SHEETS = u"(All sheets in the model)"
+# Fast export: all sheets of a set in ONE PDF call and ONE DWG call (into a
+# temporary folder), then renamed to the file name pattern. Sheets that
+# cannot be matched to a file are exported one by one as before.
+FAST_EXPORT = True
 DWG_DEFAULT = u"(Revit default DWG settings)"
 PDF_PER_SHEET = u"One PDF per sheet"
 PDF_PER_SET = u"One combined PDF per sheet set"
@@ -766,11 +773,126 @@ def ensure_folder(path):
 # =============================================================================
 # Export one model
 # =============================================================================
+def _norm(text):
+    return re.sub(r"[^0-9a-z]", u"", (text or u"").lower())
+
+
+def _temp_folder(folder):
+    path = os.path.join(folder, u"_jrtools_" + uuid.uuid4().hex[:8])
+    os.makedirs(path)
+    return path
+
+
+def _move(source, folder, name, ext):
+    """Move an exported file to folder\name.ext (replacing an old one)."""
+    target = os.path.join(folder, name + ext)
+    if os.path.exists(target):
+        os.remove(target)
+    shutil.move(source, target)
+
+
+def _sheet_files(tmp, ext, sheets, splitter):
+    """Map files exported in tmp to sheets by sheet number:
+    {sheet id: file path}. Files that match no sheet (or more than one
+    sheet) are left out."""
+    by_norm = {}
+    for sheet in sheets:
+        by_norm.setdefault(_norm(sheet.SheetNumber), []).append(sheet)
+    found = {}
+    for name in os.listdir(tmp):
+        if not name.lower().endswith(ext):
+            continue
+        stem = name[:-len(ext)]
+        hits = []
+        for part in splitter(stem):
+            hits = by_norm.get(_norm(part), [])
+            if len(hits) == 1:
+                break
+        if len(hits) != 1:          # longest sheet number inside the name
+            text = _norm(stem)
+            best = sorted((k for k in by_norm if k and k in text),
+                          key=len, reverse=True)
+            hits = by_norm[best[0]] if best else []
+        if len(hits) == 1 and id_int(hits[0]) not in found:
+            found[id_int(hits[0])] = os.path.join(tmp, name)
+    return found
+
+
+def fast_pdf(doc, folder, sheets, used, result):
+    """One PDF call for many sheets (one file each), named after the sheet
+    number, then renamed. Returns the sheets still to export."""
+    tmp = _temp_folder(folder)
+    try:
+        options = pdf_options(u"sheets")
+        options.Combine = False
+        from System.Collections.Generic import List
+        rule = List[DB.TableCellCombinedParameterData]()
+        cell = DB.TableCellCombinedParameterData.Create()
+        cell.CategoryId = DB.ElementId(DB.BuiltInCategory.OST_Sheets)
+        cell.ParamId = DB.ElementId(DB.BuiltInParameter.SHEET_NUMBER)
+        for prop in ("Prefix", "Suffix", "Separator"):
+            try:
+                setattr(cell, prop, u"")
+            except Exception:
+                pass
+        rule.Add(cell)
+        options.SetNamingRule(rule)
+        doc.Export(tmp, id_list(sheets), options)
+        files = _sheet_files(tmp, u".pdf", sheets, lambda stem: [stem])
+        left = []
+        for sheet in sheets:
+            path = files.get(id_int(sheet))
+            if path is None:
+                left.append(sheet)
+                continue
+            _move(path, folder, unique_name(view_file_name(sheet), used),
+                  u".pdf")
+            result["pdf"] += 1
+        return left
+    except Exception as error:
+        result["problems"].append(u"fast PDF export not possible ({}) - "
+                                  u"sheets exported one by one".format(error))
+        return [s for s in sheets]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def fast_dwg(doc, folder, sheets, setup, used, result):
+    """One DWG call for many sheets (merged views = one file per sheet),
+    then renamed. Returns the sheets still to export."""
+    tmp = _temp_folder(folder)
+    try:
+        doc.Export(tmp, u"JRT", id_list(sheets), dwg_options(doc, setup))
+        files = _sheet_files(tmp, u".dwg", sheets,
+                             lambda stem: stem.split(u" - "))
+        left = []
+        for sheet in sheets:
+            path = files.get(id_int(sheet))
+            if path is None:
+                left.append(sheet)
+                continue
+            _move(path, folder, unique_name(view_file_name(sheet), used),
+                  u".dwg")
+            result["dwg"] += 1
+        return left
+    except Exception as error:
+        result["problems"].append(u"fast DWG export not possible ({}) - "
+                                  u"sheets exported one by one".format(error))
+        return [s for s in sheets]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _clock(result, key, started):
+    result["time"][key] = result["time"].get(key, 0.0) + time.time() - started
+
+
 def export_model(doc, model_name, settings, result):
     root = os.path.join(settings["folder"] or u"", safe_name(model_name))
     done_pdf, done_dwg, done_print = set(), set(), set()   # once per sheet
     used_pdf, used_dwg = set(), set()           # file names already written
     NAME_PATTERN[0] = settings.get("name_pattern") or DEFAULT_NAME_PATTERN
+    result.setdefault("time", {})
     printer_ready = False
     if settings.get("print"):
         try:
@@ -779,7 +901,11 @@ def export_model(doc, model_name, settings, result):
         except Exception as error:
             result["problems"].append(u"printer '{}' could not be set up: {}"
                                       .format(settings["printer"], error))
-    for set_name in settings["sets"]:
+    sets = list(settings["sets"])
+    if settings.get("all_sheets_when_missing") and \
+            all(views_of_set(doc, n) is None for n in sets):
+        sets = [ALL_SHEETS]
+    for set_name in sets:
         views = views_of_set(doc, set_name)
         if views is None:
             result["problems"].append(u"sheet set '{}' not in this model"
@@ -791,19 +917,24 @@ def export_model(doc, model_name, settings, result):
             continue
         # ---- PDF ----------------------------------------------------------
         if settings["pdf"]:
+            started = time.time()
             folder = ensure_folder(os.path.join(root, u"PDF"))
             if settings["pdf_mode"] == PDF_PER_SET:
                 label = u"All sheets" if set_name == ALL_SHEETS else set_name
                 batches = [(safe_name(u"{} - {}".format(model_name, label)),
                             views)]
             else:
-                batches = []
-                for v in views:
-                    if id_int(v) in done_pdf:
-                        continue
+                todo = [v for v in views if id_int(v) not in done_pdf]
+                for v in todo:
                     done_pdf.add(id_int(v))
-                    batches.append((unique_name(view_file_name(v), used_pdf),
-                                    [v]))
+                sheets = [v for v in todo if isinstance(v, DB.ViewSheet)]
+                if FAST_EXPORT and len(sheets) > 1:
+                    left = set(id_int(v) for v in
+                               fast_pdf(doc, folder, sheets, used_pdf, result))
+                    todo = [v for v in todo if id_int(v) in left
+                            or not isinstance(v, DB.ViewSheet)]
+                batches = [(unique_name(view_file_name(v), used_pdf), [v])
+                           for v in todo]
             for file_name, batch in batches:
                 try:
                     if doc.Export(folder, id_list(batch),
@@ -815,14 +946,23 @@ def export_model(doc, model_name, settings, result):
                 except Exception as error:
                     result["problems"].append(u"PDF {}: {}".format(
                         file_name, error))
+            _clock(result, "pdf", started)
         # ---- DWG ----------------------------------------------------------
         if settings["dwg"]:
+            started = time.time()
             folder = ensure_folder(os.path.join(root, u"DWG"))
+            todo = [v for v in views if id_int(v) not in done_dwg]
+            for v in todo:
+                done_dwg.add(id_int(v))
+            sheets = [v for v in todo if isinstance(v, DB.ViewSheet)]
+            if FAST_EXPORT and len(sheets) > 1:
+                left = set(id_int(v) for v in fast_dwg(
+                    doc, folder, sheets, settings["dwg_setup"], used_dwg,
+                    result))
+                todo = [v for v in todo if id_int(v) in left
+                        or not isinstance(v, DB.ViewSheet)]
             options = dwg_options(doc, settings["dwg_setup"])
-            for view in views:
-                if id_int(view) in done_dwg:
-                    continue
-                done_dwg.add(id_int(view))
+            for view in todo:
                 file_name = unique_name(view_file_name(view), used_dwg)
                 try:
                     if doc.Export(folder, file_name, id_list([view]),
@@ -834,8 +974,10 @@ def export_model(doc, model_name, settings, result):
                 except Exception as error:
                     result["problems"].append(u"DWG {}: {}".format(
                         file_name, error))
+            _clock(result, "dwg", started)
         # ---- PRINT --------------------------------------------------------
         if printer_ready:
+            started = time.time()
             for view in views:          # one job per sheet keeps the order
                 if id_int(view) in done_print:
                     continue
@@ -847,6 +989,7 @@ def export_model(doc, model_name, settings, result):
                 except Exception as error:
                     result["problems"].append(u"print {}: {}".format(
                         file_name, error))
+            _clock(result, "print", started)
 
 
 # =============================================================================
@@ -1494,6 +1637,7 @@ class Opener(object):
     def __init__(self, keep_links=False):
         self.already_open = open_docs_by_path()
         self.opened = {}            # path -> document opened by this script
+        self.seconds = {}           # path -> seconds it took to open
         self.keep_links = keep_links
 
     def get(self, path):
@@ -1501,8 +1645,10 @@ class Opener(object):
         if key in self.already_open:
             return self.already_open[key], False
         if path not in self.opened:
+            started = time.time()
             with Quiet():
                 self.opened[path] = open_background(path, self.keep_links)
+            self.seconds[path] = time.time() - started
         return self.opened[path], True
 
     def close(self, path):
@@ -1529,17 +1675,20 @@ def process(paths, settings, opener, skip_links):
             progress.update_progress(index, len(paths))
             name = model_name(path)
             result = {"model": name, "pdf": 0, "dwg": 0, "printed": 0,
-                      "links": [], "problems": []}
+                      "links": [], "problems": [], "time": {}}
             results.append(result)
             try:
                 doc, ours = opener.get(path)
+                result["time"]["open"] = opener.seconds.get(path, 0.0)
                 if not ours:
                     result["problems"].append(
                         u"already open in Revit - used as it is (links "
                         u"not changed)")
                 else:
+                    started = time.time()
                     result["links"] = apply_links(doc, skip_links,
                                                  result["problems"], path)
+                    _clock(result, "links", started)
                 export_model(doc, name, settings, result)
             except Exception as error:
                 result["problems"].append(u"failed: {}".format(error))
@@ -1698,6 +1847,13 @@ def quick_print():
                     details.strip().split(u"\n")[-1], title=QP_TITLE)
 
 
+def duration(seconds):
+    if not seconds:
+        return u"-"
+    seconds = int(round(seconds))
+    return u"{}:{:02d}".format(seconds // 60, seconds % 60)
+
+
 def report(results, settings, link_mode):
     output.print_md(u"## JR Tools - Batch export {} - {} model(s)".format(
         VERSION, len(results)))
@@ -1717,6 +1873,24 @@ def report(results, settings, link_mode):
     output.print_table(rows, columns=[u"Model", u"PDF files", u"DWG files",
                                       u"Sheets printed", u"Links loaded",
                                       u"Problems"])
+    output.print_md(u"### Where the time went (minutes:seconds)")
+    phases = [(u"Open", "open"), (u"Links", "links"), (u"PDF", "pdf"),
+              (u"DWG", "dwg"), (u"Print", "print")]
+    time_rows = []
+    for r in results:
+        times = r.get("time", {})
+        time_rows.append([r["model"]] + [duration(times.get(k)) for _, k in
+                                         phases] +
+                         [duration(sum(times.values()))])
+    if len(results) > 1:
+        time_rows.append([u"TOTAL"] + [duration(sum(r.get("time", {}).get(
+            k, 0) for r in results)) for _, k in phases] + [duration(sum(
+                sum(r.get("time", {}).values()) for r in results))])
+    output.print_table(time_rows, columns=[u"Model"] + [p for p, _ in phases]
+                       + [u"Total"])
+    output.print_md(u"Open = time to open the model in the background "
+                    u"(also when it was opened by 'Read links and sheet "
+                    u"sets'); '-' = it was already open in Revit.")
     for r in results:
         if r["problems"]:
             output.print_md(u"### {}".format(r["model"]))
