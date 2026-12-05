@@ -112,6 +112,7 @@ from pyrevit import forms, revit, script
 
 doc = revit.doc
 output = script.get_output()
+VERSION = u"2026-12-05 v3 (one heading colour)"
 TITLE = "MDB Review Fixes"
 
 
@@ -924,7 +925,7 @@ class ManualCheck(object):
 
 
 def colour(data, note, template=None):
-    count = 0
+    count, headings, refused, last_error = 0, 0, 0, None
     manual = ManualCheck(template)
     line = common_line_style(data) if FOOTER_SAME_LINES else None
     body_load = columns_for(body_columns_by_heading(data), LOAD_SUB_KEYS)
@@ -1005,9 +1006,19 @@ def colour(data, note, template=None):
                 try:
                     if paint(section, r, c, fill, text, bold, border):
                         count += 1
-                except Exception:
-                    pass
-    note(u"{} cell(s) coloured".format(count))
+                        if kind == "heading":
+                            headings += 1
+                    else:
+                        refused += 1
+                except Exception as error:
+                    refused += 1
+                    last_error = error
+    note(u"{} cell(s) coloured, {} of them headings in {}".format(
+        count, headings, HEADING_FILL))
+    if refused:
+        note(u"{} cell(s) could not be coloured - Revit does not allow a "
+             u"style change there{}".format(
+                 refused, u" ({})".format(last_error) if last_error else u""))
 
 
 def add_incoming_title(data, cells, note, missing):
@@ -1180,6 +1191,7 @@ def run_templates():
         raise
     report(u"Templates fixed: {}".format(len(chosen)), log, problems)
     forms.alert(
+        u"Version " + VERSION + u"\n\n"
         u"{} template(s) fixed, {} panel schedule(s) updated from them.\n\n"
         u"{} change(s), {} item(s) to check - see the output window."
         .format(len(chosen), reapplied, len(log), len(problems)),
@@ -1609,6 +1621,7 @@ def run_schedules():
 # =============================================================================
 def report(title, log, problems):
     output.print_md(u"## " + title)
+    output.print_md(u"*Script version: {}*".format(VERSION))
     for line in log:
         output.print_md(u"- " + line)
     if problems:
