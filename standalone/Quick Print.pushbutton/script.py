@@ -50,7 +50,7 @@ import re
 from Autodesk.Revit import DB
 from pyrevit import HOST_APP, forms, revit, script
 
-VERSION = u"v7 2026-12-05"        # shown in every window title
+VERSION = u"v8 2026-12-05"        # shown in every window title
 TITLE = u"Batch Export PDF / DWG / Print - " + VERSION
 QP_TITLE = u"Quick Print - " + VERSION
 PRINT_CURRENT = u"(Model's current print setting)"
@@ -61,6 +61,11 @@ SEARCH_LOCAL_COPIES = False
 CLOUD_PREFIX = u"ACC|"      # cloud model entry: ACC|name|region|project|model
 SOURCE_FILES = u"Model files (.rvt on this PC / ACCDocs)"
 SOURCE_CLOUD = u"ACC cloud models - opened from ACC, links load from ACC"
+CLOUD_PASTE = u"Paste an ACC link (new model)"
+CLOUD_SAVED = u"Choose from ACC models used before"
+# ACC data regions tried in this order when a link is resolved
+CLOUD_REGIONS = [u"US", u"EMEA", u"AUS", u"CAN", u"DEU", u"IND", u"JPN",
+                 u"GBR"]
 ALL_SHEETS = u"(All sheets in the model)"
 DWG_DEFAULT = u"(Revit default DWG settings)"
 PDF_PER_SHEET = u"One PDF per sheet"
@@ -853,14 +858,142 @@ def run():
                     details.strip().split(u"\n")[-1], title=TITLE)
 
 
+def unquote(text):
+    try:
+        from urllib import unquote as _unquote          # IronPython 2.7
+    except ImportError:
+        from urllib.parse import unquote as _unquote    # CPython 3
+    return _unquote(text)
+
+
+def parse_acc_link(link):
+    """ACC / BIM 360 web link -> (project id guid, folder urn) or None.
+    Works with links copied from the browser address bar while the model's
+    folder or the model itself is shown in ACC Docs."""
+    text = unquote(unquote((link or u"").strip()))
+    project = re.search(r"projects/(?:b\.)?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+                        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", text)
+    folder = re.search(r"(urn:adsk\.wipprod:fs\.folder:co\.[A-Za-z0-9_-]+)",
+                       text)
+    if not project or not folder:
+        return None
+    return project.group(1).lower(), folder.group(1)
+
+
+def guid_pair(result):
+    """{'...project...': guid, '...model...': guid} -> (project, model)."""
+    project = model = None
+    try:
+        pairs = [(k, result[k]) for k in result.Keys]
+    except Exception:
+        try:
+            pairs = list(result.items())
+        except Exception:
+            pairs = []
+    for key, value in pairs:
+        low = u"{}".format(key).lower()
+        if u"project" in low:
+            project = u"{}".format(value)
+        elif u"model" in low:
+            model = u"{}".format(value)
+    if not (project and model) and len(pairs) == 2:
+        project, model = (u"{}".format(v) for _, v in pairs)
+    return project, model
+
+
+def resolve_acc_model(project_id, folder_urn, name):
+    """ACC project + folder + model name -> cloud entry, or (None, reason).
+    Revit looks the model up on ACC; nothing is downloaded here."""
+    names = [name]
+    if name.lower().endswith(u".rvt"):
+        names.append(name[:-4])
+    else:
+        names.insert(0, name + u".rvt")
+    reason = u"not found"
+    for region in CLOUD_REGIONS:
+        for pid in (u"b." + project_id, project_id):
+            for model_name_try in names:
+                try:
+                    result = app().GetCloudGUIDsByCloudModelInfo(
+                        region, pid, folder_urn, model_name_try)
+                except Exception as error:
+                    reason = u"{}".format(error)
+                    continue
+                project, model = guid_pair(result)
+                if project and model and not project.startswith(u"0000") \
+                        and not model.startswith(u"0000"):
+                    label = model_name_try[:-4] if model_name_try.lower() \
+                        .endswith(u".rvt") else model_name_try
+                    return u"|".join([u"ACC", label.replace(u"|", u"_"),
+                                      region, project, model]), None
+    return None, reason
+
+
+def remember_cloud(entry):
+    config = script.get_config()
+    entries = [e for e in (config.get_option("cloud_models", u"") or u"")
+               .split(u";;") if is_cloud(e) and len(e.split(u"|")) == 5]
+    if doc_key(entry) not in set(doc_key(e) for e in entries):
+        entries.append(entry)
+    config.cloud_models = u";;".join(entries)
+    script.save_config()
+
+
+def add_from_links():
+    """Paste ACC link(s) + model name -> cloud entries (also remembered)."""
+    added = []
+    last_link = u""
+    while True:
+        link = forms.ask_for_string(
+            default=last_link,
+            prompt=u"Paste the ACC link (browser address while the model's "
+                   u"folder - or the model - is open in ACC Docs):",
+            title=TITLE)
+        if not link:
+            break
+        parsed = parse_acc_link(link)
+        if not parsed:
+            forms.alert(u"This link has no ACC project / folder in it.\n\n"
+                        u"Open the folder that holds the model in ACC Docs "
+                        u"(acc.autodesk.com) and copy the address from the "
+                        u"browser's address bar.", title=TITLE)
+            continue
+        last_link = link
+        name = forms.ask_for_string(
+            default=u"",
+            prompt=u"Model name exactly as in ACC (e.g. R04H01-...-E.rvt). "
+                   u"The web link does not include it:",
+            title=TITLE)
+        if not name:
+            break
+        entry, reason = resolve_acc_model(parsed[0], parsed[1], name.strip())
+        if not entry:
+            forms.alert(u"Could not find '{}' in that ACC folder.\n{}\n\n"
+                        u"Check the name, that the link is the folder holding "
+                        u"the model, and that Revit is signed in to Autodesk."
+                        .format(name, reason), title=TITLE)
+            continue
+        remember_cloud(entry)
+        added.append(entry)
+        more = forms.alert(u"Added: {}\n\nAdd another model?".format(
+            cloud_parts(entry)[0]), title=TITLE, yes=True, no=True)
+        if not more:
+            break
+    return added
+
+
 def pick_cloud_models():
     entries = saved_cloud_models()
-    if not entries:
-        forms.alert(u"No ACC cloud models known yet.\n\nOpen each model "
-                    u"once in Revit from Revit Home / ACC (as you normally "
-                    u"do) and run this button while it is open - it is "
-                    u"remembered and listed here from then on.", title=TITLE)
+    options = [CLOUD_PASTE]
+    if entries:
+        options.append(CLOUD_SAVED)
+    how = forms.CommandSwitchWindow.show(
+        options, message=u"ACC cloud models: {} remembered".format(
+            len(entries)))
+    if not how:
         return []
+    if how == CLOUD_PASTE:
+        return add_from_links()
     labels = [cloud_parts(e)[0] for e in entries]
     chosen = as_list(forms.SelectFromList.show(
         labels, title=u"ACC cloud models (tick the ones to use)",
