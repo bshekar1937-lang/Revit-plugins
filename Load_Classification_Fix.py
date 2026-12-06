@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v15 (2026-12-06)"
+LC_FIX_VERSION = u"v16 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -2974,11 +2974,13 @@ class FixWindow(forms.WPFWindow):
     def on_watch(self, sender, args):
         self.watch.Stop()
         if self.handler.queue:
-            self.status(u"Revit has not run the request yet: click once in "
-                        u"the Revit view (press Esc there if a command is "
-                        u"active). If it never runs, close LC FIX and "
-                        u"SHIFT+click the LC FIX button - locked mode always "
-                        u"works.")
+            text = (u"Revit has not run the request yet: click once in "
+                    u"the Revit view (press Esc there if a command is "
+                    u"active). If it never runs, close LC FIX and "
+                    u"SHIFT+click the LC FIX button - locked mode always "
+                    u"works.")
+            self.status(text)
+            output.print_md(u"**LC FIX:** {}".format(text))
 
     def on_revit_error(self, error):
         Mouse.OverrideCursor = None
@@ -4189,7 +4191,7 @@ class SimpleWindow(forms.WPFWindow):
         self.btnGoRevit.Click += self.on_go_revit
         if floating:
             self.btnGoRevit.Visibility = System.Windows.Visibility.Collapsed
-        self.cbCat.SelectionChanged += lambda s, a: self.fill_types()
+        self.cbCat.SelectionChanged += self.on_cat
         self.chkTodo.Checked += lambda s, a: self.fill_types()
         self.chkTodo.Unchecked += lambda s, a: self.fill_types()
         self.cbLight.SelectionChanged += lambda s, a: self.Dispatcher \
@@ -4443,6 +4445,14 @@ class SimpleWindow(forms.WPFWindow):
     def ticked_rows(self):
         return [r for r in self.rows if r.type_id in self.type_ticked]
 
+    @safe
+    def on_cat(self, sender, args):
+        index = max(0, self.cbCat.SelectedIndex)
+        if TYPE_CATEGORIES[index][1] == LIGHTING_BIC and \
+                not (self.cbClass.Text or u"").strip():
+            self.cbClass.Text = self.light_target()
+        self.fill_types()
+
     def update_ticked(self):
         rows = self.ticked_rows()
         count = sum(r.count for r in rows)
@@ -4488,10 +4498,16 @@ class SimpleWindow(forms.WPFWindow):
         target = (self.cbClass.Text or u"").strip()
         rows = self.ticked_rows()
         if not rows:
-            self.status(u"Tick the family types first.")
+            forms.alert(u"Tick the family types to set first (click the "
+                        u"rows in the list).", title=TITLE)
             return
         if not target:
-            self.status(u"Pick the classification for the ticked types.")
+            forms.alert(u"Pick the load classification first:\n\nuse the "
+                        u"box next to 'Ticked types =' at the bottom (pick "
+                        u"from the list or type a new name), then click "
+                        u"Set again.", title=TITLE)
+            self.cbClass.Focus()
+            self.cbClass.IsDropDownOpen = True
             return
         items = [i for r in rows for i in r.items]
         self.set_class(items, target, u"{} type(s)".format(len(rows)))
@@ -4570,6 +4586,13 @@ class SimpleWindow(forms.WPFWindow):
                          u"CATEGORY, so {} fixture(s) of unticked types got "
                          u"it too (left empty).".format(others))
         self.status(text)
+        failed = [line for line in results if line.startswith(u"FAILED")]
+        message = text
+        if failed:
+            message += u"\n\nProblems:\n" + u"\n".join(failed[:8])
+            if len(failed) > 8:
+                message += u"\n... see the output window"
+        forms.alert(message, title=TITLE)
 
     def on_type_zoom(self, sender, args):
         row = getattr(args.OriginalSource, "DataContext", None)
