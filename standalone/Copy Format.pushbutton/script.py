@@ -66,7 +66,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v20 (brown input option, SMDB fit)"
+VERSION = u"2026-12-06 v21 (lists rebuilt schedules)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2432,7 +2432,7 @@ def reapply_step(items, targets, problems):
     if not OPTIONS.get("reapply"):
         return None
     ids = set(id_value(t.element.Id) for t in targets if t.is_template)
-    done = 0
+    done = []
     for item in items:
         if item.is_template or not valid(item.element):
             continue
@@ -2440,7 +2440,7 @@ def reapply_step(items, targets, problems):
             template_id = item.element.GetTemplate()
             if id_value(template_id) in ids:
                 item.element.GenerateInstanceFromTemplate(template_id)
-                done += 1
+                done.append(item.display)
         except Exception as error:
             problems.append(u"{}: template not re-applied - {}".format(
                 item.display, error))
@@ -2450,8 +2450,14 @@ def reapply_step(items, targets, problems):
 def report_saved(regen):
     """What Revit kept, and schedules re-applied."""
     if regen is not None:
-        output.print_md(u"**{} schedule(s) rebuilt from their template.**"
-                        .format(regen))
+        output.print_md(u"**{} schedule(s) rebuilt from their template:**"
+                        .format(len(regen)))
+        for name in regen:
+            output.print_md(u"- " + name)
+        if not regen:
+            output.print_md(u"No schedule uses the ticked template(s). Tick "
+                            u"the schedule itself (its template is then "
+                            u"changed and the schedule rebuilt).")
     bad = [(label, lost) for label, _, lost in KEPT if lost]
     if bad:
         output.print_md(u"### Not kept by Revit")
