@@ -167,8 +167,14 @@ __doc__ = (
 # Revit versions: 2023, 2024, 2025, 2026, 2027 (pyRevit, IronPython engine).
 # =============================================================================
 
-# Keeps this script's engine alive after it returns, so the MODELESS
+# Keeps this script's engine alive after it returns, so the FLOATING
 # preview panel (and its Revit actions) keep working while you use Revit.
+# INSTALL: name this file  script.py  inside the .pushbutton folder and put
+# a  bundle.yaml  next to it containing:
+#     engine:
+#       persistent: true
+# Without a persistent engine the floating panel opens but stops reacting
+# to clicks; untick "Floating panel" at start to use the classic panel.
 __persistentengine__ = True
 
 import codecs
@@ -1190,14 +1196,17 @@ class OptionItem(forms.TemplateListItem):
         return OPTION_LABELS[self.item]
 
 
-OPTION_ORDER = ("approved_only", "unconnected", "other_is_missing")
+OPTION_ORDER = ("floating", "approved_only", "unconnected",
+                "other_is_missing")
 OPTION_LABELS = {
+    "floating": "Floating panel - keep working in Revit while it is open "
+                "(untick if the panel does not react to clicks)",
     "approved_only": "Flag classifications that are not project standard "
                      "(e.g. not starting with JAC_EL)",
     "unconnected": "Also list elements not connected to any circuit",
     "other_is_missing": "Treat classification 'Other' as missing",
 }
-OPTION_DEFAULTS = ("approved_only", "unconnected")
+OPTION_DEFAULTS = ("floating", "approved_only", "unconnected")
 
 AUDIT_SYSTEMS = collect_systems()
 
@@ -2061,9 +2070,11 @@ PREVIEW_XAML = u"""
               <Button x:Name="btnSelect" Style="{StaticResource Btn}" Margin="0,0,0,6" Content="Select in model"/>
               <Button x:Name="btnZoomTo" Style="{StaticResource Btn}" Margin="0,0,0,6" Content="Zoom to element"/>
               <Button x:Name="btnSelectBranch" Style="{StaticResource Btn}" Margin="0,0,0,6" Content="Select issues below"/>
-              <Button x:Name="btnFromRevit" Style="{StaticResource Btn}" Margin="0"
+              <Button x:Name="btnFromRevit" Style="{StaticResource Btn}" Margin="0,0,0,6"
                       Content="Find Revit selection"
                       ToolTip="Select an element in Revit, then click to find it in the tree and schematic"/>
+              <CheckBox x:Name="chkFollow" IsChecked="True" Content="Show in Revit on click"
+                        ToolTip="Clicking an item (tree, schematic, 3D, fix list) selects it and zooms to it in Revit"/>
             </StackPanel>
           </Grid>
         </Border>
@@ -2510,9 +2521,14 @@ class PreviewWindow(forms.WPFWindow):
         self.roots = roots
         self.auditor = auditor
         self.loading = True
-        # Created here, inside the script's API context, as Revit requires.
+        # Floating (modeless) panels reach the model through an
+        # ExternalEvent, created here inside the API context as Revit
+        # requires. A classic (modal) panel calls the API directly.
+        self.modal = not options.get("floating", True)
         self.handler = RevitActionHandler()
-        self.revit_event = UI.ExternalEvent.Create(self.handler)
+        self.revit_event = (None if self.modal
+                            else UI.ExternalEvent.Create(self.handler))
+        self.last_followed = None
         self.issues_only = True
         self.select_after = True
         self.current = None
@@ -2634,7 +2650,16 @@ class PreviewWindow(forms.WPFWindow):
 
     # ---- Revit actions (modeless: always through the external event) ------
     def run_in_revit(self, work, busy_text):
-        """Queues work(uidoc) to run inside Revit's API context."""
+        """Runs work(uidoc) inside Revit's API context: directly in a
+        classic (modal) panel, queued through the ExternalEvent in a
+        floating one."""
+        if self.modal:
+            self.status(busy_text)
+            try:
+                work(uidoc)
+            except Exception as error:
+                self.on_revit_error(error)
+            return
         self.handler.queue.append((work, self.on_revit_error))
         self.status(busy_text + u"  (runs when Revit is idle - finish any "
                                 u"command you are in)")
@@ -3194,7 +3219,24 @@ class PreviewWindow(forms.WPFWindow):
             self.zoom_to(node_ids(node))
             args.Handled = True
 
+    def follow_ids(self, node):
+        """Elements to show in Revit for a clicked item."""
+        if node.kind in ("element", "panel"):
+            return node_ids(node)
+        if node.kind == "circuit":
+            return [child.element.Id for child in node.children
+                    if child.element is not None and shows(child,
+                                                           self.issues_only)]
+        return [n.element.Id for n in issue_nodes_below(node)
+                if level_ok(n) and category_ok(n)]
+
     def show_details(self, node):
+        if (self.chkFollow.IsChecked == True and not self.loading
+                and node is not self.last_followed):
+            self.last_followed = node
+            ids = self.follow_ids(node)
+            if ids:
+                self.zoom_to(ids)
         self.current = node
         if getattr(self, "scene_ready", False) and self.tab3d.IsSelected:
             self.update_3d_selection()
@@ -4615,9 +4657,14 @@ def main():
     options = pick_options()
     roots = audit_roots(panels)
     nodes, auditor = run_audit(roots, options)
-    # MODELESS: the panel stays open while you keep working in Revit.
     preview = PreviewWindow(nodes, auditor, roots, options)
-    preview.Show()
+    if options.get("floating", True):
+        # Floating: stays open while you keep working in Revit. Needs the
+        # persistent engine (see bundle.yaml / __persistentengine__).
+        preview.Show()
+    else:
+        # Classic: Revit waits while the panel is open; always reliable.
+        preview.ShowDialog()
 
 
 main()
