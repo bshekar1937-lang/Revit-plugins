@@ -30,6 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
+LC_FIX_VERSION = u"v3 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -1390,11 +1391,9 @@ def convert_type_parameters(items, category_names, results):
         parameter, kind = jac_parameter(item.element)
         if kind != u"Type":
             continue
-        try:
-            if doc.ParameterBindings.Contains(parameter.Definition):
-                continue          # project parameter - handled above
-        except Exception:
-            pass
+        # Still TYPE although the project parameter is INSTANCE: the family
+        # itself has it as a type parameter (often the same shared
+        # parameter) -> open the family and make it instance.
         family = item.element.Symbol.Family
         families[element_id_value(family.Id)] = (family.Id, family.Name)
     with progress_bar(TITLE + u" - converting families...") as bar:
@@ -1573,7 +1572,13 @@ def write_parameter(pairs, category_names, results):
                 doc.Regenerate()
             except Exception as error:
                 results.append(u"FAILED  parameter: {}".format(error))
+        class_names = {}
+        for _item, classification in pairs:
+            class_names[element_id_value(classification.Id)] = (
+                classification.Id, classification.Name)
         for item, classification in pairs:
+            class_id, class_name = class_names[
+                element_id_value(classification.Id)]
             element = doc.GetElement(item.element_id)
             reason = editable_reason(element) if element else u"deleted"
             if reason:
@@ -1588,9 +1593,9 @@ def write_parameter(pairs, category_names, results):
                 continue
             try:
                 if parameter.StorageType == DB.StorageType.ElementId:
-                    set_checked(parameter, classification.Id)
+                    set_checked(parameter, class_id)
                 else:
-                    set_checked(parameter, classification.Name)
+                    set_checked(parameter, class_name)
                 done += 1
                 if kind == u"Type":
                     type_written.add(item.type_label)
@@ -1613,12 +1618,16 @@ def write_connector(pairs, results, kind="class"):
     (value = classification element) or Apparent Load (value = VA), through
     the linked family parameter."""
     label = u"Load Classification" if kind == "class" else u"Apparent Load"
+    if kind == "class":
+        # ids only: element objects can go stale when families reload
+        pairs = [(item, value if isinstance(value, DB.ElementId)
+                  else value.Id) for item, value in pairs]
 
     def raw(value):
-        return value.Id if kind == "class" else va_to_internal(value)
+        return value if kind == "class" else va_to_internal(value)
 
     def key_of(value):
-        return (element_id_value(value.Id) if kind == "class"
+        return (element_id_value(value) if kind == "class"
                 else round(float(value), 3))
     by_family = {}
     skipped = 0
@@ -1854,6 +1863,9 @@ def safe(handler):
             except Exception:
                 pass
             output.print_md(u"**LC FIX error:** `{}`".format(error))
+            import traceback
+            for line in traceback.format_exc().splitlines()[-14:]:
+                output.print_md(u"`{}`".format(line.strip() or u"."))
     wrapper.__name__ = handler.__name__
     return wrapper
 
@@ -2521,6 +2533,7 @@ class FixWindow(forms.WPFWindow):
         self.revit_event = (UI.ExternalEvent.Create(self.handler)
                             if floating else None)
         self.watch = None
+        self.Title += u"   -   " + LC_FIX_VERSION
         if floating:
             self.Title += u"   (floating)"
         self.items = []
@@ -2577,6 +2590,8 @@ class FixWindow(forms.WPFWindow):
             try:
                 work(uidoc)
             except Exception as error:
+                import traceback
+                self.error_details = traceback.format_exc()
                 self.on_revit_error(error)
             finally:
                 Mouse.OverrideCursor = None
@@ -2603,9 +2618,13 @@ class FixWindow(forms.WPFWindow):
 
     def on_revit_error(self, error):
         Mouse.OverrideCursor = None
-        import traceback
         output.print_md(u"**LC FIX - failed:** `{}`".format(error))
-        output.print_code(traceback.format_exc())
+        details = getattr(self, "error_details", u"") or u""
+        self.error_details = u""
+        if details:
+            output.print_md(u"Details (please send a photo of this):")
+            for line in details.splitlines()[-14:]:
+                output.print_md(u"`{}`".format(line.strip() or u"."))
         # Re-read the model so the list shows what really happened.
         for item in self.items:
             try:
@@ -3259,8 +3278,12 @@ def fix_parameter(items, category_names):
         item.read()
     still = [i for i in typed if i.param_kind == u"Type"]
     if still:
+        # converts the families and restores the values itself
         convert_type_parameters(still, category_names, results)
-    restore_values(snapshot, results)
+        for item in typed:
+            item.read()
+    else:
+        restore_values(snapshot, results)
     return results
 
 
