@@ -1,0 +1,8 @@
+title: LC FIX
+tooltip: >-
+  Load classification fixer - step 1 finds family types without the
+  JAC_EL_Load Classsification INSTANCE parameter and adds / converts it;
+  step 2 assigns JAC_EL load classifications (parameter + connector) with
+  Level, Category, Family, Type, Panel and Status filters.
+engine:
+  persistent: true
