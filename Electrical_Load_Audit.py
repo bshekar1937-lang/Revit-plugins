@@ -28,6 +28,11 @@ __doc__ = (
 #         - its total apparent load is 0 VA            -> "NO LOAD"
 #         - its load classification is <None>          -> "NO CLASSIFICATION"
 #         - (optional) its classification is "Other"   -> also flagged
+#         - its classification is not project standard, i.e. does not
+#           start with an approved prefix (default "JAC_EL", asked at
+#           start, comma separated)        -> "NON-STANDARD CLASSIFICATION"
+#           Own card "Not JAC_EL classification" + Issue filter; the bulk
+#           fix lists the approved (JAC_EL_...) classifications first.
 #      Sub-panels / transformers that feed circuits are not flagged: their
 #      load is calculated by Revit from the elements downstream.
 #   4. Circuits are flagged when the circuit load is 0 VA or the circuit has
@@ -222,6 +227,25 @@ COL_PITCH_MM = 86.0             # left edge to left edge of tree columns
 ROW_GAP_MM = 3.0
 MAX_CHARS = 42                  # longer text lines are shortened
 LARGE_SCHEMATIC = 1500          # ask before drawing more boxes than this
+
+# Project-standard load classifications: a fixture whose classification does
+# not start with one of these prefixes is flagged "NON-STANDARD
+# CLASSIFICATION" (the prefixes can be changed when the tool starts).
+DEFAULT_APPROVED_PREFIXES = u"JAC_EL"
+APPROVED_PREFIXES = []          # filled from the options at start-up
+
+
+def is_approved_class(name):
+    if not APPROVED_PREFIXES:
+        return True
+    text = (name or u"").strip().lower()
+    return any(text.startswith(prefix.lower())
+               for prefix in APPROVED_PREFIXES)
+
+
+def approved_label():
+    return u" / ".join(APPROVED_PREFIXES) or u"approved"
+
 
 # Comments written on problem fixtures from the preview panel.
 COMMENT_TEMPLATE = u"LOAD AUDIT: {category} - {issue} - {room} - {circuit}"
@@ -670,6 +694,7 @@ ISSUE_FILTERS = (
     (None, u"All issues"),
     (u"NO LOAD", u"No apparent load"),
     (u"NO CLASSIFICATION", u"No load classification"),
+    (u"NON-STANDARD CLASSIFICATION", u"Not project-standard classification"),
     (u"CLASSIFICATION = OTHER", u"Classification = Other"),
     (u"NOT ON A CIRCUIT", u"Not on any circuit"),
 )
@@ -916,6 +941,8 @@ class Auditor(object):
               and all(name.strip().lower() == "other"
                       for name in data["classes"])):
             issues.append("CLASSIFICATION = OTHER")
+        elif not all(is_approved_class(name) for name in data["classes"]):
+            issues.append("NON-STANDARD CLASSIFICATION")
         return issues
 
     def element_node(self, element, path, circuit_label, panel_label=""):
@@ -1146,12 +1173,14 @@ class OptionItem(forms.TemplateListItem):
         return OPTION_LABELS[self.item]
 
 
-OPTION_ORDER = ("unconnected", "other_is_missing")
+OPTION_ORDER = ("approved_only", "unconnected", "other_is_missing")
 OPTION_LABELS = {
+    "approved_only": "Flag classifications that are not project standard "
+                     "(e.g. not starting with JAC_EL)",
     "unconnected": "Also list elements not connected to any circuit",
     "other_is_missing": "Treat classification 'Other' as missing",
 }
-OPTION_DEFAULTS = ("unconnected",)
+OPTION_DEFAULTS = ("approved_only", "unconnected")
 
 AUDIT_SYSTEMS = collect_systems()
 
@@ -1194,7 +1223,20 @@ def pick_options():
     if chosen is None:
         raise SystemExit
     chosen = set(chosen)
-    return dict((key, key in chosen) for key in OPTION_LABELS)
+    options = dict((key, key in chosen) for key in OPTION_LABELS)
+    del APPROVED_PREFIXES[:]
+    if options["approved_only"]:
+        text = forms.ask_for_string(
+            default=DEFAULT_APPROVED_PREFIXES,
+            prompt=u"Approved load classification prefix(es), comma "
+                   u"separated. Fixtures whose classification does not "
+                   u"start with one of them are flagged.",
+            title=TITLE + " - project standard classifications")
+        if text is None:
+            raise SystemExit
+        APPROVED_PREFIXES.extend(
+            part.strip() for part in text.split(",") if part.strip())
+    return options
 
 
 # =============================================================================
@@ -1605,7 +1647,7 @@ PREVIEW_XAML = u"""
     </Grid.RowDefinitions>
 
     <!-- Summary cards -->
-    <UniformGrid Grid.Row="0" Columns="7" Margin="0,0,0,10">
+    <UniformGrid Grid.Row="0" Columns="8" Margin="0,0,0,10">
       <Border Style="{StaticResource Card}" Margin="0,0,8,0">
         <StackPanel>
           <TextBlock x:Name="txtPanels" Style="{StaticResource StatValue}" Foreground="#1F4E9C" Text="0"/>
@@ -1637,6 +1679,13 @@ PREVIEW_XAML = u"""
         <StackPanel>
           <TextBlock x:Name="txtNoClass" Style="{StaticResource StatValue}" Foreground="#A16207" Text="0"/>
           <TextBlock Style="{StaticResource StatLabel}" Text="No load classification"/>
+        </StackPanel>
+      </Border>
+      <Border x:Name="cardNonStd" Style="{StaticResource Card}" Margin="0,0,8,0" Background="#FFF7ED" BorderBrush="#FDBA74"
+              Cursor="Hand" ToolTip="Click: show only elements whose load classification is not project standard (e.g. not JAC_EL_...) and select them in Revit">
+        <StackPanel>
+          <TextBlock x:Name="txtNonStd" Style="{StaticResource StatValue}" Foreground="#C2410C" Text="0"/>
+          <TextBlock x:Name="txtNonStdLabel" Style="{StaticResource StatLabel}" Text="Not JAC_EL classification"/>
         </StackPanel>
       </Border>
       <Border x:Name="cardOther" Style="{StaticResource Card}" Margin="0,0,8,0"
@@ -2285,7 +2334,12 @@ class PreviewWindow(forms.WPFWindow):
         self.cbCategory.SelectionChanged += self.on_category
         self.btnSelectFiltered.Click += self.on_select_all
         self.cards = [self.cardIssues, self.cardNoLoad, self.cardNoClass,
-                      self.cardOther, self.cardNotOn]
+                      self.cardNonStd, self.cardOther, self.cardNotOn]
+        if APPROVED_PREFIXES:
+            self.txtNonStdLabel.Text = u"Not {} classification".format(
+                approved_label())
+        else:
+            self.txtNonStdLabel.Text = u"Non-standard class (check off)"
         self.card_style = [(card.Background, card.BorderBrush)
                            for card in self.cards]
         for index, card in enumerate(self.cards):
@@ -2380,6 +2434,9 @@ class PreviewWindow(forms.WPFWindow):
             1 for r in records if has_flag(r, u"NO CLASSIFICATION")))
         self.txtOther.Text = str(sum(
             1 for r in records if has_flag(r, u"CLASSIFICATION = OTHER")))
+        self.txtNonStd.Text = str(sum(
+            1 for r in records
+            if has_flag(r, u"NON-STANDARD CLASSIFICATION")))
         self.txtNotOn.Text = str(sum(
             1 for r in records if has_flag(r, u"NOT ON A CIRCUIT")))
 
@@ -3551,7 +3608,10 @@ def project_classifications():
     for item in DB.FilteredElementCollector(doc).OfClass(
             ElectricalLoadClassification):
         found.append((item.Name, item.Id))
-    found.sort(key=lambda pair: natural_key(pair[0]))
+    # Project-standard (e.g. JAC_EL_...) classifications first.
+    found.sort(key=lambda pair: (not is_approved_class(pair[0])
+                                 if APPROVED_PREFIXES else False,
+                                 natural_key(pair[0])))
     return found
 
 
@@ -3777,7 +3837,9 @@ class BulkFixWindow(forms.WPFWindow):
         issues = []
         if row.needs("NO LOAD"):
             issues.append(u"NO LOAD")
-        if row.needs("CLASSIFICATION"):
+        if row.needs("NON-STANDARD CLASSIFICATION"):
+            issues.append(u"NOT {} CLASS".format(approved_label()))
+        elif row.needs("CLASSIFICATION"):
             issues.append(u"NO CLASS")
         comments = [node.comments for node in row.nodes if node.comments]
         grid = row_grid([row.label, row.where, u" + ".join(issues),
