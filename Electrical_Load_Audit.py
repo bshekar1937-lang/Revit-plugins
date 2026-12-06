@@ -115,6 +115,13 @@ __doc__ = (
 #     parameters "Apparent Load" / "Load Classification" (an existing link
 #     is reused; nothing is reloaded then) and loaded back keeping project
 #     values. The values are then written to each type in one transaction.
+#   - "Write to": FAMILY TYPE (one row per type, every instance of it) or
+#     EACH INSTANCE (one row per fixture with level / room / mark; load and
+#     classification written on that instance only, in the same step).
+#     Instance mode links unlinked connectors to INSTANCE parameters; a
+#     family already linked to a type parameter is reported instead.
+#   - New parameters start at the connector's current value in every
+#     family type, so fixtures that were already right keep their values.
 #   - The audit runs again and the preview reopens with the new state.
 #     In-place families, formula-driven and unbalanced connectors are
 #     reported instead of changed.
@@ -2839,16 +2846,17 @@ def project_classifications():
 
 
 class FixRow(object):
-    """One family type among the problem fixtures."""
+    """One family type (type mode) or one fixture (instance mode)."""
 
-    def __init__(self, symbol):
+    def __init__(self, symbol, instance=False):
         self.symbol = symbol
+        self.instance = instance
         self.nodes = []
         self.load_box = None
         self.class_box = None
 
     @property
-    def label(self):
+    def type_label(self):
         try:
             return u"{} : {}".format(self.symbol.Family.Name,
                                      self.symbol.get_Parameter(
@@ -2856,6 +2864,23 @@ class FixRow(object):
                                          .SYMBOL_NAME_PARAM).AsString())
         except Exception:
             return u"Type {}".format(element_id_value(self.symbol.Id))
+
+    @property
+    def label(self):
+        if not self.instance:
+            return self.type_label
+        node = self.nodes[0]
+        return u"{}  [Id {}{}]".format(
+            self.type_label, element_id_value(node.element.Id),
+            u", Mark " + node.mark if node.mark else u"")
+
+    @property
+    def where(self):
+        """Second column: fixture count (type) or level / room."""
+        if not self.instance:
+            return str(len(self.nodes))
+        node = self.nodes[0]
+        return u"{} - {}".format(node.level, node.room)
 
     def needs(self, flag):
         return any(flag in u" + ".join(node.issues) for node in self.nodes)
@@ -2868,7 +2893,7 @@ class FixRow(object):
         return None
 
 
-def fix_rows(nodes):
+def fix_rows(nodes, per_instance=False):
     rows = {}
     for node in nodes:
         if node.kind != "element" or "NO POWER CONNECTOR" in node.issues:
@@ -2879,12 +2904,35 @@ def fix_rows(nodes):
             continue
         if symbol is None:
             continue
-        key = element_id_value(symbol.Id)
+        key = (element_id_value(node.element.Id) if per_instance
+               else element_id_value(symbol.Id))
         if key not in rows:
-            rows[key] = FixRow(symbol)
+            rows[key] = FixRow(symbol, per_instance)
         rows[key].nodes.append(node)
+    if per_instance:
+        return sorted(rows.values(), key=lambda row: (
+            natural_key(row.type_label), level_sort_key(row.nodes[0].level),
+            natural_key(row.nodes[0].room)))
     return sorted(rows.values(), key=lambda row: natural_key(row.label))
 
+
+WRITE_MODES = (u"Family type (every instance of the type)",
+               u"Each instance (only the listed fixtures)")
+MODE_HELP_TYPE = (
+    u"FAMILY TYPE: one row per type; load and classification are written to "
+    u"the type, so every instance of that type gets them. Families whose "
+    u"power connector is not linked yet get TYPE parameters 'Apparent Load' / "
+    u"'Load Classification' (starting at the connector's current values, so "
+    u"other types keep theirs) and are loaded back. Empty load / '(leave as "
+    u"is)' skips a value. The audit runs again afterwards.")
+MODE_HELP_INSTANCE = (
+    u"EACH INSTANCE: one row per fixture; load and classification are written "
+    u"on that instance only, in the same step. Families whose connector is "
+    u"not linked yet get INSTANCE parameters 'Apparent Load' / 'Load "
+    u"Classification' (starting at the current values, so other instances "
+    u"keep theirs) and are loaded back. A family already linked to a TYPE "
+    u"parameter is reported - use Family type mode for it. The audit runs "
+    u"again afterwards.")
 
 FIX_XAML = u"""
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -2909,7 +2957,7 @@ FIX_XAML = u"""
         <TextBlock Text="Set Apparent Load and Load Classification per family type"
                    FontSize="15" FontWeight="SemiBold"/>
         <TextBlock Margin="0,4,0,0" Foreground="#64748B" TextWrapping="Wrap"
-                   Text="Values are written to the family TYPE, so every instance of that type gets them. Families whose power connector is not yet linked to a parameter are opened, linked to type parameters 'Apparent Load' / 'Load Classification' and loaded back automatically. Leave a load box empty or a classification on '(leave as is)' to skip it. One Undo per step; the audit runs again afterwards."/>
+                   x:Name="txtModeHelp"/>
       </StackPanel>
     </Border>
 
@@ -2918,6 +2966,8 @@ FIX_XAML = u"""
       <WrapPanel>
         <TextBlock Text="Fixtures" VerticalAlignment="Center" Margin="0,0,8,0"/>
         <ComboBox x:Name="cbScope" Width="230" Margin="0,0,18,0"/>
+        <TextBlock Text="Write to" VerticalAlignment="Center" Margin="0,0,8,0" FontWeight="SemiBold"/>
+        <ComboBox x:Name="cbWriteTo" Width="300" Margin="0,0,18,0"/>
         <TextBlock Text="Set all rows:  load" VerticalAlignment="Center" Margin="0,0,8,0"/>
         <TextBox x:Name="txtAllLoad" Width="80" Padding="4,3" Margin="0,0,4,0"/>
         <TextBlock Text="VA" VerticalAlignment="Center" Margin="0,0,12,0"/>
@@ -2948,7 +2998,7 @@ FIX_XAML = u"""
 </Window>
 """
 
-FIX_ROW_COLUMNS = (("Family : Type", 300), ("Fixtures", 65),
+FIX_ROW_COLUMNS = (("Family : Type", 330), ("Fixtures / Where", 150),
                    ("Issue", 170), ("Current load", 95),
                    ("Current class", 120), ("Comments", 170),
                    ("New load (VA)", 105), ("New classification", 175))
@@ -2975,6 +3025,10 @@ class BulkFixWindow(forms.WPFWindow):
         self.cbAllClass.SelectedIndex = 0
         self.rowHeader.Child = row_grid([c[0] for c in FIX_ROW_COLUMNS],
                                         FIX_ROW_COLUMNS, "#334155", True)
+        for label in WRITE_MODES:
+            self.cbWriteTo.Items.Add(label)
+        self.cbWriteTo.SelectedIndex = 0
+        self.cbWriteTo.SelectionChanged += self.on_scope
         self.cbScope.SelectionChanged += self.on_scope
         self.btnApplyAll.Click += lambda s, a: self.apply_all(False)
         self.btnApplyAllForce.Click += lambda s, a: self.apply_all(True)
@@ -2983,13 +3037,19 @@ class BulkFixWindow(forms.WPFWindow):
         self.btnCancel.Click += lambda s, a: self.Close()
         self.cbScope.SelectedIndex = default_scope
 
+    @property
+    def per_instance(self):
+        return self.cbWriteTo.SelectedIndex == 1
+
     def on_scope(self, sender, args):
         index = max(self.cbScope.SelectedIndex, 0)
+        self.txtModeHelp.Text = (MODE_HELP_INSTANCE if self.per_instance
+                                 else MODE_HELP_TYPE)
         self.build_rows(self.scopes[index][1])
 
     def build_rows(self, nodes):
         self.rowsPanel.Children.Clear()
-        self.rows = fix_rows(nodes)
+        self.rows = fix_rows(nodes, self.per_instance)
         if not self.rows:
             empty = TextBlock()
             empty.Text = u"No fixable fixtures in this scope."
@@ -2998,8 +3058,9 @@ class BulkFixWindow(forms.WPFWindow):
             self.rowsPanel.Children.Add(empty)
         for index, row in enumerate(self.rows):
             self.rowsPanel.Children.Add(self.row_element(row, index))
-        self.txtInfo.Text = u"{} family type(s), {} fixture(s)".format(
-            len(self.rows), sum(len(row.nodes) for row in self.rows))
+        self.txtInfo.Text = u"{} row(s), {} fixture(s)  -  {}".format(
+            len(self.rows), sum(len(row.nodes) for row in self.rows),
+            WRITE_MODES[1 if self.per_instance else 0])
 
     def row_element(self, row, index):
         first = row.nodes[0]
@@ -3009,7 +3070,7 @@ class BulkFixWindow(forms.WPFWindow):
         if row.needs("CLASSIFICATION"):
             issues.append(u"NO CLASS")
         comments = [node.comments for node in row.nodes if node.comments]
-        grid = row_grid([row.label, len(row.nodes), u" + ".join(issues),
+        grid = row_grid([row.label, row.where, u" + ".join(issues),
                          first.load_text, first.class_text,
                          comments[0] if comments else u"", u"", u""],
                         FIX_ROW_COLUMNS,
@@ -3083,7 +3144,8 @@ class BulkFixWindow(forms.WPFWindow):
                 class_id = self.classes[row.class_box.SelectedIndex - 1][1]
             if load is None and class_id is None:
                 continue
-            plan.append({"row": row, "load": load, "class_id": class_id})
+            plan.append({"row": row, "load": load, "class_id": class_id,
+                         "instance": row.instance})
         if not plan:
             forms.alert(u"Enter a load and / or pick a classification for "
                         u"at least one row.", title=TITLE)
@@ -3091,10 +3153,14 @@ class BulkFixWindow(forms.WPFWindow):
         families = set(element_id_value(item["row"].symbol.Family.Id)
                        for item in plan)
         if not forms.alert(
-                u"Fix {} family type(s) in {} family(ies)?\n\nFamilies "
+                u"Fix {} {} in {} family(ies)?\n\nWrite to: {}\n\n"
+                u"Load and classification are written together. Families "
                 u"whose connector is not linked yet are opened, linked to "
-                u"type parameters and loaded back.".format(
-                    len(plan), len(families)),
+                u"{} parameters and loaded back.".format(
+                    len(plan), u"fixture(s)" if self.per_instance
+                    else u"family type(s)", len(families),
+                    WRITE_MODES[1 if self.per_instance else 0],
+                    u"instance" if self.per_instance else u"type"),
                 title=TITLE, yes=True, no=True):
             return
         self.plan = plan
@@ -3129,19 +3195,42 @@ def family_power_connector(family_doc):
     return None
 
 
-def add_family_parameter(manager, name, kind):
+def add_family_parameter(manager, name, kind, instance=False):
     try:
         spec = (DB.SpecTypeId.ApparentPower if kind == "load"
                 else DB.SpecTypeId.Reference.LoadClassification)
         return manager.AddParameter(name, DB.GroupTypeId.ElectricalLoads,
-                                    spec, False)
+                                    spec, instance)
     except AttributeError:
         parameter_type = (DB.ParameterType.ElectricalApparentPower
                           if kind == "load"
                           else DB.ParameterType.LoadClassification)
         return manager.AddParameter(
             name, DB.BuiltInParameterGroup.PG_ELECTRICAL_LOADS,
-            parameter_type, False)
+            parameter_type, instance)
+
+
+def seed_family_parameter(manager, parameter, element_parameter, kind):
+    """Gives a NEW family parameter the connector's current value in every
+    family type, so linking does not wipe loads that were already right."""
+    if kind == "load":
+        value = element_parameter.AsDouble()
+    else:
+        value = element_parameter.AsElementId()
+        if value is None or value == DB.ElementId.InvalidElementId:
+            return
+    current = manager.CurrentType
+    for family_type in list(manager.Types):
+        try:
+            manager.CurrentType = family_type
+            manager.Set(parameter, value)
+        except Exception:
+            pass
+    if current is not None:
+        try:
+            manager.CurrentType = current
+        except Exception:
+            pass
 
 
 def parameter_matches(parameter, element_parameter):
@@ -3156,7 +3245,8 @@ def parameter_matches(parameter, element_parameter):
             return False
 
 
-def link_connector(manager, connector, built_in, base_name, kind):
+def link_connector(manager, connector, built_in, base_name, kind,
+                   instance=False):
     """Returns (family parameter name, is_instance, changed)."""
     element_parameter = connector.get_Parameter(built_in)
     if element_parameter is None:
@@ -3166,20 +3256,41 @@ def link_connector(manager, connector, built_in, base_name, kind):
         if linked.Formula:
             raise Exception("'{}' is driven by a formula in the family"
                             .format(linked.Definition.Name))
+        if instance and not linked.IsInstance:
+            raise Exception(
+                "connector {} is linked to TYPE parameter '{}' - use "
+                "'Family type' mode for this family".format(
+                    base_name, linked.Definition.Name))
         return linked.Definition.Name, linked.IsInstance, False
-    name = base_name
-    existing = manager.get_Parameter(name)
-    if existing is not None and not parameter_matches(existing,
-                                                      element_parameter):
-        name = base_name + u" (Audit)"
+
+    def usable(parameter):
+        return (parameter is not None
+                and parameter_matches(parameter, element_parameter)
+                and parameter.IsInstance == instance
+                and not parameter.Formula)
+
+    candidates = [base_name, base_name + (u" (Instance)" if instance
+                                          else u" (Type)"),
+                  base_name + u" (Audit)"]
+    target = None
+    for name in candidates:
         existing = manager.get_Parameter(name)
-    target = existing or add_family_parameter(manager, name, kind)
+        if existing is None:
+            target = add_family_parameter(manager, name, kind, instance)
+            seed_family_parameter(manager, target, element_parameter, kind)
+            break
+        if usable(existing):
+            target = existing
+            seed_family_parameter(manager, target, element_parameter, kind)
+            break
+    if target is None:
+        raise Exception("no free parameter name for {}".format(base_name))
     manager.AssociateElementParameterToFamilyParameter(element_parameter,
                                                        target)
     return target.Definition.Name, target.IsInstance, True
 
 
-def prepare_family(family, want_load, want_class):
+def prepare_family(family, want_load, want_class, instance=False):
     """Opens the family and links its power connector. Returns
     {'load': (name, is_instance), 'class': (...)} for what was asked."""
     if family.IsInPlace:
@@ -3204,14 +3315,14 @@ def prepare_family(family, want_load, want_class):
                 name, is_instance, new = link_connector(
                     manager, connector,
                     DB.BuiltInParameter.RBS_ELEC_APPARENT_LOAD,
-                    LOAD_PARAM_NAME, "load")
+                    LOAD_PARAM_NAME, "load", instance)
                 links["load"] = (name, is_instance)
                 changed = changed or new
             if want_class:
                 name, is_instance, new = link_connector(
                     manager, connector,
                     DB.BuiltInParameter.RBS_ELEC_LOAD_CLASSIFICATION,
-                    CLASS_PARAM_NAME, "class")
+                    CLASS_PARAM_NAME, "class", instance)
                 links["class"] = (name, is_instance)
                 changed = changed or new
             transaction.Commit()
@@ -3244,9 +3355,10 @@ def apply_bulk_fix(plan):
             want_load = any(i["load"] is not None for i in entry["items"])
             want_class = any(i["class_id"] is not None
                              for i in entry["items"])
+            want_instance = any(i.get("instance") for i in entry["items"])
             try:
                 links, changed = prepare_family(family, want_load,
-                                                want_class)
+                                                want_class, want_instance)
                 family_links[element_id_value(family.Id)] = links
                 if changed:
                     reloaded += 1
