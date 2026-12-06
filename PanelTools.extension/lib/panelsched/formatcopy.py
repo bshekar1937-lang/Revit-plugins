@@ -2547,7 +2547,8 @@ MODE_NOTES = {
             u"SCHEDULE - <Panel Name>), LOAD SUMMARY title, standard TCL / "
             u"DF / MDL / ODF / TDL and TOTAL LOAD PER PHASE labels and the "
             u"note row - only where missing - then the JR standard look. "
-            u"Tick the MDB template(s).",
+            u"Tick the MDB template(s): their panel schedules are rebuilt "
+            u"from the template afterwards so they show the new rows.",
     u"jr": u"JR standard: black text on white, pale blue headings and "
            u"labels, pale amber key totals (busbar, phase totals, TCL, MDL, "
            u"TDL), thick black outline. Arial 7 pt, titles 12 pt.",
@@ -3399,11 +3400,32 @@ def summary_text(out):
     return u"; ".join(parts) or u"no change"
 
 
+def mdb_targets(items, targets):
+    """MDB layout works on templates: a ticked schedule brings in its
+    template (the schedule is then rebuilt from it)."""
+    by_id = dict((id_value(i.id), i) for i in items if i.is_template)
+    out = [t for t in targets if t.is_template]
+    for t in targets:
+        if t.is_template:
+            continue
+        try:
+            item = by_id.get(id_value(t.element.GetTemplate()))
+        except Exception:
+            item = None
+        if item is not None and item not in out:
+            out.append(item)
+    return out
+
+
 def apply_settings(items, targets, s):
     """Do it for real: one transaction, report in the output window.
     -> number of tables changed"""
     del KEPT[:]
-    OPTIONS["reapply"] = s.reapply
+    # new rows / merges only reach a schedule when it is rebuilt from its
+    # template - so the MDB layout always re-applies
+    OPTIONS["reapply"] = s.reapply or s.mode == u"mdb"
+    if s.mode == u"mdb":
+        targets = mdb_targets(items, targets)
     prep = prepare(s)
     tables = with_schedules(items, targets, s.also)
     results, problems = [], []
