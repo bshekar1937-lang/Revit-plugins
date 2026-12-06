@@ -188,13 +188,14 @@ from System.Windows.Controls import (
 )
 from System.Windows.Documents import LineBreak, Run
 from System.Windows.Input import Cursors, Keyboard, ModifierKeys
+# Int32Collection lives in System.Windows.Media (NOT Media3D).
 from System.Windows.Media import (
-    BrushConverter, Color as WpfColor, ScaleTransform, SolidColorBrush,
-    VisualTreeHelper
+    BrushConverter, Color as WpfColor, Int32Collection, ScaleTransform,
+    SolidColorBrush, VisualTreeHelper
 )
 from System.Windows.Media.Media3D import (
     AmbientLight, DiffuseMaterial, DirectionalLight, EmissiveMaterial,
-    GeometryModel3D, Int32Collection, MaterialGroup, MeshGeometry3D,
+    GeometryModel3D, MaterialGroup, MeshGeometry3D,
     Model3DGroup, ModelVisual3D, PerspectiveCamera, Point3D,
     Point3DCollection, RayMeshGeometry3DHitTestResult, Vector3D
 )
