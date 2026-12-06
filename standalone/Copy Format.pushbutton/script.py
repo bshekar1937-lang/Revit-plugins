@@ -43,14 +43,14 @@ __doc__ = "Make DB / SMDB panel schedules look like your MDB one: fonts, text co
 # JR STANDARD gives the ticked templates the approved JR look directly -
 # apply it to every MDB / SMDB / DB / lighting template in one go:
 #   title rows (project name / code, board name), INCOMING / OUTGOING /
-#   LOAD SUMMARY                      white, bold black, 12 pt titles,
+#   LOAD SUMMARY                      white, bold black, 7 pt titles,
 #                                     thick black lines above and below
 #   column headings + labels          pale blue #EAF1FA, bold black
 #   values and circuit rows           white, black (load name left)
 #   key totals (busbar, phase totals, TCL, MDL, TDL)
 #                                     pale amber #FFF7DD, bold
 #   lines                             thick black outline, thin inside
-#   Arial 7 pt (titles 12 pt)
+#   Arial 7 pt (titles 7 pt bold, title rows 7 mm high)
 # Colours and font are set in JR_* below.
 # Same Revit project only (Transfer Project Standards > Panel Schedule
 # Templates brings a template into another project first).
@@ -65,7 +65,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v13 (MDB layout + totals)"
+VERSION = u"2026-12-06 v14 (MDB layout, title rows 7)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -103,10 +103,11 @@ PARAM_TYPES = ("Parameter", "Inherited", "CombinedParameter",
 # ---- JR standard (simple, approved 2026-12-06) -------------------------------
 # Black text on white, one pale blue for headings and labels, pale amber for
 # key totals only, thick black lines round the table and its title / section
-# rows, thin grey lines inside. Arial, titles 12 pt bold, the rest 7 pt.
+# rows, thin grey lines inside. Arial 7 pt, titles bold, title rows 7 mm high.
 JR_FONT = u"Arial"
 JR_TEXT_PT = 7.0
-JR_TITLE_PT = 12.0
+JR_TITLE_PT = 7.0         # title rows (Project Name / Code, board name)
+MDB_TITLE_ROW_MM = 7.0    # height of the two title rows
 JR_HEAD = u"#EAF1FA"       # column headings + labels
 JR_WHITE = u"#FFFFFF"
 JR_BLACK = u"#000000"
@@ -850,7 +851,7 @@ def merge_row(section, r, left, right):
 
 
 def title_height(data):
-    return (JR_TITLE_PT * FIT_LINE + FIT_PAD_V_PT) / PT_PER_FT
+    return MDB_TITLE_ROW_MM / 304.8
 
 
 def row_texts(section, r):
@@ -881,7 +882,8 @@ def mdb_titles(data, done, missing):
                 kind = cell_type(section, r, c)
                 text = norm(text_of(section, r, c))
                 if u"schedule" in text or u"distributionboard" in text or \
-                        kind == u"CombinedParameter":
+                        (kind == u"CombinedParameter" and
+                         title_row(section, r)):
                     has_title = True
                 key = param_key(section, r, c)
                 if kind in (u"Parameter", u"Inherited") and \
@@ -934,6 +936,12 @@ def mdb_titles(data, done, missing):
             section.RemoveRow(top)
             missing.append(u"<Project Name> / <Project Code> row could not "
                            u"be added ({})".format(error))
+    for r in range(top, min(section.LastRowNumber, top + 1) + 1):
+        if title_row(section, r):
+            try:
+                section.SetRowHeight(r, title_height(data))
+            except Exception:
+                pass
 
 
 def mdb_labels(data, done, missing):
@@ -2559,7 +2567,7 @@ MODE_NOTES = {
             u"from the template afterwards so they show the new rows.",
     u"jr": u"JR standard: black text on white, pale blue headings and "
            u"labels, pale amber key totals (busbar, phase totals, TCL, MDL, "
-           u"TDL), thick black outline. Arial 7 pt, titles 12 pt.",
+           u"TDL), thick black outline. Arial 7 pt, title rows bold, 7 mm high.",
     u"copy": u"Copies the look of the source (e.g. your MDB) to the ticked "
              u"templates - matched by text, meaning, parameter and column.",
     u"rows": u"Adds the ticked header rows of the source (e.g. Project Name / "
@@ -3408,6 +3416,26 @@ def summary_text(out):
     return u"; ".join(parts) or u"no change"
 
 
+def rows_not_kept(label, element, data):
+    """Compare row counts of what was built with the saved template."""
+    out = []
+    try:
+        fresh = element.GetTableData()
+    except Exception as error:
+        return [u"{}: could not read the template back ({})".format(
+            label, error)]
+    for name, section_type in SECTIONS:
+        a = data.GetSectionData(section_type)
+        b = fresh.GetSectionData(section_type)
+        if a is None or b is None:
+            continue
+        if b.NumberOfRows < a.NumberOfRows:
+            out.append(u"{}: Revit did NOT keep the new {} rows ({} built, "
+                       u"{} saved)".format(label, name, a.NumberOfRows,
+                                           b.NumberOfRows))
+    return out
+
+
 def mdb_targets(items, targets):
     """MDB layout works on templates: a ticked schedule brings in its
     template (the schedule is then rebuilt from it)."""
@@ -3449,6 +3477,8 @@ def apply_settings(items, targets, s):
                 data = get_table(element)
                 out = process(element, data, s, prep)
                 save_table(label, element, data, problems)
+                if s.mode == u"mdb" and is_template(element):
+                    problems.extend(rows_not_kept(label, element, data))
             except Exception as error:
                 problems.append(u"{}: {}".format(label, error))
                 output.print_code(traceback.format_exc())
