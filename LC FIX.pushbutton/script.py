@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v11 (2026-12-06)"
+LC_FIX_VERSION = u"v12 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -3827,6 +3827,7 @@ SIMPLE_XAML = u"""
                   </GridViewColumn.CellTemplate>
                 </GridViewColumn>
                 <GridViewColumn Header="Levels" Width="160" DisplayMemberBinding="{Binding levels}"/>
+                <GridViewColumn Header="Comments" Width="260" DisplayMemberBinding="{Binding comments}"/>
               </GridView>
             </ListView.View>
           </ListView>
@@ -3904,7 +3905,8 @@ SIMPLE_XAML = u"""
                     </DataTemplate>
                   </GridViewColumn.CellTemplate>
                 </GridViewColumn>
-                <GridViewColumn Header="Other parameters (hint)" Width="240" DisplayMemberBinding="{Binding hint}"/>
+                <GridViewColumn Header="Other parameters (hint)" Width="200" DisplayMemberBinding="{Binding hint}"/>
+                <GridViewColumn Header="Comments" Width="260" DisplayMemberBinding="{Binding comments}"/>
               </GridView>
             </ListView.View>
           </ListView>
@@ -3926,6 +3928,23 @@ SIMPLE_XAML = u"""
   </Grid>
 </Window>
 """
+
+
+def comments_summary(members):
+    """'Corridor (12),  Emergency (3)' - the fixtures' Comments values."""
+    counts = {}
+    for item in members:
+        text = (item.comments or u"").strip()
+        if text:
+            counts[text] = counts.get(text, 0) + 1
+    if not counts:
+        return u"-"
+    parts = [u"{} ({})".format(k, v) for k, v in sorted(
+        counts.items(), key=lambda pair: (-pair[1], natural_key(pair[0])))]
+    blank = len(members) - sum(counts.values())
+    if blank:
+        parts.append(u"(blank) ({})".format(blank))
+    return u",  ".join(parts)
 
 
 def item_bic(item):
@@ -3967,6 +3986,7 @@ class TypeRow(object):
             counts[key] = counts.get(key, 0) + 1
         self.now = u",  ".join(u"{} ({})".format(k, v) for k, v in sorted(
             counts.items(), key=lambda pair: -pair[1]))
+        self.comments = comments_summary(members)
         self.ok = all(item_ok(i) for i in members)
         self.color = "#15803D" if self.ok else "#B91C1C"
         hints = set()
@@ -4000,6 +4020,7 @@ class MissingRow(object):
         else:
             self.problem = u"NO parameter"
             self.color = "#B91C1C"
+        self.comments = comments_summary(members)
         levels = sorted(set(i.level for i in members), key=level_sort_key)
         self.levels = u", ".join(levels[:5]) + (u" ..." if len(levels) > 5
                                                 else u"")
