@@ -82,6 +82,17 @@ __doc__ = (
 #   - "Show in Revit 3D view": opens a "Load Audit 3D" view section-boxed
 #     (+1 m) around the picked element / branch (or the filtered problems)
 #     with the filtered problem elements in solid red.
+#   - "Assign classification (one shot)...": picks categories (Lighting
+#     Fixtures, Electrical Fixtures, Electrical Equipment...), a scope
+#     (whole model / audited / problems only) and ONE load classification
+#     (or creates a new one, e.g. JAC_EL_Lighting, if it is not in the
+#     project). Writes it to the power connector's Load Classification
+#     (per family type, families linked + reloaded as in the bulk fix) and
+#     to the project parameter 'JAC_EL_Load Classsification' (any spelling
+#     starting 'JAC_EL_Load Class...'); the parameter is created as an
+#     instance text parameter (group Electrical) on those categories if the
+#     project does not have it - taken from the current shared parameter
+#     file when it is defined there, otherwise from a small file of its own.
 #   - "3D view on click": clicking one element (tree, schematic, 3D preview,
 #     fix list) opens a "Load Audit 3D - Element" view in Revit, section-boxed
 #     tightly around just that element (ELEMENT_3D_PAD_MM), the element in
@@ -2206,6 +2217,10 @@ PREVIEW_XAML = u"""
       <Button x:Name="btnBulkFix" DockPanel.Dock="Left" Style="{StaticResource Btn}"
               Background="#FEF3C7" BorderBrush="#F59E0B" FontWeight="SemiBold"
               Content="Fix loads in bulk..."/>
+      <Button x:Name="btnAssignClass" DockPanel.Dock="Left" Style="{StaticResource Btn}"
+              Background="#EDE9FE" BorderBrush="#7C3AED" FontWeight="SemiBold"
+              Content="Assign classification (one shot)..."
+              ToolTip="One load classification for every fixture of chosen categories (e.g. all Lighting Fixtures = JAC_EL_Lighting); creates the classification and the JAC_EL_Load Classsification parameter when missing"/>
       <Button x:Name="btnSelectAll" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Select filtered problem elements"/>
       <Button x:Name="btnReport" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Report to output window"/>
       <Button x:Name="btnExcel" DockPanel.Dock="Left" Style="{StaticResource Btn}"
@@ -2701,6 +2716,7 @@ class PreviewWindow(forms.WPFWindow):
         self.btnExcel2.Click += self.on_excel
         self.btnDraw.Click += self.on_draw
         self.btnBulkFix.Click += self.on_bulk_fix
+        self.btnAssignClass.Click += self.on_assign_class
         self.btnRerun.Click += self.on_rerun
         self.btnFromRevit.Click += self.on_from_revit
         self.init_3d()
@@ -3714,6 +3730,25 @@ class PreviewWindow(forms.WPFWindow):
                 u"  {} failed - see the output window.".format(failed)
                 if failed else u""))
         self.run_in_revit(work, u"Fixing loads...")
+
+    def on_assign_class(self, sender, args):
+        """One classification for all fixtures of chosen categories."""
+        request = ask_assign_class(self)
+        if request is None:
+            return
+
+        def work(active_uidoc):
+            summary, results = apply_assign_class(request)
+            output.print_md("## Assign load classification")
+            output.print_md(summary)
+            for line in results:
+                output.print_md(u"- `{}`".format(line))
+            failed = sum(1 for line in results if line.startswith("FAILED"))
+            nodes, auditor = run_audit(self.panels, self.options)
+            self.load_data(nodes, auditor, summary + (
+                u"  {} failed - see the output window.".format(failed)
+                if failed else u""))
+        self.run_in_revit(work, u"Assigning load classification...")
 
     # ---- 3D preview ---------------------------------------------------------
     def init_3d(self):
@@ -4779,6 +4814,355 @@ def apply_bulk_fix(plan):
     summary = (u"{} type(s) fixed ({} problem fixtures), {} family(ies) "
                u"linked and reloaded.".format(done_types, done_fixtures,
                                               reloaded))
+    return summary, results
+
+
+# =============================================================================
+# Assign one classification to whole categories
+# =============================================================================
+JAC_PARAM_NAME = u"JAC_EL_Load Classsification"   # spelling used in the model
+JAC_PARAM_PATTERN = re.compile(r"^\s*jac[\s_-]*el[\s_-]*load[\s_-]*clas+if",
+                               re.IGNORECASE)
+ASSIGN_CATEGORIES = (
+    (u"Lighting Fixtures", "OST_LightingFixtures", True),
+    (u"Electrical Fixtures", "OST_ElectricalFixtures", False),
+    (u"Electrical Equipment", "OST_ElectricalEquipment", False),
+    (u"Lighting Devices", "OST_LightingDevices", False),
+    (u"Mechanical Equipment", "OST_MechanicalEquipment", False),
+)
+ASSIGN_SCOPES = (
+    u"Every element of these categories in the model",
+    u"Audited elements only (on the picked panels + not on a circuit)",
+    u"Only elements with a classification issue (current filters)",
+)
+NEW_CLASS_LABEL = u"+ Create a new load classification..."
+WRITE_CONNECTOR = (u"Connector Load Classification (Revit electrical - "
+                   u"per family type, families are linked + reloaded)")
+WRITE_PARAMETER = (u"Parameter '{}' (as in Properties - created if the "
+                   u"project does not have it)".format(JAC_PARAM_NAME))
+
+
+class AssignNode(object):
+    """Minimal stand-in for a Node so FixRow / apply_bulk_fix accept
+    elements of the whole model."""
+
+    def __init__(self, element):
+        self.element = element
+        self.kind = "element"
+        self.issues = []
+        self.mark = u""
+        self.level = u""
+        self.room = u""
+        self.comments = u""
+
+
+def built_in_category(name):
+    return getattr(DB.BuiltInCategory, name, None)
+
+
+def find_classification(name):
+    wanted = (name or u"").strip().lower()
+    for item in DB.FilteredElementCollector(doc).OfClass(
+            ElectricalLoadClassification):
+        if item.Name.strip().lower() == wanted:
+            return item
+    return None
+
+
+def ask_assign_class(owner=None):
+    """Small dialogs; returns the request dict or None."""
+    picked = forms.SelectFromList.show(
+        [label for label, _bic, _d in ASSIGN_CATEGORIES],
+        title=u"Assign classification - 1/4  Categories",
+        button_name=u"Next", multiselect=True, width=420, height=330)
+    if not picked:
+        return None
+    scope = forms.SelectFromList.show(
+        list(ASSIGN_SCOPES), title=u"Assign classification - 2/4  Which "
+        u"elements", button_name=u"Next", multiselect=False, width=560,
+        height=260)
+    if not scope:
+        return None
+    names = [name for name, _id in project_classifications()]
+    choice = forms.SelectFromList.show(
+        [NEW_CLASS_LABEL] + names,
+        title=u"Assign classification - 3/4  Load classification",
+        button_name=u"Next", multiselect=False, width=460, height=520)
+    if not choice:
+        return None
+    if choice == NEW_CLASS_LABEL:
+        default = u"JAC_EL_Lighting" if picked == [u"Lighting Fixtures"] \
+            else u"JAC_EL_"
+        choice = forms.ask_for_string(
+            default=default, prompt=u"Name of the new load classification "
+            u"(it is created in the project if it does not exist):",
+            title=TITLE)
+        if not choice or not choice.strip():
+            return None
+        choice = choice.strip()
+    writes = forms.SelectFromList.show(
+        [WRITE_CONNECTOR, WRITE_PARAMETER],
+        title=u"Assign classification - 4/4  Write to (tick both = "
+        u"recommended)", button_name=u"Assign", multiselect=True,
+        width=700, height=260)
+    if not writes:
+        return None
+    if APPROVED_PREFIXES and not is_approved_class(choice) and not \
+            forms.alert(u"'{}' does not start with {} - assign it anyway?"
+                        .format(choice, approved_label()), title=TITLE,
+                        yes=True, no=True):
+        return None
+    categories = [bic for label, bic, _d in ASSIGN_CATEGORIES
+                  if label in picked]
+    scope_index = list(ASSIGN_SCOPES).index(scope)
+    allowed = None
+    if scope_index > 0 and owner is not None:
+        if scope_index == 1:
+            nodes = []
+
+            def walk(node):
+                if node.kind == "element" and node.element is not None:
+                    nodes.append(node)
+                for child in node.children:
+                    walk(child)
+            for root in owner.roots:
+                walk(root)
+        else:
+            nodes = [record["node"] for record in owner.records()
+                     if "CLASSIFICATION" in record["issue"]]
+        allowed = set(element_id_value(n.element.Id) for n in nodes)
+    return {"categories": categories, "category_labels": picked,
+            "allowed": allowed, "class_name": choice,
+            "connector": WRITE_CONNECTOR in writes,
+            "parameter": WRITE_PARAMETER in writes}
+
+
+def assign_targets(request):
+    found = []
+    for name in request["categories"]:
+        bic = built_in_category(name)
+        if bic is None:
+            continue
+        for element in DB.FilteredElementCollector(doc).OfCategory(bic) \
+                .WhereElementIsNotElementType():
+            if not isinstance(element, DB.FamilyInstance):
+                continue
+            if request["allowed"] is not None and \
+                    element_id_value(element.Id) not in request["allowed"]:
+                continue
+            found.append(element)
+    return found
+
+
+def jac_parameter(element):
+    """The element's (or its type's) JAC_EL_Load Classification parameter."""
+    holders = [element]
+    try:
+        holders.append(element.Symbol)
+    except Exception:
+        pass
+    for holder in holders:
+        if holder is None:
+            continue
+        exact = holder.LookupParameter(JAC_PARAM_NAME)
+        if exact is not None:
+            return exact
+        for parameter in holder.Parameters:
+            try:
+                if JAC_PARAM_PATTERN.match(parameter.Definition.Name):
+                    return parameter
+            except Exception:
+                continue
+    return None
+
+
+def category_set(names):
+    categories = doc.Application.Create.NewCategorySet()
+    for name in names:
+        bic = built_in_category(name)
+        if bic is None:
+            continue
+        try:
+            category = DB.Category.GetCategory(doc, bic)
+        except Exception:
+            category = None
+        if category is not None and category.AllowsBoundParameters:
+            categories.Insert(category)
+    return categories
+
+
+def insert_binding(definition, binding, reinsert=False):
+    method = (doc.ParameterBindings.ReInsert if reinsert
+              else doc.ParameterBindings.Insert)
+    try:
+        return method(definition, binding, DB.GroupTypeId.Electrical)
+    except Exception:
+        return method(definition, binding,
+                      DB.BuiltInParameterGroup.PG_ELECTRICAL)
+
+
+def shared_definition(app, name):
+    """Definition from the current shared parameter file, else from a
+    small file of the tool's own (the user's file setting is restored)."""
+    import os
+    import tempfile
+    original = app.SharedParametersFilename
+    try:
+        if original and os.path.exists(original):
+            try:
+                shared = app.OpenSharedParameterFile()
+                for group in shared.Groups if shared else []:
+                    for definition in group.Definitions:
+                        if JAC_PARAM_PATTERN.match(definition.Name):
+                            return definition
+            except Exception:
+                pass
+        path = os.path.join(tempfile.gettempdir(),
+                            u"LoadAudit_SharedParameters.txt")
+        if not os.path.exists(path):
+            codecs.open(path, "w", "utf-8").close()
+        app.SharedParametersFilename = path
+        shared = app.OpenSharedParameterFile()
+        group = shared.Groups.get_Item(u"Load Audit") or \
+            shared.Groups.Create(u"Load Audit")
+        definition = group.Definitions.get_Item(name)
+        if definition is None:
+            try:
+                options = DB.ExternalDefinitionCreationOptions(
+                    name, DB.SpecTypeId.String.Text)
+            except Exception:
+                options = DB.ExternalDefinitionCreationOptions(
+                    name, DB.ParameterType.Text)
+            options.Description = u"Project load classification"
+            definition = group.Definitions.Create(options)
+        return definition
+    finally:
+        try:
+            app.SharedParametersFilename = original or u""
+        except Exception:
+            pass
+
+
+def ensure_jac_parameter(category_names, results):
+    """Makes sure the project parameter exists on these categories."""
+    wanted = category_set(category_names)
+    iterator = doc.ParameterBindings.ForwardIterator()
+    iterator.Reset()
+    while iterator.MoveNext():
+        definition = iterator.Key
+        if not JAC_PARAM_PATTERN.match(definition.Name or u""):
+            continue
+        binding = iterator.Current
+        missing = [c for c in wanted
+                   if not binding.Categories.Contains(c)]
+        if missing:
+            for category in missing:
+                binding.Categories.Insert(category)
+            insert_binding(definition, binding, reinsert=True)
+            results.append(u"OK      parameter '{}' added to {}".format(
+                definition.Name, u", ".join(c.Name for c in missing)))
+        return definition.Name
+    app = doc.Application
+    definition = shared_definition(app, JAC_PARAM_NAME)
+    binding = app.Create.NewInstanceBinding(wanted)
+    if not insert_binding(definition, binding):
+        raise Exception(u"could not add the project parameter '{}'".format(
+            definition.Name))
+    results.append(u"OK      project parameter '{}' created (instance, "
+                   u"Electrical group) on {}".format(
+                       definition.Name, u", ".join(c.Name for c in wanted)))
+    return definition.Name
+
+
+def set_jac_parameter(parameter, classification):
+    storage = parameter.StorageType
+    if storage == DB.StorageType.String:
+        parameter.Set(classification.Name)
+    elif storage == DB.StorageType.ElementId:
+        parameter.Set(classification.Id)
+    else:
+        raise Exception(u"'{}' is not a text parameter".format(
+            parameter.Definition.Name))
+
+
+def apply_assign_class(request):
+    results = []
+    targets = assign_targets(request)
+    if not targets:
+        return u"No elements found for {}.".format(
+            u", ".join(request["category_labels"])), results
+
+    # 1. Classification (created when missing).
+    classification = find_classification(request["class_name"])
+    if classification is None:
+        with revit.Transaction("Electrical Load Audit - new classification"):
+            classification = ElectricalLoadClassification.Create(
+                doc, request["class_name"])
+        results.append(u"OK      load classification '{}' created".format(
+            classification.Name))
+    class_id = classification.Id
+
+    # 2. Power connector Load Classification, per family type.
+    connector_done = 0
+    if request["connector"]:
+        nodes = [AssignNode(e) for e in targets if power_connectors(e)]
+        skipped = len(targets) - len(nodes)
+        if skipped:
+            results.append(u"SKIPPED {} element(s) without a power connector "
+                           u"(connector part only)".format(skipped))
+        rows = fix_rows(nodes, False)
+        plan = [{"row": row, "load": None, "class_id": class_id,
+                 "instance": False} for row in rows]
+        if plan:
+            summary, lines = apply_bulk_fix(plan)
+            results.extend(lines)
+            ok_labels = set(line[8:].split(u"  ->  ")[0] for line in lines
+                            if line.startswith("OK"))
+            connector_done = sum(len(row.nodes) for row in rows
+                                 if row.label in ok_labels)
+
+    # 3. Project parameter JAC_EL_Load Classsification.
+    parameter_done = 0
+    if request["parameter"]:
+        with revit.Transaction("Electrical Load Audit - JAC_EL parameter"):
+            missing = [e for e in targets if jac_parameter(e) is None]
+            if missing:
+                try:
+                    ensure_jac_parameter(request["categories"], results)
+                    doc.Regenerate()
+                except Exception as error:
+                    results.append(u"FAILED  parameter '{}': {}".format(
+                        JAC_PARAM_NAME, error))
+            failed = 0
+            done_types = set()
+            for element in targets:
+                parameter = jac_parameter(element)
+                if parameter is None or parameter.IsReadOnly:
+                    failed += 1
+                    continue
+                if parameter.Element.Id != element.Id:
+                    # Type parameter: once per type is enough.
+                    key = element_id_value(parameter.Element.Id)
+                    if key in done_types:
+                        parameter_done += 1
+                        continue
+                    done_types.add(key)
+                try:
+                    set_jac_parameter(parameter, classification)
+                    parameter_done += 1
+                except Exception as error:
+                    failed += 1
+                    if failed <= 20:
+                        results.append(u"FAILED  {} [Id {}]: {}".format(
+                            element.Name, element_id_value(element.Id),
+                            error))
+            if failed:
+                results.append(u"FAILED  {} element(s): parameter missing or "
+                               u"read-only".format(failed))
+    summary = (u"'{}' assigned to {} - {} element(s) found: connector set on "
+               u"{}, parameter set on {}.".format(
+                   classification.Name, u", ".join(request["category_labels"]),
+                   len(targets), connector_done, parameter_done))
     return summary, results
 
 
