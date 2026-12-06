@@ -66,7 +66,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v21 (lists rebuilt schedules)"
+VERSION = u"2026-12-06 v22 (brown by parameter too)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -117,6 +117,8 @@ JR_KEY_TEXT = u"#000000"
 JR_INPUT_FILL = u"#E4D5BC"  # "with colour": values typed in by hand
 JR_INPUT_WORDS = (u"faultduty", u"elcb", u"cabletype", u"1ph", u"3ph",
                   u"lvhvct", u"remark", u"kwhmeter")   # column headings
+JR_INPUT_PARAMS = (u"shortcircuit", u"faultduty", u"elcb", u"cabletype",
+                   u"remark", u"1ph", u"3ph", u"lvhvct")  # parameter names
 JR_INPUT_INFO = (u"location", u"panellocation", u"spdtypeatincomer",
                  u"spdtype", u"faultrating")           # panel info labels
 JR_KEYS = (u"tcl", u"mdl", u"tdl", u"busbar", u"perphase")   # SAME_MEANING
@@ -741,7 +743,12 @@ def is_input(name, section, r, c, kind, headings):
         return True
     key = headings.get(c, u"") if name == "Body" else \
         heading_above(section, r, c)
-    return bool(key) and any(w in key for w in JR_INPUT_WORDS)
+    if key and any(w in key for w in JR_INPUT_WORDS):
+        return True
+    if klass == u"param" and param_key(section, r, c) is not None:
+        pname = norm(param_name(section.GetCellParamId(r, c)))
+        return any(w in pname for w in JR_INPUT_PARAMS)
+    return False
 
 
 def jr_table(data, groups):
