@@ -715,6 +715,46 @@ def circuit_info(element):
     return u"(not on a circuit)", u""
 
 
+# Any parameter whose name contains one of these words is shown as a
+# "classification parameter" (other than the JAC_EL one).
+OTHER_PARAM_WORDS = (u"clas",)
+NO_SOURCE = u"(no classification parameter)"
+_TYPE_PARAMS = {}               # type id -> [(name, value)]
+
+
+def other_class_parameters(holder):
+    found = []
+    if holder is None:
+        return found
+    for parameter in holder.Parameters:
+        try:
+            name = parameter.Definition.Name or u""
+        except Exception:
+            continue
+        lowered = name.lower()
+        if not any(word in lowered for word in OTHER_PARAM_WORDS):
+            continue
+        if JAC_PARAM_PATTERN.match(name):
+            continue
+        found.append((name, parameter_text(parameter)))
+    found.sort(key=lambda pair: natural_key(pair[0]))
+    return found
+
+
+def item_other_parameters(element):
+    """[(name, 'I' | 'T', value)] for instance + type parameters."""
+    result = [(n, u"I", v) for n, v in other_class_parameters(element)]
+    try:
+        symbol = element.Symbol
+        key = element_id_value(symbol.Id)
+        if key not in _TYPE_PARAMS:
+            _TYPE_PARAMS[key] = other_class_parameters(symbol)
+        result += [(n, u"T", v) for n, v in _TYPE_PARAMS[key]]
+    except Exception:
+        pass
+    return result
+
+
 class Item(object):
     """One fixture row (attributes are bound by the list columns)."""
 
@@ -767,6 +807,17 @@ class Item(object):
         self.status = u" + ".join(self.issues)
         self.color = STATUS_COLOR[self.issues[0]]
         self.type_label = u"{} : {}".format(self.family, self.type_name)
+        self.others = item_other_parameters(self.element)
+        self.other_names = set(n for n, _k, _v in self.others)
+        self.others_text = u";  ".join(
+            u"{} ({}) = {}".format(n, k, v or u"<empty>")
+            for n, k, v in self.others) or u"-"
+
+    def other_value(self, name):
+        for other, _kind, value in self.others:
+            if other == name:
+                return value
+        return u""
 
     @property
     def problem(self):
@@ -1454,6 +1505,9 @@ XAML = u"""
           <ComboBox x:Name="cbPanel" Width="150" Margin="0,0,12,6"/>
           <TextBlock Text="Status" VerticalAlignment="Center" Margin="0,0,4,6"/>
           <ComboBox x:Name="cbStatus" Width="190" Margin="0,0,12,6"/>
+          <TextBlock Text="Has parameter" VerticalAlignment="Center" Margin="0,0,4,6"/>
+          <ComboBox x:Name="cbSource" Width="220" Margin="0,0,12,6"
+                    ToolTip="Show fixtures that have this classification parameter (any parameter with 'class' in its name)"/>
           <TextBlock Text="Search" VerticalAlignment="Center" Margin="0,0,4,6"/>
           <TextBox x:Name="txtSearch" Width="150" Padding="4,3" Margin="0,0,12,6"
                    ToolTip="Room, mark, id, value..."/>
@@ -1492,6 +1546,7 @@ XAML = u"""
               <GridViewColumn Header="Param" Width="65" DisplayMemberBinding="{Binding param_kind}"/>
               <GridViewColumn Header="JAC_EL value" Width="140" DisplayMemberBinding="{Binding value}"/>
               <GridViewColumn Header="Connector class" Width="140" DisplayMemberBinding="{Binding connector}"/>
+              <GridViewColumn Header="Other classification parameters  (I = instance, T = type)" Width="360" DisplayMemberBinding="{Binding others_text}"/>
               <GridViewColumn Header="Mark" Width="60" DisplayMemberBinding="{Binding mark}"/>
               <GridViewColumn Header="Id" Width="75" DisplayMemberBinding="{Binding id}"/>
             </GridView>
@@ -1516,6 +1571,12 @@ XAML = u"""
                     FontWeight="SemiBold" Content="Assign to selected rows"/>
             <Button x:Name="btnAssignAll" Style="{StaticResource Btn}" Background="#DBEAFE" BorderBrush="#3B82F6"
                     FontWeight="SemiBold" Content="Assign to ALL filtered rows"/>
+            <TextBlock Style="{StaticResource Head}" Margin="0,10,0,4" Text="Copy from another parameter"/>
+            <TextBlock TextWrapping="Wrap" Foreground="#64748B" Margin="0,0,0,4"
+                       Text="Pick the parameter in 'Has parameter' (filters), then:"/>
+            <Button x:Name="btnCopyFrom" Style="{StaticResource Btn}" Background="#EDE9FE" BorderBrush="#7C3AED"
+                    FontWeight="SemiBold" Content="Copy that parameter  &#8594;  JAC_EL / connector"
+                    ToolTip="Filtered rows: its value is written to the ticked targets (JAC_EL parameter / connector). Values that are not a JAC_EL classification are mapped once per value."/>
             <TextBlock Style="{StaticResource Head}" Margin="0,10,0,4" Text="Make them match"/>
             <Button x:Name="btnSyncConn" Style="{StaticResource Btn}" Content="Connector  &#8592;  JAC_EL parameter"
                     ToolTip="Filtered rows: the connector gets the classification named in the fixture's own JAC_EL value (created if missing)"/>
@@ -1565,7 +1626,8 @@ class FixWindow(forms.WPFWindow):
             pass
         self.txtPrefix.Text = u", ".join(APPROVED_PREFIXES)
         for combo in (self.cbLevel, self.cbCategory, self.cbFamily,
-                      self.cbType, self.cbPanel, self.cbStatus):
+                      self.cbType, self.cbPanel, self.cbStatus,
+                      self.cbSource):
             combo.SelectionChanged += self.on_filter
             combo.DropDownClosed += self.on_filter
         self.txtSearch.TextChanged += self.on_filter
@@ -1580,6 +1642,7 @@ class FixWindow(forms.WPFWindow):
         self.btnAssignAll.Click += self.on_assign_all
         self.btnSyncConn.Click += self.on_sync_connector
         self.btnSyncParam.Click += self.on_sync_parameter
+        self.btnCopyFrom.Click += self.on_copy_from
         self.btnSelect.Click += self.on_select
         self.btnZoom.Click += self.on_zoom
         self.btnExcel.Click += self.on_excel
@@ -1644,6 +1707,11 @@ class FixWindow(forms.WPFWindow):
                 set(i.panel for i in self.items), key=natural_key))
             self.set_items(self.cbStatus, [ALL, ANY_PROBLEM] +
                            list(STATUS_ORDER))
+            names = set()
+            for item in self.items:
+                names.update(item.other_names)
+            self.set_items(self.cbSource, [ALL, NO_SOURCE] +
+                           sorted(names, key=natural_key))
             self.fill_family_type()
         finally:
             self.filling = False
@@ -1661,7 +1729,13 @@ class FixWindow(forms.WPFWindow):
             key=natural_key))
 
     def passes(self, item, values):
-        level, category, family, type_name, panel, status, search = values
+        level, category, family, type_name, panel, status, source, \
+            search = values
+        if source == NO_SOURCE and item.others:
+            return False
+        if source not in (None, ALL, NO_SOURCE) and \
+                source not in item.other_names:
+            return False
         if level not in (None, ALL) and item.level != level:
             return False
         if category not in (None, ALL) and item.category != category:
@@ -1680,7 +1754,7 @@ class FixWindow(forms.WPFWindow):
         if search:
             text = u" ".join([item.room, item.mark, str(item.id), item.value,
                               item.connector, item.family, item.type_name,
-                              item.circuit]).lower()
+                              item.circuit, item.others_text]).lower()
             if search not in text:
                 return False
         return True
@@ -1715,6 +1789,7 @@ class FixWindow(forms.WPFWindow):
             values = (self.cbLevel.SelectedItem, self.cbCategory.SelectedItem,
                       self.cbFamily.SelectedItem, self.cbType.SelectedItem,
                       self.cbPanel.SelectedItem, self.cbStatus.SelectedItem,
+                      self.cbSource.SelectedItem,
                       (self.txtSearch.Text or u"").strip().lower())
             self.filtered = [i for i in self.items if self.passes(i, values)]
             shown = self.filtered[:ROW_LIMIT]
@@ -1795,7 +1870,7 @@ class FixWindow(forms.WPFWindow):
         self.filling = True
         try:
             for combo in (self.cbLevel, self.cbCategory, self.cbPanel,
-                          self.cbStatus):
+                          self.cbStatus, self.cbSource):
                 combo.SelectedIndex = 0
             self.txtSearch.Text = u""
             self.fill_family_type()
@@ -1819,6 +1894,7 @@ class FixWindow(forms.WPFWindow):
     def on_refresh(self, sender, args):
         def work(active_uidoc):
             del _LEVELS[:]
+            _TYPE_PARAMS.clear()
             self.load(collect_items(self.category_names),
                       u"Model re-read at {}.".format(
                           datetime.datetime.now().strftime("%H:%M")))
@@ -1844,6 +1920,7 @@ class FixWindow(forms.WPFWindow):
             columns=[u"Category", u"Family : Type", u"Parameter", u"Fixtures"])
 
     def finish(self, title, summary, results, items=None):
+        _TYPE_PARAMS.clear()
         output.print_md(u"## LC FIX - {}".format(title))
         output.print_md(summary)
         for line in results:
@@ -1979,6 +2056,82 @@ class FixWindow(forms.WPFWindow):
         self.assign(list(self.filtered), u"filtered fixture(s)")
 
     @safe
+    def on_copy_from(self, sender, args):
+        source = self.cbSource.SelectedItem
+        if source in (None, ALL, NO_SOURCE):
+            self.status(u"First pick the parameter to copy from in 'Has "
+                        u"parameter'.")
+            return
+        write_param = self.chkParam.IsChecked == True
+        write_conn = self.chkConn.IsChecked == True
+        if not write_param and not write_conn:
+            self.status(u"Tick the JAC_EL parameter and / or the connector.")
+            return
+        rows = [i for i in self.filtered if i.other_value(source)]
+        if not rows:
+            self.status(u"No filtered fixture has a value in '{}'.".format(
+                source))
+            return
+        # One decision per distinct value.
+        names = [n for n, _i in self.classes]
+        lookup = dict((n.lower(), n) for n in names)
+        mapping = {}
+        create = []
+        values = sorted(set(i.other_value(source) for i in rows),
+                        key=natural_key)
+        for value in values:
+            known = lookup.get(value.strip().lower())
+            if known and is_approved_class(known):
+                mapping[value] = known
+                continue
+            count = sum(1 for i in rows if i.other_value(source) == value)
+            use_as_is = u"= create / use '{}' as it is".format(value)
+            skip = u"(skip these fixtures)"
+            options = [n for n in names if is_approved_class(n)] + \
+                [use_as_is, skip] + \
+                [n for n in names if not is_approved_class(n)]
+            choice = forms.SelectFromList.show(
+                options, title=u"'{}' = '{}' on {} fixture(s) - which "
+                u"classification?".format(source, value, count),
+                button_name=u"Use", multiselect=False, width=620,
+                height=480)
+            if choice is None:
+                return
+            if choice == skip:
+                continue
+            if choice == use_as_is:
+                mapping[value] = value.strip()
+                create.append(value.strip())
+            else:
+                mapping[value] = choice
+        rows = [i for i in rows if i.other_value(source) in mapping]
+        if not rows:
+            self.status(u"Nothing to copy.")
+            return
+        what = u" + ".join(([u"JAC_EL parameter"] if write_param else []) +
+                           ([u"connector"] if write_conn else []))
+        summary_lines = u"\n".join(
+            u"  {}  ->  {}".format(v, mapping[v]) for v in values
+            if v in mapping)
+        if not forms.alert(u"Copy '{}' to {} for {} fixture(s)?\n\n{}".format(
+                source, what, len(rows), summary_lines),
+                title=TITLE, yes=True, no=True):
+            return
+
+        def work(active_uidoc):
+            results = []
+            classes = get_or_create_classifications(
+                list(set(mapping.values())), results)
+            pairs = [(i, classes[mapping[i.other_value(source)].lower()])
+                     for i in rows]
+            summary, more = apply_pairs(pairs, write_param, write_conn,
+                                        self.category_names)
+            self.fill_classes()
+            self.finish(u"Copy '{}'".format(source), summary,
+                        results + more, rows)
+        self.run_in_revit(work, u"Copying '{}'...".format(source))
+
+    @safe
     def on_sync_connector(self, sender, args):
         rows = [i for i in self.filtered
                 if i.has_connector and i.value and is_approved_class(i.value)
@@ -2077,10 +2230,12 @@ class FixWindow(forms.WPFWindow):
             return
         columns = [u"Status", u"Level", u"Room", u"Category", u"Family",
                    u"Type", u"Panel", u"Circuit", u"Parameter",
-                   u"JAC_EL value", u"Connector class", u"Mark", u"Id"]
+                   u"JAC_EL value", u"Connector class", u"Mark", u"Id",
+                   u"Other classification parameters"]
         rows = [[i.status, i.level, i.room, i.category, i.family,
                  i.type_name, i.panel, i.circuit, i.param_kind, i.value,
-                 i.connector, i.mark, i.id] for i in self.filtered]
+                 i.connector, i.mark, i.id, i.others_text]
+                for i in self.filtered]
         types = {}
         for item in self.filtered:
             key = (item.category, item.family, item.type_name,
@@ -2093,7 +2248,7 @@ class FixWindow(forms.WPFWindow):
                      for (c, f, t, k), (n, p, v) in sorted(types.items())]
         write_xlsx(path, [
             (u"Fixtures", columns, rows,
-             [26, 10, 24, 18, 32, 20, 16, 8, 10, 22, 22, 10, 10], 0),
+             [26, 10, 24, 18, 32, 20, 16, 8, 10, 22, 22, 10, 10, 60], 0),
             (u"By family type", [u"Category", u"Family", u"Type",
                                  u"Parameter", u"Fixtures", u"Problems",
                                  u"JAC_EL values"], type_rows,
