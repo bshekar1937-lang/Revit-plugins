@@ -1542,11 +1542,16 @@ class GroupRow(object):
 
 
 class FixWindow(forms.WPFWindow):
-    def __init__(self, category_names):
+    def __init__(self, category_names, floating=False):
         forms.WPFWindow.__init__(self, XAML, literal_string=True)
         self.category_names = category_names
+        self.floating = floating
         self.handler = RevitActionHandler()
-        self.revit_event = UI.ExternalEvent.Create(self.handler)
+        self.revit_event = (UI.ExternalEvent.Create(self.handler)
+                            if floating else None)
+        self.watch = None
+        if floating:
+            self.Title += u"   (floating)"
         self.items = []
         self.filtered = []
         self.listed = []
@@ -1582,9 +1587,36 @@ class FixWindow(forms.WPFWindow):
         self.txtStatus.Text = text
 
     def run_in_revit(self, work, busy):
+        if not self.floating:
+            # Normal window: Revit API is available right here.
+            self.status(busy)
+            Mouse.OverrideCursor = System.Windows.Input.Cursors.Wait
+            try:
+                work(uidoc)
+            except Exception as error:
+                self.on_revit_error(error)
+            finally:
+                Mouse.OverrideCursor = None
+            return
         self.handler.queue.append((work, self.on_revit_error))
-        self.status(busy + u"  (runs when Revit is idle)")
-        self.revit_event.Raise()
+        result = self.revit_event.Raise()
+        self.status(busy + u"  (waiting for Revit: {})".format(result))
+        # Warn when Revit does not pick the job up.
+        if self.watch is None:
+            self.watch = System.Windows.Threading.DispatcherTimer()
+            self.watch.Interval = System.TimeSpan.FromSeconds(4)
+            self.watch.Tick += self.on_watch
+        self.watch.Stop()
+        self.watch.Start()
+
+    def on_watch(self, sender, args):
+        self.watch.Stop()
+        if self.handler.queue:
+            self.status(u"Revit has not run the request. Click once inside "
+                        u"the Revit window (and press Esc if a command is "
+                        u"active). If nothing happens, close LC FIX and start "
+                        u"it again WITHOUT 'Floating window' - that mode "
+                        u"always works.")
 
     def on_revit_error(self, error):
         Mouse.OverrideCursor = None
@@ -1986,9 +2018,18 @@ def main():
         for item in items:
             item.read()
         message = u"Parameter fixed - now set the classification values."
-    window = FixWindow(names)
+    floating = forms.alert(
+        u"Open LC FIX as a floating window?\n\nNo (recommended): normal "
+        u"window - changes are applied immediately; close it to go back to "
+        u"Revit.\nYes: floating - Revit stays usable, but needs the "
+        u"persistent engine (bundle.yaml) to apply changes.",
+        title=TITLE, yes=True, no=True)
+    window = FixWindow(names, floating)
     window.load(items, message)
-    window.Show()
+    if floating:
+        window.Show()
+    else:
+        window.ShowDialog()
 
 
 main()
