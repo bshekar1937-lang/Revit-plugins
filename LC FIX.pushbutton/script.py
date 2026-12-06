@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v7 (2026-12-06)"
+LC_FIX_VERSION = u"v8 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -55,7 +55,7 @@ from System.Windows import (  # noqa: E402
     RoutedEventHandler, SystemParameters, Thickness
 )
 from System.Windows.Controls import (  # noqa: E402
-    ContextMenu, GridViewColumnHeader, MenuItem, Separator, TextBlock
+    GridViewColumnHeader, TextBlock
 )
 from System.Windows.Documents import LineBreak, Run  # noqa: E402
 from System.Windows.Input import Mouse  # noqa: E402
@@ -2139,6 +2139,8 @@ XAML = u"""
             <Button x:Name="btnSelectNone" Style="{StaticResource SecondaryButton}" Content="Untick all"/>
             <Button x:Name="btnZoom" Style="{StaticResource SecondaryButton}" Content="Show ticked in Revit"/>
             <Button x:Name="btnExcel" Style="{StaticResource SecondaryButton}" Content="Excel..."/>
+            <Button x:Name="btnFilter" Style="{StaticResource SecondaryButton}" Content="Filter column..."
+                    ToolTip="Filter / sort by any column (same as clicking a column heading)"/>
             <Button x:Name="btnLook" Style="{StaticResource SecondaryButton}" Content="Go to Revit (pan / zoom / select)..."
                     ToolTip="Hides LC FIX so you can work in the Revit view. Fixtures you select there are ticked. Press Finish (or Esc) to come back."/>
             <TextBlock x:Name="txtSelected" DockPanel.Dock="Right" VerticalAlignment="Center"
@@ -2376,6 +2378,8 @@ PREVIEW_XAML = u"""
       <TextBlock x:Name="txtNote" DockPanel.Dock="Left" VerticalAlignment="Center" Foreground="#64748B"
                  TextWrapping="Wrap" MaxWidth="700"/>
       <Button x:Name="btnCancel" DockPanel.Dock="Right" Content="Cancel" Padding="16,6" Background="White"/>
+      <Button x:Name="btnFilter" DockPanel.Dock="Right" Padding="16,6" Margin="0,0,8,0" Background="White"
+              Content="Filter column..." ToolTip="Filter / sort by any column (same as clicking a column heading)"/>
       <Button x:Name="btnLook" DockPanel.Dock="Right" Padding="16,6" Margin="0,0,8,0" Background="White"
               Content="Go to Revit (pan / zoom / select)..."
               ToolTip="Hides LC FIX so you can work in the Revit view. Press Finish (or Esc) in Revit to come back - this preview opens again."/>
@@ -2516,6 +2520,7 @@ class PreviewWindow(forms.WPFWindow):
         self.btnApply.Click += self.on_apply
         self.btnCancel.Click += lambda s, a: self.Close()
         self.btnLook.Click += self.on_look
+        self.btnFilter.Click += lambda s, a: self.filters.choose_column()
         self.list.MouseDoubleClick += self.on_row_zoom
         self.look = False
 
@@ -2635,7 +2640,6 @@ HEADER_ATTRS = {
 }
 FILTER_MARK = u"  \u25BE"          # small arrow: click to filter
 FILTER_ON = u"  \u25BC \u25CF"     # filter / sort active
-MENU_VALUES = 150                  # values offered in a header menu
 
 
 def cell_text(row, attr):
@@ -2664,7 +2668,7 @@ class HeaderFilter(object):
                 self.columns[column.GetHashCode()] = (name, attr)
                 column.Header = name + FILTER_MARK
         listview.AddHandler(GridViewColumnHeader.ClickEvent,
-                            RoutedEventHandler(self.on_header))
+                            RoutedEventHandler(self.on_header), True)
 
     # ---- filtering -----------------------------------------------------------
     def ok(self, row, skip=None):
@@ -2721,120 +2725,107 @@ class HeaderFilter(object):
                                               self.sort[0] == attr)
                 column.Header = name + (FILTER_ON if on else FILTER_MARK)
 
-    # ---- the header menu -------------------------------------------------------
+    # ---- the header menu (pyRevit dialogs: reliable inside Revit) ---------
     def on_header(self, sender, args):
-        header = args.OriginalSource
-        if not isinstance(header, GridViewColumnHeader) or \
-                header.Column is None:
-            return
-        entry = self.columns.get(header.Column.GetHashCode())
-        if not entry:
-            return
-        name, attr = entry
+        try:
+            header = args.OriginalSource
+            while header is not None and \
+                    not isinstance(header, GridViewColumnHeader):
+                header = System.Windows.Media.VisualTreeHelper.GetParent(
+                    header)
+            if header is None or header.Column is None:
+                return
+            entry = self.columns.get(header.Column.GetHashCode())
+            if entry:
+                self.open_menu(*entry)
+        except Exception as error:
+            report_error(u"column filter", error)
+
+    def choose_column(self):
+        """For the 'Filter column...' button."""
+        names = [n for n, _a in sorted(self.columns.values(),
+                                       key=lambda pair: natural_key(pair[0]))]
+        name = forms.CommandSwitchWindow.show(
+            names, message=u"Filter / sort which column?")
+        if name:
+            for known, attr in self.columns.values():
+                if known == name:
+                    self.open_menu(known, attr)
+                    return
+
+    def open_menu(self, name, attr):
         rows = [r for r in self.source() if self.ok(r, skip=attr)]
         counts = {}
         for row in rows:
             text = cell_text(row, attr)
             counts[text] = counts.get(text, 0) + 1
         values = sorted(counts, key=natural_key)
-        rule = self.filters.get(attr)
-        chosen = set(rule) if isinstance(rule, set) else set(values)
-
-        menu = ContextMenu()
-
-        def add(text, handler, bold=False, checked=None, stay=False):
-            entry_item = MenuItem()
-            entry_item.Header = text
-            if bold:
-                entry_item.FontWeight = System.Windows.FontWeights.SemiBold
-            if checked is not None:
-                entry_item.IsCheckable = True
-                entry_item.IsChecked = checked
-            entry_item.StaysOpenOnClick = stay
-            entry_item.Click += handler
-            menu.Items.Add(entry_item)
-            return entry_item
-
-        def sorter(reverse):
-            def handler(s, a):
-                self.sort = (attr, reverse)
-                self.update_headers()
-                self.changed()
-            return handler
-
-        def clear(s, a):
-            self.filters.pop(attr, None)
-            if self.sort and self.sort[0] == attr:
-                self.sort = None
-            self.update_headers()
-            self.changed()
-
-        def contains(s, a):
+        actions = [PICK_VALUES, HAS_TEXT, SORT_UP, SORT_DOWN, CLEAR_ONE]
+        if self.active():
+            actions.append(CLEAR_ALL)
+        action = forms.CommandSwitchWindow.show(
+            actions, message=u"Column '{}'  -  {} different value(s)".format(
+                name, len(values)))
+        if not action:
+            return
+        if action == PICK_VALUES:
+            rule = self.filters.get(attr)
+            chosen = rule if isinstance(rule, set) else set(values)
+            options = [ValueItem((v, counts[v]), checked=v in chosen)
+                       for v in values]
+            picked = forms.SelectFromList.show(
+                options, title=u"Show rows where '{}' is:".format(name),
+                button_name=u"Show these", multiselect=True, width=520,
+                height=600)
+            if picked is None:
+                return
+            keep = set(getattr(p, "item", p)[0] for p in picked)
+            if not keep:
+                return
+            if keep >= set(values):
+                self.filters.pop(attr, None)
+            else:
+                self.filters[attr] = keep
+        elif action == HAS_TEXT:
             text = forms.ask_for_string(
                 prompt=u"Show rows where '{}' contains:".format(name),
                 title=u"LC FIX - filter")
-            if text and text.strip():
-                self.filters[attr] = (u"has", text.strip().lower())
-                self.update_headers()
-                self.changed()
+            if not text or not text.strip():
+                return
+            self.filters[attr] = (u"has", text.strip().lower())
+        elif action in (SORT_UP, SORT_DOWN):
+            self.sort = (attr, action == SORT_DOWN)
+        elif action == CLEAR_ONE:
+            self.filters.pop(attr, None)
+            if self.sort and self.sort[0] == attr:
+                self.sort = None
+        elif action == CLEAR_ALL:
+            self.filters.clear()
+            self.sort = None
+        self.update_headers()
+        self.changed()
 
-        def toggle(value):
-            def handler(s, a):
-                if s.IsChecked:
-                    chosen.add(value)
-                else:
-                    chosen.discard(value)
-                if chosen >= set(values):
-                    self.filters.pop(attr, None)
-                else:
-                    self.filters[attr] = set(chosen)
-                self.update_headers()
-                self.changed()
-            return handler
 
-        def only(value):
-            def handler(s, a):
-                self.filters[attr] = set([value])
-                self.update_headers()
-                self.changed()
-            return handler
+PICK_VALUES = u"Filter: tick the values to show..."
+HAS_TEXT = u"Filter: contains text..."
+SORT_UP = u"Sort A -> Z"
+SORT_DOWN = u"Sort Z -> A"
+CLEAR_ONE = u"Clear this column's filter"
+CLEAR_ALL = u"Clear ALL column filters"
 
-        add(u"Sort A \u2192 Z", sorter(False))
-        add(u"Sort Z \u2192 A", sorter(True))
-        add(u"Contains text...", contains)
-        add(u"Clear filter of '{}'".format(name), clear, bold=True)
-        if self.active():
-            add(u"Clear ALL column filters", lambda s, a: self.clear_all())
-        menu.Items.Add(Separator())
-        top = sorted(values, key=lambda v: -counts[v])[:MENU_VALUES]
-        top = set(top)
-        for value in values:
-            if value not in top:
-                continue
-            add(u"{}   ({})".format(value or u"(blank)", counts[value]),
-                toggle(value), checked=value in chosen, stay=True)
-        if len(values) > MENU_VALUES:
-            more = MenuItem()
-            more.Header = u"... {} more values - use 'Contains text...'".format(
-                len(values) - MENU_VALUES)
-            more.IsEnabled = False
-            menu.Items.Add(more)
-        if len(values) > 1:
-            menu.Items.Add(Separator())
-            submenu = MenuItem()
-            submenu.Header = u"Show ONLY one value"
-            for value in sorted(top, key=natural_key):
-                pick = MenuItem()
-                pick.Header = u"{}   ({})".format(value or u"(blank)",
-                                                  counts[value])
-                pick.Click += only(value)
-                submenu.Items.Add(pick)
-            menu.Items.Add(submenu)
-        menu.MaxHeight = 640
-        menu.PlacementTarget = header
-        menu.Placement = System.Windows.Controls.Primitives.PlacementMode \
-            .Bottom
-        menu.IsOpen = True
+
+class ValueItem(forms.TemplateListItem):
+    @property
+    def name(self):
+        value, count = self.item
+        return u"{}   ({})".format(value or u"(blank)", count)
+
+
+def report_error(where, error):
+    import traceback
+    output.print_md(u"**LC FIX error ({}):** `{}`".format(where, error))
+    for line in traceback.format_exc().splitlines()[-12:]:
+        output.print_md(u"`{}`".format(line.strip() or u"."))
 
 
 class GroupRow(object):
@@ -2897,6 +2888,7 @@ class FixWindow(forms.WPFWindow):
         self.btnFromOther.Click += self.on_from_other
         self.btnExcel.Click += self.on_excel
         self.btnLook.Click += lambda s, a: self.go_to_revit()
+        self.btnFilter.Click += lambda s, a: self.filters.choose_column()
         self.request = None
         self.resume_preview = False
         self.filters = HeaderFilter(self.list, lambda: self.group_listed,
