@@ -59,9 +59,25 @@ __doc__ = (
 #     red, panels in blue, room names in every element box. Uses the same
 #     "issues only" filter as the preview.
 #
-# MODIFIES THE MODEL ONLY IF the schematic is drawn: one drafting view, its
-# detail lines / text notes and up to four "LoadAudit" text types are added
-# in one transaction (a single Undo removes them). Nothing else is changed.
+# Comments
+#   - Every fixture's Comments parameter is read and shown in the tree,
+#     details card, schematic boxes, fix list, CSV and output report (a
+#     load note left in Comments is visible next to the missing load).
+#   - Fix list tab: "Write comments" stamps a fix note on problem fixtures
+#     (all / issues below the selected panel or circuit / selected rows),
+#     e.g. "LOAD AUDIT: {issue} - {room} - {circuit}". Tokens: {issue}
+#     {room} {circuit} {panel} {load} {class} {family} {id} {date}.
+#     "Add to existing" keeps other comment text and replaces an older
+#     audit note; "Replace existing" overwrites Comments. "Remove audit
+#     notes" deletes only notes starting with the fixed text before the
+#     first token (e.g. "LOAD AUDIT:"). Filter / schedule / tag on Comments
+#     to work through the fixes.
+#
+# MODIFIES THE MODEL ONLY WHEN YOU ASK:
+#   - "Write comments" / "Remove audit notes": the Comments parameter of
+#     the chosen problem fixtures (one transaction each, one Undo).
+#   - "Create drafting view schematic": one drafting view, its detail
+#     lines / text notes and up to four "LoadAudit" text types.
 #
 # Revit versions: 2023, 2024, 2025, 2026, 2027 (pyRevit, IronPython engine).
 # =============================================================================
@@ -114,6 +130,12 @@ COL_PITCH_MM = 86.0             # left edge to left edge of tree columns
 ROW_GAP_MM = 3.0
 MAX_CHARS = 42                  # longer text lines are shortened
 LARGE_SCHEMATIC = 1500          # ask before drawing more boxes than this
+
+# Comments written on problem fixtures from the preview panel.
+COMMENT_TEMPLATE = u"LOAD AUDIT: {issue} - {room} - {circuit}"
+COMMENT_SEPARATOR = u" | "
+COMMENT_TOKENS = (u"{issue} {room} {circuit} {panel} {load} {class} "
+                  u"{family} {id} {date}")
 
 POWER_SYSTEM_TYPES = set()
 for _name in ("PowerCircuit", "PowerBalanced", "PowerUnBalanced"):
@@ -499,6 +521,9 @@ class Node(object):
         self.class_text = ""
         self.path = ""            # "MDB > DB-1 > 12" style path
         self.circuit = ""
+        self.panel = ""           # panel feeding the element's circuit
+        self.mark = ""
+        self.comments = ""        # the element's Comments parameter
         self.issue_below = 0      # element issues in the subtree
         self.visible = []         # children shown in the current layout
         # layout
@@ -559,6 +584,30 @@ def collect_systems():
     return by_panel, fed_by, circuited
 
 
+def read_comments(element):
+    parameter = element.get_Parameter(
+        DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)
+    if parameter is None:
+        return u""
+    return parameter.AsString() or u""
+
+
+def set_element_lines(node):
+    """Text lines of an element box (schematic, preview and tooltips)."""
+    element = node.element
+    node.lines = [
+        shorten(u"Room: " + node.room),
+        shorten(u"Load: {}  |  Class: {}".format(node.load_text,
+                                                 node.class_text)),
+        u"Id {}{}".format(element_id_value(element.Id),
+                          u"  Mark " + node.mark if node.mark else u""),
+    ]
+    if node.comments:
+        node.lines.append(shorten(u"Comments: " + node.comments))
+    if node.issues:
+        node.lines.append(shorten(u"!! " + " + ".join(node.issues)))
+
+
 class Auditor(object):
     def __init__(self, options):
         self.options = options
@@ -584,7 +633,7 @@ class Auditor(object):
             issues.append("CLASSIFICATION = OTHER")
         return issues
 
-    def element_node(self, element, path, circuit_label):
+    def element_node(self, element, path, circuit_label, panel_label=""):
         node = Node("element", element)
         data = read_element_load(element)
         self.checked += 1
@@ -596,16 +645,11 @@ class Auditor(object):
         node.issues = self.element_issues(element, data)
         node.path = path
         node.circuit = circuit_label
-        mark = param_string(element, "ALL_MODEL_MARK")
-        node.lines = [
-            shorten(u"Room: " + node.room),
-            shorten(u"Load: {}  |  Class: {}".format(node.load_text,
-                                                     node.class_text)),
-            u"Id {}{}".format(element_id_value(element.Id),
-                              u"  Mark " + mark if mark else u""),
-        ]
+        node.panel = panel_label
+        node.mark = param_string(element, "ALL_MODEL_MARK")
+        node.comments = read_comments(element)
+        set_element_lines(node)
         if node.issues:
-            node.lines.append(shorten(u"!! " + " + ".join(node.issues)))
             self.add_record(node)
         return node
 
@@ -621,6 +665,7 @@ class Auditor(object):
             "load": node.load_text,
             "classification": node.class_text,
             "issue": " + ".join(node.issues),
+            "comments": node.comments,
         })
 
     # ---- circuit ----------------------------------------------------------
@@ -659,7 +704,8 @@ class Auditor(object):
                 node.children.append(self.panel_node(member, child_path))
             else:
                 node.children.append(
-                    self.element_node(member, child_path, node.title))
+                    self.element_node(member, child_path, node.title,
+                                      panel_label))
         return node
 
     # ---- panel ------------------------------------------------------------
@@ -713,9 +759,8 @@ class Auditor(object):
             node = self.element_node(element, "NOT CONNECTED", "-")
             if node.issues:
                 self.records.pop()          # re-added below with the flag
-                node.lines.pop()
             node.issues.insert(0, "NOT ON A CIRCUIT")
-            node.lines.append(shorten(u"!! " + " + ".join(node.issues)))
+            set_element_lines(node)
             self.add_record(node)
             by_room.setdefault(node.room, []).append(node)
         if not by_room:
@@ -860,6 +905,9 @@ def node_html(node, depth, issues_only):
                   u"&nbsp;|&nbsp; Class: {}".format(
                       html_escape(node.room), html_escape(node.load_text),
                       html_escape(node.class_text))
+        if node.comments:
+            details += u" &nbsp;|&nbsp; <i>Comments: {}</i>".format(
+                html_escape(node.comments))
     elif node.kind == "circuit":
         details = u" &nbsp;|&nbsp; {} &nbsp;|&nbsp; {} &nbsp;|&nbsp; {}" \
             .format(html_escape(node.lines[0]), html_escape(node.load_text),
@@ -918,10 +966,10 @@ def report(roots, auditor, issues_only):
         rows = [[r["path"], r["circuit"],
                  output.linkify(r["node"].element.Id, r["name"]),
                  r["category"], r["room"], r["load"], r["classification"],
-                 r["issue"]] for r in records]
+                 r["issue"], r["comments"]] for r in records]
         output.print_table(
             rows, columns=["Path", "Circuit", "Element", "Category", "Room",
-                           "Load", "Classification", "Issue"])
+                           "Load", "Classification", "Issue", "Comments"])
 
         output.print_md("## Issues per room")
         per_room = {}
@@ -953,7 +1001,7 @@ def export_csv(records):
     if not path:
         return None
     columns = ["path", "circuit", "category", "name", "id", "room", "load",
-               "classification", "issue"]
+               "classification", "issue", "comments"]
     with codecs.open(path, "w", "utf-8-sig") as handle:
         handle.write(u",".join(columns) + u"\r\n")
         for record in records:
@@ -1348,6 +1396,7 @@ PREVIEW_XAML = u"""
                   <RowDefinition Height="Auto"/>
                   <RowDefinition Height="Auto"/>
                   <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
                 <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource DetLabel}" Text="Room"/>
                 <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource DetValue}" x:Name="detRoom" FontWeight="SemiBold" Text="-"/>
@@ -1361,6 +1410,8 @@ PREVIEW_XAML = u"""
                 <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource DetValue}" x:Name="detId" Text="-"/>
                 <TextBlock Grid.Row="2" Grid.Column="2" Style="{StaticResource DetLabel}" Text="Issues"/>
                 <TextBlock Grid.Row="2" Grid.Column="3" Style="{StaticResource DetValue}" x:Name="detIssue" Foreground="#C00000" FontWeight="SemiBold" Text="-"/>
+                <TextBlock Grid.Row="3" Grid.Column="0" Style="{StaticResource DetLabel}" Text="Comments"/>
+                <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" Style="{StaticResource DetValue}" x:Name="detComments" FontStyle="Italic" Text="-"/>
               </Grid>
             </StackPanel>
             <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0,0,0">
@@ -1394,6 +1445,24 @@ PREVIEW_XAML = u"""
             </TabItem>
             <TabItem Header="  Fix list  ">
               <DockPanel>
+                <Border DockPanel.Dock="Top" Background="#F8FAFC" BorderBrush="#E2E8F0"
+                        BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="6,6,6,0">
+                  <StackPanel>
+                    <TextBlock Text="WRITE A FIX NOTE INTO THE COMMENTS OF PROBLEM FIXTURES"
+                               FontWeight="SemiBold" Foreground="#64748B" FontSize="11"/>
+                    <DockPanel Margin="0,6,0,0">
+                      <TextBlock DockPanel.Dock="Left" Text="Text" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                      <Button x:Name="btnRemoveComments" DockPanel.Dock="Right" Style="{StaticResource Btn}"
+                              Margin="8,0,0,0" Padding="10,4" Content="Remove audit notes"/>
+                      <Button x:Name="btnWriteComments" DockPanel.Dock="Right" Style="{StaticResource PrimaryBtn}"
+                              Margin="8,0,0,0" Padding="10,4" Content="Write comments"/>
+                      <ComboBox x:Name="cbCommentMode" DockPanel.Dock="Right" Width="150" Margin="8,0,0,0"/>
+                      <ComboBox x:Name="cbCommentScope" DockPanel.Dock="Right" Width="230" Margin="8,0,0,0"/>
+                      <TextBox x:Name="txtCommentTemplate" Padding="6,3" VerticalContentAlignment="Center"/>
+                    </DockPanel>
+                    <TextBlock x:Name="txtCommentPreview" Margin="0,6,0,0" Foreground="#475569" TextWrapping="Wrap"/>
+                  </StackPanel>
+                </Border>
                 <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="6">
                   <TextBlock Text="Sort by" VerticalAlignment="Center" Margin="0,0,8,0"/>
                   <ComboBox x:Name="cbSort" Width="160"/>
@@ -1452,9 +1521,9 @@ NODE_STYLE = {
     "group": ("#FFF7E6", "#B7791F", "#7A4B00", "GROUP"),
 }
 ISSUE_STYLE = ("#FFF1F1", "#C00000", "#C00000")
-FIX_COLUMNS = (("Issue", 190), ("Element", 280), ("Room", 190),
-               ("Load", 90), ("Classification", 130), ("Circuit", 130),
-               ("Path", 320))
+FIX_COLUMNS = (("Issue", 190), ("Element", 260), ("Room", 170),
+               ("Load", 85), ("Classification", 120), ("Comments", 260),
+               ("Circuit", 120), ("Path", 300))
 ROOM_COLUMNS = (("Room", 320), ("Issues", 80), ("No load", 90),
                 ("No classification", 130), ("Not on circuit", 120))
 SORT_MODES = ("Hierarchy", "Room", "Issue", "Category", "Element")
@@ -1495,11 +1564,109 @@ def issue_ids_below(node):
 
 
 def node_search_text(node):
-    parts = [node.title, node.room, node.path, node.class_text,
+    parts = [node.title, node.room, node.path, node.class_text, node.comments,
              node.load_text, " ".join(node.issues)] + list(node.lines)
     if node.element is not None:
         parts.append(str(element_id_value(node.element.Id)))
     return u" ".join(u"{}".format(part) for part in parts).lower()
+
+
+COMMENT_SCOPES = ("All problem fixtures", "Issues below selected item",
+                  "Selected rows in fix list")
+COMMENT_MODES = ("Add to existing", "Replace existing")
+
+
+def issue_nodes_below(node):
+    found = []
+    if node.kind == "element" and node.issues:
+        found.append(node)
+    for child in node.children:
+        found.extend(issue_nodes_below(child))
+    return found
+
+
+def render_comment(template, node):
+    values = {
+        "issue": u" + ".join(node.issues),
+        "room": node.room,
+        "circuit": node.circuit,
+        "panel": node.panel or u"-",
+        "load": node.load_text,
+        "class": node.class_text,
+        "family": family_type_name(node.element),
+        "id": str(element_id_value(node.element.Id)),
+        "date": datetime.date.today().isoformat(),
+    }
+    text = template
+    for key, value in values.items():
+        text = text.replace(u"{" + key + u"}", u"{}".format(value))
+    return text
+
+
+def comment_prefix(template):
+    """Fixed text before the first token - identifies notes we wrote."""
+    return template.split(u"{", 1)[0].strip()
+
+
+def comments_parameter(element):
+    parameter = element.get_Parameter(
+        DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)
+    if parameter is None or parameter.IsReadOnly:
+        return None
+    return parameter
+
+
+def strip_notes(text, prefix):
+    """Removes earlier audit notes, keeps any other comment text."""
+    parts = [part.strip() for part in
+             (text or u"").split(COMMENT_SEPARATOR.strip())]
+    kept = [part for part in parts if part and not part.startswith(prefix)]
+    return COMMENT_SEPARATOR.join(kept)
+
+
+def write_comments(nodes, template, mode):
+    written = failed = 0
+    prefix = comment_prefix(template)
+    with revit.Transaction("Electrical Load Audit - write comments"):
+        for node in nodes:
+            parameter = comments_parameter(node.element)
+            if parameter is None:
+                failed += 1
+                continue
+            note = render_comment(template, node)
+            if mode == COMMENT_MODES[1]:
+                new_text = note
+            else:
+                existing = parameter.AsString() or u""
+                # An older audit note is replaced, not stacked.
+                kept = strip_notes(existing, prefix) if prefix else existing
+                new_text = (kept + COMMENT_SEPARATOR + note) if kept \
+                    else note
+            try:
+                parameter.Set(new_text)
+                node.comments = new_text
+                written += 1
+            except Exception:
+                failed += 1
+    return written, failed
+
+
+def remove_comments(nodes, prefix):
+    removed = failed = 0
+    with revit.Transaction("Electrical Load Audit - remove comments"):
+        for node in nodes:
+            parameter = comments_parameter(node.element)
+            if parameter is None:
+                failed += 1
+                continue
+            new_text = strip_notes(parameter.AsString(), prefix)
+            try:
+                parameter.Set(new_text)
+                node.comments = new_text
+                removed += 1
+            except Exception:
+                failed += 1
+    return removed, failed
 
 
 class PreviewWindow(forms.WPFWindow):
@@ -1555,9 +1722,23 @@ class PreviewWindow(forms.WPFWindow):
         self.btnDraw.Click += self.on_draw
         self.btnClose.Click += lambda sender, args: self.Close()
 
+        for scope in COMMENT_SCOPES:
+            self.cbCommentScope.Items.Add(scope)
+        self.cbCommentScope.SelectedIndex = 0
+        for mode in COMMENT_MODES:
+            self.cbCommentMode.Items.Add(mode)
+        self.cbCommentMode.SelectedIndex = 0
+        self.txtCommentTemplate.Text = COMMENT_TEMPLATE
+        self.txtCommentTemplate.TextChanged += self.on_comment_preview
+        self.cbCommentScope.SelectionChanged += self.on_comment_preview
+        self.fixList.SelectionChanged += self.on_comment_preview
+        self.btnWriteComments.Click += self.on_write_comments
+        self.btnRemoveComments.Click += self.on_remove_comments
+
         self.refresh()
         self.fill_fix()
         self.fill_rooms()
+        self.on_comment_preview(None, None)
         if not auditor.records:
             self.status(u"No issues found - every element has a load and "
                         u"a classification.")
@@ -1889,6 +2070,7 @@ class PreviewWindow(forms.WPFWindow):
                 node.issue_below)
         else:
             self.detIssue.Text = u"None"
+        self.detComments.Text = node.comments or u"-"
         self.btnSelect.IsEnabled = node.element is not None
         self.btnZoomTo.IsEnabled = node.element is not None
         self.btnSelectBranch.IsEnabled = node.issue_below > 0 \
@@ -1915,7 +2097,8 @@ class PreviewWindow(forms.WPFWindow):
             item.Content = row_grid(
                 [record["issue"], record["name"], record["room"],
                  record["load"], record["classification"],
-                 record["circuit"], record["path"]], FIX_COLUMNS)
+                 record["comments"], record["circuit"], record["path"]],
+                FIX_COLUMNS)
             item.Tag = record
             self.fixList.Items.Add(item)
 
@@ -2009,6 +2192,88 @@ class PreviewWindow(forms.WPFWindow):
 
     def on_filter(self, sender, args):
         self.refresh()
+
+    # ---- comments ---------------------------------------------------------
+    def comment_targets(self):
+        """Problem element nodes for the chosen scope."""
+        scope = self.cbCommentScope.SelectedItem or COMMENT_SCOPES[0]
+        if scope == COMMENT_SCOPES[1]:
+            if self.current is None:
+                return []
+            return issue_nodes_below(self.current)
+        if scope == COMMENT_SCOPES[2]:
+            return [item.Tag["node"] for item in self.fixList.SelectedItems]
+        return [record["node"] for record in self.auditor.records]
+
+    def on_comment_preview(self, sender, args):
+        targets = self.comment_targets()
+        template = self.txtCommentTemplate.Text or u""
+        if targets:
+            self.txtCommentPreview.Text = (
+                u"{} fixture(s).  Example: \"{}\"   Tokens: {}".format(
+                    len(targets), render_comment(template, targets[0]),
+                    COMMENT_TOKENS))
+        else:
+            self.txtCommentPreview.Text = (
+                u"No fixtures in this scope.   Tokens: " + COMMENT_TOKENS)
+
+    def after_comment_change(self, changed):
+        for record in self.auditor.records:
+            record["comments"] = record["node"].comments
+        for node in changed:
+            set_element_lines(node)
+        current = self.current
+        self.build_tree()
+        self.build_canvas()
+        self.fill_fix()
+        if current is not None:
+            self.show_details(current)
+        self.on_comment_preview(None, None)
+
+    def on_write_comments(self, sender, args):
+        targets = self.comment_targets()
+        template = (self.txtCommentTemplate.Text or u"").strip()
+        if not targets:
+            self.status(u"No fixtures in the chosen scope.")
+            return
+        if not template:
+            self.status(u"Enter the comment text first.")
+            return
+        mode = self.cbCommentMode.SelectedItem or COMMENT_MODES[0]
+        if not forms.alert(
+                u"Write this note into the Comments of {} fixture(s)?\n\n"
+                u"{}\n\nMode: {}  (one Undo reverts it)".format(
+                    len(targets), render_comment(template, targets[0]),
+                    mode), title=TITLE, yes=True, no=True):
+            return
+        written, failed = write_comments(targets, template, mode)
+        self.after_comment_change(targets)
+        self.status(u"Comments written on {} fixture(s){}.".format(
+            written, u", {} read-only / failed".format(failed)
+            if failed else u""))
+
+    def on_remove_comments(self, sender, args):
+        template = (self.txtCommentTemplate.Text or u"").strip()
+        prefix = comment_prefix(template)
+        if not prefix:
+            self.status(u"The text must start with fixed words (e.g. "
+                        u"'LOAD AUDIT:') so the notes can be found again.")
+            return
+        hits = [record["node"] for record in self.auditor.records
+                if prefix in (record["node"].comments or u"")]
+        if not hits:
+            self.status(u"No fixture has a note starting with '{}'."
+                        .format(prefix))
+            return
+        if not forms.alert(
+                u"Remove notes starting with '{}' from {} fixture(s)? "
+                u"Other comment text is kept.".format(prefix, len(hits)),
+                title=TITLE, yes=True, no=True):
+            return
+        removed, failed = remove_comments(hits, prefix)
+        self.after_comment_change(hits)
+        self.status(u"Audit notes removed from {} fixture(s){}.".format(
+            removed, u", {} failed".format(failed) if failed else u""))
 
     def on_draw(self, sender, args):
         self.issues_only = self.chkIssuesOnly.IsChecked == True
