@@ -799,6 +799,9 @@ class Item(object):
         self.type_label = u"{} : {}".format(self.family, self.type_name)
         self.others = item_other_parameters(self.element)
         self.other_names = set(n for n, _k, _v in self.others)
+        self.value_label = self.value or u"<empty>"
+        self.value_color = ("#15803D" if self.value and
+                            is_approved_class(self.value) else "#B91C1C")
         values = set()
         if self.value:
             values.add(self.value)
@@ -1426,116 +1429,306 @@ def safe(handler):
 XAML = u"""
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="LC FIX - JAC_EL Load Classification" Width="1400" Height="860"
-        MinWidth="950" MinHeight="560" WindowStartupLocation="CenterScreen"
-        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="13"
+        Title="LC FIX - JAC_EL Load Classification" Width="1480" Height="900"
+        MinWidth="1000" MinHeight="600" WindowStartupLocation="CenterScreen"
+        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
         Foreground="#1E293B" UseLayoutRounding="True">
   <Window.Resources>
-    <Style x:Key="Btn" TargetType="Button">
-      <Setter Property="Padding" Value="12,5"/>
-      <Setter Property="Margin" Value="0,0,8,0"/>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="16,12"/>
+      <Setter Property="Margin" Value="0,0,0,12"/>
+    </Style>
+    <Style x:Key="Badge" TargetType="Border">
+      <Setter Property="Width" Value="24"/>
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="Background" Value="#DBEAFE"/>
+      <Setter Property="Margin" Value="0,0,10,0"/>
+    </Style>
+    <Style x:Key="BadgeText" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#1D4ED8"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="CardTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Label" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Margin" Value="0,0,6,0"/>
+    </Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
       <Setter Property="Background" Value="White"/>
       <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="1" CornerRadius="6">
+              <ScrollViewer x:Name="PART_ContentHost"
+                            Margin="{TemplateBinding Padding}"
+                            VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="PrimaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="#2563EB"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="20,0"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1D4ED8"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1E40AF"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SecondaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="14,0"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="#CBD5E1" BorderThickness="1"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
   </Window.Resources>
-  <Grid Margin="12">
+
+  <Grid>
     <Grid.RowDefinitions>
-      <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="*"/>
       <RowDefinition Height="Auto"/>
-      <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
 
-    <!-- Parameter state -->
-    <Border Grid.Row="0" x:Name="paramBox" CornerRadius="8" Padding="12,8" Margin="0,0,0,8"
-            BorderThickness="1">
+    <!-- ===== Header ===== -->
+    <Border Grid.Row="0" Padding="24,16">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Color="#1E3A8A" Offset="0"/>
+          <GradientStop Color="#2563EB" Offset="1"/>
+        </LinearGradientBrush>
+      </Border.Background>
       <DockPanel>
-        <Button x:Name="btnFixParam" DockPanel.Dock="Right" Style="{StaticResource Btn}" Margin="0"
-                FontWeight="SemiBold" Content="Fix parameter"
-                ToolTip="Adds the parameter where it is missing and changes TYPE to INSTANCE - every fixture keeps its value"/>
-        <TextBlock x:Name="txtParam" VerticalAlignment="Center" TextWrapping="Wrap" FontWeight="SemiBold"/>
+        <Border DockPanel.Dock="Left" Width="46" Height="46" CornerRadius="10"
+                Background="#33FFFFFF" Margin="0,0,14,0">
+          <Path Stroke="White" StrokeThickness="2.4" StrokeLineJoin="Round"
+                StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                HorizontalAlignment="Center" VerticalAlignment="Center"
+                Data="M 15,2 L 7,16 L 14,16 L 11,28 L 23,11 L 16,11 L 19,2 Z"/>
+        </Border>
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock Text="LC FIX  -  JAC_EL Load Classification" FontSize="20"
+                     FontWeight="SemiBold" Foreground="White"/>
+          <TextBlock x:Name="txtHeader" FontSize="12" Foreground="#DBEAFE" Margin="0,2,0,0"
+                     Text="See every fixture, tick the ones to fix, preview, then apply"/>
+        </StackPanel>
       </DockPanel>
     </Border>
 
-    <!-- Filters -->
-    <WrapPanel Grid.Row="1" Margin="0,0,0,8">
-      <TextBlock Text="Category" VerticalAlignment="Center" Margin="0,0,6,0"/>
-      <ComboBox x:Name="cbCategory" Width="190" Margin="0,0,16,0"/>
-      <TextBlock Text="Level" VerticalAlignment="Center" Margin="0,0,6,0"/>
-      <ComboBox x:Name="cbLevel" Width="150" Margin="0,0,16,0"/>
-      <TextBlock Text="Search" VerticalAlignment="Center" Margin="0,0,6,0"/>
-      <TextBox x:Name="txtSearch" Width="200" Padding="4,3" Margin="0,0,16,0"
-               ToolTip="Family, type, room, mark, id..."/>
-      <CheckBox x:Name="chkFollow" IsChecked="True" VerticalAlignment="Center" Content="Show in Revit on click"/>
-    </WrapPanel>
+    <!-- ===== Body ===== -->
+    <Grid Grid.Row="1" Margin="18,14,18,0">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
 
-    <Grid Grid.Row="2">
-      <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="330"/>
-        <ColumnDefinition Width="*"/>
-      </Grid.ColumnDefinitions>
-      <!-- 1. current values -->
-      <Border Grid.Column="0" Background="White" BorderBrush="#E2E8F0" BorderThickness="1"
-              CornerRadius="8" Padding="8" Margin="0,0,8,0">
+      <!-- Card 1: parameter -->
+      <Border Grid.Row="0" Style="{StaticResource Card}" x:Name="paramBox">
         <DockPanel>
-          <TextBlock DockPanel.Dock="Top" FontWeight="SemiBold" Margin="2,0,0,6"
-                     Text="1  Current value in the parameter"/>
-          <ListBox x:Name="groupList" BorderThickness="0" FontSize="13"/>
+          <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
+            <TextBlock Text="1" Style="{StaticResource BadgeText}"/>
+          </Border>
+          <Button x:Name="btnFixParam" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}"
+                  Margin="0" Content="Fix parameter"
+                  ToolTip="Adds the parameter where it is missing and changes TYPE to INSTANCE - every fixture keeps its value"/>
+          <StackPanel VerticalAlignment="Center">
+            <TextBlock Text="Parameter" Style="{StaticResource CardTitle}"/>
+            <TextBlock x:Name="txtParam" TextWrapping="Wrap" Margin="0,2,0,0"/>
+          </StackPanel>
         </DockPanel>
       </Border>
-      <!-- 2. fixtures -->
-      <Border Grid.Column="1" Background="White" BorderBrush="#E2E8F0" BorderThickness="1"
-              CornerRadius="8" Padding="8">
+
+      <!-- Card 2: select -->
+      <Border Grid.Row="1" Style="{StaticResource Card}">
         <DockPanel>
-          <TextBlock DockPanel.Dock="Top" x:Name="txtList" FontWeight="SemiBold" Margin="2,0,0,6"
-                     Text="2  Fixtures"/>
-          <ListView x:Name="list" SelectionMode="Extended" BorderThickness="0" FontSize="12"
-                    VirtualizingStackPanel.IsVirtualizing="True"
-                    VirtualizingStackPanel.VirtualizationMode="Recycling">
-            <ListView.View>
-              <GridView>
-                <GridViewColumn Header="Last change" Width="230">
-                  <GridViewColumn.CellTemplate>
-                    <DataTemplate>
-                      <TextBlock Text="{Binding change}" FontWeight="SemiBold" Foreground="#1D4ED8"/>
-                    </DataTemplate>
-                  </GridViewColumn.CellTemplate>
-                </GridViewColumn>
-                <GridViewColumn Header="Level" Width="80" DisplayMemberBinding="{Binding level}"/>
-                <GridViewColumn Header="Room" Width="170" DisplayMemberBinding="{Binding room}"/>
-                <GridViewColumn Header="Category" Width="125" DisplayMemberBinding="{Binding category}"/>
-                <GridViewColumn Header="Family" Width="220" DisplayMemberBinding="{Binding family}"/>
-                <GridViewColumn Header="Type" Width="130" DisplayMemberBinding="{Binding type_name}"/>
-                <GridViewColumn Header="Value now" Width="150" DisplayMemberBinding="{Binding value}"/>
-                <GridViewColumn Header="Revit connector" Width="140" DisplayMemberBinding="{Binding connector}"/>
-                <GridViewColumn Header="Other classification parameters" Width="260" DisplayMemberBinding="{Binding others_text}"/>
-                <GridViewColumn Header="Id" Width="75" DisplayMemberBinding="{Binding id}"/>
-              </GridView>
-            </ListView.View>
-          </ListView>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+            <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
+              <TextBlock Text="2" Style="{StaticResource BadgeText}"/>
+            </Border>
+            <TextBlock DockPanel.Dock="Left" Text="Select fixtures" Style="{StaticResource CardTitle}" Margin="0,0,20,0"/>
+            <WrapPanel VerticalAlignment="Center">
+              <TextBlock Text="Category" Style="{StaticResource Label}"/>
+              <ComboBox x:Name="cbCategory" Width="180" Margin="0,0,14,0"/>
+              <TextBlock Text="Level" Style="{StaticResource Label}"/>
+              <ComboBox x:Name="cbLevel" Width="130" Margin="0,0,14,0"/>
+              <TextBlock Text="Search" Style="{StaticResource Label}"/>
+              <TextBox x:Name="txtSearch" Width="200" Margin="0,0,14,0"
+                       ToolTip="Family, type, room, mark, id, value..."/>
+            </WrapPanel>
+          </DockPanel>
+          <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0" LastChildFill="False">
+            <Button x:Name="btnSelectAll" Style="{StaticResource SecondaryButton}" Content="Tick all listed"/>
+            <Button x:Name="btnSelectNone" Style="{StaticResource SecondaryButton}" Content="Untick all"/>
+            <Button x:Name="btnZoom" Style="{StaticResource SecondaryButton}" Content="Show ticked in Revit"/>
+            <Button x:Name="btnExcel" Style="{StaticResource SecondaryButton}" Content="Excel..."/>
+            <TextBlock x:Name="txtSelected" DockPanel.Dock="Right" VerticalAlignment="Center"
+                       FontSize="13" FontWeight="SemiBold" Foreground="#1D4ED8"/>
+          </DockPanel>
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="300"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Border Grid.Column="0" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1"
+                    CornerRadius="8" Padding="8" Margin="0,0,10,0">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="Current value in the parameter"
+                           FontWeight="SemiBold" Foreground="#334155" Margin="2,0,0,6"/>
+                <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="2,6,0,0"
+                           Text="Red = empty / not JAC_EL.  Click a value to list only those fixtures."/>
+                <ListBox x:Name="groupList" BorderThickness="0" Background="Transparent" FontSize="13"/>
+              </DockPanel>
+            </Border>
+            <Border Grid.Column="1" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="4">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Top" x:Name="txtList" FontWeight="SemiBold"
+                           Foreground="#334155" Margin="4,2,0,4"/>
+                <ListView x:Name="list" SelectionMode="Multiple" BorderThickness="0" FontSize="12"
+                          VirtualizingStackPanel.IsVirtualizing="True"
+                          VirtualizingStackPanel.VirtualizationMode="Recycling">
+                  <ListView.View>
+                    <GridView>
+                      <GridViewColumn Width="34">
+                        <GridViewColumn.CellTemplate>
+                          <DataTemplate>
+                            <CheckBox IsHitTestVisible="False" Focusable="False"
+                                      IsChecked="{Binding IsSelected, Mode=OneWay, RelativeSource={RelativeSource AncestorType=ListViewItem}}"/>
+                          </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                      </GridViewColumn>
+                      <GridViewColumn Header="Value now" Width="160">
+                        <GridViewColumn.CellTemplate>
+                          <DataTemplate>
+                            <TextBlock Text="{Binding value_label}" Foreground="{Binding value_color}" FontWeight="SemiBold"/>
+                          </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                      </GridViewColumn>
+                      <GridViewColumn Header="Level" Width="70" DisplayMemberBinding="{Binding level}"/>
+                      <GridViewColumn Header="Room" Width="150" DisplayMemberBinding="{Binding room}"/>
+                      <GridViewColumn Header="Category" Width="120" DisplayMemberBinding="{Binding category}"/>
+                      <GridViewColumn Header="Family" Width="210" DisplayMemberBinding="{Binding family}"/>
+                      <GridViewColumn Header="Type" Width="110" DisplayMemberBinding="{Binding type_name}"/>
+                      <GridViewColumn Header="Revit connector" Width="140" DisplayMemberBinding="{Binding connector}"/>
+                      <GridViewColumn Header="Other classification parameters" Width="230" DisplayMemberBinding="{Binding others_text}"/>
+                      <GridViewColumn Header="Last change" Width="220">
+                        <GridViewColumn.CellTemplate>
+                          <DataTemplate>
+                            <TextBlock Text="{Binding change}" FontWeight="SemiBold" Foreground="#1D4ED8"/>
+                          </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                      </GridViewColumn>
+                      <GridViewColumn Header="Id" Width="75" DisplayMemberBinding="{Binding id}"/>
+                    </GridView>
+                  </ListView.View>
+                </ListView>
+              </DockPanel>
+            </Border>
+          </Grid>
         </DockPanel>
       </Border>
     </Grid>
 
-    <!-- 3. set value -->
-    <Border Grid.Row="3" Background="#1F4E9C" CornerRadius="8" Padding="12,10" Margin="0,8,0,0">
-      <WrapPanel>
-        <TextBlock Text="3  Set to" Foreground="White" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0"/>
-        <ComboBox x:Name="cbClass" Width="260" Margin="0,0,6,0" VerticalAlignment="Center"/>
-        <Button x:Name="btnNewClass" Style="{StaticResource Btn}" Content="New..."/>
-        <CheckBox x:Name="chkConn" IsChecked="True" Foreground="White" VerticalAlignment="Center" Margin="4,0,16,0"
-                  Content="Also set the Revit connector"
-                  ToolTip="Writes the same classification to the power connector's Load Classification (families are linked + reloaded when needed)"/>
-        <Button x:Name="btnApplyAll" Style="{StaticResource Btn}" FontWeight="SemiBold" Content="Apply to ALL listed"/>
-        <Button x:Name="btnApplySel" Style="{StaticResource Btn}" Content="Apply to selected"/>
-        <Button x:Name="btnFromOther" Style="{StaticResource Btn}" Content="Fill from other parameter..."
-                ToolTip="Listed fixtures: take the value from another classification parameter (each value mapped once)"/>
-        <Button x:Name="btnExcel" Style="{StaticResource Btn}" Content="Excel..."/>
-      </WrapPanel>
+    <!-- ===== Footer: card 3 apply ===== -->
+    <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" Padding="18,12">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Bottom" x:Name="txtStatus" Margin="0,8,0,0" Style="{StaticResource Hint}"/>
+        <Border DockPanel.Dock="Left" Style="{StaticResource Badge}" VerticalAlignment="Center">
+          <TextBlock Text="3" Style="{StaticResource BadgeText}"/>
+        </Border>
+        <TextBlock DockPanel.Dock="Left" Text="Apply" Style="{StaticResource CardTitle}" Margin="0,0,16,0"/>
+        <Button x:Name="btnApply" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0"
+                Content="Preview &amp; apply to ticked"/>
+        <WrapPanel VerticalAlignment="Center">
+          <TextBlock Text="Set to" Style="{StaticResource Label}"/>
+          <ComboBox x:Name="cbClass" Width="250" Margin="0,0,8,0"/>
+          <Button x:Name="btnNewClass" Style="{StaticResource SecondaryButton}" Content="New..."/>
+          <CheckBox x:Name="chkConn" IsChecked="True" VerticalAlignment="Center" Margin="4,0,16,0"
+                    Content="Also set the Revit connector"
+                    ToolTip="Writes the same classification to the power connector's Load Classification (families are linked + reloaded when needed)"/>
+          <Button x:Name="btnFromOther" Style="{StaticResource SecondaryButton}" Content="Fill ticked from other parameter..."
+                  ToolTip="Ticked fixtures: take the value from another classification parameter (each value mapped once)"/>
+        </WrapPanel>
+      </DockPanel>
     </Border>
-
-    <TextBlock Grid.Row="4" x:Name="txtStatus" Margin="2,8,0,0" TextWrapping="Wrap" Foreground="#475569"/>
   </Grid>
 </Window>
 """
@@ -1556,7 +1749,13 @@ PREVIEW_XAML = u"""
       <RowDefinition Height="*"/>
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
-    <Border Grid.Row="0" Background="#1F4E9C" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+    <Border Grid.Row="0" CornerRadius="10" Padding="16,12" Margin="0,0,0,8">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Color="#1E3A8A" Offset="0"/>
+          <GradientStop Color="#2563EB" Offset="1"/>
+        </LinearGradientBrush>
+      </Border.Background>
       <StackPanel>
         <TextBlock x:Name="txtHead" Foreground="White" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
         <TextBlock x:Name="txtSub" Foreground="#DBEAFE" Margin="0,4,0,0" TextWrapping="Wrap"/>
@@ -1601,8 +1800,8 @@ PREVIEW_XAML = u"""
       <TextBlock x:Name="txtNote" DockPanel.Dock="Left" VerticalAlignment="Center" Foreground="#64748B"
                  TextWrapping="Wrap" MaxWidth="700"/>
       <Button x:Name="btnCancel" DockPanel.Dock="Right" Content="Cancel" Padding="16,6" Background="White"/>
-      <Button x:Name="btnApply" DockPanel.Dock="Right" Content="Apply" Padding="22,6" Margin="0,0,8,0"
-              Background="#15803D" Foreground="White" FontWeight="SemiBold"/>
+      <Button x:Name="btnApply" DockPanel.Dock="Right" Content="Apply" Padding="22,8" Margin="0,0,8,0"
+              Background="#2563EB" Foreground="White" BorderBrush="#2563EB" FontWeight="SemiBold" Cursor="Hand"/>
     </DockPanel>
   </Grid>
 </Window>
@@ -1707,6 +1906,8 @@ class FixWindow(forms.WPFWindow):
         self.items = []
         self.filtered = []
         self.listed = []
+        self.ticked = set()           # ids of ticked fixtures (all filters)
+        self.syncing = False
         self.group = None
         self.filling = False
         try:
@@ -1729,8 +1930,10 @@ class FixWindow(forms.WPFWindow):
         self.list.MouseDoubleClick += self.on_zoom
         self.btnFixParam.Click += self.on_fix_param
         self.btnNewClass.Click += self.on_new_class
-        self.btnApplyAll.Click += self.on_apply_all
-        self.btnApplySel.Click += self.on_apply_selected
+        self.btnApply.Click += self.on_apply
+        self.btnSelectAll.Click += self.on_select_all
+        self.btnSelectNone.Click += self.on_select_none
+        self.btnZoom.Click += self.on_zoom
         self.btnFromOther.Click += self.on_from_other
         self.btnExcel.Click += self.on_excel
 
@@ -1929,8 +2132,17 @@ class FixWindow(forms.WPFWindow):
         else:
             self.listed = [i for i in self.filtered
                            if (i.value or EMPTY) == self.group]
-        self.list.ItemsSource = List[object](self.listed[:ROW_LIMIT])
-        self.txtList.Text = u"2  Fixtures{}:  {}{}".format(
+        self.syncing = True
+        try:
+            shown = self.listed[:ROW_LIMIT]
+            self.list.ItemsSource = List[object](shown)
+            for item in shown:
+                if item.id in self.ticked:
+                    self.list.SelectedItems.Add(item)
+        finally:
+            self.syncing = False
+        self.update_ticked()
+        self.txtList.Text = u"Fixtures{}:  {}   (click a row to tick / untick it, double-click to see it in Revit){}".format(
             u"" if self.group is None else (
                 u" changed just now" if self.group == CHANGED
                 else u" with '{}'".format(self.group)),
@@ -1987,21 +2199,47 @@ class FixWindow(forms.WPFWindow):
                         [(i, old, name) for i, old in before])
         self.run_in_revit(work, u"Setting '{}'...".format(name))
 
-    @safe
-    def on_apply_all(self, sender, args):
-        self.apply(list(self.listed))
+    def ticked_items(self):
+        return [i for i in self.items if i.id in self.ticked]
+
+    def update_ticked(self):
+        count = len(self.ticked)
+        hidden = count - sum(1 for i in self.listed if i.id in self.ticked)
+        self.txtSelected.Text = u"{} fixture(s) ticked{}".format(
+            count, u"  ({} not in this list)".format(hidden) if hidden
+            else u"")
+        self.btnApply.Content = u"Preview & apply to {} ticked".format(count)
+        self.btnApply.IsEnabled = count > 0
 
     @safe
-    def on_apply_selected(self, sender, args):
-        self.apply(list(self.list.SelectedItems))
+    def on_apply(self, sender, args):
+        if not self.ticked:
+            self.status(u"Tick the fixtures to fix first (click rows, or "
+                        u"'Tick all listed').")
+            return
+        self.apply(self.ticked_items())
+
+    @safe
+    def on_select_all(self, sender, args):
+        for item in self.listed:
+            self.ticked.add(item.id)
+        self.fill_list()
+
+    @safe
+    def on_select_none(self, sender, args):
+        self.ticked.clear()
+        self.fill_list()
 
     @safe
     def on_from_other(self, sender, args):
-        rows = [i for i in self.listed if i.others]
+        rows = [i for i in self.ticked_items() if i.others]
+        if not self.ticked:
+            self.status(u"Tick the fixtures to fill first.")
+            return
         sources = sorted(set(n for i in rows for n, _k, v in i.others if v),
                          key=natural_key)
         if not sources:
-            self.status(u"The listed fixtures have no other classification "
+            self.status(u"The ticked fixtures have no other classification "
                         u"parameter with a value.")
             return
         source = forms.SelectFromList.show(
@@ -2077,6 +2315,7 @@ class FixWindow(forms.WPFWindow):
             except Exception:
                 pass
         if changes is not None:
+            self.ticked.clear()
             for item in self.items:
                 item.change = u""
             mark_changes(changes)
@@ -2105,13 +2344,26 @@ class FixWindow(forms.WPFWindow):
 
     @safe
     def on_list_select(self, sender, args):
-        rows = list(self.list.SelectedItems)
-        if len(rows) == 1 and self.chkFollow.IsChecked == True:
-            self.zoom_ids([rows[0].element.Id])
+        if self.syncing:
+            return
+        for item in args.AddedItems:
+            self.ticked.add(item.id)
+        for item in args.RemovedItems:
+            self.ticked.discard(item.id)
+        self.update_ticked()
 
     @safe
     def on_zoom(self, sender, args):
-        self.zoom_ids([i.element.Id for i in self.list.SelectedItems])
+        if sender is self.list:
+            item = getattr(args.OriginalSource, "DataContext", None)
+            if isinstance(item, Item):
+                self.zoom_ids([item.element.Id])
+            return
+        ids = [i.element.Id for i in self.ticked_items()]
+        if not ids:
+            self.status(u"Tick fixtures first.")
+            return
+        self.zoom_ids(ids)
 
     @safe
     def on_excel(self, sender, args):
