@@ -995,7 +995,7 @@ class Item(object):
     """One fixture row (attributes are bound by the list columns)."""
 
     def __init__(self, element, room_finder):
-        self.element = element
+        self._eid = element.Id
         self.id = element_id_value(element.Id)
         self.category = element.Category.Name if element.Category else u""
         try:
@@ -1016,16 +1016,26 @@ class Item(object):
         self.change = u""           # result of the last Apply
         self.read()
 
+    @property
+    def element(self):
+        """Always the live element: Revit replaces element objects when a
+        family is reloaded or a change is undone, and an old reference then
+        fails with 'The referenced object is not valid'."""
+        element = doc.GetElement(self._eid)
+        if element is None:
+            raise Exception(u"element {} no longer exists (deleted?)".format(
+                self.id))
+        return element
+
+    @property
+    def element_id(self):
+        return self._eid
+
     def read(self):
-        try:
-            fresh = doc.GetElement(self.element.Id)
-            if fresh is not None:
-                self.element = fresh
-        except Exception:
-            pass
-        parameter, self.param_kind = jac_parameter(self.element)
+        element = self.element
+        parameter, self.param_kind = jac_parameter(element)
         self.value = parameter_text(parameter)
-        self.has_connector, names = connector_classes(self.element)
+        self.has_connector, names = connector_classes(element)
         self.connector_names = names
         self.connector = (u", ".join(names) if names else
                           (u"<None>" if self.has_connector
@@ -1049,10 +1059,10 @@ class Item(object):
         self.status = u" + ".join(self.issues)
         self.color = STATUS_COLOR[self.issues[0]]
         self.type_label = u"{} : {}".format(self.family, self.type_name)
-        self.others = item_other_parameters(self.element)
+        self.others = item_other_parameters(element)
         self.other_names = set(n for n, _k, _v in self.others)
-        self.load_va, self.unbalanced = connector_load(self.element)
-        self.panel, self.circuit, _system = circuit_info(self.element)
+        self.load_va, self.unbalanced = connector_load(element)
+        self.panel, self.circuit, _system = circuit_info(element)
         if self.panel == NO_CIRCUIT:
             self.circuit_text = (NO_CIRCUIT if self.has_connector
                                  else u"(no power connector)")
@@ -1327,8 +1337,9 @@ def ensure_instance_parameter(category_names, results):
 
 def convert_family_parameter(family, results):
     """Type family parameter JAC_EL... -> instance, family loaded back."""
+    family_name = family.Name          # family objects go stale on reload
     if family.IsInPlace:
-        results.append(u"FAILED  {}: in-place family".format(family.Name))
+        results.append(u"FAILED  {}: in-place family".format(family_name))
         return False
     family_doc = doc.EditFamily(family)
     try:
@@ -1340,7 +1351,7 @@ def convert_family_parameter(family, results):
                 break
         if target is None:
             results.append(u"FAILED  {}: parameter not found in the family"
-                           .format(family.Name))
+                           .format(family_name))
             return False
         if target.IsInstance:
             return False
@@ -1352,11 +1363,12 @@ def convert_family_parameter(family, results):
         except Exception as error:
             if transaction.HasStarted() and not transaction.HasEnded():
                 transaction.RollBack()
-            results.append(u"FAILED  {}: {}".format(family.Name, error))
+            results.append(u"FAILED  {}: {}".format(family_name, error))
             return False
+        param_name = target.Definition.Name
         family_doc.LoadFamily(doc, KeepValuesLoadOptions())
         results.append(u"OK      {}: '{}' is now an instance parameter"
-                       .format(family.Name, target.Definition.Name))
+                       .format(family_name, param_name))
         return True
     finally:
         family_doc.Close(False)
@@ -1368,7 +1380,7 @@ def convert_type_parameters(items, category_names, results):
     if not type_items:
         results.append(u"OK      no fixture has the parameter as TYPE")
         return
-    snapshot = [(i.element.Id, i.value) for i in type_items if i.value]
+    snapshot = [(i.element_id, i.value) for i in type_items if i.value]
     definition, binding = project_binding()
     if definition is not None and isinstance(binding, DB.TypeBinding):
         with Txn(u"LC FIX - parameter type -> instance"):
@@ -1384,13 +1396,16 @@ def convert_type_parameters(items, category_names, results):
         except Exception:
             pass
         family = item.element.Symbol.Family
-        families[element_id_value(family.Id)] = family
+        families[element_id_value(family.Id)] = (family.Id, family.Name)
     with progress_bar(TITLE + u" - converting families...") as bar:
-        for index, family in enumerate(families.values()):
+        for index, (family_id, family_name) in enumerate(families.values()):
             try:
+                family = doc.GetElement(family_id)
+                if family is None:
+                    raise Exception(u"family no longer in the model")
                 convert_family_parameter(family, results)
             except Exception as error:
-                results.append(u"FAILED  {}: {}".format(family.Name, error))
+                results.append(u"FAILED  {}: {}".format(family_name, error))
             bar.update_progress(index + 1, len(families))
     restore_values(snapshot, results)
 
@@ -1519,8 +1534,9 @@ def link_connector(family, kind):
             if transaction.HasStarted() and not transaction.HasEnded():
                 transaction.RollBack()
             raise
+        param_name = target.Definition.Name
         family_doc.LoadFamily(doc, KeepValuesLoadOptions())
-        return (target.Definition.Name, True), True
+        return (param_name, True), True
     finally:
         family_doc.Close(False)
 
@@ -1558,7 +1574,7 @@ def write_parameter(pairs, category_names, results):
             except Exception as error:
                 results.append(u"FAILED  parameter: {}".format(error))
         for item, classification in pairs:
-            element = doc.GetElement(item.element.Id)
+            element = doc.GetElement(item.element_id)
             reason = editable_reason(element) if element else u"deleted"
             if reason:
                 failed += 1
@@ -1620,7 +1636,7 @@ def write_connector(pairs, results, kind="class"):
             skipped += 1
             continue
         entry = by_family.setdefault(element_id_value(family.Id),
-                                     [family, []])
+                                     [(family.Id, family.Name), []])
         entry[1].append((item, value))
     if skipped:
         results.append(u"SKIPPED {} fixture(s) without a power connector"
@@ -1631,18 +1647,22 @@ def write_connector(pairs, results, kind="class"):
     links = {}
     keep = {}
     with progress_bar(TITLE + u" - linking families...") as bar:
-        for index, (key, (family, members)) in enumerate(by_family.items()):
-            before = family_connector_snapshot(family, kind)
+        for index, (key, (fam, members)) in enumerate(by_family.items()):
+            family_id, family_name = fam
             try:
+                family = doc.GetElement(family_id)
+                if family is None:
+                    raise Exception(u"family no longer in the model")
+                before = family_connector_snapshot(family, kind)
                 link, reloaded = link_connector(family, kind)
                 links[key] = link
                 if reloaded:
                     keep[key] = before
                     results.append(u"OK      {}: connector {} now on "
                                    u"INSTANCE parameter '{}'".format(
-                                       family.Name, label, link[0]))
+                                       family_name, label, link[0]))
             except Exception as error:
-                results.append(u"FAILED  {}: {}".format(family.Name, error))
+                results.append(u"FAILED  {}: {}".format(family_name, error))
             bar.update_progress(index + 1, len(by_family))
     done = 0
     with Txn(u"LC FIX - connector " + label):
@@ -1657,7 +1677,7 @@ def write_connector(pairs, results, kind="class"):
                         parameter.Set(value)
                     except Exception:
                         pass
-        for key, (family, members) in by_family.items():
+        for key, (_fam, members) in by_family.items():
             link = links.get(key)
             if link is None:
                 continue
@@ -1686,7 +1706,7 @@ def write_connector(pairs, results, kind="class"):
                             typed[0][0].type_label, error))
                 continue
             for item, value in members:
-                element = doc.GetElement(item.element.Id)
+                element = doc.GetElement(item.element_id)
                 reason = editable_reason(element) if element else u"deleted"
                 if reason:
                     results.append(u"FAILED  Id {}: {}".format(item.id,
@@ -1735,7 +1755,7 @@ def connect_circuits(items, panel_id, target, results):
         sub = DB.SubTransaction(doc)
         sub.Start()
         try:
-            ids = List[DB.ElementId]([i.element.Id for i in group])
+            ids = List[DB.ElementId]([i.element_id for i in group])
             system = ElectricalSystem.Create(doc, ids, power)
             if system is None:
                 raise Exception(u"Revit could not make the circuit")
@@ -2583,8 +2603,21 @@ class FixWindow(forms.WPFWindow):
 
     def on_revit_error(self, error):
         Mouse.OverrideCursor = None
-        self.status(u"Revit action failed: {}".format(error))
+        import traceback
         output.print_md(u"**LC FIX - failed:** `{}`".format(error))
+        output.print_code(traceback.format_exc())
+        # Re-read the model so the list shows what really happened.
+        for item in self.items:
+            try:
+                item.read()
+            except Exception:
+                pass
+        try:
+            self.refresh()
+        except Exception:
+            pass
+        self.status(u"Revit action failed: {}  - the list was re-read from "
+                    u"the model; see the output window.".format(error))
 
     def load(self, items, message=u""):
         if not self.items and self.rbFix.IsChecked == True:
@@ -3138,7 +3171,7 @@ class FixWindow(forms.WPFWindow):
         """Selects the changed fixtures so the Properties palette shows the
         new values, and redraws the view."""
         try:
-            ids = [i.element.Id for i in (items or [])][:5000]
+            ids = [i.element_id for i in (items or [])][:5000]
             if ids:
                 uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
             uidoc.RefreshActiveView()
@@ -3173,9 +3206,9 @@ class FixWindow(forms.WPFWindow):
         if sender is self.list:
             item = getattr(args.OriginalSource, "DataContext", None)
             if isinstance(item, Item):
-                self.zoom_ids([item.element.Id])
+                self.zoom_ids([item.element_id])
             return
-        ids = [i.element.Id for i in self.ticked_items()]
+        ids = [i.element_id for i in self.ticked_items()]
         if not ids:
             self.status(u"Tick fixtures first.")
             return
@@ -3219,7 +3252,7 @@ def fix_parameter(items, category_names):
     """Parameter as INSTANCE on every fixture; values are kept."""
     results = []
     typed = [i for i in items if i.param_kind == u"Type"]
-    snapshot = [(i.element.Id, i.value) for i in typed if i.value]
+    snapshot = [(i.element_id, i.value) for i in typed if i.value]
     with Txn(u"LC FIX - parameter"):
         ensure_instance_parameter(category_names, results)
     for item in typed:
