@@ -1032,10 +1032,12 @@ def convert_family_parameter(family, results):
 
 
 def convert_type_parameters(items, category_names, results):
+    """TYPE -> INSTANCE; every fixture keeps the value it showed before."""
     type_items = [i for i in items if i.param_kind == u"Type"]
     if not type_items:
         results.append(u"OK      no fixture has the parameter as TYPE")
         return
+    snapshot = [(i.element.Id, i.value) for i in type_items if i.value]
     definition, binding = project_binding()
     if definition is not None and isinstance(binding, DB.TypeBinding):
         with revit.Transaction(u"LC FIX - parameter type -> instance"):
@@ -1059,6 +1061,41 @@ def convert_type_parameters(items, category_names, results):
             except Exception as error:
                 results.append(u"FAILED  {}: {}".format(family.Name, error))
             bar.update_progress(index + 1, len(families))
+    restore_values(snapshot, results)
+
+
+def restore_values(snapshot, results):
+    """Writes the remembered values back on the (now instance) parameter."""
+    if not snapshot:
+        return
+    restored = 0
+    still_type = 0
+    with revit.Transaction(u"LC FIX - restore values"):
+        for element_id, value in snapshot:
+            element = doc.GetElement(element_id)
+            parameter, kind = jac_parameter(element) if element else \
+                (None, u"Missing")
+            if parameter is None or parameter.IsReadOnly:
+                continue
+            if kind != u"Instance":
+                still_type += 1
+                continue
+            try:
+                if parameter.StorageType == DB.StorageType.ElementId:
+                    item = find_classification(value)
+                    if item is None:
+                        continue
+                    parameter.Set(item.Id)
+                else:
+                    parameter.Set(value)
+                restored += 1
+            except Exception:
+                pass
+    results.append(u"OK      {} fixture(s) kept their value as an instance "
+                   u"value".format(restored))
+    if still_type:
+        results.append(u"FAILED  {} fixture(s) still have it as TYPE".format(
+            still_type))
 
 
 # =============================================================================
@@ -1085,7 +1122,9 @@ def link_class_connector(family):
             if linked.Formula:
                 raise Exception(u"'{}' is driven by a formula".format(
                     linked.Definition.Name))
-            return (linked.Definition.Name, linked.IsInstance), False
+            if linked.IsInstance:
+                return (linked.Definition.Name, True), False
+            # Linked to a TYPE parameter -> moved to an instance one below.
         transaction = DB.Transaction(family_doc, u"Link Load Classification")
         transaction.Start()
         try:
@@ -1105,8 +1144,26 @@ def link_class_connector(family):
                     break
             if target is None:
                 raise Exception(u"no free parameter name")
-            seed_family_parameter(manager, target, element_parameter,
-                                  "class")
+            if linked is not None and not linked.IsInstance:
+                # Each type's value becomes the default of the new instance
+                # parameter (the fixtures' own values are restored after).
+                current = manager.CurrentType
+                for family_type in list(manager.Types):
+                    try:
+                        manager.CurrentType = family_type
+                        value = family_type.AsElementId(linked)
+                        if value is not None:
+                            manager.Set(target, value)
+                    except Exception:
+                        pass
+                if current is not None:
+                    try:
+                        manager.CurrentType = current
+                    except Exception:
+                        pass
+            else:
+                seed_family_parameter(manager, target, element_parameter,
+                                      "class")
             manager.AssociateElementParameterToFamilyParameter(
                 element_parameter, target)
             transaction.Commit()
@@ -1118,6 +1175,20 @@ def link_class_connector(family):
         return (target.Definition.Name, True), True
     finally:
         family_doc.Close(False)
+
+
+def family_connector_snapshot(family):
+    """[(element id, classification id)] of every placed instance."""
+    found = []
+    for symbol_id in family.GetFamilySymbolIds():
+        for element in DB.FilteredElementCollector(doc).WherePasses(
+                DB.FamilyInstanceFilter(doc, symbol_id)):
+            _has, names = connector_classes(element)
+            if len(names) == 1:
+                item = find_classification(names[0])
+                if item is not None:
+                    found.append((element.Id, item.Id))
+    return found
 
 
 def write_parameter(pairs, category_names, results):
@@ -1180,20 +1251,35 @@ def write_connector(pairs, results):
         results.append(u"SKIPPED {} fixture(s) without a power connector "
                        u"(connector part)".format(skipped))
     links = {}
+    keep = {}                  # family key -> [(element id, class id)]
     with progress_bar(TITLE + u" - linking families...") as bar:
         for index, (key, (family, members)) in enumerate(by_family.items()):
+            before = family_connector_snapshot(family)
             try:
                 link, reloaded = link_class_connector(family)
                 links[key] = link
                 if reloaded:
-                    results.append(u"OK      {}: connector linked to "
-                                   u"instance parameter '{}'".format(
-                                       family.Name, link[0]))
+                    keep[key] = before
+                    results.append(u"OK      {}: connector Load "
+                                   u"Classification now on INSTANCE "
+                                   u"parameter '{}'".format(family.Name,
+                                                            link[0]))
             except Exception as error:
                 results.append(u"FAILED  {}: {}".format(family.Name, error))
             bar.update_progress(index + 1, len(by_family))
     done = 0
     with revit.Transaction(u"LC FIX - connector Load Classification"):
+        # Fixtures of relinked families keep their previous classification.
+        for key, before in keep.items():
+            name = links[key][0]
+            for element_id, class_id in before:
+                element = doc.GetElement(element_id)
+                parameter = element.LookupParameter(name) if element else None
+                if parameter is not None and not parameter.IsReadOnly:
+                    try:
+                        parameter.Set(class_id)
+                    except Exception:
+                        pass
         for key, (family, members) in by_family.items():
             link = links.get(key)
             if link is None:
@@ -1342,8 +1428,8 @@ XAML = u"""
           <WrapPanel>
             <Button x:Name="btnShowMissing" Style="{StaticResource Btn}" Content="Show family types without it"/>
             <Button x:Name="btnAddParam" Style="{StaticResource Btn}" Background="#FEF3C7" BorderBrush="#F59E0B"
-                    FontWeight="SemiBold" Content="Add parameter (instance)"
-                    ToolTip="Binds JAC_EL_Load Classsification as an instance project parameter (group Electrical) to the categories"/>
+                    FontWeight="SemiBold" Content="Fix parameter: add missing + TYPE to INSTANCE"
+                    ToolTip="Adds JAC_EL_Load Classsification as an instance parameter where it is missing and changes it from TYPE to INSTANCE where it is a type parameter - every fixture keeps its current value"/>
             <Button x:Name="btnConvertType" Style="{StaticResource Btn}" Content="Convert TYPE -> INSTANCE"
                     ToolTip="Type project parameter -> instance binding; type family parameter -> instance in the family (family is loaded back). Values may need re-assigning in step 2."/>
           </WrapPanel>
@@ -1774,20 +1860,32 @@ class FixWindow(forms.WPFWindow):
 
     @safe
     def on_add_param(self, sender, args):
+        typed = [i for i in self.items if i.param_kind == u"Type"]
         if not forms.alert(
-                u"Add '{}' as an INSTANCE project parameter (group Electrical) "
-                u"to: {}?\n\nA TYPE binding of it is changed to instance."
-                .format(JAC_PARAM_NAME, u", ".join(self.category_names)),
+                u"STEP 1:\n\n- add '{}' as an INSTANCE parameter (group "
+                u"Electrical) to: {}\n- change it from TYPE to INSTANCE "
+                u"where it is a type parameter ({} fixture(s); families are "
+                u"opened and loaded back)\n\nEvery fixture keeps the value "
+                u"it has now. Continue?".format(
+                    JAC_PARAM_NAME, u", ".join(self.category_names),
+                    len(typed)),
                 title=TITLE, yes=True, no=True):
             return
+        snapshot = [(i.element.Id, i.value) for i in typed if i.value]
 
         def work(active_uidoc):
             results = []
             with revit.Transaction(u"LC FIX - add JAC_EL parameter"):
                 ensure_instance_parameter(self.category_names, results)
-            self.finish(u"Step 1 - add parameter", u"Parameter step done.",
-                        results)
-        self.run_in_revit(work, u"Adding the parameter...")
+            for item in typed:
+                item.read()
+            still = [i for i in typed if i.param_kind == u"Type"]
+            if still:
+                convert_type_parameters(still, self.category_names, results)
+            restore_values(snapshot, results)
+            self.finish(u"Step 1 - parameter as INSTANCE",
+                        u"Parameter step done.", results)
+        self.run_in_revit(work, u"Making the parameter INSTANCE...")
 
     @safe
     def on_convert_type(self, sender, args):
