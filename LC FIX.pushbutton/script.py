@@ -1734,6 +1734,7 @@ XAML = u"""
 """
 
 EMPTY = u"<empty>"
+FLOATING = False      # True = Revit usable while open (needs persistent engine)
 CHANGED = u"*changed*"         # group of the fixtures changed by the last Apply
 
 PREVIEW_XAML = u"""
@@ -2016,9 +2017,9 @@ class FixWindow(forms.WPFWindow):
 
     # ---- parameter state -------------------------------------------------------
     def fill_param_state(self):
-        missing = set(i.type_label for i in self.items
+        missing = set(i.type_label for i in self.filtered
                       if i.param_kind == u"Missing")
-        typed = set(i.type_label for i in self.items
+        typed = set(i.type_label for i in self.filtered
                     if i.param_kind == u"Type")
         if not missing and not typed:
             self.txtParam.Text = (u"Parameter OK:  '{}' is an INSTANCE "
@@ -2049,7 +2050,8 @@ class FixWindow(forms.WPFWindow):
     @safe
     def on_fix_param(self, sender, args):
         def work(active_uidoc):
-            results = fix_parameter(self.items, self.category_names)
+            need = [i for i in self.filtered if i.param_kind != u"Instance"]
+            results = fix_parameter(need, item_categories(need))
             self.finish(u"Parameter", u"Parameter fixed.", results)
         self.run_in_revit(work, u"Fixing the parameter...")
 
@@ -2194,7 +2196,7 @@ class FixWindow(forms.WPFWindow):
             classification = doc.GetElement(class_id)
             summary, results = apply_pairs(
                 [(i, classification) for i in items], True, write_conn,
-                self.category_names)
+                item_categories(items))
             self.finish(u"Set '{}'".format(name), summary, results, items,
                         [(i, old, name) for i, old in before])
         self.run_in_revit(work, u"Setting '{}'...".format(name))
@@ -2297,7 +2299,7 @@ class FixWindow(forms.WPFWindow):
             pairs = [(i, classes[mapping[i.other_value(source)].lower()])
                      for i in rows]
             summary, more = apply_pairs(pairs, True, write_conn,
-                                        self.category_names)
+                                        item_categories(rows))
             self.fill_classes()
             self.finish(u"Fill from '{}'".format(source), summary,
                         results + more, rows, before)
@@ -2389,6 +2391,11 @@ class FixWindow(forms.WPFWindow):
             pass
 
 
+def item_categories(items):
+    """Built-in category names of these fixtures (parameter binding)."""
+    return sorted(set(n for n in (bic_name(i.element) for i in items) if n))
+
+
 def fix_parameter(items, category_names):
     """Parameter as INSTANCE on every fixture; values are kept."""
     results = []
@@ -2415,42 +2422,16 @@ class CategoryItem(forms.TemplateListItem):
 
 
 def main():
-    picked = forms.SelectFromList.show(
-        [CategoryItem(entry, checked=entry[2]) for entry in CATEGORIES],
-        title=u"LC FIX - which fixtures?", button_name=u"Start",
-        multiselect=True, width=460, height=380)
-    if not picked:
-        script.exit()
-    names = expand_categories([entry[1] for entry in picked])
+    """Opens the panel straight away with every fixture of every category."""
+    names = expand_categories([entry[1] for entry in CATEGORIES])
     items = collect_items(names)
     if not items:
-        forms.alert(u"No fixtures found in the chosen categories.",
-                    title=TITLE)
+        forms.alert(u"No fixtures found in the model.", title=TITLE)
         return
-    message = u""
-    need = [i for i in items if i.param_kind != u"Instance"]
-    if need and forms.alert(
-            u"{} fixture(s) do not have '{}' as an INSTANCE parameter (missing "
-            u"or TYPE).\n\nFix the parameter now? Every fixture keeps its "
-            u"value.".format(len(need), JAC_PARAM_NAME),
-            title=TITLE, yes=True, no=True):
-        results = fix_parameter(items, names)
-        output.print_md(u"## LC FIX - Parameter")
-        for line in results:
-            output.print_md(u"- `{}`".format(line))
-        _TYPE_PARAMS.clear()
-        for item in items:
-            item.read()
-        message = u"Parameter fixed - now set the classification values."
-    floating = forms.alert(
-        u"Open LC FIX as a floating window?\n\nNo (recommended): normal "
-        u"window - changes are applied immediately; close it to go back to "
-        u"Revit.\nYes: floating - Revit stays usable, but needs the "
-        u"persistent engine (bundle.yaml) to apply changes.",
-        title=TITLE, yes=True, no=True)
-    window = FixWindow(names, floating)
-    window.load(items, message)
-    if floating:
+    window = FixWindow(names, FLOATING)
+    window.load(items, u"{} fixture(s) read - tick the ones to fix, then "
+                       u"Preview & apply.".format(len(items)))
+    if FLOATING:
         window.Show()
     else:
         window.ShowDialog()
