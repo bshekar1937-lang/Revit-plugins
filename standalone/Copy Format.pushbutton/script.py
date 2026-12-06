@@ -66,7 +66,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v23 (brown: keeps tan cells, text cells)"
+VERSION = u"2026-12-06 v24 (alignment, spaces, header fit)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -630,6 +630,10 @@ def jr_look(name, section, r, c, kind, headings, left_cols):
     if klass == u"text" and kind == u"value" and name == "Body":
         return dict(plain, h=u"Left" if headings.get(c) in left_cols
                     else u"Center")              # text in a circuit row
+    in_table = name == "Header" and bool(heading_above(section, r, c))
+    if klass == u"text" and kind == u"value" and in_table and \
+            not norm(text_of(section, r, c)):
+        return dict(plain, h=u"Center")          # '-' in the incomer row
     if klass == u"text" and kind == u"value":     # panel info labels
         return dict(fill=JR_HEAD, text=JR_BLACK, bold=True, h=u"Left")
     if kind == u"heading":
@@ -638,6 +642,9 @@ def jr_look(name, section, r, c, kind, headings, left_cols):
         if name == "Body":
             return dict(plain, h=u"Left" if headings.get(c) in left_cols
                         else u"Center")
+        if in_table:                              # e.g. the incomer row
+            return dict(plain, h=u"Left" if heading_above(section, r, c)
+                        in left_cols else u"Center")
         return dict(plain, h=u"Left")
     return dict(plain)
 
@@ -723,9 +730,10 @@ def apply_look(section, r, c, look, groups, sizes, lines):
 
 
 def heading_above(section, r, c):
-    """Lowest heading text above (r, c) in the same column."""
+    """Lowest heading text above (r, c) in the same column - title and
+    band rows (INCOMING / OUTGOING) do not count."""
     for rr in range(r - 1, section.FirstRowNumber - 1, -1):
-        if row_kind(section, rr) != u"heading":
+        if row_kind(section, rr) != u"heading" or title_row(section, rr):
             continue
         top, left, _, _ = merged_area(section, rr, c)
         text = norm(text_of(section, top, left))
@@ -753,21 +761,49 @@ def is_input(name, section, r, c, kind, headings):
     if name not in ("Header", "Body") or kind == u"heading":
         return False
     klass = cell_class(section, r, c)
-    if klass == u"text" and name == "Header":
+    if klass == u"text" and name == "Header" and \
+            (norm(text_of(section, r, c)) or
+             not heading_above(section, r, c)):
         return False                 # header text = labels
     if is_tan(section, r, c):
         return True
     if name == "Header" and klass == u"param" and \
             (label_left(section, r, c) or u"") in JR_INPUT_INFO:
         return True
-    key = headings.get(c, u"") if name == "Body" else \
-        heading_above(section, r, c)
-    if key and any(w in key for w in JR_INPUT_WORDS):
+    keys = [headings.get(c, u"")] if name == "Body" else \
+        [heading_above(section, r, c)]
+    if name == "Body":
+        keys.append(heading_above(section, r, c))
+        keys.extend(HEADER_COLUMN_HEADINGS.get(c, ()))
+    if any(any(w in key for w in JR_INPUT_WORDS) for key in keys if key):
         return True
     if klass == u"param" and param_key(section, r, c) is not None:
         pname = norm(param_name(section.GetCellParamId(r, c)))
         return any(w in pname for w in JR_INPUT_PARAMS)
     return False
+
+
+HEADER_COLUMN_HEADINGS = {}    # column number -> header headings (jr_table)
+
+
+def header_column_headings(data):
+    """column number -> headings in that header column, when header and
+    body have the same number of columns."""
+    out = {}
+    header = data.GetSectionData(DB.SectionType.Header)
+    body = data.GetSectionData(DB.SectionType.Body)
+    if header is None or body is None or header.NumberOfRows == 0 or \
+            len(cols(header)) != len(cols(body)):
+        return out
+    for r in rows(header):
+        if row_kind(header, r) != u"heading" or title_row(header, r):
+            continue
+        for c in cols(header):
+            top, left, _, right = merged_area(header, r, c)
+            text = norm(text_of(header, top, left))
+            if text and left == right:
+                out.setdefault(c, []).append(text)
+    return out
 
 
 def jr_table(data, groups):
@@ -778,6 +814,8 @@ def jr_table(data, groups):
              size_in_units(JR_TITLE_PT, data))
     lines = jr_lines(data)
     headings = body_headings(data)
+    HEADER_COLUMN_HEADINGS.clear()
+    HEADER_COLUMN_HEADINGS.update(header_column_headings(data))
     left_cols = set(JR_LEFT_COLUMNS)
     present = [(n, t) for n, t in SECTIONS
                if data.GetSectionData(t) is not None and
@@ -1305,6 +1343,31 @@ def to_caps(text):
                   CAPS_KEEP else m.group(0).upper(), text)
 
 
+def space_table(data):
+    """'Y-PH   (kW)' -> 'Y-PH (kW)': one space between words in labels and
+    headings. -> number of cells changed"""
+    changed = 0
+    for name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        for r in rows(section):
+            for c in cols(section):
+                if is_child(section, r, c) or \
+                        cell_type(section, r, c) != u"Text":
+                    continue
+                text = text_of(section, r, c)
+                new = u"\n".join(re.sub(u"[ \t\u00a0]+", u" ", line).strip()
+                                 for line in text.split(u"\n"))
+                if new != text:
+                    try:
+                        section.SetCellText(r, c, new)
+                        changed += 1
+                    except Exception:
+                        pass
+    return changed
+
+
 def caps_table(data):
     """Labels / headings in capitals. -> number of cells changed"""
     changed = 0
@@ -1599,15 +1662,25 @@ def fit_rows(section, name, cells, widths, counts):
 
 
 def same_grid(a, b):
-    """Two sections with the same columns (count, start and widths)."""
+    """Two sections with the same columns (count and start). Widths may
+    differ (earlier runs widened one of them) - fit_table lines them up."""
     try:
-        if a.NumberOfColumns != b.NumberOfColumns or \
-                a.FirstColumnNumber != b.FirstColumnNumber:
-            return False
-        return all(abs(a.GetColumnWidth(c) - b.GetColumnWidth(c)) *
-                   PT_PER_FT < 0.5 for c in cols(a))
+        return a.NumberOfColumns == b.NumberOfColumns and \
+            a.FirstColumnNumber == b.FirstColumnNumber
     except Exception:
         return False
+
+
+def shared_widths(sections):
+    """One width per column for sections lined up: the wider of the two,
+    scaled back to the body's total width."""
+    first = sections[0]
+    widths = dict((c, max(s.GetColumnWidth(c) for s in sections) *
+                   PT_PER_FT) for c in cols(first))
+    body_total = sum(sections[-1].GetColumnWidth(c) for c in cols(first)) \
+        * PT_PER_FT
+    total = sum(widths.values()) or 1.0
+    return dict((c, w * body_total / total) for c, w in widths.items())
 
 
 def fit_section(section, name, section_type, view, counts):
@@ -1671,8 +1744,17 @@ def fit_table(element, data):
         [[x] for x in present if x not in linked]
     for group in groups:
         first = group[0][2]
-        widths = dict((c, first.GetColumnWidth(c) * PT_PER_FT)
-                      for c in cols(first))
+        if group is linked:
+            widths = shared_widths([x[2] for x in group])
+            for _, _, section in group:      # line them up again
+                for c, w in widths.items():
+                    try:
+                        section.SetColumnWidth(c, w / PT_PER_FT)
+                    except Exception:
+                        pass
+        else:
+            widths = dict((c, first.GetColumnWidth(c) * PT_PER_FT)
+                          for c in cols(first))
         cells = dict((name, fit_cells(section, section_type, view))
                      for name, section_type, section in group)
         if group is linked or group[0][0] != "Header":
@@ -3072,6 +3154,8 @@ def process(element, data, s, prep):
                                                s.groups))
     elif s.mode == u"tidy":
         out[u"look"] = tidy_table(data)
+    if s.mode in (u"jr", u"copy", u"tidy", u"mdb"):
+        space_table(data)
     if s.caps and s.mode in (u"jr", u"copy", u"tidy", u"mdb"):
         out[u"caps"] = caps_table(data)
     if s.fit or s.mode == u"fit":
