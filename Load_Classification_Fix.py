@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v3 (2026-12-06)"
+LC_FIX_VERSION = u"v4 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -53,6 +53,7 @@ clr.AddReference("WindowsBase")
 clr.AddReference("WindowsFormsIntegration")
 from System.Windows import SystemParameters, Thickness  # noqa: E402
 from System.Windows.Controls import TextBlock  # noqa: E402
+from System.Windows.Documents import LineBreak, Run  # noqa: E402
 from System.Windows.Input import Mouse  # noqa: E402
 from System.Windows.Media import BrushConverter  # noqa: E402
 
@@ -1015,6 +1016,7 @@ class Item(object):
         self.room = room_finder.find(element)
         self.mark = param_string(element, "ALL_MODEL_MARK", u"")
         self.change = u""           # result of the last Apply
+        self.found_in = u""
         self.read()
 
     @property
@@ -1101,6 +1103,31 @@ class Item(object):
         self.others_text = u";  ".join(
             u"{} ({}) = {}".format(n, k, v or u"<empty>")
             for n, k, v in self.others) or u"-"
+
+    def sources(self):
+        """[(parameter label, value)] for every classification value of the
+        fixture: JAC_EL parameter, Revit connector, other parameters."""
+        found = []
+        if self.value:
+            found.append((u"JAC_EL ({})".format(
+                u"T" if self.param_kind == u"Type" else u"I"), self.value))
+        for name in self.connector_names:
+            found.append((u"Revit connector", name))
+        for name, kind, value in self.others:
+            if value:
+                found.append((u"{} ({})".format(name, kind), value))
+        return found
+
+    def where(self, value=None):
+        """Text for the 'Found in' column: the parameters holding this value
+        (or every 'parameter = value' when no value is given)."""
+        pairs = self.sources()
+        if value is not None:
+            names = [n for n, v in pairs if v == value]
+            if names:
+                return u",  ".join(names)
+        return u";  ".join(u"{} = {}".format(n, v) for n, v in pairs) or \
+            u"(no classification in any parameter)"
 
     def other_value(self, name):
         for other, _kind, value in self.others:
@@ -2139,6 +2166,13 @@ XAML = u"""
                           </DataTemplate>
                         </GridViewColumn.CellTemplate>
                       </GridViewColumn>
+                      <GridViewColumn Header="Found in (parameter)" Width="230">
+                        <GridViewColumn.CellTemplate>
+                          <DataTemplate>
+                            <TextBlock Text="{Binding found_in}" Foreground="#7C3AED" FontWeight="SemiBold"/>
+                          </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                      </GridViewColumn>
                       <GridViewColumn Header="Parameter" Width="80">
                         <GridViewColumn.CellTemplate>
                           <DataTemplate>
@@ -2781,6 +2815,15 @@ class FixWindow(forms.WPFWindow):
         for item in self.filtered:
             for key in self.group_keys(item):
                 counts[key] = counts.get(key, 0) + 1
+        self.group_params = {}
+        if self.rbAll.IsChecked == True or self.rbJac.IsChecked == True:
+            for item in self.filtered:
+                for name, value in item.sources():
+                    if self.rbJac.IsChecked == True and \
+                            not name.startswith(u"JAC_EL"):
+                        continue
+                    params = self.group_params.setdefault(value, {})
+                    params[name] = params.get(name, 0) + 1
         if self.rbLoad.IsChecked == True:
             ordered = sorted(counts, key=lambda v: (
                 v != NO_LOAD, v.startswith(u"("), load_from_label(v)))
@@ -2819,8 +2862,14 @@ class FixWindow(forms.WPFWindow):
                     bad = value != FIX_OK
                 else:
                     bad = value == EMPTY or not is_approved_class(value)
+                params = self.group_params.get(value)
+                note = u"in: " + u",  ".join(
+                    u"{} ({})".format(n, c) for n, c in sorted(
+                        params.items(), key=lambda pair: -pair[1])) \
+                    if params else None
                 self.groupList.Items.Add(self.group_item(
-                    value, counts[value], "#B91C1C" if bad else "#15803D"))
+                    value, counts[value], "#B91C1C" if bad else "#15803D",
+                    note))
             index = self.group_values.index(self.group) \
                 if self.group in self.group_values else 0
             self.group = self.group_values[index]
@@ -2883,12 +2932,21 @@ class FixWindow(forms.WPFWindow):
             self.chkLoad.IsChecked = True
 
     @staticmethod
-    def group_item(label, count, color):
+    def group_item(label, count, color, note=None):
         block = TextBlock()
-        block.Text = u"{}   ({})".format(label, count)
-        block.Foreground = brush(color)
-        block.FontWeight = System.Windows.FontWeights.SemiBold
+        block.TextWrapping = System.Windows.TextWrapping.Wrap
+        block.MaxWidth = 270
         block.Margin = Thickness(2, 3, 2, 3)
+        head = Run(u"{}   ({})".format(label, count))
+        head.Foreground = brush(color)
+        head.FontWeight = System.Windows.FontWeights.SemiBold
+        block.Inlines.Add(head)
+        if note:
+            block.Inlines.Add(LineBreak())
+            small = Run(note)
+            small.Foreground = brush("#7C3AED")
+            small.FontSize = 11
+            block.Inlines.Add(small)
         return block
 
     @safe
@@ -2911,6 +2969,12 @@ class FixWindow(forms.WPFWindow):
         else:
             self.listed = [i for i in self.filtered
                            if self.group in self.group_keys(i)]
+        value_mode = self.rbAll.IsChecked == True or \
+            self.rbJac.IsChecked == True
+        value_group = value_mode and \
+            self.group not in (None, CHANGED, NOT_DONE, EMPTY)
+        for item in self.listed[:ROW_LIMIT]:
+            item.found_in = item.where(self.group if value_group else None)
         self.syncing = True
         try:
             shown = self.listed[:ROW_LIMIT]
@@ -3242,19 +3306,21 @@ class FixWindow(forms.WPFWindow):
                                    "%Y-%m-%d %H%M")))
         if not path:
             return
-        columns = [u"Value now", u"Apparent load", u"Panel / circuit",
+        columns = [u"Value now", u"Found in (parameter = value)",
+                   u"Apparent load", u"Panel / circuit",
                    u"Level", u"Room",
                    u"Category", u"Family",
                    u"Type", u"Parameter", u"Revit connector",
                    u"Other classification parameters", u"Mark", u"Id"]
-        rows = [[i.value or EMPTY, i.load_text, i.circuit_text, i.level,
+        rows = [[i.value or EMPTY, i.where(), i.load_text, i.circuit_text,
+                 i.level,
                  i.room,
                  i.category, i.family,
                  i.type_name, i.param_kind, i.connector, i.others_text,
                  i.mark, i.id] for i in self.listed]
         write_xlsx(path, [(u"Fixtures", columns, rows,
-                           [24, 14, 20, 10, 24, 18, 32, 20, 10, 22, 50, 10,
-                            10], 0)])
+                           [24, 60, 14, 20, 10, 24, 18, 32, 20, 10, 22, 50,
+                            10, 10], 0)])
         self.status(u"Excel written: {}".format(path))
         try:
             System.Diagnostics.Process.Start(path)
