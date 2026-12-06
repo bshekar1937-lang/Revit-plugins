@@ -43,14 +43,14 @@ __doc__ = "Make DB / SMDB panel schedules look like your MDB one: fonts, text co
 # JR STANDARD gives the ticked templates the approved JR look directly -
 # apply it to every MDB / SMDB / DB / lighting template in one go:
 #   title rows (project name / code, board name), INCOMING / OUTGOING /
-#   LOAD SUMMARY                      white, bold black, 7 pt titles,
+#   LOAD SUMMARY                      white, bold black, 12 pt titles,
 #                                     thick black lines above and below
 #   column headings + labels          pale blue #EAF1FA, bold black
 #   values and circuit rows           white, black (load name left)
 #   key totals (busbar, phase totals, TCL, MDL, TDL)
 #                                     pale amber #FFF7DD, bold
 #   lines                             thick black outline, thin inside
-#   Arial 7 pt (titles 7 pt bold, title rows 7 mm high)
+#   Arial 7 pt (title rows 12 pt bold, 10 mm high)
 # Colours and font are set in JR_* below.
 # Same Revit project only (Transfer Project Standards > Panel Schedule
 # Templates brings a template into another project first).
@@ -65,7 +65,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v15 (save fix)"
+VERSION = u"2026-12-06 v16 (title rows 12 pt, 10 mm)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -103,11 +103,11 @@ PARAM_TYPES = ("Parameter", "Inherited", "CombinedParameter",
 # ---- JR standard (simple, approved 2026-12-06) -------------------------------
 # Black text on white, one pale blue for headings and labels, pale amber for
 # key totals only, thick black lines round the table and its title / section
-# rows, thin grey lines inside. Arial 7 pt, titles bold, title rows 7 mm high.
+# rows, thin grey lines inside. Arial 7 pt, title rows 12 pt bold, 10 mm high.
 JR_FONT = u"Arial"
 JR_TEXT_PT = 7.0
-JR_TITLE_PT = 7.0         # title rows (Project Name / Code, board name)
-MDB_TITLE_ROW_MM = 7.0    # height of the two title rows
+JR_TITLE_PT = 12.0        # title rows (Project Name / Code, board name)
+MDB_TITLE_ROW_MM = 10.0   # height of the two title rows
 JR_HEAD = u"#EAF1FA"       # column headings + labels
 JR_WHITE = u"#FFFFFF"
 JR_BLACK = u"#000000"
@@ -2591,7 +2591,7 @@ MODE_NOTES = {
             u"from the template afterwards so they show the new rows.",
     u"jr": u"JR standard: black text on white, pale blue headings and "
            u"labels, pale amber key totals (busbar, phase totals, TCL, MDL, "
-           u"TDL), thick black outline. Arial 7 pt, title rows bold, 7 mm high.",
+           u"TDL), thick black outline. Arial 7 pt, title rows 12 pt bold, 10 mm high.",
     u"copy": u"Copies the look of the source (e.g. your MDB) to the ticked "
              u"templates - matched by text, meaning, parameter and column.",
     u"rows": u"Adds the ticked header rows of the source (e.g. Project Name / "
