@@ -23,7 +23,7 @@ and prefer an own tab, rename the folder `pyRevit.tab` to e.g.
 | Button | What it does |
 |---|---|
 | **Panel Tools** | All tools in one window with tabs (start here) |
-| Template Editor | Template tools from a menu |
+| Template Editor | Template tools from a menu. Import (.xlsx / .csv) now also adds the rows and columns the file has and the template lacks, and applies the file's merged cells (`<merged>`). With `EXACT` for a section (layout sheet row `EXACT`, section name; or `#EXACT` in a CSV) it also removes trailing rows / columns the file does not have, so the template takes the file's shape |
 | Schedule Manager | Switch / create schedules, auto by panel name |
 | Bulk Delete Templates | Delete templates, skip or reassign used ones |
 | Load Calcs | Your formulas from an Excel sheet, written to panel / circuit parameters |

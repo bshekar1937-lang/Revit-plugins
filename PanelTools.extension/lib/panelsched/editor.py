@@ -1394,12 +1394,14 @@ def parse_export_xlsx(path):
         if kind == u"TEMPLATE":
             result["template"] = values[0]
             continue
-        if kind not in (u"COL", u"ROW", u"WIDTHROW"):
+        if kind not in (u"COL", u"ROW", u"WIDTHROW", u"EXACT"):
             continue
         block = result["sections"].setdefault(values[0], {
             "columns": [], "widths": [], "rows": {}, "_cols": [],
-            "_rows": [], "_wrow": None})
-        if kind == u"COL":
+            "_rows": [], "_wrow": None, "exact": False})
+        if kind == u"EXACT":
+            block["exact"] = True
+        elif kind == u"COL":
             block["_cols"].append((int(values[1]), int(values[2])))
         elif kind == u"ROW":
             block["_rows"].append((int(values[1]), int(values[2])))
@@ -1433,10 +1435,13 @@ def parse_export_file(path):
         if key == u"#TEMPLATE":
             result["template"] = row[1].strip() if len(row) > 1 else None
         elif key == u"#SECTION":
-            current = {"columns": [], "widths": [], "rows": {}}
+            current = {"columns": [], "widths": [], "rows": {},
+                       "exact": False}
             result["sections"][row[1].strip()] = current
         elif current is None:
             continue
+        elif key == u"#EXACT":
+            current["exact"] = True
         elif key == u"#COLUMN":
             current["columns"] = [int(v.strip()[1:]) for v in row[1:]
                                   if v.strip().upper().startswith(u"C")]
@@ -1457,8 +1462,13 @@ def import_into_template(template, parsed, catalog, changes, problems):
                 name, section_name))
             continue
         section = data.GetSectionData(section_type)
+        label = u"{} / {}".format(name, section_name)
+        if block["columns"] or block["rows"]:
+            shape_section(section, block, label, changes, problems)
         cols = list(section_cols(section))
         file_cols = block["columns"] or cols
+        wanted = file_merges(block, file_cols)
+        drop_merges(section, wanted, label, changes, problems)
         if file_cols != cols:
             problems.append(
                 u"{} / {}: file has {} columns, template has {} - only "
@@ -1508,7 +1518,156 @@ def import_into_template(template, parsed, catalog, changes, problems):
                 except Exception as error:
                     problems.append(u"{} / {} R{} C{} '{}': {}".format(
                         name, section_name, r, c, new, error))
+        add_merges(section, wanted, label, changes, problems)
     template.SetTableData(data)
+
+
+# --- structure: rows, columns and merges from the file ----------------------
+def shape_section(section, block, label, changes, problems):
+    """Add the rows / columns the file has and the template lacks (at the
+    end of the section). With EXACT, also remove trailing rows / columns
+    the file does not have, so the section ends up the file's shape."""
+    file_cols = block["columns"]
+    file_rows = sorted(block["rows"])
+    if file_cols:
+        while section.LastColumnNumber < max(file_cols):
+            index = section.LastColumnNumber + 1
+            try:
+                if not section.CanInsertColumn(index):
+                    raise ValueError(u"Revit does not allow it")
+                section.InsertColumn(index)
+                changes.append(u"{}: column C{} added".format(label, index))
+            except Exception as error:
+                problems.append(u"{}: cannot add column C{} ({})".format(
+                    label, index, error))
+                break
+    if file_rows:
+        while section.LastRowNumber < file_rows[-1]:
+            index = section.LastRowNumber + 1
+            try:
+                if not section.CanInsertRow(index):
+                    raise ValueError(u"Revit does not allow it")
+                section.InsertRow(index)
+                changes.append(u"{}: row R{} added".format(label, index))
+            except Exception as error:
+                problems.append(u"{}: cannot add row R{} ({})".format(
+                    label, index, error))
+                break
+    if not block.get("exact"):
+        return
+    if file_rows:
+        while section.LastRowNumber > file_rows[-1] and \
+                section.NumberOfRows > 1:
+            index = section.LastRowNumber
+            try:
+                if not section.CanRemoveRow(index):
+                    raise ValueError(u"Revit does not allow it")
+                section.RemoveRow(index)
+                changes.append(u"{}: row R{} removed".format(label, index))
+            except Exception as error:
+                problems.append(u"{}: cannot remove row R{} ({})".format(
+                    label, index, error))
+                break
+    if file_cols:
+        while section.LastColumnNumber > max(file_cols) and \
+                section.NumberOfColumns > 1:
+            index = section.LastColumnNumber
+            try:
+                if not section.CanRemoveColumn(index):
+                    raise ValueError(u"Revit does not allow it")
+                section.RemoveColumn(index)
+                changes.append(u"{}: column C{} removed".format(label, index))
+            except Exception as error:
+                problems.append(u"{}: cannot remove column C{} ({})".format(
+                    label, index, error))
+                break
+
+
+def file_merges(block, file_cols):
+    """Merged blocks the file describes, as {(top, left, bottom, right)}.
+    A block is an ordinary cell followed by <merged> cells to its right
+    and/or below it."""
+    grid = {}
+    for r, values in block["rows"].items():
+        for index, value in enumerate(values):
+            if index < len(file_cols):
+                grid[(r, file_cols[index])] = value.strip()
+    # <merged> cells right of an ordinary cell belong to it first, so a
+    # merged row below a block does not get swallowed by the block.
+    spans, taken = {}, set()
+    for (r, c) in sorted(grid):
+        if grid[(r, c)] == MERGED:
+            continue
+        right = c
+        while grid.get((r, right + 1)) == MERGED:
+            right += 1
+            taken.add((r, right))
+        spans[(r, c)] = right
+    merges = set()
+    for (r, c) in sorted(spans):
+        right = spans[(r, c)]
+        bottom = r
+        while all(grid.get((bottom + 1, x)) == MERGED and
+                  (bottom + 1, x) not in taken
+                  for x in range(c, right + 1)):
+            bottom += 1
+        if right > c or bottom > r:
+            merges.add((r, c, bottom, right))
+            for y in range(r, bottom + 1):
+                for x in range(c, right + 1):
+                    taken.add((y, x))
+    return merges
+
+
+def section_merges(section):
+    found = set()
+    for r in section_rows(section):
+        for c in section_cols(section):
+            try:
+                m = section.GetMergedCell(r, c)
+            except Exception:
+                continue
+            rect = (m.Top, m.Left, m.Bottom, m.Right)
+            if rect[2] > rect[0] or rect[3] > rect[1]:
+                found.add(rect)
+    return found
+
+
+def drop_merges(section, wanted, label, changes, problems):
+    """Undo the template's merges that the file does not describe, so the
+    cells can be written and the file's own merges applied."""
+    for rect in sorted(section_merges(section) - set(wanted)):
+        top, left, bottom, right = rect
+        try:
+            unmerge = getattr(section, "UnmergeCells", None)
+            if unmerge is not None:
+                unmerge(DB.TableMergedCell(top, left, bottom, right))
+            else:
+                for y in range(top, bottom + 1):
+                    for x in range(left, right + 1):
+                        section.MergeCells(DB.TableMergedCell(y, x, y, x))
+            changes.append(u"{}: unmerged R{}C{}:R{}C{}".format(
+                label, top, left, bottom, right))
+        except Exception as error:
+            problems.append(u"{}: cannot unmerge R{}C{}:R{}C{} ({})".format(
+                label, top, left, bottom, right, error))
+
+
+def add_merges(section, wanted, label, changes, problems):
+    have = section_merges(section)
+    for rect in sorted(set(wanted) - have):
+        top, left, bottom, right = rect
+        if bottom > section.LastRowNumber or right > section.LastColumnNumber:
+            problems.append(u"{}: merge R{}C{}:R{}C{} is outside the table"
+                            .format(label, top, left, bottom, right))
+            continue
+        try:
+            section.MergeCells(DB.TableMergedCell(top, left, bottom, right))
+            changes.append(u"{}: merged R{}C{}:R{}C{}".format(
+                label, top, left, bottom, right))
+        except Exception as error:
+            problems.append(u"{}: cannot merge R{}C{}:R{}C{} ({})".format(
+                label, top, left, bottom, right, error))
 
 
 def run_import():
