@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v18 (2026-12-07)"
+LC_FIX_VERSION = u"v19 (2026-12-07)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -55,8 +55,9 @@ from System.Windows import (  # noqa: E402
     RoutedEventHandler, SystemParameters, Thickness
 )
 from System.Windows.Controls import (  # noqa: E402
-    GridViewColumnHeader, TextBlock
+    GridViewColumnHeader, TextBlock, TextBox, TextChangedEventHandler
 )
+from System.Windows.Controls.Primitives import ButtonBase  # noqa: E402
 from System.Windows.Documents import LineBreak, Run  # noqa: E402
 from System.Windows.Input import Mouse  # noqa: E402
 from System.Windows.Media import BrushConverter  # noqa: E402
@@ -3986,14 +3987,16 @@ SIMPLE_XAML = u"""
             <Button x:Name="btnTickAllL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Tick all"/>
             <Button x:Name="btnTickNoneL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Untick all"/>
             <Button x:Name="btnFilterL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Filter column..."/>
-            <TextBlock DockPanel.Dock="Left" Text="Ticked types: apparent load =" Style="{StaticResource Label}" Margin="10,0,6,0"/>
+            <Button x:Name="btnExpandL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Expand all"/>
+            <Button x:Name="btnCollapseL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Collapse all"/>
+            <TextBlock DockPanel.Dock="Left" Text="Rows left empty =" Style="{StaticResource Label}" Margin="10,0,6,0"/>
             <TextBox x:Name="txtLoadL" DockPanel.Dock="Left" Width="90" Margin="0,0,4,0"
                      ToolTip="VA per fixture, e.g. 36   (1.2k = 1200 VA)"/>
             <TextBlock DockPanel.Dock="Left" Text="VA" VerticalAlignment="Center" Margin="0,0,12,0"/>
             <TextBlock x:Name="txtTickedL" VerticalAlignment="Center" Foreground="#1D4ED8" FontWeight="SemiBold"/>
           </DockPanel>
           <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="2,6,0,0"
-                     Text="Click rows to tick them (several at once is fine). Double-click a row to see those fixtures in Revit."/>
+                     Text="Type each type's load in 'New load (VA)' (typing ticks the row). Click &#x25B8; to open a type and give single fixtures their own load. Double-click a row to see those fixtures in Revit."/>
           <ListView x:Name="listL" SelectionMode="Multiple" BorderBrush="#E2E8F0" FontSize="12">
             <ListView.View>
               <GridView>
@@ -4005,10 +4008,27 @@ SIMPLE_XAML = u"""
                     </DataTemplate>
                   </GridViewColumn.CellTemplate>
                 </GridViewColumn>
+                <GridViewColumn Width="34">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <Button Tag="expand" Content="{Binding expand_text}" Visibility="{Binding expand_vis}"
+                              Width="22" Height="20" Padding="0" FontSize="11" Focusable="False"
+                              Background="#F1F5F9" BorderBrush="#CBD5E1" ToolTip="Show / hide the single fixtures of this type"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
                 <GridViewColumn Header="Category" Width="130" DisplayMemberBinding="{Binding category}"/>
                 <GridViewColumn Header="Family" Width="290" DisplayMemberBinding="{Binding family}"/>
                 <GridViewColumn Header="Type" Width="150" DisplayMemberBinding="{Binding type_name}"/>
                 <GridViewColumn Header="Fixtures" Width="70" DisplayMemberBinding="{Binding count}"/>
+                <GridViewColumn Header="New load (VA)" Width="110">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <TextBox Tag="newload" Text="{Binding new_load, Mode=OneWay}" Width="90" Padding="2,0"
+                               ToolTip="VA per fixture, e.g. 36   (1.2k = 1200 VA)"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
                 <GridViewColumn Header="Apparent load now" Width="150">
                   <GridViewColumn.CellTemplate>
                     <DataTemplate>
@@ -4302,6 +4322,7 @@ class StepRow(object):
 
     def __init__(self, members, kind):
         first = members[0]
+        self.kind = kind
         self.items = members
         self.type_id = first.type_id
         self.category = first.category
@@ -4322,6 +4343,50 @@ class StepRow(object):
             self.ok = not any(i.circuit_missing for i in members)
             self.hint = value_summary(members, "load_text")
         self.color = "#15803D" if self.ok else "#B91C1C"
+        self.key = self.type_id
+        self.is_child = False
+        self.new_load = u""
+        self.expand_text = u"\u25B8"          # > closed, v open
+        self.expand_vis = "Visible"
+        self._children = None
+
+    def children(self):
+        if self._children is None:
+            self._children = [StepChild(i, self) for i in sorted(
+                self.items, key=lambda i: (level_sort_key(i.level),
+                                           natural_key(i.room or u""),
+                                           i.id))]
+        return self._children
+
+
+class StepChild(object):
+    """One fixture under an expanded family type (own load box)."""
+
+    def __init__(self, item, parent):
+        self.items = [item]
+        self.item = item
+        self.parent = parent
+        self.key = ("i", item.id)
+        self.type_id = parent.type_id
+        self.is_child = True
+        self.category = u""
+        self.family = u"      \u2514  Id {}{}".format(
+            item.id, u"   " + item.room if item.room else u"")
+        self.type_name = parent.type_name
+        self.count = 1
+        self.levels = item.level
+        self.comments = item.comments
+        if parent.kind == "load":
+            self.now = item.load_text
+            self.color = item.load_color
+            self.hint = u""
+        else:
+            self.now = item.circuit_text
+            self.color = item.circuit_color
+            self.hint = item.load_text
+        self.new_load = u""
+        self.expand_text = u""
+        self.expand_vis = "Collapsed"
 
 
 class SimpleWindow(forms.WPFWindow):
@@ -4591,6 +4656,8 @@ class SimpleWindow(forms.WPFWindow):
             button.Click += (lambda n: lambda s, a: self.show_page(n))(index)
         self.step_rows = {"L": [], "C": []}
         self.step_ticked = {"L": set(), "C": set()}
+        self.step_open = {"L": set(), "C": set()}     # expanded type keys
+        self.step_loads = {"L": {}, "C": {}}          # row key -> typed load
         self.step_filters = {}
         for key, kind in (("L", "load"), ("C", "circuit")):
             combo = getattr(self, "cbCat" + key)
@@ -4623,6 +4690,13 @@ class SimpleWindow(forms.WPFWindow):
             getattr(self, "btnFilter" + key).Click += \
                 (lambda k: lambda s, a: self.step_filters[k].choose_column())(
                     key)
+        self.listL.AddHandler(ButtonBase.ClickEvent,
+                              RoutedEventHandler(self.on_step_expand), True)
+        self.listL.AddHandler(TextBox.TextChangedEvent,
+                              TextChangedEventHandler(self.on_new_load), True)
+        self.txtLoadL.TextChanged += lambda s, a: self.update_step("L")
+        self.btnExpandL.Click += lambda s, a: self.expand_all("L", True)
+        self.btnCollapseL.Click += lambda s, a: self.expand_all("L", False)
         self.btnSetL.Click += self.on_set_load
         self.btnSetC.Click += self.on_set_circuit
         self.cbPanelC.SelectionChanged += lambda s, a: self.fill_step_circuits()
@@ -4679,7 +4753,12 @@ class SimpleWindow(forms.WPFWindow):
                                  natural_key(r.family),
                                  natural_key(r.type_name)))
         self.step_rows[key] = rows
-        known = set(r.type_id for r in rows)
+        for row in rows:
+            row.new_load = self.step_loads[key].get(row.key, u"")
+            if row.key in self.step_open[key]:
+                row.expand_text = u"\u25BE"
+        known = set(r.key for r in rows) | set(
+            ("i", i.id) for r in rows for i in r.items)
         self.step_ticked[key] &= known
         info = getattr(self, "txtInfo" + key)
         what = u"NO apparent load" if key == "L" else u"NOT on a circuit"
@@ -4702,12 +4781,18 @@ class SimpleWindow(forms.WPFWindow):
 
     def show_step(self, key):
         listview = getattr(self, "list" + key)
-        shown = self.visible_step(key)
+        shown = []
+        for row in self.visible_step(key):
+            shown.append(row)
+            if row.key in self.step_open[key]:
+                for child in row.children():
+                    child.new_load = self.step_loads[key].get(child.key, u"")
+                    shown.append(child)
         self.syncing = True
         try:
             listview.ItemsSource = List[object](shown)
             for row in shown:
-                if row.type_id in self.step_ticked[key]:
+                if row.key in self.step_ticked[key]:
                     listview.SelectedItems.Add(row)
         finally:
             self.syncing = False
@@ -4717,28 +4802,121 @@ class SimpleWindow(forms.WPFWindow):
         if self.syncing:
             return
         for row in args.AddedItems:
-            self.step_ticked[key].add(row.type_id)
+            self.step_ticked[key].add(row.key)
         for row in args.RemovedItems:
-            self.step_ticked[key].discard(row.type_id)
+            self.step_ticked[key].discard(row.key)
         self.update_step(key)
 
     def tick_step(self, key, on):
         for row in self.visible_step(key):
             if on:
-                self.step_ticked[key].add(row.type_id)
+                self.step_ticked[key].add(row.key)
             else:
-                self.step_ticked[key].discard(row.type_id)
+                self.step_ticked[key].discard(row.key)
+                for item in row.items:
+                    self.step_ticked[key].discard(("i", item.id))
         self.show_step(key)
+
+    @safe
+    def on_step_expand(self, sender, args):
+        button = args.OriginalSource
+        if getattr(button, "Tag", None) != "expand":
+            return              # e.g. a column heading
+        row = getattr(button, "DataContext", None)
+        if not isinstance(row, StepRow):
+            return
+        opened = self.step_open["L"]
+        if row.key in opened:
+            opened.discard(row.key)
+            row.expand_text = u"\u25B8"
+        else:
+            opened.add(row.key)
+            row.expand_text = u"\u25BE"
+        self.show_step("L")
+
+    def expand_all(self, key, on):
+        for row in self.visible_step(key):
+            if on:
+                self.step_open[key].add(row.key)
+                row.expand_text = u"\u25BE"
+            else:
+                self.step_open[key].discard(row.key)
+                row.expand_text = u"\u25B8"
+        self.show_step(key)
+
+    def on_new_load(self, sender, args):
+        box = args.OriginalSource
+        if getattr(box, "Tag", None) != "newload" or self.syncing:
+            return
+        row = getattr(box, "DataContext", None)
+        if not isinstance(row, (StepRow, StepChild)):
+            return
+        text = box.Text or u""
+        loads = self.step_loads["L"]
+        if text == loads.get(row.key, u""):
+            return              # only redrawn, not typed
+        if text.strip():
+            loads[row.key] = text
+        else:
+            loads.pop(row.key, None)
+        row.new_load = text
+        value = parse_va(text)
+        box.Foreground = brush("#B91C1C" if text.strip() and
+                               (value is None or value <= 0) else "#0F172A")
+        if value and value > 0 and row.key not in self.step_ticked["L"]:
+            self.step_ticked["L"].add(row.key)     # typing ticks the row
+            self.syncing = True
+            try:
+                self.listL.SelectedItems.Add(row)
+            finally:
+                self.syncing = False
+        self.update_step("L")
+
+    def load_plan(self):
+        """[(item, VA or None)] for the ticked rows of step 4: a fixture's own
+        box, else its type's box, else the box at the bottom."""
+        ticked = self.step_ticked["L"]
+        loads = self.step_loads["L"]
+        default = parse_va(self.txtLoadL.Text)
+        if default is not None and default <= 0:
+            default = None
+        plan = []
+        for row in self.step_rows["L"]:
+            type_load = parse_va(loads.get(row.key, u""))
+            for item in row.items:
+                own_key = ("i", item.id)
+                if own_key in ticked:
+                    value = parse_va(loads.get(own_key, u"")) or type_load \
+                        or default
+                elif row.key in ticked and item.load_missing:
+                    value = type_load or default
+                else:
+                    continue
+                plan.append((item, value if value and value > 0 else None))
+        return plan
 
     def step_items(self, key):
         """Fixtures still to fix in the ticked types."""
         rows = [r for r in self.step_rows[key]
-                if r.type_id in self.step_ticked[key]]
+                if r.key in self.step_ticked[key]]
         if key == "L":
             return rows, [i for r in rows for i in r.items if i.load_missing]
         return rows, [i for r in rows for i in r.items if i.circuit_missing]
 
     def update_step(self, key):
+        if key == "L":
+            plan = self.load_plan()
+            empty = sum(1 for _i, v in plan if v is None)
+            text = u"{} fixture(s) to set".format(len(plan))
+            if empty:
+                text += u"  -  {} still need a load (type it in the row " \
+                    u"or below)".format(empty)
+            self.txtTickedL.Text = text
+            self.txtTickedL.Foreground = brush("#B91C1C" if empty
+                                               else "#1D4ED8")
+            self.btnSetL.Content = u"Set {} fixture(s)".format(len(plan))
+            self.btnSetL.IsEnabled = len(plan) > 0
+            return
         rows, items = self.step_items(key)
         getattr(self, "txtTicked" + key).Text = \
             u"{} type(s) ticked = {} fixture(s) to set".format(len(rows),
@@ -4773,18 +4951,29 @@ class SimpleWindow(forms.WPFWindow):
 
     @safe
     def on_set_load(self, sender, args):
-        rows, items = self.step_items("L")
-        if not items:
-            forms.alert(u"Tick the family types to set first.", title=TITLE)
+        plan = self.load_plan()
+        if not plan:
+            forms.alert(u"Tick the rows to set first (typing a load in a "
+                        u"row ticks it).", title=TITLE)
             return
-        load = parse_va(self.txtLoadL.Text)
-        if load is None or load <= 0:
-            forms.alert(u"Type the apparent load per fixture in VA first "
-                        u"(e.g. 36, or 1.2k for 1200 VA) - box next to "
-                        u"'apparent load ='.", title=TITLE)
+        empty = [i for i, v in plan if v is None]
+        if empty:
+            names = sorted(set(i.type_label for i in empty))
+            forms.alert(u"{} fixture(s) have no load to write yet:\n\n{}\n\n"
+                        u"Type the VA in the 'New load (VA)' box of the row "
+                        u"(or of the fixture after \u25B8), or in the box at "
+                        u"the bottom for all rows left empty.".format(
+                            len(empty), u"\n".join(names[:10]) +
+                            (u"\n..." if len(names) > 10 else u"")),
+                        title=TITLE)
             self.txtLoadL.Focus()
             return
-        entries = [(i, None, load) for i in items]
+        items = [i for i, _v in plan]
+        want = dict((i.id, v) for i, v in plan)
+        entries = [(i, None, v) for i, v in plan]
+        values = sorted(set(v for _i, v in plan))
+        label = (format_va(values[0]) if len(values) == 1
+                 else u"{} different loads".format(len(values)))
 
         def answered(answer):
             if answer is not True:
@@ -4793,19 +4982,19 @@ class SimpleWindow(forms.WPFWindow):
 
             def work(active_uidoc):
                 results = []
-                done = write_connector([(i, load) for i in items], results,
-                                       "load")
-                results.insert(0, u"OK      apparent load {} written on {} "
-                                  u"fixture(s)".format(format_va(load), done))
-                self.after(u"Apparent load {}".format(format_va(load)),
-                           items, results, check=lambda i: i.load_va and
-                           abs(i.load_va - load) < 0.5,
-                           label=format_va(load))
-            self.run_in_revit(work, u"Setting {} on {} fixture(s)...".format(
-                format_va(load), len(items)))
-        ask_preview(self, answered, u"{} type(s): apparent load {} on {} "
-                    u"fixture(s)".format(len(rows), format_va(load),
-                                         len(items)),
+                done = write_connector(plan, results, "load")
+                results.insert(0, u"OK      apparent load ({}) written on {} "
+                                  u"fixture(s)".format(label, done))
+                for item in items:
+                    self.step_loads["L"].pop(("i", item.id), None)
+                self.after(u"Apparent load ({})".format(label), items,
+                           results, check=lambda i: bool(i.load_va) and
+                           abs(i.load_va - want[i.id]) < 0.5,
+                           label=u"the typed load")
+            self.run_in_revit(work, u"Setting the load on {} fixture(s)..."
+                              .format(len(items)))
+        ask_preview(self, answered, u"Apparent load ({}) on {} fixture(s)"
+                    .format(label, len(items)),
                     entries, False, JAC_PARAM_NAME, allow_look=False)
 
     @safe
@@ -5100,7 +5289,7 @@ class SimpleWindow(forms.WPFWindow):
 
     def on_type_zoom(self, sender, args):
         row = getattr(args.OriginalSource, "DataContext", None)
-        if not isinstance(row, (TypeRow, MissingRow)):
+        if not isinstance(row, (TypeRow, MissingRow, StepRow, StepChild)):
             return
         ids = List[DB.ElementId]([i.element_id for i in row.items])
 
