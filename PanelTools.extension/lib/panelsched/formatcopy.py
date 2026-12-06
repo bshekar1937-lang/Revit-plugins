@@ -57,7 +57,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v16 (title rows 12 pt, 10 mm)"
+VERSION = u"2026-12-06 v17 (load summary headings fix)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -993,14 +993,43 @@ def insert_text_row(section, r, text):
     merge_row(section, r, first, last)
 
 
+MDB_SUMMARY_HEADINGS = (u"LOAD CLASSIFICATION", u"CONNECTED LOAD (W)",
+                        u"DEMAND FACTOR", u"ESTIMATED DEMAND (W)")
+
+
+def mdb_summary_repair(data, done, missing):
+    """Undo the LOAD SUMMARY row v12-v16 put on top of Revit's load summary
+    (Revit then lost the column headings) and put the headings back."""
+    summary = data.GetSectionData(DB.SectionType.Summary)
+    if summary is None or summary.NumberOfRows < 2:
+        return
+    top = summary.FirstRowNumber
+    texts = [t for t in row_texts(summary, top) if t]
+    if texts != [u"loadsummary"]:
+        return
+    summary.RemoveRow(top)
+    done.append(u"LOAD SUMMARY row removed from the top of the load summary "
+                u"(it made Revit lose the column headings)")
+    top = summary.FirstRowNumber
+    cells = [c for c in cols(summary) if not is_child(summary, top, c)]
+    if any(norm(text_of(summary, top, c)) for c in cells) or \
+            any(cell_class(summary, top, c) == u"param" for c in cells):
+        return
+    for c, heading in zip(cells, MDB_SUMMARY_HEADINGS):
+        summary.SetCellText(top, c, heading)
+    done.append(u"load summary column headings put back")
+
+
 def mdb_summary_title(data, done, missing):
+    """LOAD SUMMARY title - only when there is no Revit load summary
+    section: a row on top of it makes Revit drop its column headings."""
     if has_text(data, u"loadsummary"):
         return
     summary = data.GetSectionData(DB.SectionType.Summary)
     footer = data.GetSectionData(DB.SectionType.Footer)
     if summary is not None and summary.NumberOfRows > 0:
-        section, where, r = summary, u"summary", summary.FirstRowNumber
-    elif footer is not None and footer.NumberOfColumns > 0:
+        return
+    if footer is not None and footer.NumberOfColumns > 0:
         section, where, r = footer, u"footer", footer.FirstRowNumber
         for rr in rows(footer):          # above the TCL / DF ... block
             if any(meaning(t) in MDB_KEY_ORDER
@@ -1186,8 +1215,8 @@ def mdb_totals(data, done, missing):
 def mdb_layout(data):
     """Give one MDB template the approved structure. -> (done, missing)"""
     done, missing = [], []
-    for step in (mdb_titles, mdb_totals, mdb_labels, mdb_summary_title,
-                 mdb_note):
+    for step in (mdb_summary_repair, mdb_titles, mdb_totals, mdb_labels,
+                 mdb_summary_title, mdb_note):
         try:
             step(data, done, missing)
         except Exception as error:
