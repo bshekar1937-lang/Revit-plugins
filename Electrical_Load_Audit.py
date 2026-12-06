@@ -101,6 +101,16 @@ __doc__ = (
 #     loads in bulk" (a classification per type / instance row): "Fill class
 #     from JAC_EL parameter" pre-fills the rows and "Also fill JAC_EL_Load
 #     Classsification" writes the parameter with what you pick.
+#   - "Standardise classification (2 steps)...":
+#     STEP 1 checks every family type of the chosen categories for the
+#     'JAC_EL_Load Classsification' parameter, lists the types without it
+#     and adds it to them (project parameter on the categories, re-using the
+#     GUID of the shared parameter already in some families so no duplicate
+#     appears). STEP 2 opens the bulk fix list with only the fixtures whose
+#     connector classification or JAC_EL parameter is missing / not
+#     JAC_EL: rows are pre-filled from a correct JAC_EL value; pick a
+#     JAC_EL classification per type (or per instance) and both the
+#     connector and the parameter are written.
 #   - "3D view on click": clicking one element (tree, schematic, 3D preview,
 #     fix list) opens a "Load Audit 3D - Element" view in Revit, section-boxed
 #     tightly around just that element (ELEMENT_3D_PAD_MM), the element in
@@ -2225,9 +2235,13 @@ PREVIEW_XAML = u"""
       <Button x:Name="btnBulkFix" DockPanel.Dock="Left" Style="{StaticResource Btn}"
               Background="#FEF3C7" BorderBrush="#F59E0B" FontWeight="SemiBold"
               Content="Fix loads in bulk..."/>
+      <Button x:Name="btnStandardise" DockPanel.Dock="Left" Style="{StaticResource Btn}"
+              Background="#DCFCE7" BorderBrush="#16A34A" FontWeight="SemiBold"
+              Content="Standardise class (2 steps)..."
+              ToolTip="Step 1: add JAC_EL_Load Classsification to family types that miss it.  Step 2: fix every fixture whose classification is not JAC_EL"/>
       <Button x:Name="btnAssignClass" DockPanel.Dock="Left" Style="{StaticResource Btn}"
               Background="#EDE9FE" BorderBrush="#7C3AED" FontWeight="SemiBold"
-              Content="Assign classification (one shot)..."
+              Content="Assign class (one shot)..."
               ToolTip="One load classification for every fixture of chosen categories (e.g. all Lighting Fixtures = JAC_EL_Lighting); creates the classification and the JAC_EL_Load Classsification parameter when missing"/>
       <Button x:Name="btnSelectAll" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Select filtered problem elements"/>
       <Button x:Name="btnReport" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Report to output window"/>
@@ -2725,6 +2739,7 @@ class PreviewWindow(forms.WPFWindow):
         self.btnDraw.Click += self.on_draw
         self.btnBulkFix.Click += self.on_bulk_fix
         self.btnAssignClass.Click += self.on_assign_class
+        self.btnStandardise.Click += self.on_standardise
         self.btnRerun.Click += self.on_rerun
         self.btnFromRevit.Click += self.on_from_revit
         self.init_3d()
@@ -3757,6 +3772,95 @@ class PreviewWindow(forms.WPFWindow):
                 u"  {} failed - see the output window.".format(failed)
                 if failed else u""))
         self.run_in_revit(work, u"Assigning load classification...")
+
+    def on_standardise(self, sender, args):
+        """Step 1: parameter on every family type.  Step 2: fix the
+        classifications that are not the project standard."""
+        picked = forms.SelectFromList.show(
+            [label for label, _bic, _d in ASSIGN_CATEGORIES],
+            title=u"Standardise classification - categories",
+            button_name=u"Start", multiselect=True, width=420, height=330)
+        if not picked:
+            return
+        categories = [bic for label, bic, _d in ASSIGN_CATEGORIES
+                      if label in picked]
+
+        def work(active_uidoc):
+            results = []
+            # ---- STEP 1 ----
+            survey = survey_jac_parameter(categories)
+            if survey["missing_types"]:
+                listing = u"\n".join(u"  - {}  ({} element(s))".format(
+                    label, count) for label, count in
+                    survey["missing_types"][:25])
+                if len(survey["missing_types"]) > 25:
+                    listing += u"\n  ... {} more".format(
+                        len(survey["missing_types"]) - 25)
+                if forms.alert(
+                        u"STEP 1 of 2 - parameter\n\n{} family type(s) "
+                        u"({} element(s)) do not have '{}':\n\n{}\n\n"
+                        u"Add the parameter to them now?".format(
+                            len(survey["missing_types"]),
+                            survey["missing_elements"], JAC_PARAM_NAME,
+                            listing),
+                        title=TITLE, yes=True, no=True):
+                    with revit.Transaction(
+                            "Electrical Load Audit - add JAC_EL parameter"):
+                        ensure_jac_parameter(categories, results)
+                    after = survey_jac_parameter(categories)
+                    results.append(u"OK      step 1: {} type(s) were missing "
+                                   u"the parameter, {} still missing".format(
+                                       len(survey["missing_types"]),
+                                       len(after["missing_types"])))
+                    for label, _count in after["missing_types"][:50]:
+                        results.append(u"FAILED  still no parameter: {}"
+                                       .format(label))
+            else:
+                results.append(u"OK      step 1: every family type already "
+                               u"has '{}'".format(JAC_PARAM_NAME))
+            if survey["unshared"]:
+                results.append(
+                    u"WARNING {} family(ies) have '{}' as a plain family "
+                    u"parameter (not shared) - make it the shared parameter "
+                    u"in those families to avoid two parameters with the "
+                    u"same name: {}".format(
+                        len(survey["unshared"]), JAC_PARAM_NAME,
+                        u", ".join(sorted(survey["unshared"])[:15])))
+            # ---- STEP 2 ----
+            nodes, auditor = run_audit(self.panels, self.options)
+            self.load_data(nodes, auditor, u"Step 1 done.")
+            wrong = non_standard_nodes(nodes, categories)
+            output.print_md("## Standardise classification")
+            for line in results:
+                output.print_md(u"- `{}`".format(line))
+            if not wrong:
+                self.status(u"Step 1 done - every fixture already has a {} "
+                            u"classification (connector and parameter)."
+                            .format(approved_label()))
+                return
+            window = BulkFixWindow(
+                [(u"STEP 2 - not {} (connector or parameter)".format(
+                    approved_label()), wrong)], 0)
+            window.Title = (u"Standardise classification - STEP 2 of 2: "
+                            u"pick a {} classification".format(
+                                approved_label()))
+            window.chkJac.IsChecked = True
+            window.on_from_jac(None, None)
+            window.ShowDialog()
+            if not window.plan:
+                self.status(u"Step 2 cancelled - {} fixture(s) still not {}."
+                            .format(len(wrong), approved_label()))
+                return
+            summary, lines = apply_bulk_fix(window.plan)
+            output.print_md(summary)
+            for line in lines:
+                output.print_md(u"- `{}`".format(line))
+            failed = sum(1 for line in lines if line.startswith("FAILED"))
+            nodes, auditor = run_audit(self.panels, self.options)
+            self.load_data(nodes, auditor, u"Standardised: " + summary + (
+                u"  {} failed - see the output window.".format(failed)
+                if failed else u""))
+        self.run_in_revit(work, u"Standardising classifications...")
 
     # ---- 3D preview ---------------------------------------------------------
     def init_3d(self):
@@ -5066,11 +5170,83 @@ def insert_binding(definition, binding, reinsert=False):
                       DB.BuiltInParameterGroup.PG_ELECTRICAL)
 
 
+def survey_jac_parameter(category_names):
+    """Which family types of these categories lack the JAC_EL parameter."""
+    by_type = {}
+    unshared = set()
+    for name in category_names:
+        bic = built_in_category(name)
+        if bic is None:
+            continue
+        for element in DB.FilteredElementCollector(doc).OfCategory(bic) \
+                .WhereElementIsNotElementType():
+            if not isinstance(element, DB.FamilyInstance):
+                continue
+            try:
+                symbol = element.Symbol
+                label = u"{} : {}".format(symbol.Family.Name, symbol.get_Parameter(
+                    DB.BuiltInParameter.SYMBOL_NAME_PARAM).AsString())
+            except Exception:
+                label = element.Name
+            parameter = jac_parameter(element)
+            if parameter is not None:
+                try:
+                    if not parameter.IsShared:
+                        unshared.add(symbol.Family.Name)
+                except Exception:
+                    pass
+                continue
+            by_type[label] = by_type.get(label, 0) + 1
+    missing = sorted(by_type.items(), key=lambda pair: natural_key(pair[0]))
+    return {"missing_types": missing,
+            "missing_elements": sum(by_type.values()),
+            "unshared": unshared}
+
+
+def existing_shared_guid():
+    """GUID of a JAC_EL_Load Classification shared parameter already in
+    the project (e.g. loaded with families), so the new binding matches."""
+    for item in DB.FilteredElementCollector(doc).OfClass(
+            DB.SharedParameterElement):
+        try:
+            if JAC_PARAM_PATTERN.match(item.Name):
+                return item.GuidValue, item.Name
+        except Exception:
+            continue
+    return None, None
+
+
+def non_standard_nodes(nodes, category_names):
+    """Audited fixtures whose connector classification or JAC_EL value
+    is missing / not the project standard."""
+    wanted = set(category_names)
+    found = []
+
+    def walk(node):
+        if node.kind == "element" and node.element is not None and \
+                "NO POWER CONNECTOR" not in node.issues and \
+                bic_name(node.element) in wanted:
+            connector_bad = any(u"CLASSIFICATION" in issue
+                                for issue in node.issues)
+            value = jac_value(node.element)
+            if connector_bad or not value or not is_approved_class(value):
+                found.append(node)
+        for child in node.children:
+            walk(child)
+    for root in nodes:
+        walk(root)
+    return found
+
+
 def shared_definition(app, name):
     """Definition from the current shared parameter file, else from a
-    small file of the tool's own (the user's file setting is restored)."""
+    small file of the tool's own (the user's file setting is restored).
+    Re-uses the GUID of a shared parameter already in the project."""
     import os
     import tempfile
+    guid, existing_name = existing_shared_guid()
+    if existing_name:
+        name = existing_name
     original = app.SharedParametersFilename
     try:
         if original and os.path.exists(original):
@@ -5078,12 +5254,16 @@ def shared_definition(app, name):
                 shared = app.OpenSharedParameterFile()
                 for group in shared.Groups if shared else []:
                     for definition in group.Definitions:
-                        if JAC_PARAM_PATTERN.match(definition.Name):
+                        if guid is not None:
+                            if definition.GUID == guid:
+                                return definition
+                        elif JAC_PARAM_PATTERN.match(definition.Name):
                             return definition
             except Exception:
                 pass
         path = os.path.join(tempfile.gettempdir(),
-                            u"LoadAudit_SharedParameters.txt")
+                            u"LoadAudit_SharedParameters_{}.txt".format(
+                                guid or u"new"))
         if not os.path.exists(path):
             codecs.open(path, "w", "utf-8").close()
         app.SharedParametersFilename = path
@@ -5099,6 +5279,8 @@ def shared_definition(app, name):
                 options = DB.ExternalDefinitionCreationOptions(
                     name, DB.ParameterType.Text)
             options.Description = u"Project load classification"
+            if guid is not None:
+                options.GUID = guid
             definition = group.Definitions.Create(options)
         return definition
     finally:
