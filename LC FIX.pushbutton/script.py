@@ -619,6 +619,75 @@ def va_to_internal(value):
 # =============================================================================
 # Reading fixtures
 # =============================================================================
+class _WarningSwallower(DB.IFailuresPreprocessor):
+    """Deletes warnings so Revit does not cancel the change because of
+    them (errors are kept and reported)."""
+
+    def PreprocessFailures(self, accessor):
+        for message in list(accessor.GetFailureMessages()):
+            try:
+                if message.GetSeverity() == DB.FailureSeverity.Warning:
+                    accessor.DeleteWarning(message)
+            except Exception:
+                pass
+        return DB.FailureProcessingResult.Continue
+
+
+class Txn(object):
+    """with Txn(name): ...  - like revit.Transaction, but warnings do not
+    roll the change back and a roll-back raises a clear error."""
+
+    def __init__(self, name):
+        self.transaction = DB.Transaction(doc, name)
+
+    def __enter__(self):
+        self.transaction.Start()
+        options = self.transaction.GetFailureHandlingOptions()
+        options.SetFailuresPreprocessor(_WarningSwallower())
+        options.SetClearAfterRollback(True)
+        self.transaction.SetFailureHandlingOptions(options)
+        return self.transaction
+
+    def __exit__(self, kind, value, trace):
+        if kind is not None:
+            if self.transaction.HasStarted() and \
+                    not self.transaction.HasEnded():
+                self.transaction.RollBack()
+            return False
+        status = self.transaction.Commit()
+        if status != DB.TransactionStatus.Committed:
+            raise Exception(u"Revit did not accept the change ({}) - often "
+                            u"elements borrowed by another user or an error "
+                            u"in the model; nothing was changed".format(status))
+        return False
+
+
+def editable_reason(element):
+    """None when the element can be changed, else why not."""
+    try:
+        if doc.IsWorkshared:
+            status = DB.WorksharingUtils.GetCheckoutStatus(doc, element.Id)
+            if status == DB.CheckoutStatus.OwnedByOtherUser:
+                owner = DB.WorksharingUtils.GetWorksharingTooltipInfo(
+                    doc, element.Id).Owner
+                return u"borrowed by {} - ask them to sync / relinquish" \
+                    .format(owner)
+            update = DB.WorksharingUtils.GetModelUpdatesStatus(
+                doc, element.Id)
+            if update == DB.ModelUpdatesStatus.UpdatedInCentral:
+                return u"changed in central - Reload Latest first"
+    except Exception:
+        pass
+    return None
+
+
+def set_checked(parameter, value):
+    """Parameter.Set that raises when Revit refuses the value."""
+    if not parameter.Set(value):
+        raise Exception(u"Revit refused the value for '{}'".format(
+            parameter.Definition.Name))
+
+
 def built_in_category(name):
     return getattr(DB.BuiltInCategory, name, None)
 
@@ -848,6 +917,12 @@ class Item(object):
         self.read()
 
     def read(self):
+        try:
+            fresh = doc.GetElement(self.element.Id)
+            if fresh is not None:
+                self.element = fresh
+        except Exception:
+            pass
         parameter, self.param_kind = jac_parameter(self.element)
         self.value = parameter_text(parameter)
         self.has_connector, names = connector_classes(self.element)
@@ -986,7 +1061,7 @@ def get_or_create_classifications(names, results):
         if item is None:
             missing.append(name.strip())
     if missing:
-        with revit.Transaction(u"LC FIX - new load classifications"):
+        with Txn(u"LC FIX - new load classifications"):
             for name in missing:
                 found[name.lower()] = ElectricalLoadClassification.Create(
                     doc, name)
@@ -1182,7 +1257,7 @@ def convert_type_parameters(items, category_names, results):
     snapshot = [(i.element.Id, i.value) for i in type_items if i.value]
     definition, binding = project_binding()
     if definition is not None and isinstance(binding, DB.TypeBinding):
-        with revit.Transaction(u"LC FIX - parameter type -> instance"):
+        with Txn(u"LC FIX - parameter type -> instance"):
             ensure_instance_parameter(category_names, results)
     families = {}
     for item in type_items:
@@ -1212,7 +1287,7 @@ def restore_values(snapshot, results):
         return
     restored = 0
     still_type = 0
-    with revit.Transaction(u"LC FIX - restore values"):
+    with Txn(u"LC FIX - restore values"):
         for element_id, value in snapshot:
             element = doc.GetElement(element_id)
             parameter, kind = jac_parameter(element) if element else \
@@ -1361,7 +1436,7 @@ def write_parameter(pairs, category_names, results):
     done = 0
     failed = 0
     type_written = set()
-    with revit.Transaction(u"LC FIX - JAC_EL parameter"):
+    with Txn(u"LC FIX - JAC_EL parameter"):
         if any(i.param_kind == u"Missing" for i, _c in pairs):
             try:
                 ensure_instance_parameter(category_names, results)
@@ -1369,15 +1444,23 @@ def write_parameter(pairs, category_names, results):
             except Exception as error:
                 results.append(u"FAILED  parameter: {}".format(error))
         for item, classification in pairs:
-            parameter, kind = jac_parameter(item.element)
+            element = doc.GetElement(item.element.Id)
+            reason = editable_reason(element) if element else u"deleted"
+            if reason:
+                failed += 1
+                if failed <= 20:
+                    results.append(u"FAILED  Id {}: {}".format(item.id,
+                                                               reason))
+                continue
+            parameter, kind = jac_parameter(element)
             if parameter is None or parameter.IsReadOnly:
                 failed += 1
                 continue
             try:
                 if parameter.StorageType == DB.StorageType.ElementId:
-                    parameter.Set(classification.Id)
+                    set_checked(parameter, classification.Id)
                 else:
-                    parameter.Set(classification.Name)
+                    set_checked(parameter, classification.Name)
                 done += 1
                 if kind == u"Type":
                     type_written.add(item.type_label)
@@ -1448,7 +1531,7 @@ def write_connector(pairs, results, kind="class"):
                 results.append(u"FAILED  {}: {}".format(family.Name, error))
             bar.update_progress(index + 1, len(by_family))
     done = 0
-    with revit.Transaction(u"LC FIX - connector " + label):
+    with Txn(u"LC FIX - connector " + label):
         # Fixtures of relinked families keep their previous value.
         for key, before in keep.items():
             name = links[key][0]
@@ -1479,7 +1562,7 @@ def write_connector(pairs, results, kind="class"):
                     parameter = typed[0][0].element.Symbol.LookupParameter(
                         name)
                     try:
-                        parameter.Set(raw(typed[0][1]))
+                        set_checked(parameter, raw(typed[0][1]))
                         done += len(typed)
                         results.append(u"NOTE    {}: set on the TYPE (all "
                                        u"its instances)".format(
@@ -1490,13 +1573,18 @@ def write_connector(pairs, results, kind="class"):
                 continue
             for item, value in members:
                 element = doc.GetElement(item.element.Id)
+                reason = editable_reason(element) if element else u"deleted"
+                if reason:
+                    results.append(u"FAILED  Id {}: {}".format(item.id,
+                                                               reason))
+                    continue
                 parameter = element.LookupParameter(name)
                 if parameter is None or parameter.IsReadOnly:
                     results.append(u"FAILED  Id {}: '{}' not editable".format(
                         item.id, name))
                     continue
                 try:
-                    parameter.Set(raw(value))
+                    set_checked(parameter, raw(value))
                     done += 1
                 except Exception as error:
                     results.append(u"FAILED  Id {}: {}".format(item.id, error))
@@ -1882,7 +1970,8 @@ XAML = u"""
 
 EMPTY = u"<empty>"
 FLOATING = False      # True = Revit usable while open (needs persistent engine)
-CHANGED = u"*changed*"         # group of the fixtures changed by the last Apply
+CHANGED = u"*changed*"
+NOT_DONE = u"*not done*"         # group of the fixtures changed by the last Apply
 
 PREVIEW_XAML = u"""
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -2343,6 +2432,12 @@ class FixWindow(forms.WPFWindow):
                 self.group_values.append(CHANGED)
                 self.groupList.Items.Add(self.group_item(
                     u"Changed just now", changed, "#1D4ED8"))
+            missed = sum(1 for i in self.filtered
+                         if i.change.endswith(u"NOT APPLIED"))
+            if missed:
+                self.group_values.append(NOT_DONE)
+                self.groupList.Items.Add(self.group_item(
+                    u"Not updated", missed, "#B91C1C"))
             self.group_values += ordered
             for value in ordered:
                 if self.rbLoad.IsChecked == True:
@@ -2412,6 +2507,9 @@ class FixWindow(forms.WPFWindow):
             self.listed = list(self.filtered)
         elif self.group == CHANGED:
             self.listed = [i for i in self.filtered if i.change]
+        elif self.group == NOT_DONE:
+            self.listed = [i for i in self.filtered
+                           if i.change.endswith(u"NOT APPLIED")]
         else:
             self.listed = [i for i in self.filtered
                            if self.group in self.group_keys(i)]
@@ -2428,6 +2526,7 @@ class FixWindow(forms.WPFWindow):
         self.txtList.Text = u"Fixtures{}:  {}   (click a row to tick / untick it, double-click to see it in Revit){}".format(
             u"" if self.group is None else (
                 u" changed just now" if self.group == CHANGED
+                else u" NOT updated" if self.group == NOT_DONE
                 else u" with '{}'".format(self.group)),
             len(self.listed),
             u"  (first {} shown - Apply uses all)".format(ROW_LIMIT)
@@ -2619,11 +2718,17 @@ class FixWindow(forms.WPFWindow):
         output.print_md(summary)
         for line in results:
             output.print_md(u"- `{}`".format(line))
+        unread = 0
         for item in (items if items is not None else self.items):
             try:
                 item.read()
             except Exception:
-                pass
+                unread += 1
+        if unread:
+            results.append(u"NOTE    {} fixture(s) could not be re-read - "
+                           u"click Re-read if values look old".format(unread))
+            output.print_md(u"- `{}`".format(results[-1]))
+        self.refresh_revit(items)
         if changes is not None:
             self.ticked.clear()
             for item in self.items:
@@ -2632,12 +2737,29 @@ class FixWindow(forms.WPFWindow):
             self.group = CHANGED
         self.refresh()
         failed = sum(1 for line in results if line.startswith(u"FAILED"))
-        done = sum(1 for i in self.items if i.change.endswith(u"\u2714"))
-        self.status(summary + (u"  {} fixture(s) now show the new value - "
-                               u"see 'Changed just now'.".format(done)
-                               if changes is not None else u"") +
-                    (u"  {} failed - see the output window.".format(failed)
-                     if failed else u""))
+        if changes is not None:
+            done = sum(1 for c in changes if c[0].change.endswith(u"\u2714"))
+            missed = len(changes) - done
+            text = u"Checked in the model: {} of {} fixture(s) updated.".format(
+                done, len(changes))
+            if missed:
+                text += (u"  {} NOT updated - see 'Not updated' (left) and "
+                         u"the output window for the reason.".format(missed))
+            self.status(text)
+        else:
+            self.status(summary + (u"  {} failed - see the output window."
+                                   .format(failed) if failed else u""))
+
+    def refresh_revit(self, items):
+        """Selects the changed fixtures so the Properties palette shows the
+        new values, and redraws the view."""
+        try:
+            ids = [i.element.Id for i in (items or [])][:5000]
+            if ids:
+                uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
+            uidoc.RefreshActiveView()
+        except Exception:
+            pass
 
     # ---- Revit ---------------------------------------------------------------
     def zoom_ids(self, ids):
@@ -2712,7 +2834,7 @@ def fix_parameter(items, category_names):
     results = []
     typed = [i for i in items if i.param_kind == u"Type"]
     snapshot = [(i.element.Id, i.value) for i in typed if i.value]
-    with revit.Transaction(u"LC FIX - parameter"):
+    with Txn(u"LC FIX - parameter"):
         ensure_instance_parameter(category_names, results)
     for item in typed:
         item.read()
