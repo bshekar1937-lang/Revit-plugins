@@ -2422,8 +2422,10 @@ class CategoryItem(forms.TemplateListItem):
 
 
 def main():
-    """Opens the panel straight away with every fixture of every category."""
-    names = expand_categories([entry[1] for entry in CATEGORIES])
+    """Opens the panel straight away: Lighting Fixtures, Electrical
+    Fixtures and Electrical Equipment (the ticked entries of CATEGORIES)."""
+    names = expand_categories([entry[1] for entry in CATEGORIES
+                               if entry[2]])
     items = collect_items(names)
     if not items:
         forms.alert(u"No fixtures found in the model.", title=TITLE)
