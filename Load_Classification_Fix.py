@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v10 (2026-12-06)"
+LC_FIX_VERSION = u"v11 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -2293,7 +2293,9 @@ XAML = u"""
 
 EMPTY = u"<empty>"
 LOOK = u"look"           # preview / window -> "go to Revit" request
-FLOATING = False      # True = Revit usable while open (needs persistent engine)
+FLOATING = True       # Revit usable while LC FIX is open (Shift+click = locked)
+REVIT_HANDLER = None  # created in main() (Revit API context)
+REVIT_EVENT = None
 CHANGED = u"*changed*"
 NOT_DONE = u"*not done*"         # group of the fixtures changed by the last Apply
 
@@ -2543,11 +2545,18 @@ class PreviewWindow(forms.WPFWindow):
         row = getattr(args.OriginalSource, "DataContext", None)
         if not isinstance(row, PreviewRow):
             return
+        ids = List[DB.ElementId]([row.element_id])
+
+        def work(active_uidoc):
+            active_uidoc.Selection.SetElementIds(ids)
+            active_uidoc.ShowElements(ids)
+            active_uidoc.RefreshActiveView()
+        if REVIT_EVENT is not None and getattr(self, "modeless", False):
+            REVIT_HANDLER.queue.append((work, lambda error: None))
+            REVIT_EVENT.Raise()
+            return
         try:
-            ids = List[DB.ElementId]([row.element_id])
-            uidoc.Selection.SetElementIds(ids)
-            uidoc.ShowElements(ids)
-            uidoc.RefreshActiveView()
+            work(uidoc)
         except Exception:
             pass
 
@@ -2563,6 +2572,37 @@ def preview_ok(head, entries, write_conn, param_name, circuit=None,
     if window.look:
         return LOOK
     return window.ok
+
+
+def ask_preview(owner, then, head, entries, write_conn, param_name,
+                circuit=None, allow_look=True):
+    """Locked mode: modal preview, then(answer) right away.
+    Background mode: the preview is a normal window (Revit stays usable);
+    then(answer) runs when it is closed. answer: True / False / LOOK."""
+    if not getattr(owner, "floating", False):
+        then(preview_ok(head, entries, write_conn, param_name, circuit,
+                        allow_look))
+        return
+    window = PreviewWindow(head, entries, write_conn, param_name, circuit,
+                           False)
+    try:
+        from System.Windows.Forms.Integration import ElementHost
+        ElementHost.EnableModelessKeyboardInterop(window)
+    except Exception:
+        pass
+
+    def closed(sender, args):
+        try:
+            then(LOOK if window.look else window.ok)
+        except Exception as error:
+            report_error(u"preview", error)
+    window.modeless = True
+    window.Closed += closed
+    try:
+        window.Owner = owner
+    except Exception:
+        pass
+    window.Show()
 
 
 def change_list(entries, circuit=None):
@@ -2642,6 +2682,9 @@ HEADER_ATTRS = {
     u"Load now": "old_load", u"Load after": "new_load",
     u"Circuit now": "old_circuit", u"Circuit after": "new_circuit",
     u"Connector now": "old_conn", u"Connector after": "new_conn",
+    u"Fixtures": "count", u"Problem": "problem", u"Levels": "levels",
+    u"JAC_EL_Load Classification now": "now",
+    u"Other parameters (hint)": "hint",
 }
 FILTER_MARK = u"  \u25BE"          # small arrow: click to filter
 FILTER_ON = u"  \u25BC \u25CF"     # filter / sort active
@@ -2844,9 +2887,8 @@ class FixWindow(forms.WPFWindow):
         forms.WPFWindow.__init__(self, XAML, literal_string=True)
         self.category_names = category_names
         self.floating = floating
-        self.handler = RevitActionHandler()
-        self.revit_event = (UI.ExternalEvent.Create(self.handler)
-                            if floating else None)
+        self.handler = REVIT_HANDLER or RevitActionHandler()
+        self.revit_event = REVIT_EVENT if floating else None
         self.watch = None
         self.Title += u"   -   " + LC_FIX_VERSION
         if floating:
@@ -2932,11 +2974,11 @@ class FixWindow(forms.WPFWindow):
     def on_watch(self, sender, args):
         self.watch.Stop()
         if self.handler.queue:
-            self.status(u"Revit has not run the request. Click once inside "
-                        u"the Revit window (and press Esc if a command is "
-                        u"active). If nothing happens, close LC FIX and start "
-                        u"it again WITHOUT 'Floating window' - that mode "
-                        u"always works.")
+            self.status(u"Revit has not run the request yet: click once in "
+                        u"the Revit view (press Esc there if a command is "
+                        u"active). If it never runs, close LC FIX and "
+                        u"SHIFT+click the LC FIX button - locked mode always "
+                        u"works.")
 
     def on_revit_error(self, error):
         Mouse.OverrideCursor = None
@@ -3366,50 +3408,51 @@ class FixWindow(forms.WPFWindow):
                            ([u"circuit {}".format(circuit_label)]
                             if set_circuit else []))
         entries = [(i, name if set_class else None, load) for i in items]
-        answer = preview_ok(u"Set {} on {} fixture(s)".format(what,
-                                                              len(items)),
-                            entries, write_conn, self.param_name(),
-                            circuit_label)
-        if answer == LOOK:
-            self.go_to_revit(resume_preview=True)
-            return
-        if not answer:
-            self.status(u"Cancelled - nothing changed.")
-            return
-        changes = change_list(entries, circuit_label)
+        def answered(answer):
+            if answer == LOOK:
+                self.go_to_revit(resume_preview=True)
+                return
+            if not answer:
+                self.status(u"Cancelled - nothing changed.")
+                return
+            changes = change_list(entries, circuit_label)
 
-        def work(active_uidoc):
-            results = []
-            summary = []
-            need = [i for i in items if i.param_kind != u"Instance"]
-            if set_class and need:
-                # Final fix in one go: add the parameter where missing and
-                # make TYPE parameters INSTANCE, then write the value.
-                results += fix_parameter(need, item_categories(need))
-                for item in need:
-                    item.read()
-                summary.append(u"Parameter fixed on {} fixture(s).".format(
-                    len(need)))
-            if set_class:
-                classification = doc.GetElement(class_id)
-                text, more = apply_pairs(
-                    [(i, classification) for i in items], True, write_conn,
-                    item_categories(items))
-                results += more
-                summary.append(text)
-            if set_load:
-                done = write_connector([(i, load) for i in items], results,
-                                       "load")
-                summary.append(u"Apparent load {} set on {} fixture(s)."
-                               .format(format_va(load), done))
-            if set_circuit:
-                done = connect_circuits(items, panel_id, target, results)
-                summary.append(u"{} fixture(s) connected to {}.".format(
-                    done, circuit_label))
-                self.fill_circuits()
-            self.finish(u"Set {}".format(what), u"  ".join(summary), results,
-                        items, changes)
-        self.run_in_revit(work, u"Setting {}...".format(what))
+            def work(active_uidoc):
+                results = []
+                summary = []
+                need = [i for i in items if i.param_kind != u"Instance"]
+                if set_class and need:
+                    # Final fix in one go: add the parameter where missing and
+                    # make TYPE parameters INSTANCE, then write the value.
+                    results += fix_parameter(need, item_categories(need))
+                    for item in need:
+                        item.read()
+                    summary.append(u"Parameter fixed on {} fixture(s).".format(
+                        len(need)))
+                if set_class:
+                    classification = doc.GetElement(class_id)
+                    text, more = apply_pairs(
+                        [(i, classification) for i in items], True, write_conn,
+                        item_categories(items))
+                    results += more
+                    summary.append(text)
+                if set_load:
+                    done = write_connector([(i, load) for i in items], results,
+                                           "load")
+                    summary.append(u"Apparent load {} set on {} fixture(s)."
+                                   .format(format_va(load), done))
+                if set_circuit:
+                    done = connect_circuits(items, panel_id, target, results)
+                    summary.append(u"{} fixture(s) connected to {}.".format(
+                        done, circuit_label))
+                    self.fill_circuits()
+                self.finish(u"Set {}".format(what), u"  ".join(summary), results,
+                            items, changes)
+            self.run_in_revit(work, u"Setting {}...".format(what))
+
+        ask_preview(self, answered,
+                    u"Set {} on {} fixture(s)".format(what, len(items)),
+                    entries, write_conn, self.param_name(), circuit_label)
 
     def go_to_revit(self, resume_preview=False):
         """Hides the window: main() then lets the user work in Revit (pan,
@@ -3517,31 +3560,34 @@ class FixWindow(forms.WPFWindow):
         if not rows:
             return
         write_conn = self.chkConn.IsChecked == True
-        answer = preview_ok(u"Fill from '{}' on {} fixture(s)".format(
-            source, len(rows)),
-            [(i, mapping[i.other_value(source)], None) for i in rows],
-            write_conn, self.param_name())
-        if answer == LOOK:
-            self.go_to_revit()
-            return
-        if not answer:
-            self.status(u"Cancelled - nothing changed.")
-            return
-        before = change_list([(i, mapping[i.other_value(source)], None)
-                              for i in rows])
+        def answered(answer):
+            if answer == LOOK:
+                self.go_to_revit()
+                return
+            if not answer:
+                self.status(u"Cancelled - nothing changed.")
+                return
+            before = change_list([(i, mapping[i.other_value(source)], None)
+                                  for i in rows])
 
-        def work(active_uidoc):
-            results = []
-            classes = get_or_create_classifications(
-                list(set(mapping.values())), results)
-            pairs = [(i, classes[mapping[i.other_value(source)].lower()])
-                     for i in rows]
-            summary, more = apply_pairs(pairs, True, write_conn,
-                                        item_categories(rows))
-            self.fill_classes()
-            self.finish(u"Fill from '{}'".format(source), summary,
-                        results + more, rows, before)
-        self.run_in_revit(work, u"Filling from '{}'...".format(source))
+            def work(active_uidoc):
+                results = []
+                classes = get_or_create_classifications(
+                    list(set(mapping.values())), results)
+                pairs = [(i, classes[mapping[i.other_value(source)].lower()])
+                         for i in rows]
+                summary, more = apply_pairs(pairs, True, write_conn,
+                                            item_categories(rows))
+                self.fill_classes()
+                self.finish(u"Fill from '{}'".format(source), summary,
+                            results + more, rows, before)
+            self.run_in_revit(work, u"Filling from '{}'...".format(source))
+
+        ask_preview(self, answered,
+                    u"Fill from '{}' on {} fixture(s)".format(source,
+                                                              len(rows)),
+                    [(i, mapping[i.other_value(source)], None) for i in rows],
+                    write_conn, self.param_name())
 
     def finish(self, title, summary, results, items=None, changes=None):
         _TYPE_PARAMS.clear()
@@ -3747,6 +3793,8 @@ SIMPLE_XAML = u"""
           <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0" LastChildFill="False">
             <Button x:Name="btnTickAll" Style="{StaticResource SecondaryButton}" Content="Tick all"/>
             <Button x:Name="btnTickNone" Style="{StaticResource SecondaryButton}" Content="Untick all"/>
+            <Button x:Name="btnFilter1" Style="{StaticResource SecondaryButton}" Content="Filter column..."
+                    ToolTip="Filter / sort by a column (or click a column heading)"/>
             <TextBlock x:Name="txtParamTicked" VerticalAlignment="Center" Margin="8,0,0,0"
                        Foreground="#1D4ED8" FontWeight="SemiBold"/>
             <Button x:Name="btnNext" DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Margin="0"
@@ -3826,6 +3874,8 @@ SIMPLE_XAML = u"""
           <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
             <Button x:Name="btnTypes" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0"
                     Content="Set ticked types"/>
+            <Button x:Name="btnFilter3" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Filter column..."
+                    ToolTip="Filter / sort by a column (or click a column heading)"/>
             <TextBlock Text="Ticked types  =" Style="{StaticResource Label}"/>
             <ComboBox x:Name="cbClass" Width="240" IsEditable="True" Margin="0,0,10,0"
                       ToolTip="Pick a JAC_EL classification, or type a new name (it is created)"/>
@@ -3900,6 +3950,7 @@ class TypeRow(object):
     def __init__(self, members):
         first = members[0]
         self.items = members
+        self.type_id = first.type_id
         self.family = first.family
         self.type_name = first.type_name
         self.count = len(members)
@@ -3955,7 +4006,12 @@ class MissingRow(object):
 
 
 class SimpleWindow(forms.WPFWindow):
-    def __init__(self, items):
+    # same Revit-call machinery as the advanced window
+    run_in_revit = FixWindow.__dict__["run_in_revit"]
+    on_watch = FixWindow.__dict__["on_watch"]
+    on_revit_error = FixWindow.__dict__["on_revit_error"]
+
+    def __init__(self, items, floating=False, category_names=None):
         resources = XAML[XAML.index(u"<Window.Resources>"):
                          XAML.index(u"</Window.Resources>") +
                          len(u"</Window.Resources>")]
@@ -3973,6 +4029,22 @@ class SimpleWindow(forms.WPFWindow):
         self.request = None
         self.syncing = False
         self.skipped = set()      # type ids the user said need no parameter
+        self.floating = floating
+        self.category_names = category_names or []
+        self.handler = REVIT_HANDLER or RevitActionHandler()
+        self.revit_event = REVIT_EVENT if floating else None
+        self.watch = None
+        self.param_ticked = set()
+        self.type_ticked = set()
+        self.missing_rows = []
+        self.rows = []
+        if floating:
+            self.Title += u"   (Revit stays usable)"
+            try:
+                from System.Windows.Forms.Integration import ElementHost
+                ElementHost.EnableModelessKeyboardInterop(self)
+            except Exception:
+                pass
         for label, _bic in TYPE_CATEGORIES:
             self.cbCat.Items.Add(label)
         self.cbCat.SelectedIndex = 0
@@ -3980,9 +4052,17 @@ class SimpleWindow(forms.WPFWindow):
         self.btnParam.Click += self.on_param
         self.btnNext.Click += self.on_next
         self.btnBack.Click += self.on_back
-        self.btnTickAll.Click += lambda s, a: self.missing.SelectAll()
-        self.btnTickNone.Click += lambda s, a: self.missing.UnselectAll()
-        self.missing.SelectionChanged += lambda s, a: self.update_param()
+        self.btnTickAll.Click += lambda s, a: self.tick_missing(True)
+        self.btnTickNone.Click += lambda s, a: self.tick_missing(False)
+        self.missing.SelectionChanged += self.on_missing_select
+        self.missing_filter = HeaderFilter(self.missing,
+                                           lambda: self.missing_rows,
+                                           self.show_missing)
+        self.types_filter = HeaderFilter(self.types, lambda: self.rows,
+                                         self.show_types)
+        self.btnFilter1.Click += \
+            lambda s, a: self.missing_filter.choose_column()
+        self.btnFilter3.Click += lambda s, a: self.types_filter.choose_column()
         self.missing.MouseDoubleClick += self.on_type_zoom
         self.btnLight.Click += self.on_light
         self.btnTypes.Click += self.on_types
@@ -3993,12 +4073,20 @@ class SimpleWindow(forms.WPFWindow):
         self.cbLight.SelectionChanged += lambda s, a: self.Dispatcher \
             .BeginInvoke(System.Action(self.fill_light))
         self.cbLight.LostFocus += lambda s, a: self.fill_light()
-        self.types.SelectionChanged += lambda s, a: self.update_ticked()
+        self.types.SelectionChanged += self.on_types_select
         self.types.MouseDoubleClick += self.on_type_zoom
         self.refresh()
-        self.status(u"{} fixture(s) read.".format(len(items)))
+        self.status(u"{} fixture(s) read.".format(len(items)) + (
+            u"  Revit stays usable while LC FIX is open." if floating
+            else u"  (locked mode)"))
         if not self.missing_rows:
             self.on_next(None, None)
+        if floating:
+            # Check once that Revit runs our requests.
+            self.run_in_revit(lambda u: self.status(
+                u"Connected - Revit stays usable while LC FIX is open. "
+                u"{} fixture(s) read.".format(len(self.items))),
+                u"Connecting to Revit...")
 
     # ---- helpers ---------------------------------------------------------------
     def status(self, text):
@@ -4042,10 +4130,9 @@ class SimpleWindow(forms.WPFWindow):
         rows.sort(key=lambda r: (natural_key(r.category), natural_key(r.family),
                                  natural_key(r.type_name)))
         self.missing_rows = rows
-        self.missing.ItemsSource = List[object](rows)
-        for row in rows:
-            if row.type_id not in self.skipped:
-                self.missing.SelectedItems.Add(row)
+        self.param_ticked = set(r.type_id for r in rows
+                                if r.type_id not in self.skipped)
+        self.show_missing()
         count = sum(r.count for r in rows)
         if not rows:
             self.txtParam.Text = (u"\u2714  All {} fixtures have it as an "
@@ -4060,8 +4147,41 @@ class SimpleWindow(forms.WPFWindow):
             self.card1.BorderBrush = brush("#DC2626")
         self.update_param()
 
+    def show_missing(self):
+        shown = self.missing_filter.apply(self.missing_rows)
+        self.syncing = True
+        try:
+            self.missing.ItemsSource = List[object](shown)
+            for row in shown:
+                if row.type_id in self.param_ticked:
+                    self.missing.SelectedItems.Add(row)
+        finally:
+            self.syncing = False
+        self.update_param()
+
+    def on_missing_select(self, sender, args):
+        if self.syncing:
+            return
+        for row in args.AddedItems:
+            self.param_ticked.add(row.type_id)
+        for row in args.RemovedItems:
+            self.param_ticked.discard(row.type_id)
+        self.update_param()
+
+    def tick_missing(self, on):
+        for row in self.missing_filter.apply(self.missing_rows):
+            if on:
+                self.param_ticked.add(row.type_id)
+            else:
+                self.param_ticked.discard(row.type_id)
+        self.show_missing()
+
+    def ticked_missing(self):
+        return [r for r in self.missing_rows
+                if r.type_id in self.param_ticked]
+
     def update_param(self):
-        rows = list(self.missing.SelectedItems)
+        rows = self.ticked_missing()
         count = sum(r.count for r in rows)
         self.txtParamTicked.Text = u"{} type(s) ticked = {} fixture(s)" \
             .format(len(rows), count)
@@ -4074,7 +4194,7 @@ class SimpleWindow(forms.WPFWindow):
         return item.param_kind != u"Instance" and item.type_id in self.skipped
 
     def remember_choice(self):
-        ticked = set(r.type_id for r in self.missing.SelectedItems)
+        ticked = self.param_ticked
         self.skipped = set(r.type_id for r in self.missing_rows
                            if r.type_id not in ticked)
 
@@ -4136,11 +4256,33 @@ class SimpleWindow(forms.WPFWindow):
         rows.sort(key=lambda r: (r.ok, natural_key(r.family),
                                  natural_key(r.type_name)))
         self.rows = rows
-        self.types.ItemsSource = List[object](rows)
+        known = set(r.type_id for r in rows)
+        self.type_ticked &= known
+        self.show_types()
+
+    def show_types(self):
+        shown = self.types_filter.apply(self.rows)
+        self.syncing = True
+        try:
+            self.types.ItemsSource = List[object](shown)
+            for row in shown:
+                if row.type_id in self.type_ticked:
+                    self.types.SelectedItems.Add(row)
+        finally:
+            self.syncing = False
+        self.update_ticked()
+
+    def on_types_select(self, sender, args):
+        if self.syncing:
+            return
+        for row in args.AddedItems:
+            self.type_ticked.add(row.type_id)
+        for row in args.RemovedItems:
+            self.type_ticked.discard(row.type_id)
         self.update_ticked()
 
     def ticked_rows(self):
-        return list(self.types.SelectedItems)
+        return [r for r in self.rows if r.type_id in self.type_ticked]
 
     def update_ticked(self):
         rows = self.ticked_rows()
@@ -4153,7 +4295,7 @@ class SimpleWindow(forms.WPFWindow):
     # ---- actions ----------------------------------------------------------------
     @safe
     def on_param(self, sender, args):
-        rows = list(self.missing.SelectedItems)
+        rows = self.ticked_missing()
         need = [i for r in rows for i in r.items]
         if not need:
             self.status(u"Tick the family types that need the parameter.")
@@ -4167,12 +4309,11 @@ class SimpleWindow(forms.WPFWindow):
                 title=TITLE, yes=True, no=True):
             return
         self.remember_choice()
-        Mouse.OverrideCursor = System.Windows.Input.Cursors.Wait
-        try:
+
+        def work(active_uidoc):
             results = fix_parameter(need, item_categories(need))
-        finally:
-            Mouse.OverrideCursor = None
-        self.after(u"Parameter", need, results)
+            self.after(u"Parameter", need, results)
+        self.run_in_revit(work, u"Adding the parameter...")
 
     @safe
     def on_light(self, sender, args):
@@ -4205,29 +4346,32 @@ class SimpleWindow(forms.WPFWindow):
             return
         write_conn = self.chkConn.IsChecked == True
         entries = [(i, target, None) for i in items]
-        answer = preview_ok(u"{}: set '{}' on {} fixture(s)".format(
+
+        def answered(answer):
+            if answer is not True:
+                self.status(u"Cancelled - nothing changed.")
+                return
+
+            def work(active_uidoc):
+                results = []
+                need = [i for i in items if i.param_kind != u"Instance"]
+                if need:
+                    results += fix_parameter(need, item_categories(need))
+                    for item in need:
+                        item.read()
+                classes = get_or_create_classifications([target], results)
+                classification = classes[target.lower()]
+                _summary, more = apply_pairs(
+                    [(i, classification) for i in items], True, write_conn,
+                    item_categories(items))
+                results += more
+                self.after(u"Set '{}'".format(target), items, results,
+                           target)
+            self.run_in_revit(work, u"Setting '{}' on {} fixture(s)...".format(
+                target, len(items)))
+        ask_preview(self, answered, u"{}: set '{}' on {} fixture(s)".format(
             what, target, len(items)), entries, write_conn, JAC_PARAM_NAME,
             allow_look=False)
-        if answer is not True:
-            self.status(u"Cancelled - nothing changed.")
-            return
-        Mouse.OverrideCursor = System.Windows.Input.Cursors.Wait
-        try:
-            results = []
-            need = [i for i in items if i.param_kind != u"Instance"]
-            if need:
-                results += fix_parameter(need, item_categories(need))
-                for item in need:
-                    item.read()
-            classes = get_or_create_classifications([target], results)
-            classification = classes[target.lower()]
-            summary, more = apply_pairs(
-                [(i, classification) for i in items], True, write_conn,
-                item_categories(items))
-            results += more
-        finally:
-            Mouse.OverrideCursor = None
-        self.after(u"Set '{}'".format(target), items, results, target)
 
     def after(self, title, items, results, target=None):
         output.print_md(u"## LC FIX - {}".format(title))
@@ -4271,16 +4415,21 @@ class SimpleWindow(forms.WPFWindow):
         row = getattr(args.OriginalSource, "DataContext", None)
         if not isinstance(row, (TypeRow, MissingRow)):
             return
-        try:
-            ids = List[DB.ElementId]([i.element_id for i in row.items])
-            uidoc.Selection.SetElementIds(ids)
-            uidoc.ShowElements(ids)
-            uidoc.RefreshActiveView()
-        except Exception:
-            pass
+        ids = List[DB.ElementId]([i.element_id for i in row.items])
+
+        def work(active_uidoc):
+            active_uidoc.Selection.SetElementIds(ids)
+            active_uidoc.ShowElements(ids)
+            self.status(u"{} fixture(s) shown in Revit.".format(ids.Count))
+        self.run_in_revit(work, u"Showing in Revit...")
 
     def on_advanced(self, sender, args):
         self.request = u"advanced"
+        if self.floating:
+            window = FixWindow(self.category_names, True)
+            window.load(self.items, u"{} fixture(s) - advanced view.".format(
+                len(self.items)))
+            window.Show()
         self.Close()
 
 
@@ -4331,25 +4480,44 @@ def work_in_revit(window):
     window.back_from_revit(picked)
 
 
+def background_wanted():
+    """Normal click = Revit stays usable; SHIFT+click = locked mode."""
+    try:
+        from pyrevit import EXEC_PARAMS
+        if EXEC_PARAMS.config_mode:
+            return False
+    except Exception:
+        pass
+    return FLOATING
+
+
 def main():
-    """Opens the panel straight away: Lighting Fixtures, Electrical
-    Fixtures and Electrical Equipment (the ticked entries of CATEGORIES)."""
+    """Opens the simple screen: step 1 parameter, step 2 lighting, step 3
+    electrical. 'Advanced...' opens the full screen."""
+    global REVIT_HANDLER, REVIT_EVENT
     names = expand_categories([entry[1] for entry in CATEGORIES
                                if entry[2]])
     items = collect_items(names)
     if not items:
         forms.alert(u"No fixtures found in the model.", title=TITLE)
         return
-    simple = SimpleWindow(items)
+    background = background_wanted()
+    REVIT_HANDLER = RevitActionHandler()
+    if background:
+        try:
+            REVIT_EVENT = UI.ExternalEvent.Create(REVIT_HANDLER)
+        except Exception:
+            background = False
+    simple = SimpleWindow(items, background, names)
+    if background:
+        simple.Show()
+        return
     simple.ShowDialog()
     if simple.request != u"advanced":
         return
-    window = FixWindow(names, FLOATING)
+    window = FixWindow(names, False)
     window.load(items, u"{} fixture(s) read - tick the ones to fix, then "
                        u"Preview & apply.".format(len(items)))
-    if FLOATING:
-        window.Show()
-        return
     while True:
         window.request = None
         window.ShowDialog()
