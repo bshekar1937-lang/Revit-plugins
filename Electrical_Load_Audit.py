@@ -69,6 +69,16 @@ __doc__ = (
 #     report and the drafting view (its name and title carry the level).
 #     Panels / circuits stay visible when they feed fixtures on that level.
 #
+# Category filter
+#   - "Category" drop-down: All categories / Electrical Fixtures /
+#     Electrical Equipment / Lighting Fixtures / Lighting Devices / ...
+#     (only categories present, with issue counts, sorted by issues). It
+#     filters like Level and Issue; all three combine.
+#   - Every element box shows its category, Mark, level and Comments, and
+#     the fix list has a Category column, so fixtures are easy to identify.
+#   - Comment tokens include {category}, {level} and {mark}; the default
+#     note is "LOAD AUDIT: {category} - {issue} - {room} - {circuit}".
+#
 # Issue filter / selection
 #   - "Issue" drop-down: All issues / No apparent load / No load
 #     classification / Not on any circuit (counts for the current level).
@@ -173,10 +183,10 @@ MAX_CHARS = 42                  # longer text lines are shortened
 LARGE_SCHEMATIC = 1500          # ask before drawing more boxes than this
 
 # Comments written on problem fixtures from the preview panel.
-COMMENT_TEMPLATE = u"LOAD AUDIT: {issue} - {room} - {circuit}"
+COMMENT_TEMPLATE = u"LOAD AUDIT: {category} - {issue} - {room} - {circuit}"
 COMMENT_SEPARATOR = u" | "
-COMMENT_TOKENS = (u"{issue} {room} {circuit} {panel} {load} {class} "
-                  u"{family} {id} {date}")
+COMMENT_TOKENS = (u"{category} {issue} {room} {level} {circuit} {panel} "
+                  u"{load} {class} {family} {mark} {id} {date}")
 
 POWER_SYSTEM_TYPES = set()
 for _name in ("PowerCircuit", "PowerBalanced", "PowerUnBalanced"):
@@ -640,13 +650,16 @@ def issue_ok(node):
 
 
 def level_records(records):
-    """Problem records on the filtered level AND of the filtered type."""
+    """Problem records matching the Level, Category AND Issue filters."""
     return [record for record in records
-            if level_ok(record["node"]) and issue_ok(record["node"])]
+            if level_ok(record["node"]) and category_ok(record["node"])
+            and issue_ok(record["node"])]
 
 
 def level_only_records(records):
-    return [record for record in records if level_ok(record["node"])]
+    """Records on the filtered level and category (cards / counts)."""
+    return [record for record in records
+            if level_ok(record["node"]) and category_ok(record["node"])]
 
 
 def set_issue_filter(roots, flag):
@@ -656,8 +669,42 @@ def set_issue_filter(roots, flag):
         annotate(root)
 
 
+CATEGORY_FILTER = None          # category name shown, None = all
+
+
+def category_ok(node):
+    return CATEGORY_FILTER is None or node.category == CATEGORY_FILTER
+
+
+def set_category_filter(roots, name):
+    global CATEGORY_FILTER
+    CATEGORY_FILTER = name
+    for root in roots:
+        annotate(root)
+
+
+def categories_in(roots):
+    """{category: [fixtures, issues]} over element nodes on the level."""
+    found = {}
+
+    def walk(node):
+        if node.kind == "element" and level_ok(node):
+            entry = found.setdefault(node.category, [0, 0])
+            entry[0] += 1
+            if node.issues:
+                entry[1] += 1
+        for child in node.children:
+            walk(child)
+
+    for root in roots:
+        walk(root)
+    return found
+
+
 def filter_label():
     parts = [LEVEL_FILTER or u"All levels"]
+    if CATEGORY_FILTER is not None:
+        parts.append(CATEGORY_FILTER)
     if ISSUE_FILTER is not None:
         parts.append(dict(ISSUE_FILTERS)[ISSUE_FILTER])
     return u"  /  ".join(parts)
@@ -706,6 +753,7 @@ class Node(object):
         self.panel = ""           # panel feeding the element's circuit
         self.mark = ""
         self.level = ""
+        self.category = ""
         self.level_count = 0      # elements below on the filtered level
         self.comments = ""        # the element's Comments parameter
         self.issue_below = 0      # element issues in the subtree
@@ -783,12 +831,12 @@ def set_element_lines(node):
         shorten(u"Room: " + node.room),
         shorten(u"Load: {}  |  Class: {}".format(node.load_text,
                                                  node.class_text)),
-        shorten(u"Id {}  |  {}{}".format(
-            element_id_value(element.Id), node.level,
-            u"  |  Mark " + node.mark if node.mark else u"")),
+        shorten(u"{}{}".format(
+            node.category, u"  |  Mark " + node.mark if node.mark else u"")),
+        shorten(u"Id {}  |  {}".format(element_id_value(element.Id),
+                                       node.level)),
+        shorten(u"Comments: " + (node.comments or u"-")),
     ]
-    if node.comments:
-        node.lines.append(shorten(u"Comments: " + node.comments))
     if node.issues:
         node.lines.append(shorten(u"!! " + " + ".join(node.issues)))
 
@@ -833,6 +881,7 @@ class Auditor(object):
         node.panel = panel_label
         node.mark = param_string(element, "ALL_MODEL_MARK")
         node.level = element_level_name(element)
+        node.category = category_name(element) or u"Other category"
         node.comments = read_comments(element)
         set_element_lines(node)
         if node.issues:
@@ -981,7 +1030,8 @@ def annotate(node):
         annotate(child)
         total += child.issue_below
         count += child.level_count
-        if child.kind == "element" and level_ok(child):
+        if (child.kind == "element" and level_ok(child)
+                and category_ok(child)):
             count += 1
             if issue_ok(child):
                 total += 1
@@ -994,12 +1044,15 @@ def shows(node, issues_only):
     """With an issue-type filter active only that issue is shown, whatever
     the 'issues only' tick box says."""
     if node.kind == "element":
+        if not (level_ok(node) and category_ok(node)):
+            return False
         if ISSUE_FILTER is not None:
-            return level_ok(node) and issue_ok(node)
-        return level_ok(node) and ((not issues_only) or issue_ok(node))
+            return issue_ok(node)
+        return (not issues_only) or issue_ok(node)
     if ISSUE_FILTER is not None:
         return node.issue_below > 0
-    if LEVEL_FILTER is not None and node.level_count == 0:
+    if ((LEVEL_FILTER is not None or CATEGORY_FILTER is not None)
+            and node.level_count == 0):
         return False
     return (not issues_only) or node.has_issue or node.issue_below > 0
 
@@ -1550,7 +1603,7 @@ PREVIEW_XAML = u"""
 
     <!-- Toolbar -->
     <Border Grid.Row="1" Style="{StaticResource Card}" Margin="0,0,0,10" Padding="10,8">
-      <DockPanel LastChildFill="False">
+      <WrapPanel>
         <Grid DockPanel.Dock="Left" Width="320">
           <TextBox x:Name="txtSearch" Padding="6,4" VerticalContentAlignment="Center"/>
           <TextBlock x:Name="txtSearchHint" Text="Search element, room, panel, circuit..."
@@ -1564,6 +1617,10 @@ PREVIEW_XAML = u"""
                    VerticalAlignment="Center" FontWeight="SemiBold"/>
         <ComboBox x:Name="cbLevel" DockPanel.Dock="Left" Width="260"
                   VerticalAlignment="Center"/>
+        <TextBlock DockPanel.Dock="Left" Text="Category" Margin="16,0,8,0"
+                   VerticalAlignment="Center" FontWeight="SemiBold"/>
+        <ComboBox x:Name="cbCategory" DockPanel.Dock="Left" Width="250"
+                  VerticalAlignment="Center"/>
         <TextBlock DockPanel.Dock="Left" Text="Issue" Margin="16,0,8,0"
                    VerticalAlignment="Center" FontWeight="SemiBold"/>
         <ComboBox x:Name="cbIssue" DockPanel.Dock="Left" Width="230"
@@ -1571,7 +1628,7 @@ PREVIEW_XAML = u"""
         <Button x:Name="btnSelectFiltered" DockPanel.Dock="Left" Style="{StaticResource Btn}"
                 Margin="8,0,0,0" Padding="10,3" Content="Select these in Revit"
                 ToolTip="Selects every element matching the Level and Issue filters"/>
-        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="20,6,0,6">
           <Border Width="14" Height="10" Background="#EAF1FB" BorderBrush="#1F4E9C" BorderThickness="1.5" CornerRadius="2"/>
           <TextBlock Text="Panel" Margin="5,0,14,0"/>
           <Border Width="14" Height="10" Background="#F8FAFC" BorderBrush="#94A3B8" BorderThickness="1" CornerRadius="2"/>
@@ -1583,7 +1640,7 @@ PREVIEW_XAML = u"""
           <Border Width="14" Height="10" Background="#FFF7E6" BorderBrush="#B7791F" BorderThickness="1.5" CornerRadius="2"/>
           <TextBlock Text="Room group" Margin="5,0,0,0"/>
         </StackPanel>
-      </DockPanel>
+      </WrapPanel>
     </Border>
 
     <!-- Main area -->
@@ -1670,7 +1727,7 @@ PREVIEW_XAML = u"""
                   Background="#EEF2FF" Padding="10,6" Margin="2,2,2,4">
             <DockPanel>
               <Button x:Name="btnClearFilter" DockPanel.Dock="Right" Style="{StaticResource Btn}"
-                      Margin="8,0,0,0" Padding="10,2" Content="Show all issues"/>
+                      Margin="8,0,0,0" Padding="10,2" Content="Clear issue / category filter"/>
               <TextBlock x:Name="txtFilterBanner" VerticalAlignment="Center"
                          FontWeight="SemiBold" Foreground="#3730A3"/>
             </DockPanel>
@@ -1776,7 +1833,8 @@ NODE_STYLE = {
     "group": ("#FFF7E6", "#B7791F", "#7A4B00", "GROUP"),
 }
 ISSUE_STYLE = ("#FFF1F1", "#C00000", "#C00000")
-FIX_COLUMNS = (("Issue", 190), ("Element", 260), ("Level", 110),
+FIX_COLUMNS = (("Issue", 190), ("Category", 140), ("Element", 260),
+               ("Level", 110),
                ("Room", 170),
                ("Load", 85), ("Classification", 120), ("Comments", 260),
                ("Circuit", 120), ("Path", 300))
@@ -1851,6 +1909,9 @@ def render_comment(template, node):
         "load": node.load_text,
         "class": node.class_text,
         "family": family_type_name(node.element),
+        "category": node.category,
+        "level": node.level,
+        "mark": node.mark or u"-",
         "id": str(element_id_value(node.element.Id)),
         "date": datetime.date.today().isoformat(),
     }
@@ -1996,6 +2057,7 @@ class PreviewWindow(forms.WPFWindow):
 
         self.level_names = [None]
         self.fill_levels()
+        self.fill_category_filter()
         self.fill_issue_filter()
         self.fill_summary()
         self.refresh()
@@ -2004,6 +2066,7 @@ class PreviewWindow(forms.WPFWindow):
         self.on_comment_preview(None, None)
         self.cbLevel.SelectionChanged += self.on_level
         self.cbIssue.SelectionChanged += self.on_issue
+        self.cbCategory.SelectionChanged += self.on_category
         self.btnSelectFiltered.Click += self.on_select_all
         self.cards = [self.cardIssues, self.cardNoLoad, self.cardNoClass,
                       self.cardOther, self.cardNotOn]
@@ -2075,14 +2138,17 @@ class PreviewWindow(forms.WPFWindow):
                 card.BorderThickness = Thickness(1)
                 card.Background = background
         label = ISSUE_FILTERS[index][1]
-        self.txtFilterBanner.Text = u"SHOWING:  {}   -   {}   -   {} " \
-            u"element(s)".format(label.upper(), LEVEL_FILTER or u"All levels",
-                                 len(self.records()))
+        self.txtFilterBanner.Text = u"SHOWING:  {}   -   {}   -   {}   -   " \
+            u"{} element(s)".format(
+                label.upper(), CATEGORY_FILTER or u"All categories",
+                LEVEL_FILTER or u"All levels", len(self.records()))
         self.btnClearFilter.Visibility = (
-            System.Windows.Visibility.Collapsed if index == 0
+            System.Windows.Visibility.Collapsed
+            if index == 0 and CATEGORY_FILTER is None
             else System.Windows.Visibility.Visible)
 
     def on_clear_filter(self, sender, args):
+        self.cbCategory.SelectedIndex = 0
         self.cbIssue.SelectedIndex = 0
 
     def refresh_filtered(self):
@@ -2100,6 +2166,36 @@ class PreviewWindow(forms.WPFWindow):
     def on_level(self, sender, args):
         index = max(self.cbLevel.SelectedIndex, 0)
         set_level_filter(self.roots, self.level_names[index])
+        self.fill_category_filter()
+        self.refresh_filtered()
+
+    def fill_category_filter(self):
+        """Category drop-down with counts for the current level."""
+        found = categories_in(self.roots)
+        self.category_names = [None]
+        self.cbCategory.Items.Clear()
+        self.cbCategory.Items.Add(u"All categories   ({} issues / {})".format(
+            sum(e[1] for e in found.values()),
+            sum(e[0] for e in found.values())))
+        selected = 0
+        for name in sorted(found, key=lambda n: (-found[n][1], n)):
+            fixtures, issues = found[name]
+            self.cbCategory.Items.Add(u"{}   ({} issues / {})".format(
+                name, issues, fixtures))
+            self.category_names.append(name)
+            if name == CATEGORY_FILTER:
+                selected = len(self.category_names) - 1
+        if selected == 0:
+            set_category_filter(self.roots, None)
+        self.updating_category = True
+        self.cbCategory.SelectedIndex = selected
+        self.updating_category = False
+
+    def on_category(self, sender, args):
+        if getattr(self, "updating_category", False):
+            return
+        index = max(self.cbCategory.SelectedIndex, 0)
+        set_category_filter(self.roots, self.category_names[index])
         self.refresh_filtered()
 
     def fill_issue_filter(self):
@@ -2477,7 +2573,8 @@ class PreviewWindow(forms.WPFWindow):
         for record in self.sorted_records():
             item = ListViewItem()
             item.Content = row_grid(
-                [record["issue"], record["name"], record["level"],
+                [record["issue"], record["category"], record["name"],
+                 record["level"],
                  record["room"],
                  record["load"], record["classification"],
                  record["comments"], record["circuit"], record["path"]],
@@ -2586,7 +2683,7 @@ class PreviewWindow(forms.WPFWindow):
             if self.current is None:
                 return []
             return [node for node in issue_nodes_below(self.current)
-                    if level_ok(node)]
+                    if level_ok(node) and category_ok(node)]
         if scope == COMMENT_SCOPES[2]:
             return [item.Tag["node"] for item in self.fixList.SelectedItems]
         return [record["node"] for record in self.records()]
@@ -2669,7 +2766,8 @@ class PreviewWindow(forms.WPFWindow):
             self.status(u"No missing loads or classifications to fix.")
             return
         below = ([node for node in issue_nodes_below(self.current)
-                  if level_ok(node)] if self.current is not None else [])
+                  if level_ok(node) and category_ok(node)]
+                 if self.current is not None else [])
         selected = [item.Tag["node"] for item in self.fixList.SelectedItems]
         scopes = [(u"All problem fixtures", load_issues),
                   (u"Issues below selected item", below),
