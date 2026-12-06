@@ -2993,40 +2993,68 @@ class PreviewWindow(forms.WPFWindow):
         self.canvas.Children.Clear()
         self.boxes = {}
         self.highlighted = None
-        shown = visible_roots(self.roots, self.issues_only)
-        total = sum(count_visible(root, self.issues_only) for root in shown)
-        if total > PREVIEW_LIMIT:
-            note = TextBlock()
-            note.Text = (u"{} boxes - too many to preview. Tick 'Show only "
-                         u"branches with issues' or audit fewer panels."
-                         .format(total))
-            note.Foreground = brush("#64748B")
-            note.Margin = Thickness(20)
-            self.canvas.Children.Add(note)
-            self.canvas.Width = 600
-            self.canvas.Height = 100
-            return
         shown, width, height = layout_all(self.roots, self.issues_only)
+        # Too many boxes for a smooth preview: draw the first part of the
+        # tree (top to bottom) and say so - pick a Level / Category to see
+        # the rest. The drafting view is never cut.
+        tops = []
+
+        def collect(node):
+            tops.append(node.y)
+            for child in node.visible:
+                collect(child)
+
+        for root in shown:
+            collect(root)
+        self.y_cutoff = None
         margin = 4.0
+        top_note = 0.0
+        if len(tops) > PREVIEW_LIMIT:
+            tops.sort()
+            self.y_cutoff = tops[PREVIEW_LIMIT - 1]
+            height = self.y_cutoff + 40.0
+            top_note = 12.0
+            note = TextBlock()
+            note.Text = (u"Showing the first {} of {} boxes - pick a Level, "
+                         u"Category or Issue above to see the rest (the "
+                         u"drafting view always gets everything)."
+                         .format(PREVIEW_LIMIT, len(tops)))
+            note.Foreground = brush("#B45309")
+            note.FontWeight = FontWeights.SemiBold
+            Canvas.SetLeft(note, 10)
+            Canvas.SetTop(note, 6)
+            self.canvas.Children.Add(note)
+        margin_y = margin + top_note
         self.canvas.Width = (width + 2 * margin) * PX_PER_MM
-        self.canvas.Height = (height + 2 * margin) * PX_PER_MM
+        self.canvas.Height = (height + margin + margin_y) * PX_PER_MM
+        self.margin_y_extra = top_note
         for root in shown:
             self.draw_box(root, margin)
 
     def px(self, value_mm, margin):
         return (value_mm + margin) * PX_PER_MM
 
+    def py(self, value_mm, margin):
+        return (value_mm + margin + getattr(self, "margin_y_extra", 0.0)) \
+            * PX_PER_MM
+
     def add_line(self, x1, y1, x2, y2, colour, margin):
         line = WpfLine()
         line.X1 = self.px(x1, margin)
-        line.Y1 = self.px(y1, margin)
+        line.Y1 = self.py(y1, margin)
         line.X2 = self.px(x2, margin)
-        line.Y2 = self.px(y2, margin)
+        line.Y2 = self.py(y2, margin)
         line.Stroke = brush(colour)
         line.StrokeThickness = 1.3
         self.canvas.Children.Add(line)
 
+    def visible_in_preview(self, node):
+        cutoff = getattr(self, "y_cutoff", None)
+        return cutoff is None or node.y <= cutoff
+
     def draw_box(self, node, margin):
+        if not self.visible_in_preview(node):
+            return
         style = NODE_STYLE[node.kind]
         background, border_colour, title_colour = (
             ISSUE_STYLE if node.has_issue else style[:3])
@@ -3067,20 +3095,22 @@ class PreviewWindow(forms.WPFWindow):
                                     if node.path else []))
         box.MouseLeftButtonDown += self.box_handler(node)
         Canvas.SetLeft(box, self.px(node.x, margin))
-        Canvas.SetTop(box, self.px(node.y, margin))
+        Canvas.SetTop(box, self.py(node.y, margin))
         self.canvas.Children.Add(box)
         self.boxes[id(node)] = box
 
-        if node.visible:
+        drawn = [child for child in node.visible
+                 if self.visible_in_preview(child)]
+        if drawn:
             bus_x = node.x + BOX_W_MM + (COL_PITCH_MM - BOX_W_MM) / 2.0
             parent_y = anchor_y(node)
-            last_y = anchor_y(node.visible[-1])
+            last_y = anchor_y(drawn[-1])
             hot = node.issue_below > 0
             colour = "#E57373" if hot else "#94A3B8"
             self.add_line(node.x + BOX_W_MM, parent_y, bus_x, parent_y,
                           colour, margin)
             self.add_line(bus_x, parent_y, bus_x, last_y, colour, margin)
-            for child in node.visible:
+            for child in drawn:
                 child_hot = child.has_issue or child.issue_below > 0
                 self.add_line(bus_x, anchor_y(child), child.x,
                               anchor_y(child),
