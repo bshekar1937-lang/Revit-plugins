@@ -58,6 +58,7 @@ __doc__ = "Make DB / SMDB panel schedules look like your MDB one: fonts, text co
 # =============================================================================
 
 import difflib
+import math
 import re
 import traceback
 
@@ -65,7 +66,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v19 (title rows 16 pt, 14 mm, blue)"
+VERSION = u"2026-12-06 v20 (brown input option, SMDB fit)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -94,7 +95,7 @@ ALSO_SCHEDULES = u"Also the panel schedules that use the chosen templates"
 REAPPLY = u"Re-apply the template to its schedules afterwards (like Revit's " \
           u"template change - circuit data stays, cell edits made in a " \
           u"schedule are lost)"
-OPTIONS = {"reapply": False}
+OPTIONS = {"reapply": False, "brown": False}
 KEPT = []                  # (table, cells Revit did not keep) per save
 PARAM_TYPES = ("Parameter", "Inherited", "CombinedParameter",
                "CalculatedValue")
@@ -113,6 +114,11 @@ JR_WHITE = u"#FFFFFF"
 JR_BLACK = u"#000000"
 JR_KEY_FILL = u"#FFF7DD"   # key totals: busbar, phase totals, TCL, MDL, TDL
 JR_KEY_TEXT = u"#000000"
+JR_INPUT_FILL = u"#E4D5BC"  # "with colour": values typed in by hand
+JR_INPUT_WORDS = (u"faultduty", u"elcb", u"cabletype", u"1ph", u"3ph",
+                  u"lvhvct", u"remark", u"kwhmeter")   # column headings
+JR_INPUT_INFO = (u"location", u"panellocation", u"spdtypeatincomer",
+                 u"spdtype", u"faultrating")           # panel info labels
 JR_KEYS = (u"tcl", u"mdl", u"tdl", u"busbar", u"perphase")   # SAME_MEANING
 JR_THIN_LINES = (u"Thin Lines",)                         # inside lines
 JR_HEAVY_LINES = (u"Wide Lines", u"Medium Lines")        # outline, titles
@@ -711,6 +717,33 @@ def apply_look(section, r, c, look, groups, sizes, lines):
     return True
 
 
+def heading_above(section, r, c):
+    """Lowest heading text above (r, c) in the same column."""
+    for rr in range(r - 1, section.FirstRowNumber - 1, -1):
+        if row_kind(section, rr) != u"heading":
+            continue
+        top, left, _, _ = merged_area(section, rr, c)
+        text = norm(text_of(section, top, left))
+        if text:
+            return text
+    return u""
+
+
+def is_input(name, section, r, c, kind, headings):
+    """A value cell people type in by hand (brown in 'with colour')."""
+    if name not in ("Header", "Body") or kind == u"heading":
+        return False
+    klass = cell_class(section, r, c)
+    if klass == u"text":
+        return False
+    if name == "Header" and klass == u"param" and \
+            (label_left(section, r, c) or u"") in JR_INPUT_INFO:
+        return True
+    key = headings.get(c, u"") if name == "Body" else \
+        heading_above(section, r, c)
+    return bool(key) and any(w in key for w in JR_INPUT_WORDS)
+
+
 def jr_table(data, groups):
     """Give one table the JR standard look. -> counts"""
     counts = {u"title": 0, u"heading": 0, u"label": 0, u"value": 0,
@@ -735,6 +768,11 @@ def jr_table(data, groups):
                 if look is None:
                     counts[u"no match"] += 1
                     continue
+                if OPTIONS.get("brown") and look.get("fill") in (
+                        None, JR_WHITE) and not look.get("title") and \
+                        not look.get("band") and \
+                        is_input(name, section, r, c, kind, headings):
+                    look["fill"] = JR_INPUT_FILL
                 # thick outline round the whole table
                 top, left, bottom, right = merged_area(section, r, c)
                 heavy = set(look.get("heavy", ()))
@@ -1284,6 +1322,7 @@ FIT_SWITCH = u"Fit text - no wrapped / cut labels (wider cells, else " \
 MODE_FIT = u"Fit text only  (labels that wrap onto 2 lines or run over the " \
            u"cell lines)"
 FIT_MIN_RATIO = 0.8     # smallest text when shrinking to fit
+FIT_MIN_WORD_RATIO = 0.6  # smallest text so that whole words still fit
 FIT_PAD_PT = 5.0        # space left + right inside a cell (points)
 FIT_PAD_V_PT = 3.0      # space top + bottom inside a cell (points)
 FIT_LINE = 1.2          # line height / text size
@@ -1384,23 +1423,36 @@ class FitCell(object):
         return widest * FIT_SPARE + FIT_PAD_PT
 
     def lines(self, width, size):
+        """Lines Revit needs; a word wider than the cell is broken inside
+        the word (e.g. 'BREAK ER'), so it takes several lines."""
+        inner = max(1.0, width - FIT_PAD_PT)
+
+        def wide(text):
+            return text_width_pt(text, self.font, size, self.bold) * \
+                FIT_SPARE
+
         count = 0
         for line in self.text.split(u"\n"):
-            words, current, n = line.split(), u"", 1
-            for word in words:
-                trial = (current + u" " + word).strip()
-                if current and text_width_pt(trial, self.font, size,
-                                             self.bold) * FIT_SPARE + \
-                        FIT_PAD_PT > width:
+            current, n = u"", 1
+            for word in line.split():
+                if current and wide(current + u" " + word) > inner:
                     n += 1
+                    current = u""
+                word_w = wide(word)
+                if word_w > inner:
+                    n += int(math.ceil(word_w / inner)) - 1
                     current = word
                 else:
-                    current = trial
+                    current = (current + u" " + word).strip()
             count += n
         return max(1, count)
 
+    def longest_word(self, size):
+        return max([text_width_pt(w, self.font, size, self.bold)
+                    for w in self.text.split()] or [0.0])
 
-def fit_section(section, name, section_type, view, counts):
+
+def fit_cells(section, section_type, view):
     def shown(r, c):
         if view is None:
             return u""
@@ -1408,81 +1460,96 @@ def fit_section(section, name, section_type, view, counts):
             return view.GetCellText(section_type, r, c) or u""
         except Exception:
             return u""
+    return [FitCell(section, r, c, shown(r, c))
+            for r in rows(section) for c in cols(section)
+            if not is_child(section, r, c)]
 
-    cells = [FitCell(section, r, c, shown(r, c))
-             for r in rows(section) for c in cols(section)
-             if not is_child(section, r, c)]
-    widths = dict((c, section.GetColumnWidth(c) * PT_PER_FT)
-                  for c in cols(section))
+
+def _avail(cell, table):
+    return sum(table[c] for c in range(cell.left, cell.right + 1))
+
+
+def fit_widen(sections, cells, widths, counts):
+    """Wider cells for texts that do not fit, width borrowed from columns
+    with room to spare. `sections` share one column grid (e.g. an SMDB
+    header whose headings sit over the circuit columns, and the body), so
+    they get the same new widths and stay lined up."""
     start = dict(widths)
-
-    def avail(cell, table=widths):
-        return sum(table[c] for c in range(cell.left, cell.right + 1))
 
     def reserve(cell):
         if cell.kind == u"param":
-            return max(cell.need, FIT_PARAM_KEEP * avail(cell, start))
+            return max(cell.need, FIT_PARAM_KEEP * _avail(cell, start))
         return cell.need
 
     def short(cell):
-        return cell.kind == u"text" and cell.need > avail(cell) + 0.05
+        return cell.kind == u"text" and cell.need > _avail(cell, widths) + 0.05
 
-    # 1. wider cells, width borrowed from columns with room to spare
-    if name != "Header":
-        for cell in sorted([x for x in cells if short(x)],
-                           key=lambda x: avail(x) - x.need):
-            receiver = cell.left
+    for cell in sorted([x for x in cells if short(x)],
+                       key=lambda x: _avail(x, widths) - x.need):
+        receiver = cell.left
 
-            def capacity(d):
-                room = widths[d] - FIT_MIN_COL_PT
-                for other in cells:
-                    if other.left <= d <= other.right and \
-                            not other.left <= receiver <= other.right:
-                        room = min(room, avail(other) - reserve(other))
-                return max(0.0, room)
+        def capacity(d):
+            room = widths[d] - FIT_MIN_COL_PT
+            for other in cells:
+                if other.left <= d <= other.right and \
+                        not other.left <= receiver <= other.right:
+                    room = min(room, _avail(other, widths) - reserve(other))
+            return max(0.0, room)
 
-            # every donor gives its share of the room it has to spare
-            deficit = cell.need - avail(cell)
-            if deficit <= 0.05:            # fits now (an earlier cell)
-                continue
-            rooms = [(d, capacity(d)) for d in cols(section)
-                     if not cell.left <= d <= cell.right]
-            spare = sum(room for _, room in rooms)
-            if spare <= 0.05:
-                continue
-            part = min(1.0, deficit / spare)
-            for d, room in rooms:
-                widths[d] -= room * part
-                widths[receiver] += room * part
-        changed = [c for c in widths if abs(widths[c] - start[c]) > 0.05]
-        try:
+        deficit = cell.need - _avail(cell, widths)
+        if deficit <= 0.05:            # fits now (an earlier cell)
+            continue
+        rooms = [(d, capacity(d)) for d in sorted(widths)
+                 if not cell.left <= d <= cell.right]
+        spare = sum(room for _, room in rooms)
+        if spare <= 0.05:
+            continue
+        part = min(1.0, deficit / spare)
+        for d, room in rooms:
+            widths[d] -= room * part
+            widths[receiver] += room * part
+    changed = [c for c in widths if abs(widths[c] - start[c]) > 0.05]
+    try:
+        for section in sections:
             for c in changed:
                 section.SetColumnWidth(c, widths[c] / PT_PER_FT)
-            widened = [x for x in cells if x.kind == u"text" and
-                       x.need > avail(x, start) + 0.05]
-            counts[u"wider"] += len([x for x in widened if not short(x)])
-        except Exception:
+        widened = [x for x in cells if x.kind == u"text" and
+                   x.need > _avail(x, start) + 0.05]
+        counts[u"wider"] += len([x for x in widened if not short(x)])
+    except Exception:
+        for section in sections:
             for c in changed:
                 try:
                     section.SetColumnWidth(c, start[c] / PT_PER_FT)
                 except Exception:
                     pass
-            widths.update(start)
-            counts[u"failed"] += 1
+        widths.update(start)
+        counts[u"failed"] += 1
 
-    # 2. smaller text, 3. taller rows
+
+def fit_rows(section, name, cells, widths, counts):
+    """Smaller text, then taller rows, for texts that still do not fit."""
     for cell in cells:
         if cell.kind != u"text":
             continue
         size = cell.size
-        if short(cell):
-            ratio = (avail(cell) - FIT_PAD_PT) / max(0.1, cell.need -
-                                                     FIT_PAD_PT)
+        width = _avail(cell, widths)
+        if cell.need > width + 0.05:
+            ratio = (width - FIT_PAD_PT) / max(0.1, cell.need - FIT_PAD_PT)
             if ratio >= FIT_MIN_RATIO and set_size(section, cell, ratio):
                 counts[u"smaller"] += 1
-                size = cell.size * ratio
                 continue
-        lines = cell.lines(avail(cell), size)
+            # it will wrap: at least every whole word must fit, or Revit
+            # breaks inside words ('BREAK ER', 'RUN S')
+            inner = width - FIT_PAD_PT
+            word = cell.longest_word(size) * FIT_SPARE
+            if word > inner > 0:
+                ratio = inner / word
+                if ratio >= FIT_MIN_WORD_RATIO and \
+                        set_size(section, cell, ratio):
+                    counts[u"smaller"] += 1
+                    size = cell.size * ratio
+        lines = cell.lines(width, size)
         need_h = lines * size * FIT_LINE + FIT_PAD_V_PT
         try:
             heights = [section.GetRowHeight(r) * PT_PER_FT
@@ -1502,6 +1569,28 @@ def fit_section(section, name, section_type, view, counts):
             counts[u"taller"] += 1
         except Exception:
             counts[u"wraps"] += 1
+
+
+def same_grid(a, b):
+    """Two sections with the same columns (count, start and widths)."""
+    try:
+        if a.NumberOfColumns != b.NumberOfColumns or \
+                a.FirstColumnNumber != b.FirstColumnNumber:
+            return False
+        return all(abs(a.GetColumnWidth(c) - b.GetColumnWidth(c)) *
+                   PT_PER_FT < 0.5 for c in cols(a))
+    except Exception:
+        return False
+
+
+def fit_section(section, name, section_type, view, counts):
+    """One section on its own (kept for callers that fit one section)."""
+    cells = fit_cells(section, section_type, view)
+    widths = dict((c, section.GetColumnWidth(c) * PT_PER_FT)
+                  for c in cols(section))
+    if name != "Header":
+        fit_widen([section], cells, widths, counts)
+    fit_rows(section, name, cells, widths, counts)
 
 
 def set_size(section, cell, ratio):
@@ -1539,11 +1628,32 @@ def fit_table(element, data):
             view = element
     except Exception:
         pass
+    present = []
     for name, section_type in SECTIONS:
         section = data.GetSectionData(section_type)
-        if section is None or section.NumberOfRows == 0:
-            continue
-        fit_section(section, name, section_type, view, counts)
+        if section is not None and section.NumberOfRows > 0:
+            present.append((name, section_type, section))
+    body = [x for x in present if x[0] == "Body"]
+    # a header on the same column grid as the body (SMDB / MDB headings
+    # over the circuit columns) is widened together with the body
+    linked = [x for x in present if x[0] in ("Header", "Body") and body and
+              same_grid(x[2], body[0][2])]
+    if len(linked) < 2:
+        linked = []
+    groups = ([linked] if linked else []) + \
+        [[x] for x in present if x not in linked]
+    for group in groups:
+        first = group[0][2]
+        widths = dict((c, first.GetColumnWidth(c) * PT_PER_FT)
+                      for c in cols(first))
+        cells = dict((name, fit_cells(section, section_type, view))
+                     for name, section_type, section in group)
+        if group is linked or group[0][0] != "Header":
+            fit_widen([x[2] for x in group],
+                      [cell for name, _, _ in group for cell in cells[name]],
+                      widths, counts)
+        for name, _, section in group:
+            fit_rows(section, name, cells[name], widths, counts)
     return counts
 
 
@@ -2836,6 +2946,7 @@ CF_XAML = u"""
                   <CheckBox x:Name="opt_align" Content="Alignment" Margin="0,3,14,3" Click="option_changed"/>
                   <CheckBox x:Name="opt_borders" Content="Borders" Margin="0,3,14,3" Click="option_changed"/>
                 </WrapPanel>
+                <CheckBox x:Name="opt_brown" Content="Brown shading for input columns (fault duty, ELCB, cable type, 1PH / 3PH, remarks ...) - untick = without colour" Click="option_changed"/>
                 <CheckBox x:Name="opt_caps" Content="CAPITAL letters for labels / headings (kW, kVA, mm kept)" Click="option_changed"/>
                 <CheckBox x:Name="opt_fit" Content="Fit text - no wrapped labels" Click="option_changed"/>
                 <CheckBox x:Name="opt_also" Content="Also the schedules that use the ticked templates" Click="option_changed"/>
@@ -2885,6 +2996,7 @@ class Settings(object):
         self.source = None
         self.groups = list(GROUP_ORDER)
         self.caps = self.fit = self.also = True
+        self.brown = False
         self.reapply = False
         self.rows = []
         self.size_text = ROWS_TEXT_SIZE
@@ -2900,6 +3012,7 @@ def look_cells(counts):
 def process(element, data, s, prep):
     """Run the chosen mode (+ capitals, fit) on one table's data.
     -> {look, caps, fit, rows}"""
+    OPTIONS["brown"] = bool(getattr(s, "brown", False))
     out = {u"look": None, u"caps": None, u"fit": None, u"rows": None,
            u"layout": None, u"missing": None}
     if s.mode == u"rows":
@@ -3172,6 +3285,7 @@ class CopyFormatWindow(forms.WPFWindow):
         self.opt_borders.IsChecked = bool(cfg.get_option("copy_borders",
                                                           True))
         self.opt_caps.IsChecked = bool(cfg.get_option("capitals", True))
+        self.opt_brown.IsChecked = bool(cfg.get_option("brown_inputs", True))
         self.opt_fit.IsChecked = bool(cfg.get_option("fit_text", True))
         self.opt_also.IsChecked = bool(cfg.get_option("also_schedules",
                                                        True))
@@ -3209,6 +3323,7 @@ class CopyFormatWindow(forms.WPFWindow):
                                      (u"Borders", self.opt_borders))
                     if box.IsChecked]
         s.caps = bool(self.opt_caps.IsChecked)
+        s.brown = bool(self.opt_brown.IsChecked)
         s.fit = bool(self.opt_fit.IsChecked)
         s.also = bool(self.opt_also.IsChecked)
         s.reapply = bool(self.opt_reapply.IsChecked)
@@ -3242,6 +3357,7 @@ class CopyFormatWindow(forms.WPFWindow):
             else Visibility.Collapsed
         self.groups_panel.IsEnabled = mode in (u"jr", u"copy", u"mdb")
         self.opt_caps.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
+        self.opt_brown.IsEnabled = mode in (u"jr", u"mdb")
         self.opt_fit.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
         self.tab_source.IsEnabled = uses_source
         if not uses_source and self.tab_source.IsChecked:
@@ -3439,6 +3555,7 @@ class CopyFormatWindow(forms.WPFWindow):
         for group in GROUP_ORDER:
             setattr(cfg, "copy_" + group.lower(), group in s.groups)
         cfg.capitals, cfg.fit_text = s.caps, s.fit
+        cfg.brown_inputs = s.brown
         cfg.also_schedules, cfg.reapply = s.also, s.reapply
         if s.mode == u"rows":
             cfg.rows_text_size = s.size_text
