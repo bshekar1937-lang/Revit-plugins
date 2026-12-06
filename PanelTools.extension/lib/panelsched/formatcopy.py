@@ -57,7 +57,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v14 (MDB layout, title rows 7)"
+VERSION = u"2026-12-06 v15 (save fix)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2220,39 +2220,63 @@ def get_table(element):
 def save_table(label, element, data, problems):
     """GetTableData() of a template is a COPY - changes only reach the
     template with SetTableData. Then read back what Revit kept."""
+    # Revit makes `data` invalid once SetTableData has used it, so note
+    # what was built BEFORE saving and compare with that afterwards.
+    built = table_snapshot(data)
     if not isinstance(data, LiveTable) and hasattr(element, "SetTableData"):
         try:
             element.SetTableData(data)
         except Exception as error:
             problems.append(u"{}: not saved - {}".format(label, error))
-    KEPT.append((label, element, lost_cells(element, data)))
+    KEPT.append((label, element, lost_cells(element, built)))
+    return built
 
 
-def lost_cells(element, data):
-    """Cells whose look / text differ between what was set and what Revit
+def table_snapshot(data):
+    """{section name: (rows, {(r, c): (style signature, text)})}"""
+    snap = {}
+    for name, section_type in SECTIONS:
+        try:
+            section = data.GetSectionData(section_type)
+        except Exception:
+            continue
+        if section is None:
+            continue
+        cells = {}
+        for r in rows(section):
+            for c in cols(section):
+                try:
+                    cells[(r, c)] = (signature(section.GetTableCellStyle(
+                        r, c)), text_of(section, r, c))
+                except Exception:
+                    pass
+        snap[name] = (section.NumberOfRows, cells)
+    return snap
+
+
+def lost_cells(element, built):
+    """Cells whose look / text differ between what was built and what Revit
     gives back now. None = could not check."""
     try:
         fresh = element.GetTableData()
     except Exception:
         return None
     lost = 0
-    for _, section_type in SECTIONS:
-        a = data.GetSectionData(section_type)
+    for name, section_type in SECTIONS:
         b = fresh.GetSectionData(section_type)
-        if a is None or b is None:
+        if name not in built or b is None:
             continue
-        if a.NumberOfRows != b.NumberOfRows:
-            lost += abs(a.NumberOfRows - b.NumberOfRows)
+        count, cells = built[name]
+        if count != b.NumberOfRows:
+            lost += abs(count - b.NumberOfRows)
             continue
-        for r in rows(a):
-            for c in cols(a):
-                try:
-                    if signature(a.GetTableCellStyle(r, c)) != \
-                            signature(b.GetTableCellStyle(r, c)) or \
-                            text_of(a, r, c) != text_of(b, r, c):
-                        lost += 1
-                except Exception:
-                    pass
+        for (r, c), (sig, text) in cells.items():
+            try:
+                if signature(b.GetTableCellStyle(r, c)) != sig or \
+                        text_of(b, r, c) != text:
+                    lost += 1
+            except Exception:
+                pass
     return lost
 
 
@@ -3408,7 +3432,7 @@ def summary_text(out):
     return u"; ".join(parts) or u"no change"
 
 
-def rows_not_kept(label, element, data):
+def rows_not_kept(label, element, built):
     """Compare row counts of what was built with the saved template."""
     out = []
     try:
@@ -3417,13 +3441,12 @@ def rows_not_kept(label, element, data):
         return [u"{}: could not read the template back ({})".format(
             label, error)]
     for name, section_type in SECTIONS:
-        a = data.GetSectionData(section_type)
         b = fresh.GetSectionData(section_type)
-        if a is None or b is None:
+        if name not in built or b is None:
             continue
-        if b.NumberOfRows < a.NumberOfRows:
+        if b.NumberOfRows < built[name][0]:
             out.append(u"{}: Revit did NOT keep the new {} rows ({} built, "
-                       u"{} saved)".format(label, name, a.NumberOfRows,
+                       u"{} saved)".format(label, name, built[name][0],
                                            b.NumberOfRows))
     return out
 
@@ -3468,9 +3491,9 @@ def apply_settings(items, targets, s):
             try:
                 data = get_table(element)
                 out = process(element, data, s, prep)
-                save_table(label, element, data, problems)
+                built = save_table(label, element, data, problems)
                 if s.mode == u"mdb" and is_template(element):
-                    problems.extend(rows_not_kept(label, element, data))
+                    problems.extend(rows_not_kept(label, element, built))
             except Exception as error:
                 problems.append(u"{}: {}".format(label, error))
                 output.print_code(traceback.format_exc())
