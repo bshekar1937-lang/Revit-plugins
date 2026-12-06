@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v5 (2026-12-06)"
+LC_FIX_VERSION = u"v6 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -51,11 +51,20 @@ clr.AddReference("PresentationFramework")
 clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 clr.AddReference("WindowsFormsIntegration")
-from System.Windows import SystemParameters, Thickness  # noqa: E402
-from System.Windows.Controls import TextBlock  # noqa: E402
+from System.Windows import (  # noqa: E402
+    RoutedEventHandler, SystemParameters, Thickness
+)
+from System.Windows.Controls import (  # noqa: E402
+    ContextMenu, GridViewColumnHeader, MenuItem, Separator, TextBlock
+)
 from System.Windows.Documents import LineBreak, Run  # noqa: E402
 from System.Windows.Input import Mouse  # noqa: E402
 from System.Windows.Media import BrushConverter  # noqa: E402
+
+try:
+    basestring
+except NameError:          # (only for checkers outside Revit)
+    basestring = str
 
 doc = revit.doc
 uidoc = revit.uidoc
@@ -1015,6 +1024,8 @@ class Item(object):
         self.level = element_level_name(element)
         self.room = room_finder.find(element)
         self.mark = param_string(element, "ALL_MODEL_MARK", u"")
+        self.comments = param_string(element, "ALL_MODEL_INSTANCE_COMMENTS",
+                                     u"")
         self.change = u""           # result of the last Apply
         self.found_in = u""
         self.read()
@@ -2213,6 +2224,7 @@ XAML = u"""
                       </GridViewColumn>
                       <GridViewColumn Header="Level" Width="70" DisplayMemberBinding="{Binding level}"/>
                       <GridViewColumn Header="Room" Width="150" DisplayMemberBinding="{Binding room}"/>
+                      <GridViewColumn Header="Comments" Width="160" DisplayMemberBinding="{Binding comments}"/>
                       <GridViewColumn Header="Category" Width="120" DisplayMemberBinding="{Binding category}"/>
                       <GridViewColumn Header="Family" Width="210" DisplayMemberBinding="{Binding family}"/>
                       <GridViewColumn Header="Type" Width="110" DisplayMemberBinding="{Binding type_name}"/>
@@ -2318,6 +2330,7 @@ PREVIEW_XAML = u"""
             <GridViewColumn Header="Room" Width="150" DisplayMemberBinding="{Binding room}"/>
             <GridViewColumn Header="Family" Width="220" DisplayMemberBinding="{Binding family}"/>
             <GridViewColumn Header="Type" Width="110" DisplayMemberBinding="{Binding type_name}"/>
+            <GridViewColumn Header="Comments" Width="160" DisplayMemberBinding="{Binding comments}"/>
             <GridViewColumn Header="Id" Width="75" DisplayMemberBinding="{Binding id}"/>
             <GridViewColumn Header="Parameter now" Width="150" DisplayMemberBinding="{Binding old_param}"/>
             <GridViewColumn Header="" Width="28" DisplayMemberBinding="{Binding arrow}"/>
@@ -2374,6 +2387,7 @@ class PreviewRow(object):
         self.room = item.room
         self.family = item.family
         self.type_name = item.type_name
+        self.comments = item.comments
         self.id = item.id
         self.arrow = u"\u2192"
         self.old_param = item.value or EMPTY
@@ -2487,10 +2501,17 @@ class PreviewWindow(forms.WPFWindow):
                              u"opened, linked to an INSTANCE parameter and "
                              u"loaded back - every fixture keeps its other "
                              u"values.")
-        self.list.ItemsSource = List[object](rows[:ROW_LIMIT])
+        self.rows = rows
+        self.filters = HeaderFilter(self.list, lambda: self.rows,
+                                    self.show_rows)
+        self.show_rows()
         self.btnApply.Content = u"Apply to {} fixture(s)".format(len(rows))
         self.btnApply.Click += self.on_apply
         self.btnCancel.Click += lambda s, a: self.Close()
+
+    def show_rows(self):
+        shown = self.filters.apply(self.rows)
+        self.list.ItemsSource = List[object](shown[:ROW_LIMIT])
 
     def on_apply(self, sender, args):
         self.ok = True
@@ -2569,6 +2590,224 @@ def load_from_label(label):
     return -1.0
 
 
+HEADER_ATTRS = {
+    u"JAC_EL_Load Classification (instance)": "value_label",
+    u"Found in (parameter)": "found_in", u"Parameter": "param_label",
+    u"Apparent load": "load_text", u"Panel / circuit": "circuit_text",
+    u"Level": "level", u"Room": "room", u"Comments": "comments",
+    u"Category": "category", u"Family": "family", u"Type": "type_name",
+    u"Revit connector": "connector",
+    u"Other classification parameters": "others_text",
+    u"Last change": "change", u"Id": "id",
+    u"Parameter now": "old_param", u"Parameter after": "new_param",
+    u"Load now": "old_load", u"Load after": "new_load",
+    u"Circuit now": "old_circuit", u"Circuit after": "new_circuit",
+    u"Connector now": "old_conn", u"Connector after": "new_conn",
+}
+FILTER_MARK = u"  \u25BE"          # small arrow: click to filter
+FILTER_ON = u"  \u25BC \u25CF"     # filter / sort active
+MENU_VALUES = 150                  # values offered in a header menu
+
+
+def cell_text(row, attr):
+    value = getattr(row, attr, u"")
+    if value is None:
+        return u""
+    return value if isinstance(value, basestring) else u"{}".format(value)
+
+
+class HeaderFilter(object):
+    """Excel-like filters on a ListView's GridView headers: click a heading
+    -> sort, tick values, 'contains text...', clear."""
+
+    def __init__(self, listview, source, changed):
+        self.listview = listview
+        self.source = source          # () -> rows before these filters
+        self.changed = changed        # called after a filter change
+        self.filters = {}             # attr -> set(values) | (u"has", text)
+        self.sort = None              # (attr, reverse)
+        self.columns = {}             # column hash -> (name, attr)
+        for column in listview.View.Columns:
+            name = column.Header if isinstance(column.Header, basestring) \
+                else u""
+            attr = HEADER_ATTRS.get(name)
+            if attr:
+                self.columns[column.GetHashCode()] = (name, attr)
+                column.Header = name + FILTER_MARK
+        listview.AddHandler(GridViewColumnHeader.ClickEvent,
+                            RoutedEventHandler(self.on_header))
+
+    # ---- filtering -----------------------------------------------------------
+    def ok(self, row, skip=None):
+        for attr, rule in self.filters.items():
+            if attr == skip:
+                continue
+            text = cell_text(row, attr)
+            if isinstance(rule, tuple):
+                if rule[1] not in text.lower():
+                    return False
+            elif text not in rule:
+                return False
+        return True
+
+    def apply(self, rows):
+        result = [r for r in rows if self.ok(r)]
+        if self.sort:
+            attr, reverse = self.sort
+            result.sort(key=lambda r: natural_key(cell_text(r, attr)),
+                        reverse=reverse)
+        return result
+
+    def active(self):
+        return bool(self.filters or self.sort)
+
+    def describe(self):
+        parts = []
+        for attr, rule in self.filters.items():
+            name = self.name_of(attr)
+            if isinstance(rule, tuple):
+                parts.append(u"{} contains '{}'".format(name, rule[1]))
+            else:
+                parts.append(u"{} = {} value(s)".format(name, len(rule)))
+        return u",  ".join(parts)
+
+    def name_of(self, attr):
+        for name, known in self.columns.values():
+            if known == attr:
+                return name
+        return attr
+
+    def clear_all(self):
+        self.filters.clear()
+        self.sort = None
+        self.update_headers()
+        self.changed()
+
+    def update_headers(self):
+        for column in self.listview.View.Columns:
+            entry = self.columns.get(column.GetHashCode())
+            if entry:
+                name, attr = entry
+                on = attr in self.filters or (self.sort and
+                                              self.sort[0] == attr)
+                column.Header = name + (FILTER_ON if on else FILTER_MARK)
+
+    # ---- the header menu -------------------------------------------------------
+    def on_header(self, sender, args):
+        header = args.OriginalSource
+        if not isinstance(header, GridViewColumnHeader) or \
+                header.Column is None:
+            return
+        entry = self.columns.get(header.Column.GetHashCode())
+        if not entry:
+            return
+        name, attr = entry
+        rows = [r for r in self.source() if self.ok(r, skip=attr)]
+        counts = {}
+        for row in rows:
+            text = cell_text(row, attr)
+            counts[text] = counts.get(text, 0) + 1
+        values = sorted(counts, key=natural_key)
+        rule = self.filters.get(attr)
+        chosen = set(rule) if isinstance(rule, set) else set(values)
+
+        menu = ContextMenu()
+
+        def add(text, handler, bold=False, checked=None, stay=False):
+            entry_item = MenuItem()
+            entry_item.Header = text
+            if bold:
+                entry_item.FontWeight = System.Windows.FontWeights.SemiBold
+            if checked is not None:
+                entry_item.IsCheckable = True
+                entry_item.IsChecked = checked
+            entry_item.StaysOpenOnClick = stay
+            entry_item.Click += handler
+            menu.Items.Add(entry_item)
+            return entry_item
+
+        def sorter(reverse):
+            def handler(s, a):
+                self.sort = (attr, reverse)
+                self.update_headers()
+                self.changed()
+            return handler
+
+        def clear(s, a):
+            self.filters.pop(attr, None)
+            if self.sort and self.sort[0] == attr:
+                self.sort = None
+            self.update_headers()
+            self.changed()
+
+        def contains(s, a):
+            text = forms.ask_for_string(
+                prompt=u"Show rows where '{}' contains:".format(name),
+                title=u"LC FIX - filter")
+            if text and text.strip():
+                self.filters[attr] = (u"has", text.strip().lower())
+                self.update_headers()
+                self.changed()
+
+        def toggle(value):
+            def handler(s, a):
+                if s.IsChecked:
+                    chosen.add(value)
+                else:
+                    chosen.discard(value)
+                if chosen >= set(values):
+                    self.filters.pop(attr, None)
+                else:
+                    self.filters[attr] = set(chosen)
+                self.update_headers()
+                self.changed()
+            return handler
+
+        def only(value):
+            def handler(s, a):
+                self.filters[attr] = set([value])
+                self.update_headers()
+                self.changed()
+            return handler
+
+        add(u"Sort A \u2192 Z", sorter(False))
+        add(u"Sort Z \u2192 A", sorter(True))
+        add(u"Contains text...", contains)
+        add(u"Clear filter of '{}'".format(name), clear, bold=True)
+        if self.active():
+            add(u"Clear ALL column filters", lambda s, a: self.clear_all())
+        menu.Items.Add(Separator())
+        top = sorted(values, key=lambda v: -counts[v])[:MENU_VALUES]
+        top = set(top)
+        for value in values:
+            if value not in top:
+                continue
+            add(u"{}   ({})".format(value or u"(blank)", counts[value]),
+                toggle(value), checked=value in chosen, stay=True)
+        if len(values) > MENU_VALUES:
+            more = MenuItem()
+            more.Header = u"... {} more values - use 'Contains text...'".format(
+                len(values) - MENU_VALUES)
+            more.IsEnabled = False
+            menu.Items.Add(more)
+        if len(values) > 1:
+            menu.Items.Add(Separator())
+            submenu = MenuItem()
+            submenu.Header = u"Show ONLY one value"
+            for value in sorted(top, key=natural_key):
+                pick = MenuItem()
+                pick.Header = u"{}   ({})".format(value or u"(blank)",
+                                                  counts[value])
+                pick.Click += only(value)
+                submenu.Items.Add(pick)
+            menu.Items.Add(submenu)
+        menu.MaxHeight = 640
+        menu.PlacementTarget = header
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode \
+            .Bottom
+        menu.IsOpen = True
+
+
 class GroupRow(object):
     def __init__(self, value, count):
         self.value = value
@@ -2628,6 +2867,9 @@ class FixWindow(forms.WPFWindow):
         self.btnZoom.Click += self.on_zoom
         self.btnFromOther.Click += self.on_from_other
         self.btnExcel.Click += self.on_excel
+        self.filters = HeaderFilter(self.list, lambda: self.group_listed,
+                                    self.fill_list_filtered)
+        self.group_listed = []
 
     # ---- basics ---------------------------------------------------------------
     def status(self, text):
@@ -2823,7 +3065,7 @@ class FixWindow(forms.WPFWindow):
                 return False
             if search and search not in u" ".join(
                     [item.family, item.type_name, item.room, item.mark,
-                     str(item.id), item.value,
+                     str(item.id), item.value, item.comments,
                      item.circuit_text]).lower():
                 return False
             return True
@@ -2990,8 +3232,14 @@ class FixWindow(forms.WPFWindow):
             self.rbJac.IsChecked == True
         value_group = value_mode and \
             self.group not in (None, CHANGED, NOT_DONE, EMPTY)
-        for item in self.listed[:ROW_LIMIT]:
+        for item in self.listed:
             item.found_in = item.where(self.group if value_group else None)
+        self.group_listed = self.listed
+        self.fill_list_filtered()
+
+    def fill_list_filtered(self):
+        """Applies the column-heading filters to the group's fixtures."""
+        self.listed = self.filters.apply(self.group_listed)
         self.syncing = True
         try:
             shown = self.listed[:ROW_LIMIT]
@@ -3010,6 +3258,10 @@ class FixWindow(forms.WPFWindow):
             len(self.listed),
             u"  (first {} shown - Apply uses all)".format(ROW_LIMIT)
             if len(self.listed) > ROW_LIMIT else u"")
+        if self.filters.filters:
+            self.txtList.Text += u"     COLUMN FILTER: {}  ({} of {})".format(
+                self.filters.describe(), len(self.listed),
+                len(self.group_listed))
 
     # ---- set value -------------------------------------------------------------
     @safe
@@ -3326,19 +3578,19 @@ class FixWindow(forms.WPFWindow):
         columns = [u"JAC_EL_Load Classification (instance)",
                    u"Found in (parameter = value)",
                    u"Apparent load", u"Panel / circuit",
-                   u"Level", u"Room",
+                   u"Level", u"Room", u"Comments",
                    u"Category", u"Family",
                    u"Type", u"Parameter", u"Revit connector",
                    u"Other classification parameters", u"Mark", u"Id"]
         rows = [[i.value_label, i.where(), i.load_text, i.circuit_text,
                  i.level,
-                 i.room,
+                 i.room, i.comments,
                  i.category, i.family,
                  i.type_name, i.param_kind, i.connector, i.others_text,
                  i.mark, i.id] for i in self.listed]
         write_xlsx(path, [(u"Fixtures", columns, rows,
-                           [24, 60, 14, 20, 10, 24, 18, 32, 20, 10, 22, 50,
-                            10, 10], 0)])
+                           [24, 60, 14, 20, 10, 24, 30, 18, 32, 20, 10, 22,
+                            50, 10, 10], 0)])
         self.status(u"Excel written: {}".format(path))
         try:
             System.Diagnostics.Process.Start(path)
