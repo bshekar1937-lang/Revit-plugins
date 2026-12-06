@@ -59,6 +59,16 @@ __doc__ = (
 #     red, panels in blue, room names in every element box. Uses the same
 #     "issues only" filter as the preview.
 #
+# Level filter
+#   - Every fixture gets a level (its own level, its level parameters, or
+#     the nearest level below it) shown in boxes, details, fix list, rooms,
+#     CSV and report.
+#   - The "Level" drop-down in the preview (with issue / fixture counts per
+#     level) filters the tree, schematic preview, summary cards, fix list,
+#     issues by room, comment writing, bulk fix, select all, the output
+#     report and the drafting view (its name and title carry the level).
+#     Panels / circuits stay visible when they feed fixtures on that level.
+#
 # Comments
 #   - Every fixture's Comments parameter is read and shown in the tree,
 #     details card, schematic boxes, fix list, CSV and output report (a
@@ -525,6 +535,99 @@ class RoomFinder(object):
 # =============================================================================
 # Electrical hierarchy
 # =============================================================================
+# =============================================================================
+# Levels
+# =============================================================================
+LEVEL_FILTER = None             # level name shown, None = all levels
+LEVEL_ELEVATION = {}            # level name -> elevation (for sorting)
+NO_LEVEL = u"No level"
+_LEVELS = []
+
+
+def project_levels():
+    if not _LEVELS:
+        for level in DB.FilteredElementCollector(doc).OfClass(DB.Level):
+            elevation = getattr(level, "ProjectElevation", level.Elevation)
+            _LEVELS.append((elevation, level))
+        _LEVELS.sort(key=lambda pair: pair[0])
+    return _LEVELS
+
+
+def element_level_name(element):
+    """Level of an element: its own level, its level parameters, or the
+    nearest level below its location."""
+    level = None
+    try:
+        if element.LevelId != DB.ElementId.InvalidElementId:
+            level = doc.GetElement(element.LevelId)
+    except Exception:
+        level = None
+    if not isinstance(level, DB.Level):
+        level = None
+        for name in ("FAMILY_LEVEL_PARAM", "INSTANCE_REFERENCE_LEVEL_PARAM",
+                     "INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM",
+                     "SCHEDULE_LEVEL_PARAM"):
+            built_in = bip(name)
+            parameter = element.get_Parameter(built_in) if built_in else None
+            if (parameter is None
+                    or parameter.StorageType != DB.StorageType.ElementId):
+                continue
+            candidate = doc.GetElement(parameter.AsElementId())
+            if isinstance(candidate, DB.Level):
+                level = candidate
+                break
+    if level is None:
+        point = RoomFinder.element_point(element)
+        levels = project_levels()
+        if point is not None and levels:
+            below = [lvl for elevation, lvl in levels
+                     if elevation <= point.Z + mm_to_internal(10)]
+            level = below[-1] if below else levels[0][1]
+    if level is None:
+        LEVEL_ELEVATION.setdefault(NO_LEVEL, 1e9)
+        return NO_LEVEL
+    LEVEL_ELEVATION[level.Name] = getattr(level, "ProjectElevation",
+                                          level.Elevation)
+    return level.Name
+
+
+def level_sort_key(name):
+    return (LEVEL_ELEVATION.get(name, 1e9), natural_key(name))
+
+
+def level_ok(node):
+    return LEVEL_FILTER is None or node.level == LEVEL_FILTER
+
+
+def level_records(records):
+    return [record for record in records if level_ok(record["node"])]
+
+
+def set_level_filter(roots, level_name):
+    global LEVEL_FILTER
+    LEVEL_FILTER = level_name
+    for root in roots:
+        annotate(root)
+
+
+def levels_in(roots):
+    """{level name: [fixtures, issues]} over every element node."""
+    found = {}
+
+    def walk(node):
+        if node.kind == "element":
+            entry = found.setdefault(node.level, [0, 0])
+            entry[0] += 1
+            if node.issues:
+                entry[1] += 1
+        for child in node.children:
+            walk(child)
+
+    for root in roots:
+        walk(root)
+    return found
+
+
 class Node(object):
     """One box of the tree: kind is panel / circuit / element / group."""
 
@@ -542,6 +645,8 @@ class Node(object):
         self.circuit = ""
         self.panel = ""           # panel feeding the element's circuit
         self.mark = ""
+        self.level = ""
+        self.level_count = 0      # elements below on the filtered level
         self.comments = ""        # the element's Comments parameter
         self.issue_below = 0      # element issues in the subtree
         self.visible = []         # children shown in the current layout
@@ -618,8 +723,9 @@ def set_element_lines(node):
         shorten(u"Room: " + node.room),
         shorten(u"Load: {}  |  Class: {}".format(node.load_text,
                                                  node.class_text)),
-        u"Id {}{}".format(element_id_value(element.Id),
-                          u"  Mark " + node.mark if node.mark else u""),
+        shorten(u"Id {}  |  {}{}".format(
+            element_id_value(element.Id), node.level,
+            u"  |  Mark " + node.mark if node.mark else u"")),
     ]
     if node.comments:
         node.lines.append(shorten(u"Comments: " + node.comments))
@@ -666,6 +772,7 @@ class Auditor(object):
         node.circuit = circuit_label
         node.panel = panel_label
         node.mark = param_string(element, "ALL_MODEL_MARK")
+        node.level = element_level_name(element)
         node.comments = read_comments(element)
         set_element_lines(node)
         if node.issues:
@@ -685,6 +792,7 @@ class Auditor(object):
             "classification": node.class_text,
             "issue": " + ".join(node.issues),
             "comments": node.comments,
+            "level": node.level,
         })
 
     # ---- circuit ----------------------------------------------------------
@@ -734,6 +842,7 @@ class Auditor(object):
         key = element_id_value(panel.Id)
         node.title = shorten(u"PANEL: " + label)
         node.room = self.rooms.find(panel)
+        node.level = element_level_name(panel)
         node.path = u"{} > {}".format(parent_path, label) if parent_path \
             else label
         try:
@@ -745,7 +854,7 @@ class Auditor(object):
             panel_load = None
         node.lines = [
             shorten(family_type_name(panel)),
-            shorten(u"Room: " + node.room),
+            shorten(u"Room: {}  |  {}".format(node.room, node.level)),
             u"Id {}  |  Total {}".format(key, format_va(panel_load)),
         ]
         if key in self.visited_panels:
@@ -781,36 +890,51 @@ class Auditor(object):
             node.issues.insert(0, "NOT ON A CIRCUIT")
             set_element_lines(node)
             self.add_record(node)
-            by_room.setdefault(node.room, []).append(node)
+            by_room.setdefault((node.level, node.room), []).append(node)
         if not by_room:
             return None
         root = Node("group")
         root.title = "NOT CONNECTED TO ANY PANEL"
         root.lines = ["Elements with a power connector",
                       "that are not on any circuit"]
-        for room in sorted(by_room, key=natural_key):
+        for key in sorted(by_room, key=lambda pair: (
+                level_sort_key(pair[0]), natural_key(pair[1]))):
+            level_name, room = key
             group = Node("group")
             group.title = shorten(u"Room: " + room)
-            group.lines = [u"{} element(s)".format(len(by_room[room]))]
-            group.children = sorted(by_room[room],
+            group.room = room
+            group.level = level_name
+            group.lines = [u"{}  |  {} element(s)".format(
+                level_name, len(by_room[key]))]
+            group.children = sorted(by_room[key],
                                     key=lambda item: natural_key(item.title))
             root.children.append(group)
         return root
 
 
 def annotate(node):
-    """Stores the number of element issues below every node."""
+    """Stores, for every node, the element issues and the elements below
+    it that are on the filtered level (all levels when no filter)."""
     total = 0
+    count = 0
     for child in node.children:
         annotate(child)
         total += child.issue_below
-        if child.kind == "element" and child.issues:
-            total += 1
+        count += child.level_count
+        if child.kind == "element" and level_ok(child):
+            count += 1
+            if child.issues:
+                total += 1
     node.issue_below = total
+    node.level_count = count
     return total
 
 
 def shows(node, issues_only):
+    if node.kind == "element":
+        return level_ok(node) and ((not issues_only) or node.has_issue)
+    if LEVEL_FILTER is not None and node.level_count == 0:
+        return False
     return (not issues_only) or node.has_issue or node.issue_below > 0
 
 
@@ -908,7 +1032,7 @@ KIND_COLOURS = {"panel": "#1f4e9c", "circuit": "#555555",
 
 
 def node_html(node, depth, issues_only):
-    if issues_only and not (node.has_issue or node.subtree_issue_count()):
+    if not shows(node, issues_only):
         return []
     colour = "#c00000" if node.has_issue else KIND_COLOURS[node.kind]
     pad = depth * 22
@@ -920,7 +1044,8 @@ def node_html(node, depth, issues_only):
         link = ""
     details = u""
     if node.kind == "element":
-        details = u" &nbsp;|&nbsp; Room: <b>{}</b> &nbsp;|&nbsp; Load: {} " \
+        details = u" &nbsp;|&nbsp; " + html_escape(node.level) + \
+                  u" &nbsp;|&nbsp; Room: <b>{}</b> &nbsp;|&nbsp; Load: {} " \
                   u"&nbsp;|&nbsp; Class: {}".format(
                       html_escape(node.room), html_escape(node.load_text),
                       html_escape(node.class_text))
@@ -933,7 +1058,7 @@ def node_html(node, depth, issues_only):
                     html_escape(node.class_text))
     elif node.kind == "panel":
         details = u" &nbsp;|&nbsp; Room: {}".format(html_escape(node.room))
-        below = node.subtree_issue_count()
+        below = node.issue_below
         if below:
             details += u" &nbsp;<span style='color:#c00000'>({} element " \
                        u"issue(s) below)</span>".format(below)
@@ -955,18 +1080,20 @@ def node_html(node, depth, issues_only):
 def report(roots, auditor, issues_only):
     output.set_width(1300)
     output.print_md("# {}".format(TITLE))
-    records = auditor.records
+    records = level_records(auditor.records)
     no_load = sum(1 for r in records if "NO LOAD" in r["issue"])
     no_class = sum(1 for r in records
                    if "CLASSIFICATION" in r["issue"])
     not_on = sum(1 for r in records if "NOT ON A CIRCUIT" in r["issue"])
     output.print_md(
-        "**Model:** {}  \n**Date:** {}  \n**Elements checked:** {}  \n"
+        "**Model:** {}  \n**Level:** {}  \n**Date:** {}  \n"
+        "**Elements checked:** {}  \n"
         "**Elements with issues:** {}  \n"
         "- No apparent load: **{}**  \n"
         "- No / unwanted load classification: **{}**  \n"
         "- Not connected to any circuit: **{}**".format(
-            doc.Title, datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+            doc.Title, LEVEL_FILTER or "All levels",
+            datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
             auditor.checked, len(records), no_load, no_class, not_on))
     output.print_md("## Hierarchy")
     if issues_only:
@@ -984,23 +1111,28 @@ def report(roots, auditor, issues_only):
         output.print_md("## Fix list")
         rows = [[r["path"], r["circuit"],
                  output.linkify(r["node"].element.Id, r["name"]),
-                 r["category"], r["room"], r["load"], r["classification"],
-                 r["issue"], r["comments"]] for r in records]
+                 r["category"], r["level"], r["room"], r["load"],
+                 r["classification"], r["issue"], r["comments"]]
+                for r in records]
         output.print_table(
-            rows, columns=["Path", "Circuit", "Element", "Category", "Room",
-                           "Load", "Classification", "Issue", "Comments"])
+            rows, columns=["Path", "Circuit", "Element", "Category", "Level",
+                           "Room", "Load", "Classification", "Issue",
+                           "Comments"])
 
         output.print_md("## Issues per room")
         per_room = {}
         for record in records:
-            per_room.setdefault(record["room"], []).append(record)
+            per_room.setdefault((record["level"], record["room"]),
+                                []).append(record)
         room_rows = []
-        for room in sorted(per_room, key=natural_key):
-            group = per_room[room]
+        for key in sorted(per_room, key=lambda pair: (
+                level_sort_key(pair[0]), natural_key(pair[1]))):
+            group = per_room[key]
             ids = List[DB.ElementId]([r["node"].element.Id for r in group])
-            room_rows.append([room, len(group), output.linkify(
+            room_rows.append([key[0], key[1], len(group), output.linkify(
                 ids, "select {} element(s)".format(len(group)))])
-        output.print_table(room_rows, columns=["Room", "Issues", "Select"])
+        output.print_table(room_rows,
+                           columns=["Level", "Room", "Issues", "Select"])
 
         output.print_md(
             "## How to fix\n"
@@ -1019,8 +1151,8 @@ def export_csv(records):
     path = forms.save_file(file_ext="csv", default_name="load_audit")
     if not path:
         return None
-    columns = ["path", "circuit", "category", "name", "id", "room", "load",
-               "classification", "issue", "comments"]
+    columns = ["path", "circuit", "category", "name", "id", "level", "room",
+               "load", "classification", "issue", "comments"]
     with codecs.open(path, "w", "utf-8-sig") as handle:
         handle.write(u",".join(columns) + u"\r\n")
         for record in records:
@@ -1208,14 +1340,16 @@ def draw_schematic(roots, auditor, issues_only):
 
     with revit.Transaction("Electrical Load Audit - schematic"):
         view = DB.ViewDrafting.Create(doc, drafting_type.Id)
-        view.Name = unique_view_name(u"Load Audit Schematic - {}".format(
+        view.Name = unique_view_name(u"Load Audit Schematic - {}{}".format(
+            LEVEL_FILTER + u" - " if LEVEL_FILTER else u"",
             datetime.datetime.now().strftime("%Y-%m-%d %H%M")))
         view.Scale = VIEW_SCALE
         drawer = Drawer(view)
 
-        records = auditor.records
+        records = level_records(auditor.records)
         header = [
-            u"ELECTRICAL LOAD AUDIT - {}".format(doc.Title),
+            u"ELECTRICAL LOAD AUDIT - {}  -  {}".format(
+                doc.Title, LEVEL_FILTER or u"All levels"),
             u"{}   |   {} elements checked   |   {} with issues".format(
                 datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
                 auditor.checked, len(records)),
@@ -1349,6 +1483,10 @@ PREVIEW_XAML = u"""
         <CheckBox x:Name="chkIssuesOnly" DockPanel.Dock="Left" IsChecked="True"
                   Margin="16,0,0,0" VerticalAlignment="Center"
                   Content="Show only branches with issues"/>
+        <TextBlock DockPanel.Dock="Left" Text="Level" Margin="20,0,8,0"
+                   VerticalAlignment="Center" FontWeight="SemiBold"/>
+        <ComboBox x:Name="cbLevel" DockPanel.Dock="Left" Width="260"
+                  VerticalAlignment="Center"/>
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
           <Border Width="14" Height="10" Background="#EAF1FB" BorderBrush="#1F4E9C" BorderThickness="1.5" CornerRadius="2"/>
           <TextBlock Text="Panel" Margin="5,0,14,0"/>
@@ -1543,12 +1681,14 @@ NODE_STYLE = {
     "group": ("#FFF7E6", "#B7791F", "#7A4B00", "GROUP"),
 }
 ISSUE_STYLE = ("#FFF1F1", "#C00000", "#C00000")
-FIX_COLUMNS = (("Issue", 190), ("Element", 260), ("Room", 170),
+FIX_COLUMNS = (("Issue", 190), ("Element", 260), ("Level", 110),
+               ("Room", 170),
                ("Load", 85), ("Classification", 120), ("Comments", 260),
                ("Circuit", 120), ("Path", 300))
-ROOM_COLUMNS = (("Room", 320), ("Issues", 80), ("No load", 90),
+ROOM_COLUMNS = (("Level", 130), ("Room", 300), ("Issues", 80),
+                ("No load", 90),
                 ("No classification", 130), ("Not on circuit", 120))
-SORT_MODES = ("Hierarchy", "Room", "Issue", "Category", "Element")
+SORT_MODES = ("Hierarchy", "Level", "Room", "Issue", "Category", "Element")
 
 
 def row_grid(values, columns, colour="#1E293B", bold=False):
@@ -1759,10 +1899,14 @@ class PreviewWindow(forms.WPFWindow):
         self.btnWriteComments.Click += self.on_write_comments
         self.btnRemoveComments.Click += self.on_remove_comments
 
+        self.level_names = [None]
+        self.fill_levels()
+        self.fill_summary()
         self.refresh()
         self.fill_fix()
         self.fill_rooms()
         self.on_comment_preview(None, None)
+        self.cbLevel.SelectionChanged += self.on_level
         if not auditor.records:
             self.status(u"No issues found - every element has a load and "
                         u"a classification.")
@@ -1772,7 +1916,7 @@ class PreviewWindow(forms.WPFWindow):
 
     # ---- summary ----------------------------------------------------------
     def fill_summary(self):
-        records = self.auditor.records
+        records = self.records()
         self.txtPanels.Text = str(len(self.auditor.visited_panels))
         self.txtChecked.Text = str(self.auditor.checked)
         self.txtIssues.Text = str(len(records))
@@ -1785,6 +1929,40 @@ class PreviewWindow(forms.WPFWindow):
 
     def status(self, text):
         self.txtStatus.Text = text
+
+    def records(self):
+        """Problem records on the level picked in the Level filter."""
+        return level_records(self.auditor.records)
+
+    def fill_levels(self):
+        found = levels_in(self.roots)
+        self.level_names = [None]
+        total_fixtures = sum(entry[0] for entry in found.values())
+        total_issues = sum(entry[1] for entry in found.values())
+        self.cbLevel.Items.Add(u"All levels   ({} issues / {} fixtures)"
+                               .format(total_issues, total_fixtures))
+        selected = 0
+        for name in sorted(found, key=level_sort_key):
+            fixtures, issues = found[name]
+            self.cbLevel.Items.Add(u"{}   ({} issues / {} fixtures)".format(
+                name, issues, fixtures))
+            self.level_names.append(name)
+            if name == LEVEL_FILTER:
+                selected = len(self.level_names) - 1
+        if selected == 0:
+            set_level_filter(self.roots, None)
+        self.cbLevel.SelectedIndex = selected
+
+    def on_level(self, sender, args):
+        index = max(self.cbLevel.SelectedIndex, 0)
+        set_level_filter(self.roots, self.level_names[index])
+        self.fill_summary()
+        self.refresh()
+        self.fill_fix()
+        self.fill_rooms()
+        self.on_comment_preview(None, None)
+        self.status(u"Level filter: {}".format(
+            self.level_names[index] or u"all levels"))
 
     # ---- tree -------------------------------------------------------------
     def refresh(self):
@@ -2079,7 +2257,8 @@ class PreviewWindow(forms.WPFWindow):
         self.detKind.Foreground = brush(
             ISSUE_STYLE[2] if node.has_issue else style[2])
         self.detTitle.Text = node.title
-        self.detRoom.Text = node.room or u"-"
+        self.detRoom.Text = (u"{}   ({})".format(node.room, node.level)
+                             if node.level else (node.room or u"-"))
         self.detPath.Text = node.path or u"-"
         self.detLoad.Text = node.load_text or u"-"
         self.detClass.Text = node.class_text or u"-"
@@ -2104,9 +2283,12 @@ class PreviewWindow(forms.WPFWindow):
 
     # ---- fix list / rooms --------------------------------------------------
     def sorted_records(self):
-        records = list(self.auditor.records)
+        records = list(self.records())
         mode = self.cbSort.SelectedItem or "Hierarchy"
-        if mode == "Room":
+        if mode == "Level":
+            records.sort(key=lambda r: (level_sort_key(r["level"]),
+                                        natural_key(r["room"])))
+        elif mode == "Room":
             records.sort(key=lambda r: natural_key(r["room"]))
         elif mode == "Issue":
             records.sort(key=lambda r: r["issue"])
@@ -2121,7 +2303,8 @@ class PreviewWindow(forms.WPFWindow):
         for record in self.sorted_records():
             item = ListViewItem()
             item.Content = row_grid(
-                [record["issue"], record["name"], record["room"],
+                [record["issue"], record["name"], record["level"],
+                 record["room"],
                  record["load"], record["classification"],
                  record["comments"], record["circuit"], record["path"]],
                 FIX_COLUMNS)
@@ -2131,13 +2314,15 @@ class PreviewWindow(forms.WPFWindow):
     def fill_rooms(self):
         self.roomList.Items.Clear()
         per_room = {}
-        for record in self.auditor.records:
-            per_room.setdefault(record["room"], []).append(record)
-        for room in sorted(per_room, key=natural_key):
-            group = per_room[room]
+        for record in self.records():
+            per_room.setdefault((record["level"], record["room"]),
+                                []).append(record)
+        for key in sorted(per_room, key=lambda pair: (
+                level_sort_key(pair[0]), natural_key(pair[1]))):
+            group = per_room[key]
             item = ListViewItem()
             item.Content = row_grid([
-                room, len(group),
+                key[0], key[1], len(group),
                 sum(1 for r in group if "NO LOAD" in r["issue"]),
                 sum(1 for r in group if "CLASSIFICATION" in r["issue"]),
                 sum(1 for r in group if "NOT ON A CIRCUIT" in r["issue"]),
@@ -2195,7 +2380,7 @@ class PreviewWindow(forms.WPFWindow):
 
     def on_select_all(self, sender, args):
         self.select_ids([record["node"].element.Id
-                         for record in self.auditor.records],
+                         for record in self.records()],
                         u"problem element")
 
     def on_report(self, sender, args):
@@ -2203,10 +2388,10 @@ class PreviewWindow(forms.WPFWindow):
         self.status(u"Report written to the pyRevit output window.")
 
     def on_csv(self, sender, args):
-        if not self.auditor.records:
+        if not self.records():
             self.status(u"Nothing to export - no issues.")
             return
-        path = export_csv(self.auditor.records)
+        path = export_csv(self.records())
         if path:
             self.status(u"CSV saved: {}".format(path))
 
@@ -2226,10 +2411,11 @@ class PreviewWindow(forms.WPFWindow):
         if scope == COMMENT_SCOPES[1]:
             if self.current is None:
                 return []
-            return issue_nodes_below(self.current)
+            return [node for node in issue_nodes_below(self.current)
+                    if level_ok(node)]
         if scope == COMMENT_SCOPES[2]:
             return [item.Tag["node"] for item in self.fixList.SelectedItems]
-        return [record["node"] for record in self.auditor.records]
+        return [record["node"] for record in self.records()]
 
     def on_comment_preview(self, sender, args):
         targets = self.comment_targets()
@@ -2285,7 +2471,7 @@ class PreviewWindow(forms.WPFWindow):
             self.status(u"The text must start with fixed words (e.g. "
                         u"'LOAD AUDIT:') so the notes can be found again.")
             return
-        hits = [record["node"] for record in self.auditor.records
+        hits = [record["node"] for record in self.records()
                 if prefix in (record["node"].comments or u"")]
         if not hits:
             self.status(u"No fixture has a note starting with '{}'."
@@ -2302,14 +2488,14 @@ class PreviewWindow(forms.WPFWindow):
             removed, u", {} failed".format(failed) if failed else u""))
 
     def on_bulk_fix(self, sender, args):
-        load_issues = [record["node"] for record in self.auditor.records
+        load_issues = [record["node"] for record in self.records()
                        if "NO LOAD" in record["issue"]
                        or "CLASSIFICATION" in record["issue"]]
         if not load_issues:
             self.status(u"No missing loads or classifications to fix.")
             return
-        below = (issue_nodes_below(self.current)
-                 if self.current is not None else [])
+        below = ([node for node in issue_nodes_below(self.current)
+                  if level_ok(node)] if self.current is not None else [])
         selected = [item.Tag["node"] for item in self.fixList.SelectedItems]
         scopes = [(u"All problem fixtures", load_issues),
                   (u"Issues below selected item", below),
@@ -2923,9 +3109,10 @@ def main():
     view = draw_schematic(nodes, auditor, issues_only)
     if view is not None:
         uidoc.ActiveView = view
-        if auditor.records and preview.select_after:
+        if level_records(auditor.records) and preview.select_after:
             uidoc.Selection.SetElementIds(List[DB.ElementId](
-                [record["node"].element.Id for record in auditor.records]))
+                [record["node"].element.Id
+                 for record in level_records(auditor.records)]))
 
 
 main()
