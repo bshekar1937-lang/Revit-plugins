@@ -103,6 +103,12 @@ __doc__ = (
 #   - Comment tokens include {category}, {level} and {mark}; the default
 #     note is "LOAD AUDIT: {category} - {issue} - {room} - {circuit}".
 #
+# Excel export
+#   - "Export Excel..." (footer and Fix list tab) writes a formatted .xlsx
+#     (no Excel needed): Summary, Fix list (current filters + sort, with
+#     empty "Fixed?" / "Remarks" columns for the team), By room and By
+#     family type, frozen header rows and auto-filters.
+#
 # Issue filter / selection
 #   - "Issue" drop-down: All issues / No apparent load / No load
 #     classification / Not on any circuit (counts for the current level).
@@ -697,12 +703,16 @@ ISSUE_FILTERS = (
     (u"NON-STANDARD CLASSIFICATION", u"Not project-standard classification"),
     (u"CLASSIFICATION = OTHER", u"Classification = Other"),
     (u"NOT ON A CIRCUIT", u"Not on any circuit"),
+    (u"*CLASS", u"Any classification issue (none / non-standard / Other)"),
 )
+ANY_CLASS = u"*CLASS"
 
 
 def has_flag(record_or_node, flag):
     issues = (record_or_node.issues if isinstance(record_or_node, Node)
               else record_or_node["issue"].split(u" + "))
+    if flag == ANY_CLASS:
+        return any(u"CLASSIFICATION" in issue for issue in issues)
     return flag in issues
 
 
@@ -712,7 +722,7 @@ def issue_ok(node):
         return False
     if ISSUE_FILTER is None:
         return True
-    return ISSUE_FILTER in node.issues
+    return has_flag(node, ISSUE_FILTER)
 
 
 def level_records(records):
@@ -981,6 +991,8 @@ class Auditor(object):
             "classification": node.class_text,
             "issue": " + ".join(node.issues),
             "comments": node.comments,
+            "mark": node.mark,
+            "panel": node.panel,
             "level": node.level,
         })
 
@@ -1362,6 +1374,227 @@ def report(roots, auditor, issues_only):
             "*Create Power Circuit*, then *Select Panel*.")
 
 
+# =============================================================================
+# Excel (.xlsx) export - written directly (Office Open XML), so Excel does
+# not need to be installed on the machine running Revit.
+# =============================================================================
+_XML_BAD = re.compile(u"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def xml_text(value):
+    text = _XML_BAD.sub(u"", u"{}".format(value if value is not None
+                                          else u""))
+    return (text.replace(u"&", u"&amp;").replace(u"<", u"&lt;")
+            .replace(u">", u"&gt;").replace(u'"', u"&quot;"))
+
+
+def column_letter(index):
+    letters = u""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(65 + rest) + letters
+    return letters
+
+
+def sheet_xml(columns, rows, widths, issue_column=None):
+    """columns: header texts; rows: lists of values (int/float -> number)."""
+    out = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+           u'<worksheet xmlns="http://schemas.openxmlformats.org/'
+           u'spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats'
+           u'.org/officeDocument/2006/relationships">'
+           u'<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" '
+           u'topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+           u'</sheetView></sheetViews><cols>']
+    for index, width in enumerate(widths):
+        out.append(u'<col min="{0}" max="{0}" width="{1}" customWidth="1"/>'
+                   .format(index + 1, width))
+    out.append(u'</cols><sheetData>')
+    for row_index, values in enumerate([columns] + list(rows)):
+        number = row_index + 1
+        out.append(u'<row r="{}">'.format(number))
+        for col_index, value in enumerate(values):
+            ref = u"{}{}".format(column_letter(col_index), number)
+            if row_index == 0:
+                style = 1
+            elif issue_column is not None and col_index == issue_column:
+                style = 2
+            else:
+                style = 0
+            if (row_index > 0 and isinstance(value, (int, float))
+                    and not isinstance(value, bool)):
+                out.append(u'<c r="{}" s="{}"><v>{}</v></c>'.format(
+                    ref, style, value))
+            else:
+                out.append(u'<c r="{}" s="{}" t="inlineStr"><is><t '
+                           u'xml:space="preserve">{}</t></is></c>'.format(
+                               ref, style, xml_text(value)))
+        out.append(u'</row>')
+    out.append(u'</sheetData>')
+    if rows:
+        out.append(u'<autoFilter ref="A1:{}{}"/>'.format(
+            column_letter(len(columns) - 1), len(rows) + 1))
+    out.append(u'</worksheet>')
+    return u"".join(out)
+
+
+XLSX_STYLES = (
+    u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    u'<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/'
+    u'2006/main"><fonts count="3"><font><sz val="10"/><name val="Calibri"/>'
+    u'</font><font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name '
+    u'val="Calibri"/></font><font><b/><sz val="10"/><color rgb="FFC00000"/>'
+    u'<name val="Calibri"/></font></fonts><fills count="3"><fill>'
+    u'<patternFill patternType="none"/></fill><fill><patternFill '
+    u'patternType="gray125"/></fill><fill><patternFill patternType="solid">'
+    u'<fgColor rgb="FF1F4E9C"/><bgColor indexed="64"/></patternFill></fill>'
+    u'</fills><borders count="1"><border><left/><right/><top/><bottom/>'
+    u'<diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0"'
+    u' fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs '
+    u'count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" '
+    u'xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" '
+    u'xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="0" fontId="2" '
+    u'fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+    u'<cellStyles count="1"><cellStyle name="Normal" xfId="0" '
+    u'builtinId="0"/></cellStyles></styleSheet>')
+
+
+def write_xlsx(path, sheets):
+    """sheets: [(name, columns, rows, widths, issue_column_or_None)]"""
+    import zipfile
+    count = len(sheets)
+    types = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             u'<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
+             u'content-types"><Default Extension="rels" ContentType='
+             u'"application/vnd.openxmlformats-package.relationships+xml"/>'
+             u'<Default Extension="xml" ContentType="application/xml"/>'
+             u'<Override PartName="/xl/workbook.xml" ContentType="application/'
+             u'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"'
+             u'/><Override PartName="/xl/styles.xml" ContentType="application/'
+             u'vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>']
+    workbook = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                u'<workbook xmlns="http://schemas.openxmlformats.org/'
+                u'spreadsheetml/2006/main" xmlns:r="http://schemas.'
+                u'openxmlformats.org/officeDocument/2006/relationships">'
+                u'<sheets>']
+    rels = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            u'<Relationships xmlns="http://schemas.openxmlformats.org/'
+            u'package/2006/relationships">']
+    used = set()
+    archive = zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED)
+    try:
+        for index, (name, columns, rows, widths, issue_column) in \
+                enumerate(sheets):
+            number = index + 1
+            clean = re.sub(u"[\\[\\]:*?/\\\\]", u"-", name)[:31] or \
+                u"Sheet{}".format(number)
+            while clean in used:
+                clean = clean[:28] + u"_{}".format(number)
+            used.add(clean)
+            types.append(u'<Override PartName="/xl/worksheets/sheet{}.xml" '
+                         u'ContentType="application/vnd.openxmlformats-'
+                         u'officedocument.spreadsheetml.worksheet+xml"/>'
+                         .format(number))
+            workbook.append(u'<sheet name="{}" sheetId="{}" r:id="rId{}"/>'
+                            .format(xml_text(clean), number, number))
+            rels.append(u'<Relationship Id="rId{0}" Type="http://schemas.'
+                        u'openxmlformats.org/officeDocument/2006/'
+                        u'relationships/worksheet" Target="worksheets/'
+                        u'sheet{0}.xml"/>'.format(number))
+            archive.writestr(
+                "xl/worksheets/sheet{}.xml".format(number),
+                sheet_xml(columns, rows, widths, issue_column)
+                .encode("utf-8"))
+        types.append(u'</Types>')
+        workbook.append(u'</sheets></workbook>')
+        rels.append(u'<Relationship Id="rId{}" Type="http://schemas.'
+                    u'openxmlformats.org/officeDocument/2006/relationships/'
+                    u'styles" Target="styles.xml"/></Relationships>'
+                    .format(count + 1))
+        archive.writestr("[Content_Types].xml",
+                         u"".join(types).encode("utf-8"))
+        archive.writestr("_rels/.rels", (
+            u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            u'<Relationships xmlns="http://schemas.openxmlformats.org/'
+            u'package/2006/relationships"><Relationship Id="rId1" Type='
+            u'"http://schemas.openxmlformats.org/officeDocument/2006/'
+            u'relationships/officeDocument" Target="xl/workbook.xml"/>'
+            u'</Relationships>').encode("utf-8"))
+        archive.writestr("xl/workbook.xml",
+                         u"".join(workbook).encode("utf-8"))
+        archive.writestr("xl/_rels/workbook.xml.rels",
+                         u"".join(rels).encode("utf-8"))
+        archive.writestr("xl/styles.xml", XLSX_STYLES.encode("utf-8"))
+    finally:
+        archive.close()
+
+
+def export_excel(path, records, auditor):
+    """Fix list (as filtered / sorted in the panel) + summary sheets."""
+    fix_columns = [u"Issue", u"Category", u"Family : Type", u"Element Id",
+                   u"Mark", u"Level", u"Room", u"Load", u"Classification",
+                   u"Comments", u"Circuit", u"Panel", u"Path", u"Fixed?",
+                   u"Remarks"]
+    fix_rows = [[r["issue"], r["category"], r["name"], int(r["id"]),
+                 r.get("mark", u""), r.get("level", u""), r["room"],
+                 r["load"], r["classification"], r["comments"],
+                 r["circuit"], r.get("panel", u""), r["path"], u"", u""]
+                for r in records]
+    fix_widths = [30, 20, 48, 12, 10, 12, 30, 12, 26, 36, 22, 16, 40, 9, 30]
+
+    def count(group, flag):
+        return sum(1 for r in group if has_flag(r, flag))
+
+    flags = [flag for flag, _label in ISSUE_FILTERS
+             if flag is not None and flag != ANY_CLASS]
+    labels = dict(ISSUE_FILTERS)
+
+    summary_rows = [
+        [u"Model", doc.Title],
+        [u"Exported", datetime.datetime.now().strftime("%Y-%m-%d %H:%M")],
+        [u"Filters", filter_label()],
+        [u"Approved classification prefix", approved_label()
+         if APPROVED_PREFIXES else u"(check off)"],
+        [u"Elements checked (whole audit)", auditor.checked],
+        [u"Problem elements in this export", len(records)],
+    ] + [[labels[flag], count(records, flag)] for flag in flags]
+
+    per_room = {}
+    for record in records:
+        per_room.setdefault((record.get("level", u""), record["room"]),
+                            []).append(record)
+    room_rows = []
+    for key in sorted(per_room, key=lambda pair: (
+            level_sort_key(pair[0]), natural_key(pair[1]))):
+        group = per_room[key]
+        room_rows.append([key[0], key[1], len(group)]
+                         + [count(group, flag) for flag in flags])
+
+    per_type = {}
+    for record in records:
+        per_type.setdefault((record["category"], record["name"]),
+                            []).append(record)
+    type_rows = []
+    for key in sorted(per_type, key=lambda pair: (
+            pair[0], natural_key(pair[1]))):
+        group = per_type[key]
+        classes = sorted(set(r["classification"] for r in group))
+        type_rows.append([key[0], key[1], len(group)]
+                         + [count(group, flag) for flag in flags]
+                         + [u", ".join(classes)])
+
+    flag_headers = [labels[flag] for flag in flags]
+    write_xlsx(path, [
+        (u"Summary", [u"Item", u"Value"], summary_rows, [40, 60], None),
+        (u"Fix list", fix_columns, fix_rows, fix_widths, 0),
+        (u"By room", [u"Level", u"Room", u"Issues"] + flag_headers,
+         room_rows, [14, 40, 9] + [18] * len(flags), None),
+        (u"By family type", [u"Category", u"Family : Type", u"Fixtures"]
+         + flag_headers + [u"Current classification(s)"], type_rows,
+         [20, 50, 9] + [18] * len(flags) + [40], None),
+    ])
+
+
 def export_csv(records):
     path = forms.save_file(file_ext="csv", default_name="load_audit")
     if not path:
@@ -1728,6 +1961,10 @@ PREVIEW_XAML = u"""
                    VerticalAlignment="Center" FontWeight="SemiBold"/>
         <ComboBox x:Name="cbIssue" DockPanel.Dock="Left" Width="230"
                   VerticalAlignment="Center"/>
+        <CheckBox x:Name="chkAutoSelect" DockPanel.Dock="Left" IsChecked="True"
+                  Margin="12,0,0,0" VerticalAlignment="Center"
+                  Content="Auto-select in Revit"
+                  ToolTip="Changing Level / Category / Issue or clicking a card selects the matching elements in Revit"/>
         <Button x:Name="btnSelectFiltered" DockPanel.Dock="Left" Style="{StaticResource Btn}"
                 Margin="8,0,0,0" Padding="10,3" Content="Select these in Revit"
                 ToolTip="Selects every element matching the Level and Issue filters"/>
@@ -1913,6 +2150,8 @@ PREVIEW_XAML = u"""
                 <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="6">
                   <TextBlock Text="Sort by" VerticalAlignment="Center" Margin="0,0,8,0"/>
                   <ComboBox x:Name="cbSort" Width="160"/>
+                  <Button x:Name="btnExcel2" Style="{StaticResource Btn}" Margin="12,0,0,0" Padding="10,3"
+                          Background="#E8F5E9" BorderBrush="#16A34A" Content="Export Excel..."/>
                   <TextBlock Text="Double-click a row to zoom to the element"
                              Foreground="#94A3B8" VerticalAlignment="Center" Margin="12,0,0,0"/>
                 </StackPanel>
@@ -1941,6 +2180,10 @@ PREVIEW_XAML = u"""
               Content="Fix loads in bulk..."/>
       <Button x:Name="btnSelectAll" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Select filtered problem elements"/>
       <Button x:Name="btnReport" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Report to output window"/>
+      <Button x:Name="btnExcel" DockPanel.Dock="Left" Style="{StaticResource Btn}"
+              Background="#E8F5E9" BorderBrush="#16A34A" FontWeight="SemiBold"
+              Content="Export Excel..."
+              ToolTip="Fix list (current filters and sort) + summary, rooms and family types as a formatted .xlsx"/>
       <Button x:Name="btnCsv" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Export CSV..."/>
       <TextBlock x:Name="txtStatus" DockPanel.Dock="Left" VerticalAlignment="Center"
                  Foreground="#64748B" Margin="8,0,0,0"/>
@@ -2309,6 +2552,8 @@ class PreviewWindow(forms.WPFWindow):
         self.btnSelectAll.Click += self.on_select_all
         self.btnReport.Click += self.on_report
         self.btnCsv.Click += self.on_csv
+        self.btnExcel.Click += self.on_excel
+        self.btnExcel2.Click += self.on_excel
         self.btnDraw.Click += self.on_draw
         self.btnBulkFix.Click += self.on_bulk_fix
         self.btnRerun.Click += self.on_rerun
@@ -2507,6 +2752,8 @@ class PreviewWindow(forms.WPFWindow):
         self.on_comment_preview(None, None)
         self.status(u"Showing: {}  -  {} problem element(s)".format(
             filter_label(), len(self.records())))
+        if self.chkAutoSelect.IsChecked == True:
+            self.on_select_all(None, None)
 
     def on_level(self, sender, args):
         if self.loading:
@@ -2579,7 +2826,8 @@ class PreviewWindow(forms.WPFWindow):
                 self.cbIssue.SelectedIndex = index      # runs on_issue
             else:
                 self.on_issue(None, None)
-            self.on_select_all(None, None)
+            if self.chkAutoSelect.IsChecked != True:
+                self.on_select_all(None, None)
         return handler
 
     # ---- tree -------------------------------------------------------------
@@ -2973,6 +3221,7 @@ class PreviewWindow(forms.WPFWindow):
     # ---- Revit actions ----------------------------------------------------
     def select_ids(self, ids, what=u"element"):
         if not ids:
+            self.status(u"Nothing to select with the current filters.")
             return
         ids = list(ids)
 
@@ -3013,6 +3262,30 @@ class PreviewWindow(forms.WPFWindow):
     def on_report(self, sender, args):
         report(self.roots, self.auditor, self.issues_only)
         self.status(u"Report written to the pyRevit output window.")
+
+    def on_excel(self, sender, args):
+        records = self.sorted_records()
+        if not records:
+            self.status(u"Nothing to export - no issues with these filters.")
+            return
+        path = forms.save_file(
+            file_ext="xlsx", default_name=u"Load audit {}".format(
+                datetime.datetime.now().strftime("%Y-%m-%d %H%M")))
+        if not path:
+            return
+        try:
+            export_excel(path, records, self.auditor)
+        except Exception as error:
+            forms.alert(u"Could not write the Excel file:\n{}".format(error),
+                        title=TITLE)
+            return
+        self.status(u"Excel saved: {}".format(path))
+        if forms.alert(u"Excel file saved:\n{}\n\nOpen it now?".format(path),
+                       title=TITLE, yes=True, no=True):
+            try:
+                System.Diagnostics.Process.Start(path)
+            except Exception as error:
+                self.status(u"Saved, but could not open it: {}".format(error))
 
     def on_csv(self, sender, args):
         if not self.records():
