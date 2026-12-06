@@ -93,6 +93,14 @@ __doc__ = (
 #     instance text parameter (group Electrical) on those categories if the
 #     project does not have it - taken from the current shared parameter
 #     file when it is defined there, otherwise from a small file of its own.
+#     Different classifications per fixture (e.g. Electrical Fixtures):
+#     pick "= Each fixture's own JAC_EL_Load Classsification value" in step
+#     3 - every fixture's connector gets the classification named in its own
+#     parameter (missing classifications are created; per family type when
+#     all its fixtures agree, per instance when they differ). Or use "Fix
+#     loads in bulk" (a classification per type / instance row): "Fill class
+#     from JAC_EL parameter" pre-fills the rows and "Also fill JAC_EL_Load
+#     Classsification" writes the parameter with what you pick.
 #   - "3D view on click": clicking one element (tree, schematic, 3D preview,
 #     fix list) opens a "Load Audit 3D - Element" view in Revit, section-boxed
 #     tightly around just that element (ELEMENT_3D_PAD_MM), the element in
@@ -4377,6 +4385,8 @@ FIX_XAML = u"""
         <Button x:Name="btnApplyAllForce" Content="Apply to all rows" Padding="10,4" Margin="0,0,8,0" Background="White"/>
         <Button x:Name="btnFromComments" Content="Fill load from Comments" Padding="10,4" Background="White"
                 ToolTip="Reads values such as '1.2 kW', '150 VA' or '60W' from the fixtures' Comments (kW is taken as kVA)"/>
+        <Button x:Name="btnFromJac" Content="Fill class from JAC_EL parameter" Padding="10,4" Margin="8,0,0,0" Background="White"
+                ToolTip="Pre-selects each row's classification from the fixtures' own JAC_EL_Load Classsification value"/>
       </WrapPanel>
     </Border>
 
@@ -4389,6 +4399,9 @@ FIX_XAML = u"""
     </Border>
 
     <DockPanel Grid.Row="4" Margin="0,10,0,0" LastChildFill="False">
+      <CheckBox x:Name="chkJac" DockPanel.Dock="Left" IsChecked="True" VerticalAlignment="Center" Margin="0,0,16,0"
+                Content="Also fill JAC_EL_Load Classsification parameter"
+                ToolTip="Writes the chosen classification name into the project parameter too (created if missing)"/>
       <TextBlock x:Name="txtInfo" DockPanel.Dock="Left" VerticalAlignment="Center" Foreground="#64748B"/>
       <Button x:Name="btnCancel" DockPanel.Dock="Right" Content="Cancel" Padding="14,6" Background="White"/>
       <Button x:Name="btnApply" DockPanel.Dock="Right" Content="Fix loads" Padding="14,6" Margin="0,0,8,0"
@@ -4433,6 +4446,7 @@ class BulkFixWindow(forms.WPFWindow):
         self.btnApplyAll.Click += lambda s, a: self.apply_all(False)
         self.btnApplyAllForce.Click += lambda s, a: self.apply_all(True)
         self.btnFromComments.Click += self.on_from_comments
+        self.btnFromJac.Click += self.on_from_jac
         self.btnApply.Click += self.on_apply
         self.btnCancel.Click += lambda s, a: self.Close()
         self.cbScope.SelectedIndex = default_scope
@@ -4525,6 +4539,36 @@ class BulkFixWindow(forms.WPFWindow):
         self.txtInfo.Text = u"Load read from Comments for {} type(s).".format(
             filled)
 
+    def on_from_jac(self, sender, args):
+        index = dict((name.strip().lower(), i + 1)
+                     for i, (name, _id) in enumerate(self.classes))
+        filled = 0
+        mixed = 0
+        unknown = set()
+        for row in self.rows:
+            values = set(jac_value(node.element) for node in row.nodes)
+            values.discard(u"")
+            if len(values) != 1:
+                mixed += 1 if len(values) > 1 else 0
+                continue
+            value = values.pop()
+            position = index.get(value.lower())
+            if position is None:
+                unknown.add(value)
+                continue
+            row.class_box.SelectedIndex = position
+            filled += 1
+        text = u"Classification from JAC_EL parameter: {} row(s).".format(
+            filled)
+        if mixed:
+            text += (u"  {} type row(s) have different values per fixture - "
+                     u"switch 'Write to' to Each instance.".format(mixed))
+        if unknown:
+            text += (u"  Not in the project: {} - create them with 'Assign "
+                     u"classification' (own value option).".format(
+                         u", ".join(sorted(unknown))))
+        self.txtInfo.Text = text
+
     def on_apply(self, sender, args):
         plan = []
         for row in self.rows:
@@ -4547,7 +4591,8 @@ class BulkFixWindow(forms.WPFWindow):
             if load is None and class_id is None:
                 continue
             plan.append({"row": row, "load": load, "class_id": class_id,
-                         "instance": row.instance})
+                         "instance": row.instance,
+                         "jac": self.chkJac.IsChecked == True})
         if not plan:
             forms.alert(u"Enter a load and / or pick a classification for "
                         u"at least one row.", title=TITLE)
@@ -4770,6 +4815,7 @@ def apply_bulk_fix(plan):
 
     done_types = 0
     done_fixtures = 0
+    jac_ok = set()
     with revit.Transaction("Electrical Load Audit - bulk load fix"):
         for item in plan:
             row = item["row"]
@@ -4804,6 +4850,7 @@ def apply_bulk_fix(plan):
             else:
                 done_types += 1
                 done_fixtures += len(row.nodes)
+                jac_ok.add(row.label)
                 parts = []
                 if item["load"] is not None:
                     parts.append(format_va(item["load"]))
@@ -4814,6 +4861,17 @@ def apply_bulk_fix(plan):
     summary = (u"{} type(s) fixed ({} problem fixtures), {} family(ies) "
                u"linked and reloaded.".format(done_types, done_fixtures,
                                               reloaded))
+    jac_pairs = []
+    for item in plan:
+        if item.get("jac") and item["class_id"] is not None and \
+                item["row"].label in jac_ok:
+            classification = doc.GetElement(item["class_id"])
+            jac_pairs.extend((node.element, classification)
+                             for node in item["row"].nodes)
+    if jac_pairs:
+        written = write_jac_values(jac_pairs, results)
+        summary += u" '{}' filled on {} element(s).".format(JAC_PARAM_NAME,
+                                                          written)
     return summary, results
 
 
@@ -4836,6 +4894,8 @@ ASSIGN_SCOPES = (
     u"Only elements with a classification issue (current filters)",
 )
 NEW_CLASS_LABEL = u"+ Create a new load classification..."
+SYNC_CLASS_LABEL = (u"= Each fixture's own JAC_EL_Load Classsification value "
+                    u"(different per fixture - sets the connector to match)")
 WRITE_CONNECTOR = (u"Connector Load Classification (Revit electrical - "
                    u"per family type, families are linked + reloaded)")
 WRITE_PARAMETER = (u"Parameter '{}' (as in Properties - created if the "
@@ -4885,12 +4945,15 @@ def ask_assign_class(owner=None):
         return None
     names = [name for name, _id in project_classifications()]
     choice = forms.SelectFromList.show(
-        [NEW_CLASS_LABEL] + names,
+        [SYNC_CLASS_LABEL, NEW_CLASS_LABEL] + names,
         title=u"Assign classification - 3/4  Load classification",
-        button_name=u"Next", multiselect=False, width=460, height=520)
+        button_name=u"Next", multiselect=False, width=640, height=520)
     if not choice:
         return None
-    if choice == NEW_CLASS_LABEL:
+    sync = choice == SYNC_CLASS_LABEL
+    if sync:
+        writes = [WRITE_CONNECTOR]
+    elif choice == NEW_CLASS_LABEL:
         default = u"JAC_EL_Lighting" if picked == [u"Lighting Fixtures"] \
             else u"JAC_EL_"
         choice = forms.ask_for_string(
@@ -4900,14 +4963,16 @@ def ask_assign_class(owner=None):
         if not choice or not choice.strip():
             return None
         choice = choice.strip()
-    writes = forms.SelectFromList.show(
-        [WRITE_CONNECTOR, WRITE_PARAMETER],
-        title=u"Assign classification - 4/4  Write to (tick both = "
-        u"recommended)", button_name=u"Assign", multiselect=True,
-        width=700, height=260)
+    if not sync:
+        writes = forms.SelectFromList.show(
+            [WRITE_CONNECTOR, WRITE_PARAMETER],
+            title=u"Assign classification - 4/4  Write to (tick both = "
+            u"recommended)", button_name=u"Assign", multiselect=True,
+            width=700, height=260)
     if not writes:
         return None
-    if APPROVED_PREFIXES and not is_approved_class(choice) and not \
+    if not sync and APPROVED_PREFIXES and not is_approved_class(choice) \
+            and not \
             forms.alert(u"'{}' does not start with {} - assign it anyway?"
                         .format(choice, approved_label()), title=TITLE,
                         yes=True, no=True):
@@ -4932,7 +4997,7 @@ def ask_assign_class(owner=None):
                      if "CLASSIFICATION" in record["issue"]]
         allowed = set(element_id_value(n.element.Id) for n in nodes)
     return {"categories": categories, "category_labels": picked,
-            "allowed": allowed, "class_name": choice,
+            "allowed": allowed, "class_name": choice, "sync": sync,
             "connector": WRITE_CONNECTOR in writes,
             "parameter": WRITE_PARAMETER in writes}
 
@@ -5074,6 +5139,75 @@ def ensure_jac_parameter(category_names, results):
     return definition.Name
 
 
+def jac_value(element):
+    """Text of the element's JAC_EL_Load Classification parameter."""
+    parameter = jac_parameter(element)
+    if parameter is None or not parameter.HasValue:
+        return u""
+    try:
+        if parameter.StorageType == DB.StorageType.ElementId:
+            item = doc.GetElement(parameter.AsElementId())
+            return item.Name.strip() if item is not None else u""
+        return (parameter.AsString() or parameter.AsValueString()
+                or u"").strip()
+    except Exception:
+        return u""
+
+
+def bic_name(element):
+    try:
+        return str(System.Enum.ToObject(
+            DB.BuiltInCategory, element_id_value(element.Category.Id)))
+    except Exception:
+        return None
+
+
+def write_jac_values(pairs, results):
+    """pairs: [(element, classification)]. Creates the project parameter on
+    the elements' categories when needed. Returns how many were set."""
+    if not pairs:
+        return 0
+    done = 0
+    failed = 0
+    done_types = set()
+    with revit.Transaction("Electrical Load Audit - JAC_EL parameter"):
+        missing = [e for e, _c in pairs if jac_parameter(e) is None]
+        if missing:
+            names = sorted(set(n for n in (bic_name(e) for e in missing)
+                               if n))
+            try:
+                ensure_jac_parameter(names, results)
+                doc.Regenerate()
+            except Exception as error:
+                results.append(u"FAILED  parameter '{}': {}".format(
+                    JAC_PARAM_NAME, error))
+        for element, classification in pairs:
+            parameter = jac_parameter(element)
+            if parameter is None or parameter.IsReadOnly:
+                failed += 1
+                continue
+            if parameter.Element.Id != element.Id:
+                # Type parameter: once per type is enough.
+                key = (element_id_value(parameter.Element.Id),
+                       element_id_value(classification.Id))
+                if key in done_types:
+                    done += 1
+                    continue
+                done_types.add(key)
+            try:
+                set_jac_parameter(parameter, classification)
+                done += 1
+            except Exception as error:
+                failed += 1
+                if failed <= 20:
+                    results.append(u"FAILED  {} [Id {}]: {}".format(
+                        element.Name, element_id_value(element.Id), error))
+    if failed:
+        results.append(u"FAILED  {} element(s): JAC_EL parameter missing or "
+                       u"read-only".format(failed))
+    return done
+
+
 def set_jac_parameter(parameter, classification):
     storage = parameter.StorageType
     if storage == DB.StorageType.String:
@@ -5091,6 +5225,8 @@ def apply_assign_class(request):
     if not targets:
         return u"No elements found for {}.".format(
             u", ".join(request["category_labels"])), results
+    if request.get("sync"):
+        return apply_sync_class(request, targets, results)
 
     # 1. Classification (created when missing).
     classification = find_classification(request["class_name"])
@@ -5124,45 +5260,92 @@ def apply_assign_class(request):
     # 3. Project parameter JAC_EL_Load Classsification.
     parameter_done = 0
     if request["parameter"]:
-        with revit.Transaction("Electrical Load Audit - JAC_EL parameter"):
-            missing = [e for e in targets if jac_parameter(e) is None]
-            if missing:
-                try:
-                    ensure_jac_parameter(request["categories"], results)
-                    doc.Regenerate()
-                except Exception as error:
-                    results.append(u"FAILED  parameter '{}': {}".format(
-                        JAC_PARAM_NAME, error))
-            failed = 0
-            done_types = set()
-            for element in targets:
-                parameter = jac_parameter(element)
-                if parameter is None or parameter.IsReadOnly:
-                    failed += 1
-                    continue
-                if parameter.Element.Id != element.Id:
-                    # Type parameter: once per type is enough.
-                    key = element_id_value(parameter.Element.Id)
-                    if key in done_types:
-                        parameter_done += 1
-                        continue
-                    done_types.add(key)
-                try:
-                    set_jac_parameter(parameter, classification)
-                    parameter_done += 1
-                except Exception as error:
-                    failed += 1
-                    if failed <= 20:
-                        results.append(u"FAILED  {} [Id {}]: {}".format(
-                            element.Name, element_id_value(element.Id),
-                            error))
-            if failed:
-                results.append(u"FAILED  {} element(s): parameter missing or "
-                               u"read-only".format(failed))
+        parameter_done = write_jac_values(
+            [(element, classification) for element in targets], results)
     summary = (u"'{}' assigned to {} - {} element(s) found: connector set on "
                u"{}, parameter set on {}.".format(
                    classification.Name, u", ".join(request["category_labels"]),
                    len(targets), connector_done, parameter_done))
+    return summary, results
+
+
+def apply_sync_class(request, targets, results):
+    """Connector classification = each fixture's own JAC_EL value."""
+    with_value = []
+    no_value = 0
+    for element in targets:
+        value = jac_value(element)
+        if value:
+            with_value.append((element, value))
+        else:
+            no_value += 1
+    if no_value:
+        results.append(u"SKIPPED {} element(s) with an empty '{}' - give them "
+                       u"a value or use one classification for them".format(
+                           no_value, JAC_PARAM_NAME))
+    # Classifications named in the parameters (created when missing).
+    by_name = {}
+    created = []
+    for _element, value in with_value:
+        key = value.lower()
+        if key in by_name:
+            continue
+        by_name[key] = find_classification(value)
+    missing = [name for name, item in by_name.items() if item is None]
+    if missing:
+        originals = {}
+        for _element, value in with_value:
+            originals.setdefault(value.lower(), value)
+        with revit.Transaction("Electrical Load Audit - new classifications"):
+            for key in missing:
+                by_name[key] = ElectricalLoadClassification.Create(
+                    doc, originals[key])
+                created.append(originals[key])
+        for name in sorted(created):
+            results.append(u"OK      load classification '{}' created{}"
+                           .format(name, u"" if is_approved_class(name) else
+                                   u"  (not {})".format(approved_label())))
+    # Per family type when all its fixtures agree, else per instance.
+    by_type = {}
+    for element, value in with_value:
+        if not power_connectors(element):
+            continue
+        try:
+            symbol = element.Symbol
+        except Exception:
+            continue
+        by_type.setdefault(element_id_value(symbol.Id),
+                           (symbol, []))[1].append((element, value.lower()))
+    plan = []
+    for symbol, members in by_type.values():
+        values = set(value for _e, value in members)
+        if len(values) == 1:
+            row = FixRow(symbol, False)
+            row.nodes = [AssignNode(e) for e, _v in members]
+            plan.append({"row": row, "load": None, "instance": False,
+                         "class_id": by_name[values.pop()].Id})
+        else:
+            for element, value in members:
+                row = FixRow(symbol, True)
+                row.nodes = [AssignNode(element)]
+                plan.append({"row": row, "load": None, "instance": True,
+                             "class_id": by_name[value].Id})
+    skipped = len(with_value) - sum(len(i["row"].nodes) for i in plan)
+    if skipped:
+        results.append(u"SKIPPED {} element(s) without a power connector"
+                       .format(skipped))
+    done = 0
+    if plan:
+        _summary, lines = apply_bulk_fix(plan)
+        results.extend(lines)
+        ok_labels = set(line[8:].split(u"  ->  ")[0] for line in lines
+                        if line.startswith("OK"))
+        done = sum(len(i["row"].nodes) for i in plan
+                   if i["row"].label in ok_labels)
+    summary = (u"Connector classification synced from '{}' on {} of {} "
+               u"element(s) ({} classification(s) used, {} created).".format(
+                   JAC_PARAM_NAME, done, len(targets), len(by_name),
+                   len(created)))
     return summary, results
 
 
