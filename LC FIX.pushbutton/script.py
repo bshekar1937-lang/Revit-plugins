@@ -1,39 +1,24 @@
 # -*- coding: utf-8 -*-
-"""LC FIX - Load Classification fixer (pyRevit, Revit 2022-2026).
+"""LC FIX - JAC_EL Load Classification fixer (pyRevit, Revit 2022-2026).
 
-A separate tool, just for load classifications, in two steps:
+Very simple, in three steps:
 
-STEP 1 - PARAMETER
-  Finds every family type of the chosen categories (Lighting Fixtures,
-  Electrical Fixtures, Electrical Equipment, ...) that does NOT have the
-  'JAC_EL_Load Classsification' parameter as an INSTANCE parameter:
-    - PARAMETER MISSING : the type has no such parameter at all
-    - PARAMETER IS TYPE : it exists, but as a type parameter
-  "Add parameter (instance)" binds it as an instance project parameter
-  (group Electrical) to the categories, re-using the GUID of a shared
-  parameter already in the model / in the current shared parameter file so
-  no duplicate appears. "Convert TYPE -> INSTANCE" changes a type project
-  parameter binding to instance, or opens the families that have it as a
-  type family parameter, makes it instance and loads them back.
+  START  Pick the fixture categories. If the parameter
+         'JAC_EL_Load Classification' is missing on some fixtures or is a
+         TYPE parameter, the tool offers to fix it first: it is added as an
+         INSTANCE parameter (group Electrical) and type parameters are made
+         instance - every fixture keeps the value it had.
+  1      Left list: every value now in the parameter, with counts
+         (<empty> and non-JAC_EL values in red, JAC_EL values in green).
+         Click one.
+  2      The fixtures with that value are listed (Category / Level /
+         search filters). Click a row to see it in Revit.
+  3      Pick the JAC_EL classification and "Apply to ALL listed" (or to
+         the selected rows). "Also set the Revit connector" writes the same
+         classification to the power connector. "Fill from other
+         parameter..." copies values from another classification parameter.
 
-STEP 2 - CLASSIFICATION
-  Every fixture is listed with level, room, panel / circuit, family / type,
-  the parameter value and the power connector's Load Classification.
-  Flags: NO CLASSIFICATION, NOT JAC_EL (parameter or connector), CONNECTOR
-  <> PARAMETER. Filters: Level, Category, Family, Type, Panel, Status and a
-  search box; clickable status cards. Pick a classification (JAC_EL first,
-  "New..." creates one) and:
-    - Assign to selected rows / Assign to all filtered rows
-    - Connector <- parameter : connector = the fixture's own JAC_EL value
-    - Parameter <- connector : parameter = the connector's JAC_EL value
-  Each writes the parameter and / or the connector Load Classification
-  (families whose connector is not linked yet are linked to an INSTANCE
-  parameter 'Load Classification' and loaded back; a family linked to a
-  TYPE parameter is written on the type and reported).
-
-The panel floats: Revit keeps working while it is open. Clicking a row
-selects + zooms to the fixture in Revit. Export Excel writes the filtered
-list.
+The window floats: Revit keeps working while it is open.
 
 INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
               script.py     (this file)
@@ -62,8 +47,8 @@ clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 clr.AddReference("WindowsFormsIntegration")
 from System.Windows import SystemParameters, Thickness  # noqa: E402
-from System.Windows.Controls import Button, TextBlock  # noqa: E402
-from System.Windows.Input import Cursors, Mouse  # noqa: E402
+from System.Windows.Controls import TextBlock  # noqa: E402
+from System.Windows.Input import Mouse  # noqa: E402
 from System.Windows.Media import BrushConverter  # noqa: E402
 
 doc = revit.doc
@@ -71,7 +56,8 @@ uidoc = revit.uidoc
 output = script.get_output()
 
 TITLE = u"Load Classification Fix"
-JAC_PARAM_NAME = u"JAC_EL_Load Classsification"   # spelling used in the model
+JAC_PARAM_NAME = u"JAC_EL_Load Classification"   # name of the parameter
+# (an existing "JAC_EL_Load Class..." parameter of any spelling is used as is)
 JAC_PARAM_PATTERN = re.compile(r"^\s*jac[\s_-]*el[\s_-]*load[\s_-]*clas+if",
                                re.IGNORECASE)
 APPROVED_PREFIXES = [u"JAC_EL"]
@@ -1439,193 +1425,120 @@ def safe(handler):
 XAML = u"""
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="LC FIX - Load Classification Fix" Width="1500" Height="900"
-        MinWidth="1000" MinHeight="600" WindowStartupLocation="CenterScreen"
-        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
+        Title="LC FIX - JAC_EL Load Classification" Width="1400" Height="860"
+        MinWidth="950" MinHeight="560" WindowStartupLocation="CenterScreen"
+        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="13"
         Foreground="#1E293B" UseLayoutRounding="True">
   <Window.Resources>
-    <Style x:Key="Card" TargetType="Border">
-      <Setter Property="Background" Value="White"/>
-      <Setter Property="BorderBrush" Value="#E2E8F0"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="8"/>
-      <Setter Property="Padding" Value="12,10"/>
-      <Setter Property="Margin" Value="0,0,0,8"/>
-    </Style>
     <Style x:Key="Btn" TargetType="Button">
-      <Setter Property="Padding" Value="10,4"/>
-      <Setter Property="Margin" Value="0,0,6,6"/>
+      <Setter Property="Padding" Value="12,5"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
       <Setter Property="Background" Value="White"/>
       <Setter Property="BorderBrush" Value="#CBD5E1"/>
-    </Style>
-    <Style x:Key="Head" TargetType="TextBlock">
-      <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="FontSize" Value="13"/>
-      <Setter Property="Margin" Value="0,0,0,6"/>
     </Style>
   </Window.Resources>
   <Grid Margin="12">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
-      <RowDefinition Height="Auto"/>
       <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
 
-    <!-- STEP 1 -->
-    <Border Grid.Row="0" Style="{StaticResource Card}" Background="#FFFBEB" BorderBrush="#F59E0B">
+    <!-- Parameter state -->
+    <Border Grid.Row="0" x:Name="paramBox" CornerRadius="8" Padding="12,8" Margin="0,0,0,8"
+            BorderThickness="1">
       <DockPanel>
-        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-          <TextBlock Text="Standard prefix" VerticalAlignment="Center" Margin="0,0,6,6"/>
-          <TextBox x:Name="txtPrefix" Width="110" Padding="4,3" Margin="0,0,6,6"/>
-          <Button x:Name="btnPrefix" Style="{StaticResource Btn}" Content="Apply"/>
-          <Button x:Name="btnRefresh" Style="{StaticResource Btn}" Content="Re-read model"/>
-        </StackPanel>
-        <StackPanel>
-          <TextBlock Style="{StaticResource Head}" Text="STEP 1 - JAC_EL_Load Classsification as INSTANCE parameter"/>
-          <TextBlock x:Name="txtStep1" TextWrapping="Wrap" Margin="0,0,0,6"/>
-          <WrapPanel>
-            <Button x:Name="btnShowMissing" Style="{StaticResource Btn}" Content="Show family types without it"/>
-            <Button x:Name="btnAddParam" Style="{StaticResource Btn}" Background="#FEF3C7" BorderBrush="#F59E0B"
-                    FontWeight="SemiBold" Content="Fix parameter: add missing + TYPE to INSTANCE"
-                    ToolTip="Adds JAC_EL_Load Classsification as an instance parameter where it is missing and changes it from TYPE to INSTANCE where it is a type parameter - every fixture keeps its current value"/>
-            <Button x:Name="btnConvertType" Style="{StaticResource Btn}" Content="Convert TYPE -> INSTANCE"
-                    ToolTip="Type project parameter -> instance binding; type family parameter -> instance in the family (family is loaded back). Values may need re-assigning in step 2."/>
-          </WrapPanel>
-        </StackPanel>
+        <Button x:Name="btnFixParam" DockPanel.Dock="Right" Style="{StaticResource Btn}" Margin="0"
+                FontWeight="SemiBold" Content="Fix parameter"
+                ToolTip="Adds the parameter where it is missing and changes TYPE to INSTANCE - every fixture keeps its value"/>
+        <TextBlock x:Name="txtParam" VerticalAlignment="Center" TextWrapping="Wrap" FontWeight="SemiBold"/>
       </DockPanel>
     </Border>
 
-    <!-- Cards + filters -->
-    <Border Grid.Row="1" Style="{StaticResource Card}">
-      <StackPanel>
-        <Border Background="#EEF2FF" CornerRadius="6" Padding="8,6" Margin="0,0,0,6">
-          <StackPanel>
-            <WrapPanel>
-              <TextBlock Text="1  JAC_EL_Load Classsification parameter:" FontWeight="SemiBold"
-                         VerticalAlignment="Center" Margin="0,0,8,6"/>
-              <WrapPanel x:Name="kindPanel"/>
-            </WrapPanel>
-            <WrapPanel>
-              <TextBlock Text="2  Classification:" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,6"/>
-              <ComboBox x:Name="cbClassFilter" Width="360" Margin="0,0,8,6"
-                        ToolTip="Fixtures whose JAC_EL value, connector or any other classification parameter has this classification"/>
-              <TextBlock Foreground="#64748B" VerticalAlignment="Center" Margin="0,0,0,6"
-                         Text="(counts follow step 1 and the other filters)"/>
-            </WrapPanel>
-          </StackPanel>
-        </Border>
-        <WrapPanel x:Name="cardsPanel" Margin="0,0,0,4"/>
-        <WrapPanel>
-          <TextBlock Text="Level" VerticalAlignment="Center" Margin="0,0,4,6"/>
-          <ComboBox x:Name="cbLevel" Width="130" Margin="0,0,12,6"/>
-          <TextBlock Text="Category" VerticalAlignment="Center" Margin="0,0,4,6"/>
-          <ComboBox x:Name="cbCategory" Width="150" Margin="0,0,12,6"/>
-          <TextBlock Text="Family" VerticalAlignment="Center" Margin="0,0,4,6"/>
-          <ComboBox x:Name="cbFamily" Width="230" Margin="0,0,12,6"/>
-          <TextBlock Text="Type" VerticalAlignment="Center" Margin="0,0,4,6"/>
-          <ComboBox x:Name="cbType" Width="170" Margin="0,0,12,6"/>
-          <TextBlock Text="Panel" VerticalAlignment="Center" Margin="0,0,4,6"/>
-          <ComboBox x:Name="cbPanel" Width="150" Margin="0,0,12,6"/>
-          <TextBlock Text="Status" VerticalAlignment="Center" Margin="0,0,4,6"/>
-          <ComboBox x:Name="cbStatus" Width="190" Margin="0,0,12,6"/>
-          <TextBlock Text="Has parameter" VerticalAlignment="Center" Margin="0,0,4,6"/>
-          <ComboBox x:Name="cbSource" Width="220" Margin="0,0,12,6"
-                    ToolTip="Show fixtures that have this classification parameter (any parameter with 'class' in its name)"/>
-          <TextBlock Text="Search" VerticalAlignment="Center" Margin="0,0,4,6"/>
-          <TextBox x:Name="txtSearch" Width="150" Padding="4,3" Margin="0,0,12,6"
-                   ToolTip="Room, mark, id, value..."/>
-          <Button x:Name="btnClear" Style="{StaticResource Btn}" Content="Clear filters"/>
-        </WrapPanel>
-      </StackPanel>
-    </Border>
+    <!-- Filters -->
+    <WrapPanel Grid.Row="1" Margin="0,0,0,8">
+      <TextBlock Text="Category" VerticalAlignment="Center" Margin="0,0,6,0"/>
+      <ComboBox x:Name="cbCategory" Width="190" Margin="0,0,16,0"/>
+      <TextBlock Text="Level" VerticalAlignment="Center" Margin="0,0,6,0"/>
+      <ComboBox x:Name="cbLevel" Width="150" Margin="0,0,16,0"/>
+      <TextBlock Text="Search" VerticalAlignment="Center" Margin="0,0,6,0"/>
+      <TextBox x:Name="txtSearch" Width="200" Padding="4,3" Margin="0,0,16,0"
+               ToolTip="Family, type, room, mark, id..."/>
+      <CheckBox x:Name="chkFollow" IsChecked="True" VerticalAlignment="Center" Content="Show in Revit on click"/>
+    </WrapPanel>
 
-    <TextBlock Grid.Row="2" x:Name="txtCount" Margin="2,0,0,4" Foreground="#475569"/>
-
-    <Grid Grid.Row="3">
+    <Grid Grid.Row="2">
       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="330"/>
         <ColumnDefinition Width="*"/>
-        <ColumnDefinition Width="300"/>
       </Grid.ColumnDefinitions>
-      <Border Grid.Column="0" Style="{StaticResource Card}" Padding="2" Margin="0,0,8,0">
-        <ListView x:Name="list" SelectionMode="Extended" BorderThickness="0"
-                  VirtualizingStackPanel.IsVirtualizing="True"
-                  VirtualizingStackPanel.VirtualizationMode="Recycling">
-          <ListView.View>
-            <GridView>
-              <GridViewColumn Header="Status" Width="210">
-                <GridViewColumn.CellTemplate>
-                  <DataTemplate>
-                    <TextBlock Text="{Binding status}" Foreground="{Binding color}" FontWeight="SemiBold"/>
-                  </DataTemplate>
-                </GridViewColumn.CellTemplate>
-              </GridViewColumn>
-              <GridViewColumn Header="Level" Width="80" DisplayMemberBinding="{Binding level}"/>
-              <GridViewColumn Header="Room" Width="150" DisplayMemberBinding="{Binding room}"/>
-              <GridViewColumn Header="Category" Width="120" DisplayMemberBinding="{Binding category}"/>
-              <GridViewColumn Header="Family" Width="200" DisplayMemberBinding="{Binding family}"/>
-              <GridViewColumn Header="Type" Width="120" DisplayMemberBinding="{Binding type_name}"/>
-              <GridViewColumn Header="Panel" Width="110" DisplayMemberBinding="{Binding panel}"/>
-              <GridViewColumn Header="Ckt" Width="45" DisplayMemberBinding="{Binding circuit}"/>
-              <GridViewColumn Header="Param" Width="65" DisplayMemberBinding="{Binding param_kind}"/>
-              <GridViewColumn Header="JAC_EL value" Width="140" DisplayMemberBinding="{Binding value}"/>
-              <GridViewColumn Header="Connector class" Width="140" DisplayMemberBinding="{Binding connector}"/>
-              <GridViewColumn Header="Other classification parameters  (I = instance, T = type)" Width="360" DisplayMemberBinding="{Binding others_text}"/>
-              <GridViewColumn Header="Mark" Width="60" DisplayMemberBinding="{Binding mark}"/>
-              <GridViewColumn Header="Id" Width="75" DisplayMemberBinding="{Binding id}"/>
-            </GridView>
-          </ListView.View>
-        </ListView>
+      <!-- 1. current values -->
+      <Border Grid.Column="0" Background="White" BorderBrush="#E2E8F0" BorderThickness="1"
+              CornerRadius="8" Padding="8" Margin="0,0,8,0">
+        <DockPanel>
+          <TextBlock DockPanel.Dock="Top" FontWeight="SemiBold" Margin="2,0,0,6"
+                     Text="1  Current value in the parameter"/>
+          <ListBox x:Name="groupList" BorderThickness="0" FontSize="13"/>
+        </DockPanel>
       </Border>
-
-      <!-- STEP 2 -->
-      <Border Grid.Column="1" Style="{StaticResource Card}" Margin="0">
-        <ScrollViewer VerticalScrollBarVisibility="Auto">
-          <StackPanel>
-            <TextBlock Style="{StaticResource Head}" Text="STEP 2 - Assign classification"/>
-            <TextBlock Text="Load classification" Margin="0,0,0,3"/>
-            <DockPanel Margin="0,0,0,6">
-              <Button x:Name="btnNewClass" DockPanel.Dock="Right" Style="{StaticResource Btn}" Margin="6,0,0,0" Content="New..."/>
-              <ComboBox x:Name="cbClass"/>
-            </DockPanel>
-            <CheckBox x:Name="chkParam" IsChecked="True" Margin="0,0,0,4" Content="Write JAC_EL_Load Classsification"/>
-            <CheckBox x:Name="chkConn" IsChecked="True" Margin="0,0,0,8" Content="Write connector Load Classification"
-                      ToolTip="Families whose connector is not linked yet get an INSTANCE parameter 'Load Classification' and are loaded back"/>
-            <Button x:Name="btnAssignSel" Style="{StaticResource Btn}" Background="#1F4E9C" Foreground="White"
-                    FontWeight="SemiBold" Content="Assign to selected rows"/>
-            <Button x:Name="btnAssignAll" Style="{StaticResource Btn}" Background="#DBEAFE" BorderBrush="#3B82F6"
-                    FontWeight="SemiBold" Content="Assign to ALL filtered rows"/>
-            <TextBlock Style="{StaticResource Head}" Margin="0,10,0,4" Text="Copy from another parameter"/>
-            <TextBlock TextWrapping="Wrap" Foreground="#64748B" Margin="0,0,0,4"
-                       Text="Pick the parameter in 'Has parameter' (filters), then:"/>
-            <Button x:Name="btnCopyFrom" Style="{StaticResource Btn}" Background="#EDE9FE" BorderBrush="#7C3AED"
-                    FontWeight="SemiBold" Content="Copy that parameter  &#8594;  JAC_EL / connector"
-                    ToolTip="Filtered rows: its value is written to the ticked targets (JAC_EL parameter / connector). Values that are not a JAC_EL classification are mapped once per value."/>
-            <TextBlock Style="{StaticResource Head}" Margin="0,10,0,4" Text="Make them match"/>
-            <Button x:Name="btnSyncConn" Style="{StaticResource Btn}" Content="Connector  &#8592;  JAC_EL parameter"
-                    ToolTip="Filtered rows: the connector gets the classification named in the fixture's own JAC_EL value (created if missing)"/>
-            <Button x:Name="btnSyncParam" Style="{StaticResource Btn}" Content="JAC_EL parameter  &#8592;  connector"
-                    ToolTip="Filtered rows: the parameter gets the connector's classification when that one is standard"/>
-            <TextBlock Style="{StaticResource Head}" Margin="0,10,0,4" Text="Revit"/>
-            <CheckBox x:Name="chkFollow" IsChecked="True" Margin="0,0,0,6" Content="Show in Revit on click"/>
-            <Button x:Name="btnSelect" Style="{StaticResource Btn}" Content="Select filtered rows in Revit"/>
-            <Button x:Name="btnZoom" Style="{StaticResource Btn}" Content="Zoom to selected rows"/>
-            <Button x:Name="btnExcel" Style="{StaticResource Btn}" Background="#E8F5E9" BorderBrush="#16A34A"
-                    Content="Export Excel (filtered)..."/>
-            <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#64748B"
-                       Text="Tip: filter (e.g. Category = Lighting Fixtures, Status = Any problem), pick JAC_EL_Lighting, Assign to ALL filtered rows. Ctrl / Shift + click selects several rows."/>
-          </StackPanel>
-        </ScrollViewer>
+      <!-- 2. fixtures -->
+      <Border Grid.Column="1" Background="White" BorderBrush="#E2E8F0" BorderThickness="1"
+              CornerRadius="8" Padding="8">
+        <DockPanel>
+          <TextBlock DockPanel.Dock="Top" x:Name="txtList" FontWeight="SemiBold" Margin="2,0,0,6"
+                     Text="2  Fixtures"/>
+          <ListView x:Name="list" SelectionMode="Extended" BorderThickness="0" FontSize="12"
+                    VirtualizingStackPanel.IsVirtualizing="True"
+                    VirtualizingStackPanel.VirtualizationMode="Recycling">
+            <ListView.View>
+              <GridView>
+                <GridViewColumn Header="Level" Width="80" DisplayMemberBinding="{Binding level}"/>
+                <GridViewColumn Header="Room" Width="170" DisplayMemberBinding="{Binding room}"/>
+                <GridViewColumn Header="Category" Width="125" DisplayMemberBinding="{Binding category}"/>
+                <GridViewColumn Header="Family" Width="220" DisplayMemberBinding="{Binding family}"/>
+                <GridViewColumn Header="Type" Width="130" DisplayMemberBinding="{Binding type_name}"/>
+                <GridViewColumn Header="Value now" Width="150" DisplayMemberBinding="{Binding value}"/>
+                <GridViewColumn Header="Revit connector" Width="140" DisplayMemberBinding="{Binding connector}"/>
+                <GridViewColumn Header="Other classification parameters" Width="260" DisplayMemberBinding="{Binding others_text}"/>
+                <GridViewColumn Header="Id" Width="75" DisplayMemberBinding="{Binding id}"/>
+              </GridView>
+            </ListView.View>
+          </ListView>
+        </DockPanel>
       </Border>
     </Grid>
 
-    <Border Grid.Row="4" Background="#E2E8F0" CornerRadius="5" Padding="8,4" Margin="0,8,0,0">
-      <TextBlock x:Name="txtStatus" TextWrapping="Wrap"/>
+    <!-- 3. set value -->
+    <Border Grid.Row="3" Background="#1F4E9C" CornerRadius="8" Padding="12,10" Margin="0,8,0,0">
+      <WrapPanel>
+        <TextBlock Text="3  Set to" Foreground="White" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0"/>
+        <ComboBox x:Name="cbClass" Width="260" Margin="0,0,6,0" VerticalAlignment="Center"/>
+        <Button x:Name="btnNewClass" Style="{StaticResource Btn}" Content="New..."/>
+        <CheckBox x:Name="chkConn" IsChecked="True" Foreground="White" VerticalAlignment="Center" Margin="4,0,16,0"
+                  Content="Also set the Revit connector"
+                  ToolTip="Writes the same classification to the power connector's Load Classification (families are linked + reloaded when needed)"/>
+        <Button x:Name="btnApplyAll" Style="{StaticResource Btn}" FontWeight="SemiBold" Content="Apply to ALL listed"/>
+        <Button x:Name="btnApplySel" Style="{StaticResource Btn}" Content="Apply to selected"/>
+        <Button x:Name="btnFromOther" Style="{StaticResource Btn}" Content="Fill from other parameter..."
+                ToolTip="Listed fixtures: take the value from another classification parameter (each value mapped once)"/>
+        <Button x:Name="btnExcel" Style="{StaticResource Btn}" Content="Excel..."/>
+      </WrapPanel>
     </Border>
+
+    <TextBlock Grid.Row="4" x:Name="txtStatus" Margin="2,8,0,0" TextWrapping="Wrap" Foreground="#475569"/>
   </Grid>
 </Window>
 """
+
+EMPTY = u"<empty>"
+
+
+class GroupRow(object):
+    def __init__(self, value, count):
+        self.value = value
+        self.count = count
 
 
 class FixWindow(forms.WPFWindow):
@@ -1634,13 +1547,11 @@ class FixWindow(forms.WPFWindow):
         self.category_names = category_names
         self.handler = RevitActionHandler()
         self.revit_event = UI.ExternalEvent.Create(self.handler)
-        self.filling = False
-        self.status_filter = None
-        self.kind_filter = None
-        self.class_filter = None
-        self.class_options = []
         self.items = []
         self.filtered = []
+        self.listed = []
+        self.group = None
+        self.filling = False
         try:
             area = SystemParameters.WorkArea
             self.Width = min(self.Width, area.Width - 20)
@@ -1652,40 +1563,57 @@ class FixWindow(forms.WPFWindow):
             ElementHost.EnableModelessKeyboardInterop(self)
         except Exception:
             pass
-        self.txtPrefix.Text = u", ".join(APPROVED_PREFIXES)
-        for combo in (self.cbLevel, self.cbCategory, self.cbFamily,
-                      self.cbType, self.cbPanel, self.cbStatus,
-                      self.cbSource):
+        for combo in (self.cbCategory, self.cbLevel):
             combo.SelectionChanged += self.on_filter
             combo.DropDownClosed += self.on_filter
         self.txtSearch.TextChanged += self.on_filter
-        self.btnClear.Click += self.on_clear
-        self.btnPrefix.Click += self.on_prefix
-        self.btnRefresh.Click += self.on_refresh
-        self.btnShowMissing.Click += self.on_show_missing
-        self.btnAddParam.Click += self.on_add_param
-        self.btnConvertType.Click += self.on_convert_type
-        self.btnNewClass.Click += self.on_new_class
-        self.btnAssignSel.Click += self.on_assign_selected
-        self.btnAssignAll.Click += self.on_assign_all
-        self.btnSyncConn.Click += self.on_sync_connector
-        self.btnSyncParam.Click += self.on_sync_parameter
-        self.btnCopyFrom.Click += self.on_copy_from
-        self.cbClassFilter.SelectionChanged += self.on_class_filter
-        self.cbClassFilter.DropDownClosed += self.on_class_filter
-        self.btnSelect.Click += self.on_select
-        self.btnZoom.Click += self.on_zoom
-        self.btnExcel.Click += self.on_excel
+        self.groupList.SelectionChanged += self.on_group
         self.list.SelectionChanged += self.on_list_select
         self.list.MouseDoubleClick += self.on_zoom
+        self.btnFixParam.Click += self.on_fix_param
+        self.btnNewClass.Click += self.on_new_class
+        self.btnApplyAll.Click += self.on_apply_all
+        self.btnApplySel.Click += self.on_apply_selected
+        self.btnFromOther.Click += self.on_from_other
+        self.btnExcel.Click += self.on_excel
 
-    # ---- data ---------------------------------------------------------------
+    # ---- basics ---------------------------------------------------------------
+    def status(self, text):
+        self.txtStatus.Text = text
+
+    def run_in_revit(self, work, busy):
+        self.handler.queue.append((work, self.on_revit_error))
+        self.status(busy + u"  (runs when Revit is idle)")
+        self.revit_event.Raise()
+
+    def on_revit_error(self, error):
+        Mouse.OverrideCursor = None
+        self.status(u"Revit action failed: {}".format(error))
+        output.print_md(u"**LC FIX - failed:** `{}`".format(error))
+
     def load(self, items, message=u""):
         self.items = items
         self.fill_classes()
-        self.fill_filters()
+        self.filling = True
+        try:
+            self.set_items(self.cbCategory, [ALL] + sorted(
+                set(i.category for i in items), key=natural_key))
+            self.set_items(self.cbLevel, [ALL] + sorted(
+                set(i.level for i in items), key=level_sort_key))
+        finally:
+            self.filling = False
         self.refresh()
         self.status(message or u"{} fixture(s) read.".format(len(items)))
+
+    @staticmethod
+    def set_items(combo, values):
+        current = combo.SelectedItem
+        combo.Items.Clear()
+        for value in values:
+            combo.Items.Add(value)
+        values = list(values)
+        combo.SelectedIndex = values.index(current) if current in values \
+            else 0
 
     def fill_classes(self, select=None):
         current = select or self.cbClass.SelectedItem
@@ -1699,333 +1627,248 @@ class FixWindow(forms.WPFWindow):
         elif names:
             self.cbClass.SelectedIndex = 0
 
-    def status(self, text):
-        self.txtStatus.Text = text
-
-    def run_in_revit(self, work, busy):
-        self.handler.queue.append((work, self.on_revit_error))
-        self.status(busy + u"  (runs when Revit is idle - finish any command "
-                           u"you are in)")
-        self.revit_event.Raise()
-
-    def on_revit_error(self, error):
-        Mouse.OverrideCursor = None
-        self.status(u"Revit action failed: {}".format(error))
-        output.print_md(u"**LC FIX - Revit action failed:** `{}`".format(error))
-
-    # ---- filters -------------------------------------------------------------
-    @staticmethod
-    def set_items(combo, values, keep=True):
-        current = combo.SelectedItem if keep else None
-        combo.Items.Clear()
-        for value in values:
-            combo.Items.Add(value)
-        if current is not None and current in values:
-            combo.SelectedIndex = list(values).index(current)
+    # ---- parameter state -------------------------------------------------------
+    def fill_param_state(self):
+        missing = set(i.type_label for i in self.items
+                      if i.param_kind == u"Missing")
+        typed = set(i.type_label for i in self.items
+                    if i.param_kind == u"Type")
+        if not missing and not typed:
+            self.txtParam.Text = (u"Parameter OK:  '{}' is an INSTANCE "
+                                  u"parameter on every fixture.".format(
+                                      self.param_name()))
+            self.paramBox.Background = brush("#ECFDF5")
+            self.paramBox.BorderBrush = brush("#16A34A")
+            self.btnFixParam.Visibility = System.Windows.Visibility.Collapsed
         else:
-            combo.SelectedIndex = 0
+            parts = []
+            if missing:
+                parts.append(u"{} family type(s) do not have it".format(
+                    len(missing)))
+            if typed:
+                parts.append(u"{} family type(s) have it as TYPE".format(
+                    len(typed)))
+            self.txtParam.Text = u"'{}':  {}  -  click Fix parameter first." \
+                .format(self.param_name(), u",  ".join(parts))
+            self.paramBox.Background = brush("#FEF2F2")
+            self.paramBox.BorderBrush = brush("#DC2626")
+            self.btnFixParam.Visibility = System.Windows.Visibility.Visible
 
-    def fill_filters(self):
-        self.filling = True
-        try:
-            levels = sorted(set(i.level for i in self.items),
-                            key=level_sort_key)
-            self.set_items(self.cbLevel, [ALL] + levels)
-            self.set_items(self.cbCategory, [ALL] + sorted(
-                set(i.category for i in self.items), key=natural_key))
-            self.set_items(self.cbPanel, [ALL] + sorted(
-                set(i.panel for i in self.items), key=natural_key))
-            self.set_items(self.cbStatus, [ALL, ANY_PROBLEM] +
-                           list(STATUS_ORDER))
-            names = set()
-            for item in self.items:
-                names.update(item.other_names)
-            self.set_items(self.cbSource, [ALL, NO_SOURCE] +
-                           sorted(names, key=natural_key))
-            self.fill_family_type()
-        finally:
-            self.filling = False
+    @staticmethod
+    def param_name():
+        definition, _binding = project_binding()
+        return definition.Name if definition is not None else JAC_PARAM_NAME
 
-    def fill_family_type(self):
-        category = self.cbCategory.SelectedItem
-        pool = [i for i in self.items
-                if category in (None, ALL) or i.category == category]
-        self.set_items(self.cbFamily, [ALL] + sorted(
-            set(i.family for i in pool), key=natural_key))
-        family = self.cbFamily.SelectedItem
-        self.set_items(self.cbType, [ALL] + sorted(
-            set(i.type_name for i in pool
-                if family in (None, ALL) or i.family == family),
-            key=natural_key))
+    @safe
+    def on_fix_param(self, sender, args):
+        def work(active_uidoc):
+            results = fix_parameter(self.items, self.category_names)
+            self.finish(u"Parameter", u"Parameter fixed.", results)
+        self.run_in_revit(work, u"Fixing the parameter...")
 
-    def passes(self, item, values):
-        level, category, family, type_name, panel, status, source, \
-            search = values
-        if self.kind_filter is not None and \
-                item.param_kind != self.kind_filter:
-            return False
-        if self.class_filter is not None and \
-                self.class_filter not in item.class_values:
-            return False
-        if source == NO_SOURCE and item.others:
-            return False
-        if source not in (None, ALL, NO_SOURCE) and \
-                source not in item.other_names:
-            return False
-        if level not in (None, ALL) and item.level != level:
-            return False
-        if category not in (None, ALL) and item.category != category:
-            return False
-        if family not in (None, ALL) and item.family != family:
-            return False
-        if type_name not in (None, ALL) and item.type_name != type_name:
-            return False
-        if panel not in (None, ALL) and item.panel != panel:
-            return False
-        if status == ANY_PROBLEM and not item.problem:
-            return False
-        if status not in (None, ALL, ANY_PROBLEM) and \
-                status not in item.issues:
-            return False
-        if search:
-            text = u" ".join([item.room, item.mark, str(item.id), item.value,
-                              item.connector, item.family, item.type_name,
-                              item.circuit, item.others_text]).lower()
-            if search not in text:
-                return False
-        return True
-
+    # ---- filtering ------------------------------------------------------------
     @safe
     def on_filter(self, sender, args):
-        if self.filling:
-            return
-        if sender in (self.cbCategory, self.cbFamily) and \
-                sender.SelectedIndex >= 0:
-            self.filling = True
-            try:
-                if sender is self.cbCategory:
-                    self.fill_family_type()
-                else:
-                    family = self.cbFamily.SelectedItem
-                    category = self.cbCategory.SelectedItem
-                    self.set_items(self.cbType, [ALL] + sorted(
-                        set(i.type_name for i in self.items
-                            if (category in (None, ALL)
-                                or i.category == category)
-                            and (family in (None, ALL)
-                                 or i.family == family)),
-                        key=natural_key))
-            finally:
-                self.filling = False
-        self.refresh()
+        if not self.filling:
+            self.refresh()
 
     def refresh(self):
-        Mouse.OverrideCursor = Cursors.Wait
-        try:
-            values = (self.cbLevel.SelectedItem, self.cbCategory.SelectedItem,
-                      self.cbFamily.SelectedItem, self.cbType.SelectedItem,
-                      self.cbPanel.SelectedItem, self.cbStatus.SelectedItem,
-                      self.cbSource.SelectedItem,
-                      (self.txtSearch.Text or u"").strip().lower())
-            self.filtered = [i for i in self.items if self.passes(i, values)]
-            shown = self.filtered[:ROW_LIMIT]
-            self.list.ItemsSource = List[object](shown)
-            self.txtCount.Text = (
-                u"{} fixture(s) match the filters{}  -  {} problem(s).".format(
-                    len(self.filtered),
-                    u" (first {} listed - actions use all)".format(ROW_LIMIT)
-                    if len(self.filtered) > ROW_LIMIT else u"",
-                    sum(1 for i in self.filtered if i.problem)))
-            self.fill_cards()
-            self.fill_kind_and_class(values)
-            self.fill_step1()
-        finally:
-            Mouse.OverrideCursor = None
+        category = self.cbCategory.SelectedItem
+        level = self.cbLevel.SelectedItem
+        search = (self.txtSearch.Text or u"").strip().lower()
 
-    def fill_kind_and_class(self, values):
-        # Counts for step 1 ignore the step-1 / step-2 choices themselves.
-        kind, chosen = self.kind_filter, self.class_filter
-        self.kind_filter = None
-        self.class_filter = None
-        pool = [i for i in self.items if self.passes(i, values)]
-        self.kind_filter, self.class_filter = kind, chosen
-        self.kindPanel.Children.Clear()
-        for key, label in KINDS:
-            count = len(pool) if key is None else sum(
-                1 for i in pool if i.param_kind == key)
-            button = Button()
-            button.Margin = Thickness(0, 0, 6, 6)
-            button.Padding = Thickness(10, 3, 10, 3)
-            selected = key == self.kind_filter
-            button.Background = brush("#1F4E9C" if selected else "#FFFFFF")
-            button.Foreground = brush("#FFFFFF" if selected else "#1E293B")
-            button.BorderBrush = brush("#1F4E9C")
-            button.Content = u"{}   {}".format(label, count)
-            button.Tag = key
-            button.Click += self.on_kind
-            self.kindPanel.Children.Add(button)
-        # Step 2: classifications within the step-1 choice.
-        pool = [i for i in pool
-                if kind is None or i.param_kind == kind]
+        def ok(item):
+            if category not in (None, ALL) and item.category != category:
+                return False
+            if level not in (None, ALL) and item.level != level:
+                return False
+            if search and search not in u" ".join(
+                    [item.family, item.type_name, item.room, item.mark,
+                     str(item.id), item.value]).lower():
+                return False
+            return True
+        self.filtered = [i for i in self.items if ok(i)]
         counts = {}
-        for item in pool:
-            for value in item.class_values:
-                counts[value] = counts.get(value, 0) + 1
+        for item in self.filtered:
+            key = item.value or EMPTY
+            counts[key] = counts.get(key, 0) + 1
         ordered = sorted(counts, key=lambda v: (
-            v != NONE_CLASS, not is_approved_class(v), natural_key(v)))
+            v != EMPTY, is_approved_class(v), natural_key(v)))
         self.filling = True
         try:
-            self.cbClassFilter.Items.Clear()
-            self.class_options = [None] + ordered
-            self.cbClassFilter.Items.Add(u"(all classifications)   {}".format(
-                len(pool)))
+            self.groupList.Items.Clear()
+            self.group_values = [None] + ordered
+            self.groupList.Items.Add(self.group_item(
+                u"All fixtures", len(self.filtered), "#1E293B"))
             for value in ordered:
-                tag = u"" if value == NONE_CLASS or is_approved_class(value) \
-                    else u"   [not {}]".format(approved_label())
-                self.cbClassFilter.Items.Add(u"{}   ({}){}".format(
-                    value, counts[value], tag))
-            if chosen in self.class_options:
-                self.cbClassFilter.SelectedIndex = \
-                    self.class_options.index(chosen)
-            else:
-                self.cbClassFilter.SelectedIndex = 0
+                bad = value == EMPTY or not is_approved_class(value)
+                self.groupList.Items.Add(self.group_item(
+                    value, counts[value], "#B91C1C" if bad else "#15803D"))
+            index = self.group_values.index(self.group) \
+                if self.group in self.group_values else 0
+            self.group = self.group_values[index]
+            self.groupList.SelectedIndex = index
         finally:
             self.filling = False
+        self.fill_list()
+        self.fill_param_state()
+
+    @staticmethod
+    def group_item(label, count, color):
+        block = TextBlock()
+        block.Text = u"{}   ({})".format(label, count)
+        block.Foreground = brush(color)
+        block.FontWeight = System.Windows.FontWeights.SemiBold
+        block.Margin = Thickness(2, 3, 2, 3)
+        return block
 
     @safe
-    def on_kind(self, sender, args):
-        self.kind_filter = sender.Tag
-        self.class_filter = None
-        self.refresh()
-
-    @safe
-    def on_class_filter(self, sender, args):
+    def on_group(self, sender, args):
         if self.filling:
             return
-        index = self.cbClassFilter.SelectedIndex
-        if index < 0 or index >= len(self.class_options):
-            return
-        value = self.class_options[index]
-        if value == self.class_filter:
-            return
-        self.class_filter = value
-        self.refresh()
+        index = self.groupList.SelectedIndex
+        if 0 <= index < len(self.group_values):
+            self.group = self.group_values[index]
+            self.fill_list()
 
-    def fill_cards(self):
-        self.cardsPanel.Children.Clear()
-        counts = {}
-        for item in self.items:
-            for issue in item.issues:
-                counts[issue] = counts.get(issue, 0) + 1
-        entries = [(ALL, len(self.items), "#334155"),
-                   (ANY_PROBLEM, sum(1 for i in self.items if i.problem),
-                    "#B91C1C")]
-        entries += [(s, counts.get(s, 0), STATUS_COLOR[s])
-                    for s in STATUS_ORDER]
-        for label, count, color in entries:
-            button = Button()
-            button.Margin = Thickness(0, 0, 8, 6)
-            button.Padding = Thickness(10, 4, 10, 4)
-            button.Background = brush("#FFFFFF")
-            button.BorderBrush = brush(color)
-            block = TextBlock()
-            block.Text = u"{}   {}".format(
-                u"All fixtures" if label == ALL else label, count)
-            block.Foreground = brush(color)
-            block.FontWeight = System.Windows.FontWeights.SemiBold
-            button.Content = block
-            if self.cbStatus.SelectedItem == label:
-                button.Background = brush("#EEF2FF")
-                button.BorderThickness = Thickness(2)
-            button.Tag = label
-            button.Click += self.on_card
-            self.cardsPanel.Children.Add(button)
-
-    @safe
-    def on_card(self, sender, args):
-        label = sender.Tag
-        values = list(self.cbStatus.Items)
-        if label in values:
-            self.cbStatus.SelectedIndex = values.index(label)
-
-    def fill_step1(self):
-        missing = {}
-        typed = {}
-        for item in self.items:
-            if item.param_kind == u"Missing":
-                missing.setdefault(item.type_label, 0)
-                missing[item.type_label] += 1
-            elif item.param_kind == u"Type":
-                typed.setdefault(item.type_label, 0)
-                typed[item.type_label] += 1
-        if not missing and not typed:
-            self.txtStep1.Text = (u"Every family type has '{}' as an INSTANCE "
-                                  u"parameter - go to step 2.".format(
-                                      JAC_PARAM_NAME))
-            self.txtStep1.Foreground = brush("#15803D")
+    def fill_list(self):
+        if self.group is None:
+            self.listed = list(self.filtered)
         else:
-            self.txtStep1.Text = (
-                u"{} family type(s) ({} fixtures) do NOT have the parameter;  "
-                u"{} family type(s) ({} fixtures) have it as a TYPE "
-                u"parameter.".format(len(missing), sum(missing.values()),
-                                     len(typed), sum(typed.values())))
-            self.txtStep1.Foreground = brush("#B91C1C")
+            self.listed = [i for i in self.filtered
+                           if (i.value or EMPTY) == self.group]
+        self.list.ItemsSource = List[object](self.listed[:ROW_LIMIT])
+        self.txtList.Text = u"2  Fixtures{}:  {}{}".format(
+            u"" if self.group is None else u" with '{}'".format(self.group),
+            len(self.listed),
+            u"  (first {} shown - Apply uses all)".format(ROW_LIMIT)
+            if len(self.listed) > ROW_LIMIT else u"")
 
+    # ---- set value -------------------------------------------------------------
     @safe
-    def on_clear(self, sender, args):
-        self.filling = True
-        try:
-            for combo in (self.cbLevel, self.cbCategory, self.cbPanel,
-                          self.cbStatus, self.cbSource):
-                combo.SelectedIndex = 0
-            self.txtSearch.Text = u""
-            self.kind_filter = None
-            self.class_filter = None
-            self.fill_family_type()
-        finally:
-            self.filling = False
-        self.refresh()
+    def on_new_class(self, sender, args):
+        name = forms.ask_for_string(
+            default=u"{}_".format(APPROVED_PREFIXES[0]),
+            prompt=u"Name of the new load classification:", title=TITLE)
+        if not name or not name.strip():
+            return
+        name = name.strip()
 
-    @safe
-    def on_prefix(self, sender, args):
-        text = self.txtPrefix.Text or u""
-        del APPROVED_PREFIXES[:]
-        APPROVED_PREFIXES.extend(p.strip() for p in re.split(u"[,;]", text)
-                                 if p.strip())
-        for item in self.items:
-            item.read()
-        self.fill_classes()
-        self.refresh()
-        self.status(u"Standard prefix: {}".format(approved_label()))
-
-    @safe
-    def on_refresh(self, sender, args):
         def work(active_uidoc):
-            del _LEVELS[:]
-            _TYPE_PARAMS.clear()
-            self.load(collect_items(self.category_names),
-                      u"Model re-read at {}.".format(
-                          datetime.datetime.now().strftime("%H:%M")))
-        self.run_in_revit(work, u"Re-reading the model...")
+            results = []
+            get_or_create_classifications([name], results)
+            self.fill_classes(select=find_classification(name).Name)
+            self.status(results[0] if results else
+                        u"'{}' already exists - selected.".format(name))
+        self.run_in_revit(work, u"Creating '{}'...".format(name))
 
-    # ---- STEP 1 ---------------------------------------------------------------
+    def apply(self, items):
+        index = self.cbClass.SelectedIndex
+        if index < 0 or index >= len(self.classes):
+            self.status(u"Pick the classification to set (New... creates "
+                        u"one).")
+            return
+        if not items:
+            self.status(u"No fixtures to set.")
+            return
+        name, class_id = self.classes[index]
+        write_conn = self.chkConn.IsChecked == True
+        if not is_approved_class(name) and not forms.alert(
+                u"'{}' is not {} - use it anyway?".format(
+                    name, approved_label()), title=TITLE, yes=True, no=True):
+            return
+        if not forms.alert(u"Set '{}' = '{}' on {} fixture(s){}?".format(
+                self.param_name(), name, len(items),
+                u" (and the Revit connector)" if write_conn else u""),
+                title=TITLE, yes=True, no=True):
+            return
+
+        def work(active_uidoc):
+            classification = doc.GetElement(class_id)
+            summary, results = apply_pairs(
+                [(i, classification) for i in items], True, write_conn,
+                self.category_names)
+            self.group = None
+            self.finish(u"Set '{}'".format(name), summary, results, items)
+        self.run_in_revit(work, u"Setting '{}'...".format(name))
+
     @safe
-    def on_show_missing(self, sender, args):
-        values = list(self.cbStatus.Items)
-        self.cbStatus.SelectedIndex = values.index(S_MISSING)
-        if not self.filtered:
-            self.cbStatus.SelectedIndex = values.index(S_TYPE)
-        types = {}
-        for item in self.items:
-            if item.param_kind != u"Instance":
-                key = (item.category, item.type_label, item.param_kind)
-                types[key] = types.get(key, 0) + 1
-        output.print_md(u"## Family types without '{}' as instance "
-                        u"parameter".format(JAC_PARAM_NAME))
-        output.print_table(
-            [[c, t, k, n] for (c, t, k), n in sorted(
-                types.items(), key=lambda p: (p[0][0], natural_key(p[0][1])))],
-            columns=[u"Category", u"Family : Type", u"Parameter", u"Fixtures"])
+    def on_apply_all(self, sender, args):
+        self.apply(list(self.listed))
+
+    @safe
+    def on_apply_selected(self, sender, args):
+        self.apply(list(self.list.SelectedItems))
+
+    @safe
+    def on_from_other(self, sender, args):
+        rows = [i for i in self.listed if i.others]
+        sources = sorted(set(n for i in rows for n, _k, v in i.others if v),
+                         key=natural_key)
+        if not sources:
+            self.status(u"The listed fixtures have no other classification "
+                        u"parameter with a value.")
+            return
+        source = forms.SelectFromList.show(
+            sources, title=u"Take the value from which parameter?",
+            button_name=u"Next", multiselect=False, width=460, height=380)
+        if not source:
+            return
+        rows = [i for i in rows if i.other_value(source)]
+        names = [n for n, _i in self.classes]
+        lookup = dict((n.lower(), n) for n in names)
+        mapping = {}
+        create = []
+        values = sorted(set(i.other_value(source) for i in rows),
+                        key=natural_key)
+        for value in values:
+            known = lookup.get(value.strip().lower())
+            if known and is_approved_class(known):
+                mapping[value] = known
+                continue
+            as_is = u"= use '{}' as it is".format(value)
+            skip = u"(skip)"
+            choice = forms.SelectFromList.show(
+                [n for n in names if is_approved_class(n)] + [as_is, skip],
+                title=u"'{}' = '{}' ({} fixtures) -> which {} "
+                u"classification?".format(
+                    source, value, sum(1 for i in rows
+                                       if i.other_value(source) == value),
+                    approved_label()),
+                button_name=u"Use", multiselect=False, width=600,
+                height=460)
+            if choice is None:
+                return
+            if choice == skip:
+                continue
+            mapping[value] = value.strip() if choice == as_is else choice
+            if choice == as_is:
+                create.append(value.strip())
+        rows = [i for i in rows if i.other_value(source) in mapping]
+        if not rows:
+            return
+        write_conn = self.chkConn.IsChecked == True
+        if not forms.alert(u"Fill '{}' on {} fixture(s) from '{}'?\n\n{}"
+                           .format(self.param_name(), len(rows), source,
+                                   u"\n".join(u"  {}  ->  {}".format(
+                                       v, mapping[v]) for v in values
+                                       if v in mapping)),
+                           title=TITLE, yes=True, no=True):
+            return
+
+        def work(active_uidoc):
+            results = []
+            classes = get_or_create_classifications(
+                list(set(mapping.values())), results)
+            pairs = [(i, classes[mapping[i.other_value(source)].lower()])
+                     for i in rows]
+            summary, more = apply_pairs(pairs, True, write_conn,
+                                        self.category_names)
+            self.fill_classes()
+            self.group = None
+            self.finish(u"Fill from '{}'".format(source), summary,
+                        results + more, rows)
+        self.run_in_revit(work, u"Filling from '{}'...".format(source))
 
     def finish(self, title, summary, results, items=None):
         _TYPE_PARAMS.clear()
@@ -2043,252 +1886,6 @@ class FixWindow(forms.WPFWindow):
         self.status(summary + (u"  {} failed - see the output window."
                                .format(failed) if failed else u""))
 
-    @safe
-    def on_add_param(self, sender, args):
-        typed = [i for i in self.items if i.param_kind == u"Type"]
-        if not forms.alert(
-                u"STEP 1:\n\n- add '{}' as an INSTANCE parameter (group "
-                u"Electrical) to: {}\n- change it from TYPE to INSTANCE "
-                u"where it is a type parameter ({} fixture(s); families are "
-                u"opened and loaded back)\n\nEvery fixture keeps the value "
-                u"it has now. Continue?".format(
-                    JAC_PARAM_NAME, u", ".join(self.category_names),
-                    len(typed)),
-                title=TITLE, yes=True, no=True):
-            return
-        snapshot = [(i.element.Id, i.value) for i in typed if i.value]
-
-        def work(active_uidoc):
-            results = []
-            with revit.Transaction(u"LC FIX - add JAC_EL parameter"):
-                ensure_instance_parameter(self.category_names, results)
-            for item in typed:
-                item.read()
-            still = [i for i in typed if i.param_kind == u"Type"]
-            if still:
-                convert_type_parameters(still, self.category_names, results)
-            restore_values(snapshot, results)
-            self.finish(u"Step 1 - parameter as INSTANCE",
-                        u"Parameter step done.", results)
-        self.run_in_revit(work, u"Making the parameter INSTANCE...")
-
-    @safe
-    def on_convert_type(self, sender, args):
-        typed = [i for i in self.items if i.param_kind == u"Type"]
-        if not typed:
-            self.status(u"No fixture has the parameter as TYPE.")
-            return
-        families = set(i.family for i in typed)
-        if not forms.alert(
-                u"Convert '{}' from TYPE to INSTANCE for {} fixture(s) in {} "
-                u"family(ies)?\n\nFamilies are opened, changed and loaded "
-                u"back. Existing values may be reset - fill them in step 2."
-                .format(JAC_PARAM_NAME, len(typed), len(families)),
-                title=TITLE, yes=True, no=True):
-            return
-
-        def work(active_uidoc):
-            results = []
-            convert_type_parameters(typed, self.category_names, results)
-            self.finish(u"Step 1 - TYPE -> INSTANCE", u"Conversion done.",
-                        results)
-        self.run_in_revit(work, u"Converting TYPE -> INSTANCE...")
-
-    # ---- STEP 2 ---------------------------------------------------------------
-    @safe
-    def on_new_class(self, sender, args):
-        name = forms.ask_for_string(
-            default=u"{}_".format(APPROVED_PREFIXES[0]) if APPROVED_PREFIXES
-            else u"", prompt=u"Name of the new load classification:",
-            title=TITLE)
-        if not name or not name.strip():
-            return
-        name = name.strip()
-
-        def work(active_uidoc):
-            results = []
-            get_or_create_classifications([name], results)
-            self.fill_classes(select=find_classification(name).Name)
-            self.status(results[0] if results else
-                        u"'{}' already exists - selected.".format(name))
-        self.run_in_revit(work, u"Creating the classification...")
-
-    def chosen_class(self):
-        index = self.cbClass.SelectedIndex
-        if index < 0 or index >= len(self.classes):
-            return None
-        return self.classes[index]
-
-    def assign(self, items, label):
-        chosen = self.chosen_class()
-        if chosen is None:
-            self.status(u"Pick a load classification first (New... creates "
-                        u"one).")
-            return
-        if not items:
-            self.status(u"No rows to assign to.")
-            return
-        write_param = self.chkParam.IsChecked == True
-        write_conn = self.chkConn.IsChecked == True
-        if not write_param and not write_conn:
-            self.status(u"Tick the parameter and / or the connector.")
-            return
-        name, class_id = chosen
-        what = u" + ".join(
-            ([u"parameter"] if write_param else []) +
-            ([u"connector"] if write_conn else []))
-        if not is_approved_class(name) and not forms.alert(
-                u"'{}' is not {} - assign it anyway?".format(
-                    name, approved_label()), title=TITLE, yes=True, no=True):
-            return
-        if not forms.alert(
-                u"Assign '{}' to {} {} ({})?".format(name, len(items), label,
-                                                     what),
-                title=TITLE, yes=True, no=True):
-            return
-
-        def work(active_uidoc):
-            classification = doc.GetElement(class_id)
-            summary, results = apply_pairs(
-                [(item, classification) for item in items], write_param,
-                write_conn, self.category_names)
-            self.finish(u"Assign '{}'".format(name), summary, results, items)
-        self.run_in_revit(work, u"Assigning '{}'...".format(name))
-
-    @safe
-    def on_assign_selected(self, sender, args):
-        self.assign(list(self.list.SelectedItems), u"selected fixture(s)")
-
-    @safe
-    def on_assign_all(self, sender, args):
-        self.assign(list(self.filtered), u"filtered fixture(s)")
-
-    @safe
-    def on_copy_from(self, sender, args):
-        source = self.cbSource.SelectedItem
-        if source in (None, ALL, NO_SOURCE):
-            self.status(u"First pick the parameter to copy from in 'Has "
-                        u"parameter'.")
-            return
-        write_param = self.chkParam.IsChecked == True
-        write_conn = self.chkConn.IsChecked == True
-        if not write_param and not write_conn:
-            self.status(u"Tick the JAC_EL parameter and / or the connector.")
-            return
-        rows = [i for i in self.filtered if i.other_value(source)]
-        if not rows:
-            self.status(u"No filtered fixture has a value in '{}'.".format(
-                source))
-            return
-        # One decision per distinct value.
-        names = [n for n, _i in self.classes]
-        lookup = dict((n.lower(), n) for n in names)
-        mapping = {}
-        create = []
-        values = sorted(set(i.other_value(source) for i in rows),
-                        key=natural_key)
-        for value in values:
-            known = lookup.get(value.strip().lower())
-            if known and is_approved_class(known):
-                mapping[value] = known
-                continue
-            count = sum(1 for i in rows if i.other_value(source) == value)
-            use_as_is = u"= create / use '{}' as it is".format(value)
-            skip = u"(skip these fixtures)"
-            options = [n for n in names if is_approved_class(n)] + \
-                [use_as_is, skip] + \
-                [n for n in names if not is_approved_class(n)]
-            choice = forms.SelectFromList.show(
-                options, title=u"'{}' = '{}' on {} fixture(s) - which "
-                u"classification?".format(source, value, count),
-                button_name=u"Use", multiselect=False, width=620,
-                height=480)
-            if choice is None:
-                return
-            if choice == skip:
-                continue
-            if choice == use_as_is:
-                mapping[value] = value.strip()
-                create.append(value.strip())
-            else:
-                mapping[value] = choice
-        rows = [i for i in rows if i.other_value(source) in mapping]
-        if not rows:
-            self.status(u"Nothing to copy.")
-            return
-        what = u" + ".join(([u"JAC_EL parameter"] if write_param else []) +
-                           ([u"connector"] if write_conn else []))
-        summary_lines = u"\n".join(
-            u"  {}  ->  {}".format(v, mapping[v]) for v in values
-            if v in mapping)
-        if not forms.alert(u"Copy '{}' to {} for {} fixture(s)?\n\n{}".format(
-                source, what, len(rows), summary_lines),
-                title=TITLE, yes=True, no=True):
-            return
-
-        def work(active_uidoc):
-            results = []
-            classes = get_or_create_classifications(
-                list(set(mapping.values())), results)
-            pairs = [(i, classes[mapping[i.other_value(source)].lower()])
-                     for i in rows]
-            summary, more = apply_pairs(pairs, write_param, write_conn,
-                                        self.category_names)
-            self.fill_classes()
-            self.finish(u"Copy '{}'".format(source), summary,
-                        results + more, rows)
-        self.run_in_revit(work, u"Copying '{}'...".format(source))
-
-    @safe
-    def on_sync_connector(self, sender, args):
-        rows = [i for i in self.filtered
-                if i.has_connector and i.value and is_approved_class(i.value)
-                and [n.lower() for n in i.connector_names] != [i.value.lower()]]
-        if not rows:
-            self.status(u"No filtered fixture has a standard JAC_EL value that "
-                        u"differs from its connector.")
-            return
-        if not forms.alert(u"Set the connector classification of {} "
-                           u"fixture(s) to their own JAC_EL value?".format(
-                               len(rows)), title=TITLE, yes=True, no=True):
-            return
-
-        def work(active_uidoc):
-            results = []
-            classes = get_or_create_classifications(
-                [i.value for i in rows], results)
-            pairs = [(i, classes[i.value.lower()]) for i in rows]
-            summary, more = apply_pairs(pairs, False, True,
-                                        self.category_names)
-            self.finish(u"Connector <- parameter", summary, results + more,
-                        rows)
-        self.run_in_revit(work, u"Setting connectors from the parameter...")
-
-    @safe
-    def on_sync_parameter(self, sender, args):
-        rows = [i for i in self.filtered
-                if len(i.connector_names) == 1
-                and is_approved_class(i.connector_names[0])
-                and i.value.lower() != i.connector_names[0].lower()]
-        if not rows:
-            self.status(u"No filtered fixture has a standard connector "
-                        u"classification that differs from its parameter.")
-            return
-        if not forms.alert(u"Fill '{}' of {} fixture(s) from their connector "
-                           u"classification?".format(JAC_PARAM_NAME,
-                                                     len(rows)),
-                           title=TITLE, yes=True, no=True):
-            return
-
-        def work(active_uidoc):
-            pairs = [(i, find_classification(i.connector_names[0]))
-                     for i in rows]
-            pairs = [p for p in pairs if p[1] is not None]
-            summary, results = apply_pairs(pairs, True, False,
-                                           self.category_names)
-            self.finish(u"Parameter <- connector", summary, results, rows)
-        self.run_in_revit(work, u"Filling the parameter from connectors...")
-
     # ---- Revit ---------------------------------------------------------------
     def zoom_ids(self, ids):
         ids = list(ids)
@@ -2299,8 +1896,7 @@ class FixWindow(forms.WPFWindow):
             collection = List[DB.ElementId](ids)
             active_uidoc.Selection.SetElementIds(collection)
             active_uidoc.ShowElements(collection)
-            self.status(u"{} fixture(s) selected and shown in Revit.".format(
-                len(ids)))
+            self.status(u"{} fixture(s) shown in Revit.".format(len(ids)))
         self.run_in_revit(work, u"Showing in Revit...")
 
     @safe
@@ -2308,64 +1904,49 @@ class FixWindow(forms.WPFWindow):
         rows = list(self.list.SelectedItems)
         if len(rows) == 1 and self.chkFollow.IsChecked == True:
             self.zoom_ids([rows[0].element.Id])
-        elif rows:
-            self.status(u"{} row(s) selected.".format(len(rows)))
 
     @safe
     def on_zoom(self, sender, args):
         self.zoom_ids([i.element.Id for i in self.list.SelectedItems])
 
     @safe
-    def on_select(self, sender, args):
-        ids = [i.element.Id for i in self.filtered]
-        if not ids:
-            return
-
-        def work(active_uidoc):
-            active_uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
-            self.status(u"{} fixture(s) selected in Revit.".format(len(ids)))
-        self.run_in_revit(work, u"Selecting...")
-
-    @safe
     def on_excel(self, sender, args):
-        if not self.filtered:
-            self.status(u"Nothing to export.")
+        if not self.listed:
             return
         path = forms.save_file(file_ext="xlsx", default_name=u"LC fix {}"
                                .format(datetime.datetime.now().strftime(
                                    "%Y-%m-%d %H%M")))
         if not path:
             return
-        columns = [u"Status", u"Level", u"Room", u"Category", u"Family",
-                   u"Type", u"Panel", u"Circuit", u"Parameter",
-                   u"JAC_EL value", u"Connector class", u"Mark", u"Id",
-                   u"Other classification parameters"]
-        rows = [[i.status, i.level, i.room, i.category, i.family,
-                 i.type_name, i.panel, i.circuit, i.param_kind, i.value,
-                 i.connector, i.mark, i.id, i.others_text]
-                for i in self.filtered]
-        types = {}
-        for item in self.filtered:
-            key = (item.category, item.family, item.type_name,
-                   item.param_kind)
-            entry = types.setdefault(key, [0, 0, set()])
-            entry[0] += 1
-            entry[1] += 1 if item.problem else 0
-            entry[2].add(item.value or u"<empty>")
-        type_rows = [[c, f, t, k, n, p, u", ".join(sorted(v))]
-                     for (c, f, t, k), (n, p, v) in sorted(types.items())]
-        write_xlsx(path, [
-            (u"Fixtures", columns, rows,
-             [26, 10, 24, 18, 32, 20, 16, 8, 10, 22, 22, 10, 10, 60], 0),
-            (u"By family type", [u"Category", u"Family", u"Type",
-                                 u"Parameter", u"Fixtures", u"Problems",
-                                 u"JAC_EL values"], type_rows,
-             [18, 32, 20, 10, 10, 10, 40], None)])
+        columns = [u"Value now", u"Level", u"Room", u"Category", u"Family",
+                   u"Type", u"Parameter", u"Revit connector",
+                   u"Other classification parameters", u"Mark", u"Id"]
+        rows = [[i.value or EMPTY, i.level, i.room, i.category, i.family,
+                 i.type_name, i.param_kind, i.connector, i.others_text,
+                 i.mark, i.id] for i in self.listed]
+        write_xlsx(path, [(u"Fixtures", columns, rows,
+                           [24, 10, 24, 18, 32, 20, 10, 22, 50, 10, 10], 0)])
         self.status(u"Excel written: {}".format(path))
         try:
             System.Diagnostics.Process.Start(path)
         except Exception:
             pass
+
+
+def fix_parameter(items, category_names):
+    """Parameter as INSTANCE on every fixture; values are kept."""
+    results = []
+    typed = [i for i in items if i.param_kind == u"Type"]
+    snapshot = [(i.element.Id, i.value) for i in typed if i.value]
+    with revit.Transaction(u"LC FIX - parameter"):
+        ensure_instance_parameter(category_names, results)
+    for item in typed:
+        item.read()
+    still = [i for i in typed if i.param_kind == u"Type"]
+    if still:
+        convert_type_parameters(still, category_names, results)
+    restore_values(snapshot, results)
+    return results
 
 
 # =============================================================================
@@ -2380,26 +1961,33 @@ class CategoryItem(forms.TemplateListItem):
 def main():
     picked = forms.SelectFromList.show(
         [CategoryItem(entry, checked=entry[2]) for entry in CATEGORIES],
-        title=u"LC FIX - categories to check", button_name=u"Check",
+        title=u"LC FIX - which fixtures?", button_name=u"Start",
         multiselect=True, width=460, height=380)
     if not picked:
         script.exit()
-    prefix = forms.ask_for_string(
-        default=u", ".join(APPROVED_PREFIXES),
-        prompt=u"Standard load classification prefix(es), comma separated:",
-        title=TITLE)
-    if prefix is not None:
-        del APPROVED_PREFIXES[:]
-        APPROVED_PREFIXES.extend(p.strip() for p in re.split(u"[,;]", prefix)
-                                 if p.strip())
     names = expand_categories([entry[1] for entry in picked])
     items = collect_items(names)
     if not items:
         forms.alert(u"No fixtures found in the chosen categories.",
                     title=TITLE)
         return
+    message = u""
+    need = [i for i in items if i.param_kind != u"Instance"]
+    if need and forms.alert(
+            u"{} fixture(s) do not have '{}' as an INSTANCE parameter (missing "
+            u"or TYPE).\n\nFix the parameter now? Every fixture keeps its "
+            u"value.".format(len(need), JAC_PARAM_NAME),
+            title=TITLE, yes=True, no=True):
+        results = fix_parameter(items, names)
+        output.print_md(u"## LC FIX - Parameter")
+        for line in results:
+            output.print_md(u"- `{}`".format(line))
+        _TYPE_PARAMS.clear()
+        for item in items:
+            item.read()
+        message = u"Parameter fixed - now set the classification values."
     window = FixWindow(names)
-    window.load(items)
+    window.load(items, message)
     window.Show()
 
 
