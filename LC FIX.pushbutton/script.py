@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v8 (2026-12-06)"
+LC_FIX_VERSION = u"v9 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -2442,7 +2442,8 @@ class PreviewRow(object):
 class PreviewWindow(forms.WPFWindow):
     """Shows exactly what will change; ok=True on Apply."""
 
-    def __init__(self, head, entries, write_conn, param_name, circuit=None):
+    def __init__(self, head, entries, write_conn, param_name, circuit=None,
+                 allow_look=True):
         forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
         self.ok = False
         rows = [PreviewRow(item, name, load, write_conn, circuit)
@@ -2520,6 +2521,8 @@ class PreviewWindow(forms.WPFWindow):
         self.btnApply.Click += self.on_apply
         self.btnCancel.Click += lambda s, a: self.Close()
         self.btnLook.Click += self.on_look
+        if not allow_look:
+            self.btnLook.Visibility = System.Windows.Visibility.Collapsed
         self.btnFilter.Click += lambda s, a: self.filters.choose_column()
         self.list.MouseDoubleClick += self.on_row_zoom
         self.look = False
@@ -2549,11 +2552,13 @@ class PreviewWindow(forms.WPFWindow):
             pass
 
 
-def preview_ok(head, entries, write_conn, param_name, circuit=None):
+def preview_ok(head, entries, write_conn, param_name, circuit=None,
+               allow_look=True):
     """entries: [(item, classification name or None, load VA or None)];
     circuit: label of the circuit the fixtures go on, or None.
     Returns True (apply), False (cancel) or LOOK (go to Revit first)."""
-    window = PreviewWindow(head, entries, write_conn, param_name, circuit)
+    window = PreviewWindow(head, entries, write_conn, param_name, circuit,
+                           allow_look)
     window.ShowDialog()
     if window.look:
         return LOOK
@@ -3689,6 +3694,466 @@ class CategoryItem(forms.TemplateListItem):
         return self.item[0]
 
 
+# =============================================================================
+# SIMPLE screen (opens first): 1 parameter, 2 lighting, 3 electrical
+# =============================================================================
+LIGHTING_BIC = "OST_LightingFixtures"
+LIGHTING_DEFAULT = u"JAC_EL_Lighting"
+TYPE_CATEGORIES = ((u"Electrical Fixtures", "OST_ElectricalFixtures"),
+                   (u"Electrical Equipment", "OST_ElectricalEquipment"))
+
+SIMPLE_XAML = u"""
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="LC FIX - JAC_EL Load Classification" Width="1180" Height="860"
+        MinWidth="900" MinHeight="600" WindowStartupLocation="CenterScreen"
+        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="13"
+        Foreground="#1E293B" UseLayoutRounding="True">
+  {RESOURCES}
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <Border Grid.Row="0" Padding="24,16">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Color="#1E3A8A" Offset="0"/>
+          <GradientStop Color="#2563EB" Offset="1"/>
+        </LinearGradientBrush>
+      </Border.Background>
+      <StackPanel>
+        <TextBlock Text="LC FIX  -  JAC_EL Load Classification" FontSize="20"
+                   FontWeight="SemiBold" Foreground="White"/>
+        <TextBlock FontSize="12" Foreground="#DBEAFE" Margin="0,2,0,0"
+                   Text="1  Every fixture gets the parameter     2  Lighting Fixtures = JAC_EL_Lighting     3  Electrical Fixtures: you choose per type"/>
+      </StackPanel>
+    </Border>
+
+    <Grid Grid.Row="1" Margin="18,14,18,0">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
+
+      <!-- 1 parameter -->
+      <Border Grid.Row="0" Style="{StaticResource Card}" x:Name="card1">
+        <DockPanel>
+          <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
+            <TextBlock Text="1" Style="{StaticResource BadgeText}"/>
+          </Border>
+          <Button x:Name="btnParam" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0"
+                  Content="Add parameter"/>
+          <StackPanel VerticalAlignment="Center">
+            <TextBlock Text="Parameter  JAC_EL_Load Classification  (instance)" Style="{StaticResource CardTitle}"/>
+            <TextBlock x:Name="txtParam" TextWrapping="Wrap" Margin="0,3,0,0"/>
+          </StackPanel>
+        </DockPanel>
+      </Border>
+
+      <!-- 2 lighting -->
+      <Border Grid.Row="1" Style="{StaticResource Card}" x:Name="card2">
+        <DockPanel>
+          <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
+            <TextBlock Text="2" Style="{StaticResource BadgeText}"/>
+          </Border>
+          <Button x:Name="btnLight" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0"
+                  Content="Set lighting fixtures"/>
+          <StackPanel VerticalAlignment="Center">
+            <WrapPanel>
+              <TextBlock Text="Lighting Fixtures  =" Style="{StaticResource CardTitle}" Margin="0,0,8,0"/>
+              <ComboBox x:Name="cbLight" Width="220" IsEditable="True"/>
+            </WrapPanel>
+            <TextBlock x:Name="txtLight" TextWrapping="Wrap" Margin="0,4,0,0"/>
+          </StackPanel>
+        </DockPanel>
+      </Border>
+
+      <!-- 3 electrical -->
+      <Border Grid.Row="2" Style="{StaticResource Card}">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
+              <TextBlock Text="3" Style="{StaticResource BadgeText}"/>
+            </Border>
+            <ComboBox x:Name="cbCat" DockPanel.Dock="Left" Width="170" Margin="0,0,10,0"/>
+            <TextBlock DockPanel.Dock="Left" Text="- choose the classification per family type" Style="{StaticResource CardTitle}"/>
+            <CheckBox x:Name="chkTodo" DockPanel.Dock="Right" IsChecked="True" VerticalAlignment="Center"
+                      HorizontalAlignment="Right" Content="Only types still to fix"/>
+          </DockPanel>
+          <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+            <Button x:Name="btnTypes" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0"
+                    Content="Set ticked types"/>
+            <TextBlock Text="Ticked types  =" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="cbClass" Width="240" IsEditable="True" Margin="0,0,10,0"
+                      ToolTip="Pick a JAC_EL classification, or type a new name (it is created)"/>
+            <TextBlock x:Name="txtTicked" VerticalAlignment="Center" Foreground="#1D4ED8" FontWeight="SemiBold"/>
+          </DockPanel>
+          <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="2,6,0,0"
+                     Text="Click rows to tick them (several at once is fine). Double-click a row to see those fixtures in Revit."/>
+          <ListView x:Name="types" SelectionMode="Multiple" BorderBrush="#E2E8F0" FontSize="12">
+            <ListView.View>
+              <GridView>
+                <GridViewColumn Width="34">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <CheckBox IsHitTestVisible="False" Focusable="False"
+                                IsChecked="{Binding IsSelected, Mode=OneWay, RelativeSource={RelativeSource AncestorType=ListViewItem}}"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
+                <GridViewColumn Header="Family" Width="300" DisplayMemberBinding="{Binding family}"/>
+                <GridViewColumn Header="Type" Width="170" DisplayMemberBinding="{Binding type_name}"/>
+                <GridViewColumn Header="Fixtures" Width="70" DisplayMemberBinding="{Binding count}"/>
+                <GridViewColumn Header="JAC_EL_Load Classification now" Width="330">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <TextBlock Text="{Binding now}" Foreground="{Binding color}" FontWeight="SemiBold"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
+                <GridViewColumn Header="Other parameters (hint)" Width="240" DisplayMemberBinding="{Binding hint}"/>
+              </GridView>
+            </ListView.View>
+          </ListView>
+        </DockPanel>
+      </Border>
+    </Grid>
+
+    <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" Padding="18,10">
+      <DockPanel>
+        <Button x:Name="btnAdvanced" DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Margin="0"
+                Content="Advanced (all filters, loads, circuits)..."/>
+        <CheckBox x:Name="chkConn" DockPanel.Dock="Left" IsChecked="True" VerticalAlignment="Center" Margin="0,0,18,0"
+                  Content="Also write the Revit connector's Load Classification"/>
+        <TextBlock x:Name="txtStatus" VerticalAlignment="Center" Style="{StaticResource Hint}" FontSize="12"/>
+      </DockPanel>
+    </Border>
+  </Grid>
+</Window>
+"""
+
+
+def item_bic(item):
+    if not hasattr(item, "_bic"):
+        try:
+            item._bic = bic_name(item.element)
+        except Exception:
+            item._bic = None
+    return item._bic
+
+
+def item_ok(item, target=None):
+    """Instance parameter filled with a JAC_EL value (or with target)."""
+    if item.param_kind != u"Instance" or not item.value:
+        return False
+    if target:
+        return item.value.strip().lower() == target.strip().lower()
+    return is_approved_class(item.value)
+
+
+class TypeRow(object):
+    def __init__(self, members):
+        first = members[0]
+        self.items = members
+        self.family = first.family
+        self.type_name = first.type_name
+        self.count = len(members)
+        counts = {}
+        for item in members:
+            if item.param_kind == u"Missing":
+                key = u"<no parameter>"
+            elif not item.value:
+                key = u"<empty>" + (u" (TYPE)" if item.param_kind == u"Type"
+                                    else u"")
+            else:
+                key = item.value + (u" (TYPE)" if item.param_kind == u"Type"
+                                    else u"")
+            counts[key] = counts.get(key, 0) + 1
+        self.now = u",  ".join(u"{} ({})".format(k, v) for k, v in sorted(
+            counts.items(), key=lambda pair: -pair[1]))
+        self.ok = all(item_ok(i) for i in members)
+        self.color = "#15803D" if self.ok else "#B91C1C"
+        hints = set()
+        for item in members[:50]:
+            for name, value in item.sources():
+                if value and not JAC_PARAM_PATTERN.match(name):
+                    hints.add(value)
+        self.hint = u", ".join(sorted(hints)[:4]) or u"-"
+
+
+class SimpleWindow(forms.WPFWindow):
+    def __init__(self, items):
+        resources = XAML[XAML.index(u"<Window.Resources>"):
+                         XAML.index(u"</Window.Resources>") +
+                         len(u"</Window.Resources>")]
+        forms.WPFWindow.__init__(
+            self, SIMPLE_XAML.replace(u"{RESOURCES}", resources),
+            literal_string=True)
+        self.Title += u"   -   " + LC_FIX_VERSION
+        try:
+            area = SystemParameters.WorkArea
+            self.Width = min(self.Width, area.Width - 20)
+            self.Height = min(self.Height, area.Height - 20)
+        except Exception:
+            pass
+        self.items = items
+        self.request = None
+        self.syncing = False
+        for label, _bic in TYPE_CATEGORIES:
+            self.cbCat.Items.Add(label)
+        self.cbCat.SelectedIndex = 0
+        self.fill_classes()
+        self.btnParam.Click += self.on_param
+        self.btnLight.Click += self.on_light
+        self.btnTypes.Click += self.on_types
+        self.btnAdvanced.Click += self.on_advanced
+        self.cbCat.SelectionChanged += lambda s, a: self.fill_types()
+        self.chkTodo.Checked += lambda s, a: self.fill_types()
+        self.chkTodo.Unchecked += lambda s, a: self.fill_types()
+        self.cbLight.SelectionChanged += lambda s, a: self.Dispatcher \
+            .BeginInvoke(System.Action(self.fill_light))
+        self.cbLight.LostFocus += lambda s, a: self.fill_light()
+        self.types.SelectionChanged += lambda s, a: self.update_ticked()
+        self.types.MouseDoubleClick += self.on_type_zoom
+        self.refresh()
+        self.status(u"{} fixture(s) read.".format(len(items)))
+
+    # ---- helpers ---------------------------------------------------------------
+    def status(self, text):
+        self.txtStatus.Text = text
+
+    def fill_classes(self):
+        names = [n for n, _i in project_classifications()]
+        approved = [n for n in names if is_approved_class(n)]
+        light = self.cbLight.Text
+        self.cbLight.Items.Clear()
+        for name in approved or names:
+            self.cbLight.Items.Add(name)
+        if not light:
+            light = next((n for n in approved if u"light" in n.lower()),
+                         LIGHTING_DEFAULT)
+        self.cbLight.Text = light
+        current = self.cbClass.Text
+        self.cbClass.Items.Clear()
+        for name in approved or names:
+            self.cbClass.Items.Add(name)
+        self.cbClass.Text = current or u""
+
+    def light_target(self):
+        return (self.cbLight.Text or u"").strip()
+
+    def lighting(self):
+        return [i for i in self.items if item_bic(i) == LIGHTING_BIC]
+
+    def refresh(self):
+        self.fill_param()
+        self.fill_light()
+        self.fill_types()
+
+    def fill_param(self):
+        missing = [i for i in self.items if i.param_kind == u"Missing"]
+        typed = [i for i in self.items if i.param_kind == u"Type"]
+        if not missing and not typed:
+            self.txtParam.Text = (u"✔  All {} fixtures have it as an "
+                                  u"INSTANCE parameter.".format(
+                                      len(self.items)))
+            self.card1.Background = brush("#ECFDF5")
+            self.card1.BorderBrush = brush("#16A34A")
+            self.btnParam.Visibility = System.Windows.Visibility.Collapsed
+        else:
+            parts = []
+            if missing:
+                parts.append(u"{} fixture(s) do NOT have it".format(
+                    len(missing)))
+            if typed:
+                parts.append(u"{} fixture(s) have it as TYPE (will be made "
+                             u"instance)".format(len(typed)))
+            self.txtParam.Text = u"✘  " + u",   ".join(parts) + \
+                u".   Values already there are kept."
+            self.card1.Background = brush("#FEF2F2")
+            self.card1.BorderBrush = brush("#DC2626")
+            self.btnParam.Visibility = System.Windows.Visibility.Visible
+            self.btnParam.Content = u"Add parameter to {} fixture(s)".format(
+                len(missing) + len(typed))
+
+    def fill_light(self):
+        target = self.light_target()
+        light = self.lighting()
+        todo = [i for i in light if not item_ok(i, target)]
+        if not light:
+            self.txtLight.Text = u"No lighting fixtures in the model."
+            self.btnLight.IsEnabled = False
+            return
+        if not todo:
+            self.txtLight.Text = u"✔  All {} lighting fixtures are "\
+                u"'{}'.".format(len(light), target)
+            self.card2.Background = brush("#ECFDF5")
+            self.card2.BorderBrush = brush("#16A34A")
+            self.btnLight.IsEnabled = False
+            self.btnLight.Content = u"Done"
+        else:
+            self.txtLight.Text = (u"✘  {} of {} lighting fixtures are "
+                                  u"not '{}' yet.".format(
+                                      len(todo), len(light), target))
+            self.card2.Background = brush("#FFFFFF")
+            self.card2.BorderBrush = brush("#E2E8F0")
+            self.btnLight.IsEnabled = True
+            self.btnLight.Content = u"Set {} lighting fixture(s)".format(
+                len(todo))
+
+    def fill_types(self):
+        index = max(0, self.cbCat.SelectedIndex)
+        bic = TYPE_CATEGORIES[index][1]
+        groups = {}
+        for item in self.items:
+            if item_bic(item) == bic:
+                groups.setdefault(item.type_id, []).append(item)
+        rows = [TypeRow(m) for m in groups.values()]
+        if self.chkTodo.IsChecked == True:
+            rows = [r for r in rows if not r.ok]
+        rows.sort(key=lambda r: (r.ok, natural_key(r.family),
+                                 natural_key(r.type_name)))
+        self.rows = rows
+        self.types.ItemsSource = List[object](rows)
+        self.update_ticked()
+
+    def ticked_rows(self):
+        return list(self.types.SelectedItems)
+
+    def update_ticked(self):
+        rows = self.ticked_rows()
+        count = sum(r.count for r in rows)
+        self.txtTicked.Text = u"{} type(s) ticked = {} fixture(s)".format(
+            len(rows), count)
+        self.btnTypes.Content = u"Set {} fixture(s)".format(count)
+        self.btnTypes.IsEnabled = count > 0
+
+    # ---- actions ----------------------------------------------------------------
+    @safe
+    def on_param(self, sender, args):
+        need = [i for i in self.items if i.param_kind != u"Instance"]
+        if not need:
+            return
+        if not forms.alert(
+                u"Add 'JAC_EL_Load Classification' as an INSTANCE parameter "
+                u"to {} fixture(s)?\n\nFixtures that have it as TYPE are made "
+                u"instance (families are opened and loaded back). Values "
+                u"already there are kept.".format(len(need)),
+                title=TITLE, yes=True, no=True):
+            return
+        Mouse.OverrideCursor = System.Windows.Input.Cursors.Wait
+        try:
+            results = fix_parameter(need, item_categories(need))
+        finally:
+            Mouse.OverrideCursor = None
+        self.after(u"Parameter", need, results)
+
+    @safe
+    def on_light(self, sender, args):
+        target = self.light_target()
+        if not target:
+            self.status(u"Type or pick the lighting classification.")
+            return
+        todo = [i for i in self.lighting() if not item_ok(i, target)]
+        self.set_class(todo, target, u"Lighting Fixtures")
+
+    @safe
+    def on_types(self, sender, args):
+        target = (self.cbClass.Text or u"").strip()
+        rows = self.ticked_rows()
+        if not rows:
+            self.status(u"Tick the family types first.")
+            return
+        if not target:
+            self.status(u"Pick the classification for the ticked types.")
+            return
+        items = [i for r in rows for i in r.items]
+        self.set_class(items, target, u"{} type(s)".format(len(rows)))
+
+    def set_class(self, items, target, what):
+        if not items:
+            return
+        if not is_approved_class(target) and not forms.alert(
+                u"'{}' does not start with {} - use it anyway?".format(
+                    target, approved_label()), title=TITLE, yes=True, no=True):
+            return
+        write_conn = self.chkConn.IsChecked == True
+        entries = [(i, target, None) for i in items]
+        answer = preview_ok(u"{}: set '{}' on {} fixture(s)".format(
+            what, target, len(items)), entries, write_conn, JAC_PARAM_NAME,
+            allow_look=False)
+        if answer is not True:
+            self.status(u"Cancelled - nothing changed.")
+            return
+        Mouse.OverrideCursor = System.Windows.Input.Cursors.Wait
+        try:
+            results = []
+            need = [i for i in items if i.param_kind != u"Instance"]
+            if need:
+                results += fix_parameter(need, item_categories(need))
+                for item in need:
+                    item.read()
+            classes = get_or_create_classifications([target], results)
+            classification = classes[target.lower()]
+            summary, more = apply_pairs(
+                [(i, classification) for i in items], True, write_conn,
+                item_categories(items))
+            results += more
+        finally:
+            Mouse.OverrideCursor = None
+        self.after(u"Set '{}'".format(target), items, results, target)
+
+    def after(self, title, items, results, target=None):
+        output.print_md(u"## LC FIX - {}".format(title))
+        for line in results:
+            output.print_md(u"- `{}`".format(line))
+        _TYPE_PARAMS.clear()
+        for item in items:
+            try:
+                item.read()
+            except Exception:
+                pass
+        try:
+            uidoc.Selection.SetElementIds(List[DB.ElementId](
+                [i.element_id for i in items][:5000]))
+            uidoc.RefreshActiveView()
+        except Exception:
+            pass
+        self.fill_classes()
+        self.refresh()
+        if target:
+            done = sum(1 for i in items if item_ok(i, target))
+            text = u"{}: checked in the model - {} of {} fixture(s) now " \
+                u"'{}'.".format(title, done, len(items), target)
+            if done < len(items):
+                text += u"  {} NOT updated - see the output window.".format(
+                    len(items) - done)
+        else:
+            done = sum(1 for i in items if i.param_kind == u"Instance")
+            text = u"Parameter: {} of {} fixture(s) now have it as " \
+                u"instance.".format(done, len(items))
+        self.status(text)
+
+    def on_type_zoom(self, sender, args):
+        row = getattr(args.OriginalSource, "DataContext", None)
+        if not isinstance(row, TypeRow):
+            return
+        try:
+            ids = List[DB.ElementId]([i.element_id for i in row.items])
+            uidoc.Selection.SetElementIds(ids)
+            uidoc.ShowElements(ids)
+            uidoc.RefreshActiveView()
+        except Exception:
+            pass
+
+    def on_advanced(self, sender, args):
+        self.request = u"advanced"
+        self.Close()
+
+
 class _FixtureFilter(UI.Selection.ISelectionFilter):
     def __init__(self, ids):
         self.ids = ids
@@ -3744,6 +4209,10 @@ def main():
     items = collect_items(names)
     if not items:
         forms.alert(u"No fixtures found in the model.", title=TITLE)
+        return
+    simple = SimpleWindow(items)
+    simple.ShowDialog()
+    if simple.request != u"advanced":
         return
     window = FixWindow(names, FLOATING)
     window.load(items, u"{} fixture(s) read - tick the ones to fix, then "
