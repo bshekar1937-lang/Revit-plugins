@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v14 (2026-12-06)"
+LC_FIX_VERSION = u"v15 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -3949,6 +3949,9 @@ SIMPLE_XAML = u"""
                 Content="Advanced (all filters, loads, circuits)..."/>
         <Button x:Name="btnBack" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Margin="0,0,18,0"
                 Content="&#x2190;  Step 1: parameter" Visibility="Collapsed"/>
+        <Button x:Name="btnGoRevit" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0,0,10,0"
+                Content="Go to Revit (pan / zoom / select)..."
+                ToolTip="Hides LC FIX so you can work in Revit. Click fixtures to tick their types, then FINISH (or Esc) to come back."/>
         <CheckBox x:Name="chkConn" DockPanel.Dock="Left" IsChecked="True" VerticalAlignment="Center" Margin="0,0,18,0"
                   Content="Also write the Revit connector's Load Classification"/>
         <TextBlock x:Name="txtStatus" VerticalAlignment="Center" Style="{StaticResource Hint}" FontSize="12"/>
@@ -4139,6 +4142,9 @@ class SimpleWindow(forms.WPFWindow):
         self.type_ticked = set()
         self.missing_rows = []
         self.rows = []
+        if not floating:
+            self.Title += u"   (locked mode{} - use 'Go to Revit')".format(
+                u": " + BG_REASON[0] if BG_REASON[0] else u"")
         if floating:
             self.Title += u"   (Revit stays usable)"
             try:
@@ -4180,6 +4186,9 @@ class SimpleWindow(forms.WPFWindow):
         self.btnLight.Click += self.on_light
         self.btnTypes.Click += self.on_types
         self.btnAdvanced.Click += self.on_advanced
+        self.btnGoRevit.Click += self.on_go_revit
+        if floating:
+            self.btnGoRevit.Visibility = System.Windows.Visibility.Collapsed
         self.cbCat.SelectionChanged += lambda s, a: self.fill_types()
         self.chkTodo.Checked += lambda s, a: self.fill_types()
         self.chkTodo.Unchecked += lambda s, a: self.fill_types()
@@ -4574,6 +4583,28 @@ class SimpleWindow(forms.WPFWindow):
             self.status(u"{} fixture(s) shown in Revit.".format(ids.Count))
         self.run_in_revit(work, u"Showing in Revit...")
 
+    def on_go_revit(self, sender, args):
+        self.request = LOOK
+        self.Hide()               # ends ShowDialog; main() takes over
+
+    def back_from_revit(self, picked):
+        """Fixtures picked in Revit tick their family types."""
+        if picked:
+            picked = set(picked)
+            types = set(i.type_id for i in self.items if i.id in picked)
+            if self.page1.Visibility == System.Windows.Visibility.Visible:
+                self.param_ticked |= set(r.type_id for r in self.missing_rows
+                                         if r.type_id in types)
+                self.show_missing()
+            else:
+                self.type_ticked |= set(r.type_id for r in self.rows
+                                        if r.type_id in types)
+                self.show_types()
+            self.status(u"Back from Revit - {} fixture(s) picked, their "
+                        u"type(s) ticked.".format(len(picked)))
+        else:
+            self.status(u"Back from Revit.")
+
     def on_advanced(self, sender, args):
         self.request = u"advanced"
         if self.floating:
@@ -4631,14 +4662,36 @@ def work_in_revit(window):
     window.back_from_revit(picked)
 
 
+BG_REASON = [u""]     # why LC FIX runs in locked mode (shown in the title)
+
+
+def work_in_revit_simple(window):
+    """Locked mode: LC FIX is hidden, Revit is free (pan / zoom / orbit).
+    Fixtures clicked before FINISH tick their family types."""
+    allowed = set(i.id for i in window.items)
+    picked = None
+    try:
+        result = uidoc.Selection.PickObjects(
+            UI.Selection.ObjectType.Element, _FixtureFilter(allowed),
+            u"LC FIX: work in Revit (pan / zoom / orbit). Click fixtures to "
+            u"tick their types, then press FINISH - or Esc to just go back.")
+        picked = [element_id_value(r.ElementId) for r in result]
+    except Exception:
+        picked = None
+    window.back_from_revit(picked)
+
+
 def background_wanted():
     """Normal click = Revit stays usable; SHIFT+click = locked mode."""
     try:
         from pyrevit import EXEC_PARAMS
-        if EXEC_PARAMS.config_mode:
+        if getattr(EXEC_PARAMS, "config_mode", False) is True:
+            BG_REASON[0] = u"Shift+click"
             return False
     except Exception:
         pass
+    if not FLOATING:
+        BG_REASON[0] = u"FLOATING = False in the script"
     return FLOATING
 
 
@@ -4657,13 +4710,33 @@ def main():
     if background:
         try:
             REVIT_EVENT = UI.ExternalEvent.Create(REVIT_HANDLER)
-        except Exception:
+            if REVIT_EVENT is None:
+                raise Exception(u"Revit returned no event")
+        except Exception as error:
             background = False
+            BG_REASON[0] = u"Revit refused the background link ({})".format(
+                error)
+    output.print_md(u"**LC FIX {}** - Revit in the background: **{}**{}"
+                    .format(LC_FIX_VERSION, u"ON" if background else u"OFF",
+                            u"  ({})".format(BG_REASON[0])
+                            if BG_REASON[0] else u""))
     simple = SimpleWindow(items, background, names)
     if background:
-        simple.Show()
-        return
-    simple.ShowDialog()
+        try:
+            simple.Show()
+            return
+        except Exception as error:
+            BG_REASON[0] = u"window could not float ({})".format(error)
+            output.print_md(u"- `{}` - opening in locked mode".format(
+                BG_REASON[0]))
+            simple = SimpleWindow(items, False, names)
+    while True:
+        simple.request = None
+        simple.ShowDialog()
+        if simple.request == LOOK:
+            work_in_revit_simple(simple)
+            continue
+        break
     if simple.request != u"advanced":
         return
     window = FixWindow(names, False)
