@@ -57,7 +57,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v12 (MDB layout)"
+VERSION = u"2026-12-06 v13 (MDB layout + totals)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -955,7 +955,8 @@ def mdb_labels(data, done, missing):
                     section.SetCellText(r, c, new)
                     done.append(u"label '{}' -> '{}'".format(raw, new))
     for key in MDB_KEY_ORDER:
-        if key not in found:
+        if key not in found and not any(MDB_KEY_NAMES[key] + u" row" in m
+                                        for m in missing):
             missing.append(u"{} not found (a label with its value next to "
                            u"it) - add the calculated value once in Revit's "
                            u"template editor, a script cannot create "
@@ -1013,9 +1014,10 @@ def mdb_note(data, done, missing):
     if has_text(data, u"shallinclude",
                 ("Header", "Body", "Summary", "Footer")):
         return
-    footer = data.GetSectionData(DB.SectionType.Footer)
-    if footer is None or footer.NumberOfColumns == 0:
-        missing.append(u"no footer section for the note row")
+    try:
+        footer = ready_footer(data, done)
+    except Exception as error:
+        missing.append(u"no footer for the note row ({})".format(error))
         return
     r = footer.LastRowNumber + 1 if footer.NumberOfRows > 0 \
         else footer.FirstRowNumber
@@ -1026,10 +1028,158 @@ def mdb_note(data, done, missing):
         missing.append(u"note row could not be added ({})".format(error))
 
 
+# Value of each key total: Revit's own panel parameters first, then a
+# project parameter with one of these names (letters / digits only).
+MDB_BUILTIN = {
+    u"tcl": ("RBS_ELEC_PANEL_TOTALLOAD_PARAM",),
+    u"df": ("RBS_ELEC_PANEL_TOTAL_DEMAND_FACTOR_PARAM",),
+    u"mdl": ("RBS_ELEC_PANEL_TOTALESTLOAD_PARAM",)}
+MDB_PARAM_NAMES = {
+    u"tcl": (u"tcl", u"tclkva", u"totalconnectedload", u"totalconnected"),
+    u"df": (u"demandfactor", u"df", u"totaldemandfactor"),
+    u"mdl": (u"mdl", u"mdlkva", u"maximumdemandload", u"maxdemandload",
+             u"totalestimateddemand"),
+    u"odf": (u"odf", u"overalldiversityfactor", u"diversityfactor"),
+    u"tdl": (u"tdl", u"tdlkva", u"totaldiversifiedload")}
+MDB_SPLIT = (0.5, 0.8)    # footer: blank | label | value (part of width)
+
+
+def project_param(names):
+    """(id, category) of a project / shared parameter named like names."""
+    try:
+        for element in DB.FilteredElementCollector(doc).OfClass(
+                DB.ParameterElement):
+            if norm(element_name(element)) in names:
+                return element.Id, DB.ElementId(
+                    DB.BuiltInCategory.OST_ElectricalEquipment)
+    except Exception:
+        pass
+    return None
+
+
+def key_value_param(data, key):
+    found = find_param(data, MDB_PARAM_NAMES[key])
+    if found:
+        return found
+    for name in MDB_BUILTIN.get(key, ()):
+        try:
+            return builtin_param(name, "OST_ElectricalEquipment")
+        except Exception:
+            pass
+    return project_param(MDB_PARAM_NAMES[key])
+
+
+def present_keys(data):
+    found = set()
+    for name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0 or name == "Body":
+            continue
+        for r in rows(section):
+            for c in cols(section):
+                if is_child(section, r, c) or \
+                        cell_type(section, r, c) != u"Text":
+                    continue
+                text = norm(text_of(section, r, c))
+                key = meaning(text)
+                standard = name == "Footer" and key in MDB_LABELS and \
+                    text in (
+                    norm(MDB_LABELS[key]),
+                    norm(MDB_LABELS[key].replace(u"kVA", u"kW")))
+                if key and (standard or value_right(section, r, c)):
+                    found.add(key)
+    return found
+
+
+def body_width(data):
+    body = data.GetSectionData(DB.SectionType.Body)
+    try:
+        return sum(body.GetColumnWidth(c) for c in cols(body)) or 0.6
+    except Exception:
+        return 0.6
+
+
+def ready_footer(data, done):
+    """Footer section with room for blank | label | value."""
+    footer = data.GetSectionData(DB.SectionType.Footer)
+    if footer is None:
+        raise ValueError(u"no footer section")
+    if footer.NumberOfRows == 0 and footer.NumberOfColumns < 3:
+        while footer.NumberOfColumns < 3:
+            footer.InsertColumn(footer.NumberOfColumns and
+                                footer.LastColumnNumber + 1 or 0)
+        total, first = body_width(data), footer.FirstColumnNumber
+        for k, part in enumerate((MDB_SPLIT[0], MDB_SPLIT[1] - MDB_SPLIT[0],
+                                  1 - MDB_SPLIT[1])):
+            footer.SetColumnWidth(first + k, total * part)
+        done.append(u"footer columns set up")
+    return footer
+
+
+def footer_split(footer):
+    """(label column, value column) by width, at MDB_SPLIT."""
+    first, last = footer.FirstColumnNumber, footer.LastColumnNumber
+    total = sum(footer.GetColumnWidth(c) for c in cols(footer)) or 1.0
+    x, label, value = 0.0, None, None
+    for c in cols(footer):
+        if label is None and x >= total * MDB_SPLIT[0] - 1e-9:
+            label = c
+        if value is None and x >= total * MDB_SPLIT[1] - 1e-9:
+            value = c
+        x += footer.GetColumnWidth(c)
+    label = first if label is None else label
+    value = last if value is None else max(value, label + 1)
+    return label, min(value, last)
+
+
+def mdb_totals(data, done, missing):
+    """Add the TCL / DF / MDL / ODF / TDL rows the template does not have
+    (in the footer, right part, like the approved image)."""
+    have = present_keys(data)
+    want = [k for k in MDB_KEY_ORDER if k not in have]
+    if not want:
+        return
+    footer = ready_footer(data, done)
+    label_col, value_col = footer_split(footer)
+    first, last = footer.FirstColumnNumber, footer.LastColumnNumber
+    r = footer.FirstRowNumber          # after the totals already there
+    for rr in rows(footer):
+        if any(meaning(t) in MDB_KEY_ORDER for t in row_texts(footer, rr)
+               if t):
+            r = rr + 1
+    for key in want:
+        footer.InsertRow(r)
+        if value_col <= label_col:
+            label_col, value_col = first, last
+        footer.SetCellText(r, label_col, MDB_LABELS[key])
+        merge_row(footer, r, label_col, value_col - 1)
+        if label_col > first:
+            merge_row(footer, r, first, label_col - 1)
+        param = key_value_param(data, key)
+        if param is not None:
+            try:
+                footer.SetCellParamIdAndCategoryId(r, value_col, param[0],
+                                                   param[1])
+            except Exception as error:
+                param = None
+                missing.append(u"{}: value cell not filled ({})".format(
+                    MDB_KEY_NAMES[key], error))
+        merge_row(footer, r, value_col, last)
+        if param is None:
+            footer.SetCellText(r, value_col, u"-")
+            missing.append(u"{} row added without a value - put your {} "
+                           u"parameter or calculated value in its value "
+                           u"cell once in Revit's template editor".format(
+                               MDB_KEY_NAMES[key], MDB_KEY_NAMES[key]))
+        done.append(u"{} row added".format(MDB_KEY_NAMES[key]))
+        r += 1
+
+
 def mdb_layout(data):
     """Give one MDB template the approved structure. -> (done, missing)"""
     done, missing = [], []
-    for step in (mdb_titles, mdb_labels, mdb_summary_title, mdb_note):
+    for step in (mdb_titles, mdb_totals, mdb_labels, mdb_summary_title,
+                 mdb_note):
         try:
             step(data, done, missing)
         except Exception as error:
@@ -1901,7 +2051,8 @@ def run_tidy():
 # =============================================================================
 class Item(object):
     def __init__(self, element, is_template):
-        self.element = element
+        self._element = element
+        self.id = element.Id
         self.is_template = is_template
         if is_template:
             try:
@@ -1915,6 +2066,29 @@ class Item(object):
             self.display = u"[Schedule]  {}   (template: {})".format(
                 element_name(element),
                 element_name(template) if template else u"none")
+
+
+def _element_of(item):
+    """The item's element - fetched again by id when the one held is no
+    longer valid (undo, rolled-back preview, schedule rebuilt ...)."""
+    element = item._element
+    try:
+        if element is not None and element.IsValidObject:
+            return element
+    except Exception:
+        pass
+    item._element = doc.GetElement(item.id)
+    return item._element
+
+
+Item.element = property(_element_of)
+
+
+def valid(element):
+    try:
+        return element is not None and element.IsValidObject
+    except Exception:
+        return False
 
 
 def all_items():
@@ -2081,7 +2255,7 @@ def reapply_step(items, targets, problems):
     ids = set(id_value(t.element.Id) for t in targets if t.is_template)
     done = 0
     for item in items:
-        if item.is_template:
+        if item.is_template or not valid(item.element):
             continue
         try:
             template_id = item.element.GetTemplate()
@@ -3237,13 +3411,18 @@ def apply_settings(items, targets, s):
     transaction.Start()
     try:
         for label, element in tables:
-            data = get_table(element)
+            if not valid(element):
+                problems.append(u"{}: skipped - no longer in the model"
+                                .format(label))
+                continue
             try:
+                data = get_table(element)
                 out = process(element, data, s, prep)
+                save_table(label, element, data, problems)
             except Exception as error:
                 problems.append(u"{}: {}".format(label, error))
+                output.print_code(traceback.format_exc())
                 continue
-            save_table(label, element, data, problems)
             results.append((label, out))
             for line in out.get(u"missing") or ():
                 problems.append(u"{}: {}".format(label, line))
