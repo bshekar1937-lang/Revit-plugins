@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v19 (2026-12-07)"
+LC_FIX_VERSION = u"v20 (2026-12-07)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -3979,6 +3979,8 @@ SIMPLE_XAML = u"""
             <TextBox x:Name="txtSearchL" DockPanel.Dock="Left" Width="260" Margin="0,0,8,0"/>
             <TextBlock DockPanel.Dock="Left" Text="in" Style="{StaticResource Label}"/>
             <ComboBox x:Name="cbSearchL" DockPanel.Dock="Left" Width="190" Margin="0,0,10,0"/>
+            <Button x:Name="btnCollapseL" DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Content="Collapse all"/>
+            <Button x:Name="btnExpandL" DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Content="Expand all"/>
             <TextBlock x:Name="txtFoundL" VerticalAlignment="Center" Foreground="#64748B"/>
           </DockPanel>
           <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
@@ -3987,8 +3989,6 @@ SIMPLE_XAML = u"""
             <Button x:Name="btnTickAllL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Tick all"/>
             <Button x:Name="btnTickNoneL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Untick all"/>
             <Button x:Name="btnFilterL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Filter column..."/>
-            <Button x:Name="btnExpandL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Expand all"/>
-            <Button x:Name="btnCollapseL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Collapse all"/>
             <TextBlock DockPanel.Dock="Left" Text="Rows left empty =" Style="{StaticResource Label}" Margin="10,0,6,0"/>
             <TextBox x:Name="txtLoadL" DockPanel.Dock="Left" Width="90" Margin="0,0,4,0"
                      ToolTip="VA per fixture, e.g. 36   (1.2k = 1200 VA)"/>
@@ -4065,6 +4065,8 @@ SIMPLE_XAML = u"""
             <TextBox x:Name="txtSearchC" DockPanel.Dock="Left" Width="260" Margin="0,0,8,0"/>
             <TextBlock DockPanel.Dock="Left" Text="in" Style="{StaticResource Label}"/>
             <ComboBox x:Name="cbSearchC" DockPanel.Dock="Left" Width="190" Margin="0,0,10,0"/>
+            <Button x:Name="btnCollapseC" DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Content="Collapse all"/>
+            <Button x:Name="btnExpandC" DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Content="Expand all"/>
             <TextBlock x:Name="txtFoundC" VerticalAlignment="Center" Foreground="#64748B"/>
           </DockPanel>
           <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
@@ -4080,7 +4082,7 @@ SIMPLE_XAML = u"""
             <TextBlock x:Name="txtTickedC" VerticalAlignment="Center" Foreground="#1D4ED8" FontWeight="SemiBold"/>
           </DockPanel>
           <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="2,6,0,0"
-                     Text="Click rows to tick them (several at once is fine). Double-click a row to see those fixtures in Revit."/>
+                     Text="Tick a type to connect all its fixtures, or click &#x25B8; to open it and tick single fixtures only. Double-click a row to see those fixtures in Revit."/>
           <ListView x:Name="listC" SelectionMode="Multiple" BorderBrush="#E2E8F0" FontSize="12">
             <ListView.View>
               <GridView>
@@ -4089,6 +4091,15 @@ SIMPLE_XAML = u"""
                     <DataTemplate>
                       <CheckBox IsHitTestVisible="False" Focusable="False"
                                 IsChecked="{Binding IsSelected, Mode=OneWay, RelativeSource={RelativeSource AncestorType=ListViewItem}}"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
+                <GridViewColumn Width="34">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <Button Tag="expand" Content="{Binding expand_text}" Visibility="{Binding expand_vis}"
+                              Width="22" Height="20" Padding="0" FontSize="11" Focusable="False"
+                              Background="#F1F5F9" BorderBrush="#CBD5E1" ToolTip="Show / hide the single fixtures of this type"/>
                     </DataTemplate>
                   </GridViewColumn.CellTemplate>
                 </GridViewColumn>
@@ -4690,13 +4701,18 @@ class SimpleWindow(forms.WPFWindow):
             getattr(self, "btnFilter" + key).Click += \
                 (lambda k: lambda s, a: self.step_filters[k].choose_column())(
                     key)
-        self.listL.AddHandler(ButtonBase.ClickEvent,
-                              RoutedEventHandler(self.on_step_expand), True)
+        for key in ("L", "C"):
+            getattr(self, "list" + key).AddHandler(
+                ButtonBase.ClickEvent, RoutedEventHandler(
+                    (lambda k: lambda s, a: self.on_step_expand(k, a))(key)),
+                True)
+            getattr(self, "btnExpand" + key).Click += \
+                (lambda k: lambda s, a: self.expand_all(k, True))(key)
+            getattr(self, "btnCollapse" + key).Click += \
+                (lambda k: lambda s, a: self.expand_all(k, False))(key)
         self.listL.AddHandler(TextBox.TextChangedEvent,
                               TextChangedEventHandler(self.on_new_load), True)
         self.txtLoadL.TextChanged += lambda s, a: self.update_step("L")
-        self.btnExpandL.Click += lambda s, a: self.expand_all("L", True)
-        self.btnCollapseL.Click += lambda s, a: self.expand_all("L", False)
         self.btnSetL.Click += self.on_set_load
         self.btnSetC.Click += self.on_set_circuit
         self.cbPanelC.SelectionChanged += lambda s, a: self.fill_step_circuits()
@@ -4818,21 +4834,21 @@ class SimpleWindow(forms.WPFWindow):
         self.show_step(key)
 
     @safe
-    def on_step_expand(self, sender, args):
+    def on_step_expand(self, key, args):
         button = args.OriginalSource
         if getattr(button, "Tag", None) != "expand":
             return              # e.g. a column heading
         row = getattr(button, "DataContext", None)
         if not isinstance(row, StepRow):
             return
-        opened = self.step_open["L"]
+        opened = self.step_open[key]
         if row.key in opened:
             opened.discard(row.key)
             row.expand_text = u"\u25B8"
         else:
             opened.add(row.key)
             row.expand_text = u"\u25BE"
-        self.show_step("L")
+        self.show_step(key)
 
     def expand_all(self, key, on):
         for row in self.visible_step(key):
@@ -4901,7 +4917,17 @@ class SimpleWindow(forms.WPFWindow):
                 if r.key in self.step_ticked[key]]
         if key == "L":
             return rows, [i for r in rows for i in r.items if i.load_missing]
-        return rows, [i for r in rows for i in r.items if i.circuit_missing]
+        ticked = self.step_ticked[key]
+        items = []
+        for row in self.step_rows[key]:
+            for item in row.items:
+                if ("i", item.id) in ticked or \
+                        (row.key in ticked and item.circuit_missing):
+                    items.append(item)
+        rows = [r for r in self.step_rows[key]
+                if r.key in ticked or any(("i", i.id) in ticked
+                                          for i in r.items)]
+        return rows, items
 
     def update_step(self, key):
         if key == "L":
@@ -4919,8 +4945,8 @@ class SimpleWindow(forms.WPFWindow):
             return
         rows, items = self.step_items(key)
         getattr(self, "txtTicked" + key).Text = \
-            u"{} type(s) ticked = {} fixture(s) to set".format(len(rows),
-                                                              len(items))
+            u"{} type(s) ticked = {} fixture(s) to connect".format(
+                len(rows), len(items))
         button = getattr(self, "btnSet" + key)
         button.Content = u"Set {} fixture(s)".format(len(items))
         button.IsEnabled = len(items) > 0
@@ -5001,8 +5027,8 @@ class SimpleWindow(forms.WPFWindow):
     def on_set_circuit(self, sender, args):
         rows, items = self.step_items("C")
         if not items:
-            forms.alert(u"Tick the family types to connect first.",
-                        title=TITLE)
+            forms.alert(u"Tick the family types (or single fixtures after "
+                        u"\u25B8) to connect first.", title=TITLE)
             return
         panel = self.step_panel_id()
         if panel is None:
