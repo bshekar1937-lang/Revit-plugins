@@ -719,6 +719,9 @@ def circuit_info(element):
 # "classification parameter" (other than the JAC_EL one).
 OTHER_PARAM_WORDS = (u"clas",)
 NO_SOURCE = u"(no classification parameter)"
+NONE_CLASS = u"<no classification>"
+KINDS = ((None, u"All fixtures"), (u"Instance", u"Instance parameter"),
+         (u"Type", u"Type parameter"), (u"Missing", u"No parameter"))
 _TYPE_PARAMS = {}               # type id -> [(name, value)]
 
 
@@ -809,6 +812,12 @@ class Item(object):
         self.type_label = u"{} : {}".format(self.family, self.type_name)
         self.others = item_other_parameters(self.element)
         self.other_names = set(n for n, _k, _v in self.others)
+        values = set()
+        if self.value:
+            values.add(self.value)
+        values.update(self.connector_names)
+        values.update(v for _n, _k, v in self.others if v)
+        self.class_values = values or set([NONE_CLASS])
         self.others_text = u";  ".join(
             u"{} ({}) = {}".format(n, k, v or u"<empty>")
             for n, k, v in self.others) or u"-"
@@ -1491,6 +1500,22 @@ XAML = u"""
     <!-- Cards + filters -->
     <Border Grid.Row="1" Style="{StaticResource Card}">
       <StackPanel>
+        <Border Background="#EEF2FF" CornerRadius="6" Padding="8,6" Margin="0,0,0,6">
+          <StackPanel>
+            <WrapPanel>
+              <TextBlock Text="1  JAC_EL_Load Classsification parameter:" FontWeight="SemiBold"
+                         VerticalAlignment="Center" Margin="0,0,8,6"/>
+              <WrapPanel x:Name="kindPanel"/>
+            </WrapPanel>
+            <WrapPanel>
+              <TextBlock Text="2  Classification:" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,6"/>
+              <ComboBox x:Name="cbClassFilter" Width="360" Margin="0,0,8,6"
+                        ToolTip="Fixtures whose JAC_EL value, connector or any other classification parameter has this classification"/>
+              <TextBlock Foreground="#64748B" VerticalAlignment="Center" Margin="0,0,0,6"
+                         Text="(counts follow step 1 and the other filters)"/>
+            </WrapPanel>
+          </StackPanel>
+        </Border>
         <WrapPanel x:Name="cardsPanel" Margin="0,0,0,4"/>
         <WrapPanel>
           <TextBlock Text="Level" VerticalAlignment="Center" Margin="0,0,4,6"/>
@@ -1611,6 +1636,9 @@ class FixWindow(forms.WPFWindow):
         self.revit_event = UI.ExternalEvent.Create(self.handler)
         self.filling = False
         self.status_filter = None
+        self.kind_filter = None
+        self.class_filter = None
+        self.class_options = []
         self.items = []
         self.filtered = []
         try:
@@ -1643,6 +1671,8 @@ class FixWindow(forms.WPFWindow):
         self.btnSyncConn.Click += self.on_sync_connector
         self.btnSyncParam.Click += self.on_sync_parameter
         self.btnCopyFrom.Click += self.on_copy_from
+        self.cbClassFilter.SelectionChanged += self.on_class_filter
+        self.cbClassFilter.DropDownClosed += self.on_class_filter
         self.btnSelect.Click += self.on_select
         self.btnZoom.Click += self.on_zoom
         self.btnExcel.Click += self.on_excel
@@ -1731,6 +1761,12 @@ class FixWindow(forms.WPFWindow):
     def passes(self, item, values):
         level, category, family, type_name, panel, status, source, \
             search = values
+        if self.kind_filter is not None and \
+                item.param_kind != self.kind_filter:
+            return False
+        if self.class_filter is not None and \
+                self.class_filter not in item.class_values:
+            return False
         if source == NO_SOURCE and item.others:
             return False
         if source not in (None, ALL, NO_SOURCE) and \
@@ -1801,9 +1837,79 @@ class FixWindow(forms.WPFWindow):
                     if len(self.filtered) > ROW_LIMIT else u"",
                     sum(1 for i in self.filtered if i.problem)))
             self.fill_cards()
+            self.fill_kind_and_class(values)
             self.fill_step1()
         finally:
             Mouse.OverrideCursor = None
+
+    def fill_kind_and_class(self, values):
+        # Counts for step 1 ignore the step-1 / step-2 choices themselves.
+        kind, chosen = self.kind_filter, self.class_filter
+        self.kind_filter = None
+        self.class_filter = None
+        pool = [i for i in self.items if self.passes(i, values)]
+        self.kind_filter, self.class_filter = kind, chosen
+        self.kindPanel.Children.Clear()
+        for key, label in KINDS:
+            count = len(pool) if key is None else sum(
+                1 for i in pool if i.param_kind == key)
+            button = Button()
+            button.Margin = Thickness(0, 0, 6, 6)
+            button.Padding = Thickness(10, 3, 10, 3)
+            selected = key == self.kind_filter
+            button.Background = brush("#1F4E9C" if selected else "#FFFFFF")
+            button.Foreground = brush("#FFFFFF" if selected else "#1E293B")
+            button.BorderBrush = brush("#1F4E9C")
+            button.Content = u"{}   {}".format(label, count)
+            button.Tag = key
+            button.Click += self.on_kind
+            self.kindPanel.Children.Add(button)
+        # Step 2: classifications within the step-1 choice.
+        pool = [i for i in pool
+                if kind is None or i.param_kind == kind]
+        counts = {}
+        for item in pool:
+            for value in item.class_values:
+                counts[value] = counts.get(value, 0) + 1
+        ordered = sorted(counts, key=lambda v: (
+            v != NONE_CLASS, not is_approved_class(v), natural_key(v)))
+        self.filling = True
+        try:
+            self.cbClassFilter.Items.Clear()
+            self.class_options = [None] + ordered
+            self.cbClassFilter.Items.Add(u"(all classifications)   {}".format(
+                len(pool)))
+            for value in ordered:
+                tag = u"" if value == NONE_CLASS or is_approved_class(value) \
+                    else u"   [not {}]".format(approved_label())
+                self.cbClassFilter.Items.Add(u"{}   ({}){}".format(
+                    value, counts[value], tag))
+            if chosen in self.class_options:
+                self.cbClassFilter.SelectedIndex = \
+                    self.class_options.index(chosen)
+            else:
+                self.cbClassFilter.SelectedIndex = 0
+        finally:
+            self.filling = False
+
+    @safe
+    def on_kind(self, sender, args):
+        self.kind_filter = sender.Tag
+        self.class_filter = None
+        self.refresh()
+
+    @safe
+    def on_class_filter(self, sender, args):
+        if self.filling:
+            return
+        index = self.cbClassFilter.SelectedIndex
+        if index < 0 or index >= len(self.class_options):
+            return
+        value = self.class_options[index]
+        if value == self.class_filter:
+            return
+        self.class_filter = value
+        self.refresh()
 
     def fill_cards(self):
         self.cardsPanel.Children.Clear()
@@ -1873,6 +1979,8 @@ class FixWindow(forms.WPFWindow):
                           self.cbStatus, self.cbSource):
                 combo.SelectedIndex = 0
             self.txtSearch.Text = u""
+            self.kind_filter = None
+            self.class_filter = None
             self.fill_family_type()
         finally:
             self.filling = False
