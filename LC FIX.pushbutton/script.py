@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v12 (2026-12-06)"
+LC_FIX_VERSION = u"v13 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -3746,7 +3746,11 @@ class CategoryItem(forms.TemplateListItem):
 LIGHTING_BIC = "OST_LightingFixtures"
 LIGHTING_DEFAULT = u"JAC_EL_Lighting"
 TYPE_CATEGORIES = ((u"Electrical Fixtures", "OST_ElectricalFixtures"),
-                   (u"Electrical Equipment", "OST_ElectricalEquipment"))
+                   (u"Electrical Equipment", "OST_ElectricalEquipment"),
+                   (u"Lighting Fixtures", "OST_LightingFixtures"))
+STEP1_CATEGORIES = (("chkCatLight", "OST_LightingFixtures"),
+                    ("chkCatElec", "OST_ElectricalFixtures"),
+                    ("chkCatEquip", "OST_ElectricalEquipment"))
 
 SIMPLE_XAML = u"""
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -3787,7 +3791,16 @@ SIMPLE_XAML = u"""
             </Border>
             <StackPanel VerticalAlignment="Center">
               <TextBlock Text="Step 1 - fixtures WITHOUT the instance parameter  JAC_EL_Load Classification" Style="{StaticResource CardTitle}"/>
-              <TextBlock x:Name="txtParam" TextWrapping="Wrap" Margin="0,3,0,0"/>
+              <WrapPanel Margin="0,6,0,0">
+                <TextBlock Text="Show:" Style="{StaticResource Label}" Margin="0,0,10,0"/>
+                <CheckBox x:Name="chkCatLight" IsChecked="True" Margin="0,0,18,0" VerticalAlignment="Center"
+                          FontWeight="SemiBold" Content="Lighting Fixtures"/>
+                <CheckBox x:Name="chkCatElec" IsChecked="True" Margin="0,0,18,0" VerticalAlignment="Center"
+                          FontWeight="SemiBold" Content="Electrical Fixtures"/>
+                <CheckBox x:Name="chkCatEquip" IsChecked="True" Margin="0,0,18,0" VerticalAlignment="Center"
+                          FontWeight="SemiBold" Content="Electrical Equipment"/>
+              </WrapPanel>
+              <TextBlock x:Name="txtParam" TextWrapping="Wrap" Margin="0,4,0,0"/>
             </StackPanel>
           </DockPanel>
           <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0" LastChildFill="False">
@@ -4005,6 +4018,7 @@ class MissingRow(object):
         self.items = members
         self.type_id = first.type_id
         self.category = first.category
+        self.bic = item_bic(first)
         self.family = first.family
         self.type_name = first.type_name
         self.count = len(members)
@@ -4073,6 +4087,10 @@ class SimpleWindow(forms.WPFWindow):
         self.btnParam.Click += self.on_param
         self.btnNext.Click += self.on_next
         self.btnBack.Click += self.on_back
+        for name, _bic in STEP1_CATEGORIES:
+            box = getattr(self, name)
+            box.Checked += lambda s, a: self.show_missing()
+            box.Unchecked += lambda s, a: self.show_missing()
         self.btnTickAll.Click += lambda s, a: self.tick_missing(True)
         self.btnTickNone.Click += lambda s, a: self.tick_missing(False)
         self.missing.SelectionChanged += self.on_missing_select
@@ -4168,8 +4186,18 @@ class SimpleWindow(forms.WPFWindow):
             self.card1.BorderBrush = brush("#DC2626")
         self.update_param()
 
+    def shown_categories(self):
+        return set(bic for name, bic in STEP1_CATEGORIES
+                   if getattr(self, name).IsChecked == True)
+
+    def visible_missing(self):
+        """Rows of the ticked categories, after the column filters."""
+        cats = self.shown_categories()
+        return self.missing_filter.apply(
+            [r for r in self.missing_rows if r.bic in cats])
+
     def show_missing(self):
-        shown = self.missing_filter.apply(self.missing_rows)
+        shown = self.visible_missing()
         self.syncing = True
         try:
             self.missing.ItemsSource = List[object](shown)
@@ -4190,7 +4218,7 @@ class SimpleWindow(forms.WPFWindow):
         self.update_param()
 
     def tick_missing(self, on):
-        for row in self.missing_filter.apply(self.missing_rows):
+        for row in self.visible_missing():
             if on:
                 self.param_ticked.add(row.type_id)
             else:
@@ -4198,8 +4226,11 @@ class SimpleWindow(forms.WPFWindow):
         self.show_missing()
 
     def ticked_missing(self):
+        """Ticked rows of the categories shown (hidden categories are not
+        touched)."""
+        cats = self.shown_categories()
         return [r for r in self.missing_rows
-                if r.type_id in self.param_ticked]
+                if r.type_id in self.param_ticked and r.bic in cats]
 
     def update_param(self):
         rows = self.ticked_missing()
