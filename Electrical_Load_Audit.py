@@ -73,7 +73,24 @@ __doc__ = (
 #     first token (e.g. "LOAD AUDIT:"). Filter / schedule / tag on Comments
 #     to work through the fixes.
 #
+# Fix loads in bulk  (button in the preview footer)
+#   - Lists the family TYPES of the problem fixtures (all / below the picked
+#     panel or circuit / selected fix-list rows) with count, issue, current
+#     load / class and Comments. Type a load (VA) and pick a classification
+#     per row, or use "Set all rows", or "Fill load from Comments" (reads
+#     '1.2 kW', '150 VA', '60W' ...; kW is taken as kVA).
+#   - Apparent Load / Load Classification belong to the family's power
+#     connector, so each family is opened, its connector is linked to TYPE
+#     parameters "Apparent Load" / "Load Classification" (an existing link
+#     is reused; nothing is reloaded then) and loaded back keeping project
+#     values. The values are then written to each type in one transaction.
+#   - The audit runs again and the preview reopens with the new state.
+#     In-place families, formula-driven and unbalanced connectors are
+#     reported instead of changed.
+#
 # MODIFIES THE MODEL ONLY WHEN YOU ASK:
+#   - "Fix loads": the affected families (connector linked to type
+#     parameters, reloaded) and those types' load / classification values.
 #   - "Write comments" / "Remove audit notes": the Comments parameter of
 #     the chosen problem fixtures (one transaction each, one Undo).
 #   - "Create drafting view schematic": one drafting view, its detail
@@ -87,7 +104,9 @@ import datetime
 import re
 
 from Autodesk.Revit import DB
-from Autodesk.Revit.DB.Electrical import ElectricalSystem, ElectricalSystemType
+from Autodesk.Revit.DB.Electrical import (
+    ElectricalLoadClassification, ElectricalSystem, ElectricalSystemType
+)
 from pyrevit import forms, revit, script
 
 from System.Collections.Generic import List
@@ -1488,6 +1507,9 @@ PREVIEW_XAML = u"""
 
     <!-- Footer -->
     <DockPanel Grid.Row="3" Margin="0,10,0,0" LastChildFill="False">
+      <Button x:Name="btnBulkFix" DockPanel.Dock="Left" Style="{StaticResource Btn}"
+              Background="#FEF3C7" BorderBrush="#F59E0B" FontWeight="SemiBold"
+              Content="Fix loads in bulk..."/>
       <Button x:Name="btnSelectAll" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Select all problem elements"/>
       <Button x:Name="btnReport" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Report to output window"/>
       <Button x:Name="btnCsv" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Export CSV..."/>
@@ -1670,8 +1692,9 @@ def remove_comments(nodes, prefix):
 
 
 class PreviewWindow(forms.WPFWindow):
-    def __init__(self, roots, auditor):
+    def __init__(self, roots, auditor, message=u""):
         forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
+        self.fix_plan = None
         self.roots = roots
         self.auditor = auditor
         self.action = None
@@ -1720,6 +1743,7 @@ class PreviewWindow(forms.WPFWindow):
         self.btnReport.Click += self.on_report
         self.btnCsv.Click += self.on_csv
         self.btnDraw.Click += self.on_draw
+        self.btnBulkFix.Click += self.on_bulk_fix
         self.btnClose.Click += lambda sender, args: self.Close()
 
         for scope in COMMENT_SCOPES:
@@ -1743,6 +1767,8 @@ class PreviewWindow(forms.WPFWindow):
             self.status(u"No issues found - every element has a load and "
                         u"a classification.")
             self.chkIssuesOnly.IsChecked = False
+        if message:
+            self.status(message)
 
     # ---- summary ----------------------------------------------------------
     def fill_summary(self):
@@ -2275,6 +2301,27 @@ class PreviewWindow(forms.WPFWindow):
         self.status(u"Audit notes removed from {} fixture(s){}.".format(
             removed, u", {} failed".format(failed) if failed else u""))
 
+    def on_bulk_fix(self, sender, args):
+        load_issues = [record["node"] for record in self.auditor.records
+                       if "NO LOAD" in record["issue"]
+                       or "CLASSIFICATION" in record["issue"]]
+        if not load_issues:
+            self.status(u"No missing loads or classifications to fix.")
+            return
+        below = (issue_nodes_below(self.current)
+                 if self.current is not None else [])
+        selected = [item.Tag["node"] for item in self.fixList.SelectedItems]
+        scopes = [(u"All problem fixtures", load_issues),
+                  (u"Issues below selected item", below),
+                  (u"Selected rows in fix list", selected)]
+        default = 2 if selected else (1 if below else 0)
+        window = BulkFixWindow(scopes, default)
+        window.ShowDialog()
+        if window.plan:
+            self.fix_plan = window.plan
+            self.action = "fix"
+            self.Close()
+
     def on_draw(self, sender, args):
         self.issues_only = self.chkIssuesOnly.IsChecked == True
         self.select_after = self.chkSelectAfter.IsChecked == True
@@ -2283,18 +2330,531 @@ class PreviewWindow(forms.WPFWindow):
 
 
 # =============================================================================
+# Bulk load fix
+# -----------------------------------------------------------------------------
+# Apparent Load and Load Classification are parameters of the family's power
+# connector, so they cannot be typed in the project unless the connector is
+# linked to a family parameter. For every family that needs a fix:
+#   1. the family is opened (EditFamily) and its power connector's Apparent
+#      Load / Load Classification are linked to TYPE parameters named
+#      "Apparent Load" / "Load Classification" - only where the connector is
+#      not linked to a parameter already (an existing link is reused);
+#   2. the family is loaded back (project parameter values are kept);
+#   3. the values entered per family type are written in the project.
+# =============================================================================
+LOAD_PARAM_NAME = u"Apparent Load"
+CLASS_PARAM_NAME = u"Load Classification"
+LEAVE = u"(leave as is)"
+COMMENT_LOAD_RE = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*(kva|kw|va|w)\b", re.IGNORECASE)
+POWER_CLASSIFICATION_NAMES = ("PowerCircuit", "PowerBalanced",
+                              "PowerUnBalanced")
+
+
+def va_to_internal(value):
+    try:
+        return DB.UnitUtils.ConvertToInternalUnits(
+            value, DB.UnitTypeId.VoltAmperes)
+    except Exception:
+        return DB.UnitUtils.ConvertToInternalUnits(
+            value, DB.DisplayUnitType.DUT_VOLT_AMPERES)
+
+
+def load_from_text(text):
+    """'1.2 kW', '150VA', '60 W' -> VA (kW taken as kVA, i.e. PF 1)."""
+    match = COMMENT_LOAD_RE.search(text or u"")
+    if not match:
+        return None
+    value = float(match.group(1).replace(",", "."))
+    if match.group(2).lower() in ("kva", "kw"):
+        value *= 1000.0
+    return value
+
+
+def project_classifications():
+    found = []
+    for item in DB.FilteredElementCollector(doc).OfClass(
+            ElectricalLoadClassification):
+        found.append((item.Name, item.Id))
+    found.sort(key=lambda pair: natural_key(pair[0]))
+    return found
+
+
+class FixRow(object):
+    """One family type among the problem fixtures."""
+
+    def __init__(self, symbol):
+        self.symbol = symbol
+        self.nodes = []
+        self.load_box = None
+        self.class_box = None
+
+    @property
+    def label(self):
+        try:
+            return u"{} : {}".format(self.symbol.Family.Name,
+                                     self.symbol.get_Parameter(
+                                         DB.BuiltInParameter
+                                         .SYMBOL_NAME_PARAM).AsString())
+        except Exception:
+            return u"Type {}".format(element_id_value(self.symbol.Id))
+
+    def needs(self, flag):
+        return any(flag in u" + ".join(node.issues) for node in self.nodes)
+
+    def comment_load(self):
+        for node in self.nodes:
+            value = load_from_text(node.comments)
+            if value:
+                return value
+        return None
+
+
+def fix_rows(nodes):
+    rows = {}
+    for node in nodes:
+        if node.kind != "element" or "NO POWER CONNECTOR" in node.issues:
+            continue
+        try:
+            symbol = node.element.Symbol
+        except Exception:
+            continue
+        if symbol is None:
+            continue
+        key = element_id_value(symbol.Id)
+        if key not in rows:
+            rows[key] = FixRow(symbol)
+        rows[key].nodes.append(node)
+    return sorted(rows.values(), key=lambda row: natural_key(row.label))
+
+
+FIX_XAML = u"""
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Electrical Load Audit - Fix loads in bulk" Width="1180" Height="720"
+        MinWidth="900" MinHeight="460"
+        WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
+        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
+        Foreground="#1E293B" UseLayoutRounding="True">
+  <Grid Margin="14">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <Border Grid.Row="0" Background="White" BorderBrush="#E2E8F0" BorderThickness="1"
+            CornerRadius="8" Padding="12,10" Margin="0,0,0,10">
+      <StackPanel>
+        <TextBlock Text="Set Apparent Load and Load Classification per family type"
+                   FontSize="15" FontWeight="SemiBold"/>
+        <TextBlock Margin="0,4,0,0" Foreground="#64748B" TextWrapping="Wrap"
+                   Text="Values are written to the family TYPE, so every instance of that type gets them. Families whose power connector is not yet linked to a parameter are opened, linked to type parameters 'Apparent Load' / 'Load Classification' and loaded back automatically. Leave a load box empty or a classification on '(leave as is)' to skip it. One Undo per step; the audit runs again afterwards."/>
+      </StackPanel>
+    </Border>
+
+    <Border Grid.Row="1" Background="White" BorderBrush="#E2E8F0" BorderThickness="1"
+            CornerRadius="8" Padding="12,8" Margin="0,0,0,10">
+      <WrapPanel>
+        <TextBlock Text="Fixtures" VerticalAlignment="Center" Margin="0,0,8,0"/>
+        <ComboBox x:Name="cbScope" Width="230" Margin="0,0,18,0"/>
+        <TextBlock Text="Set all rows:  load" VerticalAlignment="Center" Margin="0,0,8,0"/>
+        <TextBox x:Name="txtAllLoad" Width="80" Padding="4,3" Margin="0,0,4,0"/>
+        <TextBlock Text="VA" VerticalAlignment="Center" Margin="0,0,12,0"/>
+        <TextBlock Text="classification" VerticalAlignment="Center" Margin="0,0,8,0"/>
+        <ComboBox x:Name="cbAllClass" Width="170" Margin="0,0,8,0"/>
+        <Button x:Name="btnApplyAll" Content="Apply to empty rows" Padding="10,4" Margin="0,0,8,0" Background="White"/>
+        <Button x:Name="btnApplyAllForce" Content="Apply to all rows" Padding="10,4" Margin="0,0,8,0" Background="White"/>
+        <Button x:Name="btnFromComments" Content="Fill load from Comments" Padding="10,4" Background="White"
+                ToolTip="Reads values such as '1.2 kW', '150 VA' or '60W' from the fixtures' Comments (kW is taken as kVA)"/>
+      </WrapPanel>
+    </Border>
+
+    <Border Grid.Row="2" x:Name="rowHeader" Background="#E2E8F0" Padding="8,5" CornerRadius="6,6,0,0"/>
+
+    <Border Grid.Row="3" Background="White" BorderBrush="#E2E8F0" BorderThickness="1,0,1,1">
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+        <StackPanel x:Name="rowsPanel"/>
+      </ScrollViewer>
+    </Border>
+
+    <DockPanel Grid.Row="4" Margin="0,10,0,0" LastChildFill="False">
+      <TextBlock x:Name="txtInfo" DockPanel.Dock="Left" VerticalAlignment="Center" Foreground="#64748B"/>
+      <Button x:Name="btnCancel" DockPanel.Dock="Right" Content="Cancel" Padding="14,6" Background="White"/>
+      <Button x:Name="btnApply" DockPanel.Dock="Right" Content="Fix loads" Padding="14,6" Margin="0,0,8,0"
+              Background="#1F4E9C" Foreground="White" FontWeight="SemiBold"/>
+    </DockPanel>
+  </Grid>
+</Window>
+"""
+
+FIX_ROW_COLUMNS = (("Family : Type", 300), ("Fixtures", 65),
+                   ("Issue", 170), ("Current load", 95),
+                   ("Current class", 120), ("Comments", 170),
+                   ("New load (VA)", 105), ("New classification", 175))
+
+
+class BulkFixWindow(forms.WPFWindow):
+    def __init__(self, scopes, default_scope=0):
+        forms.WPFWindow.__init__(self, FIX_XAML, literal_string=True)
+        self.scopes = scopes            # [(label, [nodes])]
+        self.plan = None
+        self.rows = []
+        self.classes = project_classifications()
+        try:
+            area = SystemParameters.WorkArea
+            self.Width = min(self.Width, area.Width - 20)
+            self.Height = min(self.Height, area.Height - 20)
+        except Exception:
+            pass
+        for label, nodes in scopes:
+            self.cbScope.Items.Add(u"{}  ({})".format(label, len(nodes)))
+        self.cbAllClass.Items.Add(LEAVE)
+        for name, _id in self.classes:
+            self.cbAllClass.Items.Add(name)
+        self.cbAllClass.SelectedIndex = 0
+        self.rowHeader.Child = row_grid([c[0] for c in FIX_ROW_COLUMNS],
+                                        FIX_ROW_COLUMNS, "#334155", True)
+        self.cbScope.SelectionChanged += self.on_scope
+        self.btnApplyAll.Click += lambda s, a: self.apply_all(False)
+        self.btnApplyAllForce.Click += lambda s, a: self.apply_all(True)
+        self.btnFromComments.Click += self.on_from_comments
+        self.btnApply.Click += self.on_apply
+        self.btnCancel.Click += lambda s, a: self.Close()
+        self.cbScope.SelectedIndex = default_scope
+
+    def on_scope(self, sender, args):
+        index = max(self.cbScope.SelectedIndex, 0)
+        self.build_rows(self.scopes[index][1])
+
+    def build_rows(self, nodes):
+        self.rowsPanel.Children.Clear()
+        self.rows = fix_rows(nodes)
+        if not self.rows:
+            empty = TextBlock()
+            empty.Text = u"No fixable fixtures in this scope."
+            empty.Margin = Thickness(12)
+            empty.Foreground = brush("#94A3B8")
+            self.rowsPanel.Children.Add(empty)
+        for index, row in enumerate(self.rows):
+            self.rowsPanel.Children.Add(self.row_element(row, index))
+        self.txtInfo.Text = u"{} family type(s), {} fixture(s)".format(
+            len(self.rows), sum(len(row.nodes) for row in self.rows))
+
+    def row_element(self, row, index):
+        first = row.nodes[0]
+        issues = []
+        if row.needs("NO LOAD"):
+            issues.append(u"NO LOAD")
+        if row.needs("CLASSIFICATION"):
+            issues.append(u"NO CLASS")
+        comments = [node.comments for node in row.nodes if node.comments]
+        grid = row_grid([row.label, len(row.nodes), u" + ".join(issues),
+                         first.load_text, first.class_text,
+                         comments[0] if comments else u"", u"", u""],
+                        FIX_ROW_COLUMNS,
+                        "#C00000" if issues else "#1E293B")
+        load_box = System.Windows.Controls.TextBox()
+        load_box.Width = 90
+        load_box.Padding = Thickness(3, 1, 3, 1)
+        load_box.HorizontalAlignment = \
+            System.Windows.HorizontalAlignment.Left
+        Grid.SetColumn(load_box, 6)
+        grid.Children.Add(load_box)
+        class_box = System.Windows.Controls.ComboBox()
+        class_box.Width = 165
+        class_box.HorizontalAlignment = \
+            System.Windows.HorizontalAlignment.Left
+        class_box.Items.Add(LEAVE)
+        for name, _id in self.classes:
+            class_box.Items.Add(name)
+        class_box.SelectedIndex = 0
+        Grid.SetColumn(class_box, 7)
+        grid.Children.Add(class_box)
+        row.load_box = load_box
+        row.class_box = class_box
+        holder = Border()
+        holder.Padding = Thickness(8, 4, 8, 4)
+        holder.Background = brush("#FFFFFF" if index % 2 == 0
+                                  else "#F8FAFC")
+        holder.Child = grid
+        return holder
+
+    def apply_all(self, force):
+        load_text = (self.txtAllLoad.Text or u"").strip()
+        class_index = self.cbAllClass.SelectedIndex
+        for row in self.rows:
+            if load_text and (force or (row.needs("NO LOAD")
+                                        and not row.load_box.Text)):
+                row.load_box.Text = load_text
+            if class_index > 0 and (force or (
+                    row.needs("CLASSIFICATION")
+                    and row.class_box.SelectedIndex == 0)):
+                row.class_box.SelectedIndex = class_index
+
+    def on_from_comments(self, sender, args):
+        filled = 0
+        for row in self.rows:
+            value = row.comment_load()
+            if value and not row.load_box.Text:
+                row.load_box.Text = u"{:g}".format(value)
+                filled += 1
+        self.txtInfo.Text = u"Load read from Comments for {} type(s).".format(
+            filled)
+
+    def on_apply(self, sender, args):
+        plan = []
+        for row in self.rows:
+            text = (row.load_box.Text or u"").strip().replace(",", ".")
+            load = None
+            if text:
+                try:
+                    load = float(text)
+                except ValueError:
+                    forms.alert(u"'{}' is not a number (row {}).".format(
+                        text, row.label), title=TITLE)
+                    return
+                if load < 0:
+                    forms.alert(u"Loads cannot be negative ({}).".format(
+                        row.label), title=TITLE)
+                    return
+            class_id = None
+            if row.class_box.SelectedIndex > 0:
+                class_id = self.classes[row.class_box.SelectedIndex - 1][1]
+            if load is None and class_id is None:
+                continue
+            plan.append({"row": row, "load": load, "class_id": class_id})
+        if not plan:
+            forms.alert(u"Enter a load and / or pick a classification for "
+                        u"at least one row.", title=TITLE)
+            return
+        families = set(element_id_value(item["row"].symbol.Family.Id)
+                       for item in plan)
+        if not forms.alert(
+                u"Fix {} family type(s) in {} family(ies)?\n\nFamilies "
+                u"whose connector is not linked yet are opened, linked to "
+                u"type parameters and loaded back.".format(
+                    len(plan), len(families)),
+                title=TITLE, yes=True, no=True):
+            return
+        self.plan = plan
+        self.Close()
+
+
+class KeepValuesLoadOptions(DB.IFamilyLoadOptions):
+    """Reload a family but keep the project's parameter values."""
+
+    def OnFamilyFound(self, familyInUse, overwriteParameterValues):
+        overwriteParameterValues.Value = False
+        return True
+
+    def OnSharedFamilyFound(self, sharedFamily, familyInUse, source,
+                            overwriteParameterValues):
+        source.Value = DB.FamilySource.Project
+        overwriteParameterValues.Value = False
+        return True
+
+
+def family_power_connector(family_doc):
+    for connector in DB.FilteredElementCollector(family_doc).OfClass(
+            DB.ConnectorElement):
+        try:
+            if connector.Domain != DB.Domain.DomainElectrical:
+                continue
+            if str(connector.SystemClassification) in \
+                    POWER_CLASSIFICATION_NAMES:
+                return connector
+        except Exception:
+            continue
+    return None
+
+
+def add_family_parameter(manager, name, kind):
+    try:
+        spec = (DB.SpecTypeId.ApparentPower if kind == "load"
+                else DB.SpecTypeId.Reference.LoadClassification)
+        return manager.AddParameter(name, DB.GroupTypeId.ElectricalLoads,
+                                    spec, False)
+    except AttributeError:
+        parameter_type = (DB.ParameterType.ElectricalApparentPower
+                          if kind == "load"
+                          else DB.ParameterType.LoadClassification)
+        return manager.AddParameter(
+            name, DB.BuiltInParameterGroup.PG_ELECTRICAL_LOADS,
+            parameter_type, False)
+
+
+def parameter_matches(parameter, element_parameter):
+    try:
+        return (parameter.Definition.GetDataType()
+                == element_parameter.Definition.GetDataType())
+    except Exception:
+        try:
+            return (parameter.Definition.ParameterType
+                    == element_parameter.Definition.ParameterType)
+        except Exception:
+            return False
+
+
+def link_connector(manager, connector, built_in, base_name, kind):
+    """Returns (family parameter name, is_instance, changed)."""
+    element_parameter = connector.get_Parameter(built_in)
+    if element_parameter is None:
+        raise Exception("connector has no {} parameter".format(base_name))
+    linked = manager.GetAssociatedFamilyParameter(element_parameter)
+    if linked is not None:
+        if linked.Formula:
+            raise Exception("'{}' is driven by a formula in the family"
+                            .format(linked.Definition.Name))
+        return linked.Definition.Name, linked.IsInstance, False
+    name = base_name
+    existing = manager.get_Parameter(name)
+    if existing is not None and not parameter_matches(existing,
+                                                      element_parameter):
+        name = base_name + u" (Audit)"
+        existing = manager.get_Parameter(name)
+    target = existing or add_family_parameter(manager, name, kind)
+    manager.AssociateElementParameterToFamilyParameter(element_parameter,
+                                                       target)
+    return target.Definition.Name, target.IsInstance, True
+
+
+def prepare_family(family, want_load, want_class):
+    """Opens the family and links its power connector. Returns
+    {'load': (name, is_instance), 'class': (...)} for what was asked."""
+    if family.IsInPlace:
+        raise Exception("in-place family - fix it in the model")
+    family_doc = doc.EditFamily(family)
+    try:
+        connector = family_power_connector(family_doc)
+        if connector is None:
+            raise Exception("no power connector in the family")
+        if str(connector.SystemClassification) == "PowerUnBalanced":
+            raise Exception("unbalanced connector (per-phase loads) - "
+                            "set it in the family")
+        manager = family_doc.FamilyManager
+        links = {}
+        changed = False
+        transaction = DB.Transaction(family_doc, "Link connector loads")
+        transaction.Start()
+        try:
+            if manager.CurrentType is None:
+                manager.NewType(family.Name)
+            if want_load:
+                name, is_instance, new = link_connector(
+                    manager, connector,
+                    DB.BuiltInParameter.RBS_ELEC_APPARENT_LOAD,
+                    LOAD_PARAM_NAME, "load")
+                links["load"] = (name, is_instance)
+                changed = changed or new
+            if want_class:
+                name, is_instance, new = link_connector(
+                    manager, connector,
+                    DB.BuiltInParameter.RBS_ELEC_LOAD_CLASSIFICATION,
+                    CLASS_PARAM_NAME, "class")
+                links["class"] = (name, is_instance)
+                changed = changed or new
+            transaction.Commit()
+        except Exception:
+            if transaction.HasStarted() and not transaction.HasEnded():
+                transaction.RollBack()
+            raise
+        if changed:
+            family_doc.LoadFamily(doc, KeepValuesLoadOptions())
+        return links, changed
+    finally:
+        family_doc.Close(False)
+
+
+def apply_bulk_fix(plan):
+    """Runs the fix; returns a list of result lines."""
+    results = []
+    by_family = {}
+    for item in plan:
+        family = item["row"].symbol.Family
+        entry = by_family.setdefault(element_id_value(family.Id),
+                                     {"family": family, "items": []})
+        entry["items"].append(item)
+
+    family_links = {}
+    reloaded = 0
+    with forms.ProgressBar(title=TITLE + " - preparing families...") as bar:
+        for index, entry in enumerate(by_family.values()):
+            family = entry["family"]
+            want_load = any(i["load"] is not None for i in entry["items"])
+            want_class = any(i["class_id"] is not None
+                             for i in entry["items"])
+            try:
+                links, changed = prepare_family(family, want_load,
+                                                want_class)
+                family_links[element_id_value(family.Id)] = links
+                if changed:
+                    reloaded += 1
+            except Exception as error:
+                results.append(u"FAILED  {}: {}".format(family.Name, error))
+            bar.update_progress(index + 1, len(by_family))
+
+    done_types = 0
+    done_fixtures = 0
+    with revit.Transaction("Electrical Load Audit - bulk load fix"):
+        for item in plan:
+            row = item["row"]
+            symbol = doc.GetElement(row.symbol.Id)
+            links = family_links.get(element_id_value(symbol.Family.Id))
+            if links is None:
+                continue
+            problems = []
+            for key, value in (("load", item["load"]),
+                               ("class", item["class_id"])):
+                if value is None or key not in links:
+                    continue
+                name, is_instance = links[key]
+                holders = ([node.element for node in row.nodes]
+                           if is_instance else [symbol])
+                for holder in holders:
+                    parameter = holder.LookupParameter(name)
+                    if parameter is None or parameter.IsReadOnly:
+                        problems.append(u"'{}' not editable".format(name))
+                        break
+                    try:
+                        if key == "load":
+                            parameter.Set(va_to_internal(value))
+                        else:
+                            parameter.Set(value)
+                    except Exception as error:
+                        problems.append(u"{}: {}".format(name, error))
+                        break
+            if problems:
+                results.append(u"FAILED  {}: {}".format(
+                    row.label, u"; ".join(problems)))
+            else:
+                done_types += 1
+                done_fixtures += len(row.nodes)
+                parts = []
+                if item["load"] is not None:
+                    parts.append(format_va(item["load"]))
+                if item["class_id"] is not None:
+                    parts.append(doc.GetElement(item["class_id"]).Name)
+                results.append(u"OK      {}  ->  {}".format(
+                    row.label, u" / ".join(parts)))
+    summary = (u"{} type(s) fixed ({} problem fixtures), {} family(ies) "
+               u"linked and reloaded.".format(done_types, done_fixtures,
+                                              reloaded))
+    return summary, results
+
+
+# =============================================================================
 # Main
 # =============================================================================
-def main():
-    panels = pick_panels()
-    options = pick_options()
-
-    auditor = Auditor(options)
-    # Do not walk a panel twice when both it and its parent were picked.
+def audit_roots(panels):
+    """Picked panels without those already below another picked panel."""
+    fed_by = AUDIT_SYSTEMS[1]
     picked = set(element_id_value(panel.Id) for panel in panels)
     roots = []
     for panel in panels:
-        parent = auditor.fed_by.get(element_id_value(panel.Id))
+        parent = fed_by.get(element_id_value(panel.Id))
         ancestor_picked = False
         guard = set()
         while parent is not None and element_id_value(parent.Id) not in guard:
@@ -2302,9 +2862,16 @@ def main():
             if element_id_value(parent.Id) in picked:
                 ancestor_picked = True
                 break
-            parent = auditor.fed_by.get(element_id_value(parent.Id))
+            parent = fed_by.get(element_id_value(parent.Id))
         if not ancestor_picked:
             roots.append(panel)
+    return roots
+
+
+def run_audit(roots, options):
+    global AUDIT_SYSTEMS
+    AUDIT_SYSTEMS = collect_systems()       # fresh after a bulk fix
+    auditor = Auditor(options)
     with forms.ProgressBar(title=TITLE + " - reading circuits...") as bar:
         nodes = []
         for index, panel in enumerate(roots):
@@ -2316,9 +2883,30 @@ def main():
                 nodes.append(group)
     for node in nodes:
         annotate(node)
+    return nodes, auditor
 
-    preview = PreviewWindow(nodes, auditor)
-    preview.ShowDialog()
+
+def main():
+    panels = pick_panels()
+    options = pick_options()
+    roots = audit_roots(panels)
+
+    message = u""
+    while True:
+        nodes, auditor = run_audit(roots, options)
+        preview = PreviewWindow(nodes, auditor, message)
+        preview.ShowDialog()
+        if preview.action != "fix":
+            break
+        summary, results = apply_bulk_fix(preview.fix_plan)
+        output.print_md("## Bulk load fix")
+        output.print_md(summary)
+        for line in results:
+            output.print_md(u"- `{}`".format(line))
+        failed = sum(1 for line in results if line.startswith("FAILED"))
+        message = summary + (u"  {} failed - see the output window."
+                             .format(failed) if failed else u"")
+
     if preview.action != "draw":
         return
 
