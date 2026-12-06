@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v17 (2026-12-06)"
+LC_FIX_VERSION = u"v18 (2026-12-07)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -1769,6 +1769,7 @@ def write_connector(pairs, results, kind="class"):
                         results.append(u"FAILED  {}: {}".format(
                             typed[0][0].type_label, error))
                 continue
+            written = 0
             for item, value in members:
                 element = doc.GetElement(item.element_id)
                 reason = editable_reason(element) if element else u"deleted"
@@ -1784,8 +1785,14 @@ def write_connector(pairs, results, kind="class"):
                 try:
                     set_checked(parameter, raw(value))
                     done += 1
+                    written += 1
                 except Exception as error:
                     results.append(u"FAILED  Id {}: {}".format(item.id, error))
+            if written:
+                results.append(u"WROTE   {}: {} fixture(s) -> instance "
+                               u"parameter '{}' (linked to the power "
+                               u"connector {})".format(_fam[1], written, name,
+                                                       label))
     return done
 
 
@@ -2685,7 +2692,7 @@ HEADER_ATTRS = {
     u"Fixtures": "count", u"Problem": "problem", u"Levels": "levels",
     u"JAC_EL_Load Classification now": "now",
     u"Apparent load now": "now", u"Circuit now (panel / number)": "now",
-    u"Power connector": "hint",
+    u"Writes the load to": "hint",
     u"Other parameters (hint)": "hint",
 }
 FILTER_MARK = u"  \u25BE"          # small arrow: click to filter
@@ -3963,7 +3970,7 @@ SIMPLE_XAML = u"""
             <ComboBox x:Name="cbCatL" DockPanel.Dock="Left" Width="190" Margin="0,0,10,0"/>
             <TextBlock DockPanel.Dock="Left" Text="- fixtures with NO apparent load (per family type)" Style="{StaticResource CardTitle}"/>
             <CheckBox x:Name="chkTodoL" DockPanel.Dock="Right" IsChecked="True" VerticalAlignment="Center"
-                      HorizontalAlignment="Right" Content="Only types still to fix"/>
+                      HorizontalAlignment="Right" Content="Only fixtures still to fix"/>
           </DockPanel>
           <TextBlock DockPanel.Dock="Top" x:Name="txtInfoL" Margin="34,0,0,8" TextWrapping="Wrap"/>
           <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
@@ -4002,14 +4009,14 @@ SIMPLE_XAML = u"""
                 <GridViewColumn Header="Family" Width="290" DisplayMemberBinding="{Binding family}"/>
                 <GridViewColumn Header="Type" Width="150" DisplayMemberBinding="{Binding type_name}"/>
                 <GridViewColumn Header="Fixtures" Width="70" DisplayMemberBinding="{Binding count}"/>
-                <GridViewColumn Header="Apparent load now" Width="260">
+                <GridViewColumn Header="Apparent load now" Width="150">
                   <GridViewColumn.CellTemplate>
                     <DataTemplate>
                       <TextBlock Text="{Binding now}" Foreground="{Binding color}" FontWeight="SemiBold"/>
                     </DataTemplate>
                   </GridViewColumn.CellTemplate>
                 </GridViewColumn>
-                <GridViewColumn Header="Power connector" Width="120" DisplayMemberBinding="{Binding hint}"/>
+                <GridViewColumn Header="Writes the load to" Width="330" DisplayMemberBinding="{Binding hint}"/>
                 <GridViewColumn Header="Levels" Width="150" DisplayMemberBinding="{Binding levels}"/>
                 <GridViewColumn Header="Comments" Width="240" DisplayMemberBinding="{Binding comments}"/>
               </GridView>
@@ -4030,7 +4037,7 @@ SIMPLE_XAML = u"""
             <ComboBox x:Name="cbCatC" DockPanel.Dock="Left" Width="190" Margin="0,0,10,0"/>
             <TextBlock DockPanel.Dock="Left" Text="- fixtures NOT on a circuit (per family type)" Style="{StaticResource CardTitle}"/>
             <CheckBox x:Name="chkTodoC" DockPanel.Dock="Right" IsChecked="True" VerticalAlignment="Center"
-                      HorizontalAlignment="Right" Content="Only types still to fix"/>
+                      HorizontalAlignment="Right" Content="Only fixtures still to fix"/>
           </DockPanel>
           <TextBlock DockPanel.Dock="Top" x:Name="txtInfoC" Margin="34,0,0,8" TextWrapping="Wrap"/>
           <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
@@ -4266,6 +4273,30 @@ def value_summary(members, attr):
         counts.items(), key=lambda pair: (-pair[1], natural_key(pair[0]))))
 
 
+def load_target(item):
+    """Where LC FIX writes the apparent load of this fixture (a best guess
+    from the project; the output window names the exact parameter)."""
+    base = CONNECTOR_KINDS["load"][1]
+    element = item.element
+    if element is None:
+        return u"-"
+    for name in (base, base + u" (Instance)", base + u" (LC FIX)"):
+        try:
+            parameter = element.LookupParameter(name)
+        except Exception:
+            parameter = None
+        if parameter is not None and not parameter.IsReadOnly:
+            return u"Instance parameter '{}'".format(name)
+    try:
+        if element.Symbol.LookupParameter(base) is not None:
+            return (u"TYPE parameter '{}' -> made instance "
+                    u"'{} (Instance)'".format(base, base))
+    except Exception:
+        pass
+    return (u"Connector Apparent Load -> its linked instance parameter "
+            u"(new '{}' if none)".format(base))
+
+
 class StepRow(object):
     """One family type in the load / circuit steps."""
 
@@ -4285,8 +4316,7 @@ class StepRow(object):
         if kind == "load":
             self.now = value_summary(members, "load_text")
             self.ok = not any(i.load_missing for i in members)
-            self.hint = u"yes" if all(i.has_connector for i in members) \
-                else u"some without"
+            self.hint = load_target(first)
         else:
             self.now = value_summary(members, "circuit_text")
             self.ok = not any(i.circuit_missing for i in members)
@@ -4631,18 +4661,20 @@ class SimpleWindow(forms.WPFWindow):
         index = getattr(self, "cbCat" + key).SelectedIndex
         bic = STEP_CATEGORIES[index - 1][1] if index > 0 else None
         kind = "load" if key == "L" else "circuit"
+        todo = getattr(self, "chkTodo" + key).IsChecked == True
         groups = {}
         for item in self.items:
             if bic and item_bic(item) != bic:
                 continue
             if not item.has_connector:
                 continue        # no power connector: no load / circuit
+            if todo and not (item.load_missing if key == "L"
+                             else item.circuit_missing):
+                continue        # show only the fixtures still to fix
             groups.setdefault(item.type_id, []).append(item)
         rows = [StepRow(m, kind) for m in groups.values()]
         total = sum(1 for r in rows for i in r.items
                     if (i.load_missing if key == "L" else i.circuit_missing))
-        if getattr(self, "chkTodo" + key).IsChecked == True:
-            rows = [r for r in rows if not r.ok]
         rows.sort(key=lambda r: (r.ok, natural_key(r.category),
                                  natural_key(r.family),
                                  natural_key(r.type_name)))
@@ -5055,6 +5087,11 @@ class SimpleWindow(forms.WPFWindow):
         self.status(text)
         failed = [line for line in results if line.startswith(u"FAILED")]
         message = text
+        wrote = [line[8:] for line in results if line.startswith(u"WROTE")]
+        if wrote:
+            message += u"\n\nWritten to:\n" + u"\n".join(wrote[:8])
+            if len(wrote) > 8:
+                message += u"\n... see the output window"
         if failed:
             message += u"\n\nProblems:\n" + u"\n".join(failed[:8])
             if len(failed) > 8:
