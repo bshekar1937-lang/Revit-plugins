@@ -66,7 +66,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v22 (brown by parameter too)"
+VERSION = u"2026-12-06 v23 (brown: keeps tan cells, text cells)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -627,6 +627,9 @@ def jr_look(name, section, r, c, kind, headings, left_cols):
         if klass == u"param":
             return dict(plain, h=u"Center")
         return dict(plain)
+    if klass == u"text" and kind == u"value" and name == "Body":
+        return dict(plain, h=u"Left" if headings.get(c) in left_cols
+                    else u"Center")              # text in a circuit row
     if klass == u"text" and kind == u"value":     # panel info labels
         return dict(fill=JR_HEAD, text=JR_BLACK, bold=True, h=u"Left")
     if kind == u"heading":
@@ -731,13 +734,29 @@ def heading_above(section, r, c):
     return u""
 
 
+def is_tan(section, r, c):
+    """The cell is shaded tan / brown already (the old input columns)."""
+    try:
+        style = section.GetTableCellStyle(r, c)
+        if not style.GetCellStyleOverrideOptions().BackgroundColor:
+            return False
+        color = style.BackgroundColor
+        red, green, blue = int(color.Red), int(color.Green), int(color.Blue)
+    except Exception:
+        return False
+    return red >= 150 and red > green > blue and red - blue >= 20 and \
+        not (red > 240 and green > 230)        # not the pale amber / yellow
+
+
 def is_input(name, section, r, c, kind, headings):
     """A value cell people type in by hand (brown in 'with colour')."""
     if name not in ("Header", "Body") or kind == u"heading":
         return False
     klass = cell_class(section, r, c)
-    if klass == u"text":
-        return False
+    if klass == u"text" and name == "Header":
+        return False                 # header text = labels
+    if is_tan(section, r, c):
+        return True
     if name == "Header" and klass == u"param" and \
             (label_left(section, r, c) or u"") in JR_INPUT_INFO:
         return True
@@ -780,6 +799,7 @@ def jr_table(data, groups):
                         not look.get("band") and \
                         is_input(name, section, r, c, kind, headings):
                     look["fill"] = JR_INPUT_FILL
+                    counts[u"brown"] = counts.get(u"brown", 0) + 1
                 # thick outline round the whole table
                 top, left, bottom, right = merged_area(section, r, c)
                 heavy = set(look.get("heavy", ()))
@@ -3018,7 +3038,7 @@ class Settings(object):
 def look_cells(counts):
     if isinstance(counts, dict):
         return sum(v for k, v in counts.items()
-                   if k not in (u"locked", u"no match"))
+                   if k not in (u"locked", u"no match", u"brown"))
     return counts or 0
 
 
@@ -3040,9 +3060,13 @@ def process(element, data, s, prep):
             out[u"layout"] = done
             out[u"missing"] = missing
         if s.groups:
-            out[u"look"] = look_cells(jr_table(data, s.groups))
+            counts = jr_table(data, s.groups)
+            out[u"look"] = look_cells(counts)
+            out[u"brown"] = counts.get(u"brown", 0) if s.brown else None
     elif s.mode == u"jr" and s.groups:
-        out[u"look"] = look_cells(jr_table(data, s.groups))
+        counts = jr_table(data, s.groups)
+        out[u"look"] = look_cells(counts)
+        out[u"brown"] = counts.get(u"brown", 0) if s.brown else None
     elif s.mode == u"copy" and s.groups:
         out[u"look"] = look_cells(format_table(prep["source"], data,
                                                s.groups))
@@ -3582,6 +3606,8 @@ def summary_text(out):
     parts = []
     if out.get(u"look") is not None:
         parts.append(u"{} cells styled".format(out[u"look"]))
+    if out.get(u"brown") is not None:
+        parts.append(u"{} input cells brown".format(out[u"brown"]))
     if out.get(u"caps"):
         parts.append(u"{} texts in capitals".format(out[u"caps"]))
     fit = out.get(u"fit")
