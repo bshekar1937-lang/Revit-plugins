@@ -13,6 +13,10 @@ Very simple, in three steps:
          Click one.
   2      The fixtures with that value are listed (Category / Level /
          search filters). Click a row to see it in Revit.
+  CIRCUIT  "Circuit" mode lists the fixtures that are on no circuit
+         (<no circuit>). Tick them, pick the panel and a new / existing
+         circuit, preview and apply. Fixtures already on a circuit are
+         never moved.
   3      Pick the JAC_EL classification and "Apply to ALL listed" (or to
          the selected rows). "Also set the Revit connector" writes the same
          classification to the power connector. "Fill from other
@@ -35,7 +39,7 @@ import re
 
 from Autodesk.Revit import DB, UI
 from Autodesk.Revit.DB.Electrical import (
-    ElectricalLoadClassification, ElectricalSystemType
+    ElectricalLoadClassification, ElectricalSystem, ElectricalSystemType
 )
 from pyrevit import forms, revit, script
 
@@ -807,7 +811,14 @@ def connector_load(element):
     return total, unbalanced
 
 
-def circuit_info(element):
+NO_CIRCUIT = u"<no circuit>"
+NO_PANEL = u"<circuit without panel>"
+NEW_ALL = u"<NEW circuit - all ticked together>"
+NEW_EACH = u"<NEW circuit - one per fixture>"
+
+
+def element_power_systems(element):
+    """Power circuits the element is connected to (as a load)."""
     systems = None
     try:
         systems = element.MEPModel.GetElectricalSystems()
@@ -816,15 +827,99 @@ def circuit_info(element):
             systems = element.MEPModel.ElectricalSystems
         except Exception:
             systems = None
+    found = []
     for system in systems or []:
         try:
-            if system.SystemType in POWER_SYSTEM_TYPES:
-                panel = system.BaseEquipment
-                return ((panel.Name if panel is not None else u"")
-                        or u"(no panel)", system.CircuitNumber or u"")
+            if system.SystemType not in POWER_SYSTEM_TYPES:
+                continue
+            # Equipment: skip the circuits it feeds (it is their panel).
+            base = system.BaseEquipment
+            if base is not None and base.Id == element.Id:
+                continue
+            found.append(system)
         except Exception:
             continue
-    return u"(not on a circuit)", u""
+    return found
+
+
+def panel_name(panel):
+    if panel is None:
+        return u""
+    name = param_string(panel, "RBS_ELEC_PANEL_NAME", u"")
+    return name or panel.Name or u"(panel {})".format(
+        element_id_value(panel.Id))
+
+
+def circuit_info(element):
+    """(panel name, circuit number, system) or (NO_CIRCUIT, '', None)."""
+    for system in element_power_systems(element):
+        try:
+            name = system.PanelName or panel_name(system.BaseEquipment)
+        except Exception:
+            name = u""
+        try:
+            number = system.CircuitNumber or u""
+        except Exception:
+            number = u""
+        return (name or NO_PANEL), number, system
+    return NO_CIRCUIT, u"", None
+
+
+def project_panels():
+    """[(label, element id)] for electrical equipment that can feed
+    circuits (panelboards, switchboards, distribution boards...)."""
+    panels = []
+    for element in DB.FilteredElementCollector(doc).OfCategory(
+            DB.BuiltInCategory.OST_ElectricalEquipment) \
+            .WhereElementIsNotElementType():
+        if not isinstance(element, DB.FamilyInstance):
+            continue
+        try:
+            model = element.MEPModel
+        except Exception:
+            model = None
+        if model is None:
+            continue
+        name = panel_name(element)
+        try:
+            dist = model.DistributionSystem
+            dist_name = doc.GetElement(dist).Name if dist is not None and \
+                dist != DB.ElementId.InvalidElementId else u""
+        except Exception:
+            dist_name = u""
+        label = name + (u"   [{}]".format(dist_name) if dist_name else u"")
+        panels.append((label, element.Id))
+    panels.sort(key=lambda pair: natural_key(pair[0]))
+    return panels
+
+
+def panel_circuits(panel_id):
+    """[(label, system id)] of the power circuits fed by a panel."""
+    panel = doc.GetElement(panel_id)
+    found = []
+    if panel is None:
+        return found
+    systems = None
+    try:
+        systems = panel.MEPModel.GetAssignedElectricalSystems()
+    except Exception:
+        try:
+            systems = panel.MEPModel.AssignedElectricalSystems
+        except Exception:
+            systems = None
+    for system in systems or []:
+        try:
+            if system.SystemType not in POWER_SYSTEM_TYPES:
+                continue
+            load = param_string(system, "RBS_ELEC_CIRCUIT_NAME", u"") or \
+                system.LoadName or u""
+            label = u"{}  -  {}".format(system.CircuitNumber, load) if load \
+                else system.CircuitNumber
+            found.append((label, system.Id))
+        except Exception:
+            continue
+    found.sort(key=lambda pair: natural_key(pair[0]))
+    return found
 
 
 # Any parameter whose name contains one of these words is shown as a
@@ -911,7 +1006,6 @@ class Item(object):
             self.family_id = 0
         self.level = element_level_name(element)
         self.room = room_finder.find(element)
-        self.panel, self.circuit = circuit_info(element)
         self.mark = param_string(element, "ALL_MODEL_MARK", u"")
         self.change = u""           # result of the last Apply
         self.read()
@@ -952,6 +1046,16 @@ class Item(object):
         self.others = item_other_parameters(self.element)
         self.other_names = set(n for n, _k, _v in self.others)
         self.load_va, self.unbalanced = connector_load(self.element)
+        self.panel, self.circuit, _system = circuit_info(self.element)
+        if self.panel == NO_CIRCUIT:
+            self.circuit_text = (NO_CIRCUIT if self.has_connector
+                                 else u"(no power connector)")
+            self.circuit_color = ("#B91C1C" if self.has_connector
+                                  else "#94A3B8")
+        else:
+            self.circuit_text = u"{} / {}".format(self.panel, self.circuit)
+            self.circuit_color = "#15803D"
+        self.circuit_missing = self.circuit_text == NO_CIRCUIT
         if not self.has_connector:
             self.load_text = u"(no power connector)"
             self.load_color = "#94A3B8"
@@ -1591,6 +1695,91 @@ def write_connector(pairs, results, kind="class"):
     return done
 
 
+def connect_circuits(items, panel_id, target, results):
+    """target: NEW_ALL, NEW_EACH or the ElementId of an existing circuit.
+    Only fixtures that are not on a circuit yet are connected (fixtures
+    already on a circuit are left where they are)."""
+    todo = []
+    for item in items:
+        item.read()
+        if not item.has_connector:
+            results.append(u"SKIP    {} {}: no power connector".format(
+                item.id, item.family))
+        elif not item.circuit_missing:
+            results.append(u"SKIP    {} {}: already on {} - not moved".format(
+                item.id, item.family, item.circuit_text))
+        else:
+            reason = editable_reason(item.element)
+            if reason:
+                results.append(u"FAILED  {} {}: {}".format(
+                    item.id, item.family, reason))
+            else:
+                todo.append(item)
+    if not todo:
+        return 0
+    panel = doc.GetElement(panel_id) if panel_id is not None else None
+    power = ElectricalSystemType.PowerCircuit
+    done = [0]
+
+    def new_circuit(group, label):
+        sub = DB.SubTransaction(doc)
+        sub.Start()
+        try:
+            ids = List[DB.ElementId]([i.element.Id for i in group])
+            system = ElectricalSystem.Create(doc, ids, power)
+            if system is None:
+                raise Exception(u"Revit could not make the circuit")
+            if panel is not None:
+                system.SelectPanel(panel)
+            sub.Commit()
+            done[0] += len(group)
+            return True
+        except Exception as error:
+            if sub.HasStarted() and not sub.HasEnded():
+                sub.RollBack()
+            results.append(u"FAILED  {}: {}".format(label, error))
+            return False
+
+    with Txn(u"LC FIX - circuits"):
+        if target == NEW_ALL:
+            if not new_circuit(todo, u"one circuit for {} fixture(s)"
+                               .format(len(todo))):
+                # Usually different voltage / poles: one circuit per
+                # family type instead.
+                groups = {}
+                for item in todo:
+                    groups.setdefault(item.type_id, []).append(item)
+                results.append(u"NOTE    trying one circuit per family type "
+                               u"({} type(s))".format(len(groups)))
+                for group in groups.values():
+                    new_circuit(group, u"{} : {}".format(
+                        group[0].family, group[0].type_name))
+        elif target == NEW_EACH:
+            for item in todo:
+                new_circuit([item], u"{} {}".format(item.id, item.family))
+        else:
+            system = doc.GetElement(target)
+            if system is None:
+                raise Exception(u"the chosen circuit no longer exists")
+            for item in todo:
+                sub = DB.SubTransaction(doc)
+                sub.Start()
+                try:
+                    members = DB.ElementSet()
+                    members.Insert(item.element)
+                    if not system.AddToCircuit(members):
+                        raise Exception(u"Revit refused (voltage / poles "
+                                        u"do not match the circuit?)")
+                    sub.Commit()
+                    done[0] += 1
+                except Exception as error:
+                    if sub.HasStarted() and not sub.HasEnded():
+                        sub.RollBack()
+                    results.append(u"FAILED  {} {}: {}".format(
+                        item.id, item.family, error))
+    return done[0]
+
+
 def apply_pairs(pairs, write_param, write_conn, category_names):
     results = []
     param_done = write_parameter(pairs, category_names, results) \
@@ -1871,8 +2060,10 @@ XAML = u"""
                                Content="In ANY parameter (all names + connector)"/>
                   <RadioButton x:Name="rbJac" GroupName="mode" Margin="0,0,0,3"
                                Content="Only in the JAC_EL parameter"/>
-                  <RadioButton x:Name="rbLoad" GroupName="mode" FontWeight="SemiBold"
+                  <RadioButton x:Name="rbLoad" GroupName="mode" FontWeight="SemiBold" Margin="0,0,0,3"
                                Content="Apparent load (find missing loads)"/>
+                  <RadioButton x:Name="rbCircuit" GroupName="mode" FontWeight="SemiBold"
+                               Content="Circuit (find elements not on a circuit)"/>
                 </StackPanel>
                 <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="2,6,0,0"
                            Text="Red = empty / not JAC_EL.  Click a value to list the fixtures that have it (a fixture with values in several parameters appears under each)."/>
@@ -1907,6 +2098,13 @@ XAML = u"""
                         <GridViewColumn.CellTemplate>
                           <DataTemplate>
                             <TextBlock Text="{Binding load_text}" Foreground="{Binding load_color}" FontWeight="SemiBold"/>
+                          </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                      </GridViewColumn>
+                      <GridViewColumn Header="Panel / circuit" Width="130">
+                        <GridViewColumn.CellTemplate>
+                          <DataTemplate>
+                            <TextBlock Text="{Binding circuit_text}" Foreground="{Binding circuit_color}" FontWeight="SemiBold"/>
                           </DataTemplate>
                         </GridViewColumn.CellTemplate>
                       </GridViewColumn>
@@ -1961,6 +2159,12 @@ XAML = u"""
           <TextBlock Text="VA" VerticalAlignment="Center" Margin="0,0,18,0" Foreground="#334155"/>
           <Button x:Name="btnFromOther" Style="{StaticResource SecondaryButton}" Content="Fill ticked from other parameter..."
                   ToolTip="Ticked fixtures: take the value from another classification parameter (each value mapped once)"/>
+          <Border Width="1" Background="#E2E8F0" Margin="10,2,18,2"/>
+          <CheckBox x:Name="chkCircuit" IsChecked="False" VerticalAlignment="Center" Margin="0,0,6,0"/>
+          <TextBlock Text="Circuit:  panel" Style="{StaticResource Label}"/>
+          <ComboBox x:Name="cbPanel" Width="200" Margin="0,0,8,0"/>
+          <ComboBox x:Name="cbCircuit" Width="250" Margin="0,0,8,0"
+                    ToolTip="New circuit for all ticked fixtures, one new circuit per fixture, or add them to an existing circuit of the panel"/>
         </WrapPanel>
       </DockPanel>
     </Border>
@@ -2029,6 +2233,14 @@ PREVIEW_XAML = u"""
                 </DataTemplate>
               </GridViewColumn.CellTemplate>
             </GridViewColumn>
+            <GridViewColumn Header="Circuit now" Width="110" DisplayMemberBinding="{Binding old_circuit}"/>
+            <GridViewColumn Header="Circuit after">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate>
+                  <TextBlock Text="{Binding new_circuit}" FontWeight="SemiBold" Foreground="#15803D"/>
+                </DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
             <GridViewColumn Header="Connector now" Width="140" DisplayMemberBinding="{Binding old_conn}"/>
             <GridViewColumn Header="Connector after">
               <GridViewColumn.CellTemplate>
@@ -2054,7 +2266,7 @@ PREVIEW_XAML = u"""
 
 
 class PreviewRow(object):
-    def __init__(self, item, new_name, new_load, write_conn):
+    def __init__(self, item, new_name, new_load, write_conn, circuit=None):
         self.level = item.level
         self.room = item.room
         self.family = item.family
@@ -2064,6 +2276,15 @@ class PreviewRow(object):
         self.old_param = item.value or EMPTY
         self.old_conn = item.connector
         self.old_load = item.load_text
+        self.old_circuit = item.circuit_text
+        if circuit is None:
+            self.new_circuit = u"(not changed)"
+        elif not item.has_connector:
+            self.new_circuit = u"(no power connector)"
+        elif not item.circuit_missing:
+            self.new_circuit = u"(already on a circuit)"
+        else:
+            self.new_circuit = circuit
         if new_name is None:
             self.new_param = self.new_conn = u"(not changed)"
         else:
@@ -2093,10 +2314,10 @@ class PreviewRow(object):
 class PreviewWindow(forms.WPFWindow):
     """Shows exactly what will change; ok=True on Apply."""
 
-    def __init__(self, head, entries, write_conn, param_name):
+    def __init__(self, head, entries, write_conn, param_name, circuit=None):
         forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
         self.ok = False
-        rows = [PreviewRow(item, name, load, write_conn)
+        rows = [PreviewRow(item, name, load, write_conn, circuit)
                 for item, name, load in entries]
         self.txtHead.Text = head
         parts = []
@@ -2106,6 +2327,8 @@ class PreviewWindow(forms.WPFWindow):
                 parts.append(u"Revit connector Load Classification")
         if any(load is not None for _i, _n, load in entries):
             parts.append(u"Revit connector Apparent Load")
+        if circuit is not None:
+            parts.append(u"circuit {}".format(circuit))
         self.txtSub.Text = u"Writes:  " + u"   +   ".join(parts)
         changes = {}
         for item, name, load in entries:
@@ -2117,14 +2340,20 @@ class PreviewWindow(forms.WPFWindow):
             if load is not None:
                 old.append(item.load_text)
                 new.append(format_va(load))
+            if circuit is not None:
+                old.append(item.circuit_text)
+                new.append(circuit if item.circuit_missing else
+                           item.circuit_text)
             key = (u" / ".join(old), u" / ".join(new))
             changes[key] = changes.get(key, 0) + 1
         lines = [u"{:>5} fixture(s):  {}  \u2192  {}".format(count, old, new)
                  for (old, new), count in sorted(changes.items())]
         quiet = (u"(no change)", u"(not changed)", u"(no power connector)",
                  u"(per-phase - set in family)")
+        quiet += (u"(already on a circuit)",)
         unchanged = sum(1 for r in rows if r.new_param in quiet and
-                        r.new_conn in quiet and r.new_load in quiet)
+                        r.new_conn in quiet and r.new_load in quiet and
+                        r.new_circuit in quiet)
         if unchanged:
             lines.append(u"{:>5} fixture(s) already have it (nothing to do)"
                          .format(unchanged))
@@ -2138,6 +2367,11 @@ class PreviewWindow(forms.WPFWindow):
         if phase:
             lines.append(u"{:>5} fixture(s) have per-phase loads - set them "
                          u"in the family".format(phase))
+        placed = sum(1 for r in rows
+                     if r.new_circuit == u"(already on a circuit)")
+        if placed:
+            lines.append(u"{:>5} fixture(s) are already on a circuit - they "
+                         u"are NOT moved".format(placed))
         self.txtSummary.Text = u"\n".join(lines)
         self.txtNote.Text = (u"Nothing is changed until you click Apply. "
                              u"Families whose connector is not linked yet are "
@@ -2154,15 +2388,16 @@ class PreviewWindow(forms.WPFWindow):
         self.Close()
 
 
-def preview_ok(head, entries, write_conn, param_name):
-    """entries: [(item, classification name or None, load VA or None)]"""
-    window = PreviewWindow(head, entries, write_conn, param_name)
+def preview_ok(head, entries, write_conn, param_name, circuit=None):
+    """entries: [(item, classification name or None, load VA or None)];
+    circuit: label of the circuit the fixtures go on, or None."""
+    window = PreviewWindow(head, entries, write_conn, param_name, circuit)
     window.ShowDialog()
     return window.ok
 
 
-def change_list(entries):
-    """Before Apply: [(item, old text, new text, name, load)]."""
+def change_list(entries, circuit=None):
+    """Before Apply: [(item, old text, new text, name, load, circuit)]."""
     found = []
     for item, name, load in entries:
         old = []
@@ -2173,14 +2408,22 @@ def change_list(entries):
         if load is not None:
             old.append(item.load_text)
             new.append(format_va(load))
-        found.append((item, u" / ".join(old), u" / ".join(new), name, load))
+        want = None
+        if circuit is not None and item.circuit_missing:
+            want = circuit
+            old.append(item.circuit_text)
+            new.append(circuit)
+        found.append((item, u" / ".join(old), u" / ".join(new), name, load,
+                      want))
     return found
 
 
 def mark_changes(changes):
     """After Apply: 'old -> new  (tick)' or 'NOT APPLIED' per fixture."""
-    for item, old, new, name, load in changes:
+    for item, old, new, name, load, circuit in changes:
         ok = True
+        if circuit is not None and item.circuit_missing:
+            ok = False
         if name is not None and (item.value or u"").lower() != name.lower():
             ok = False
         if load is not None and item.has_connector and not item.unbalanced \
@@ -2265,6 +2508,9 @@ class FixWindow(forms.WPFWindow):
         self.rbAll.Checked += self.on_mode
         self.rbJac.Checked += self.on_mode
         self.rbLoad.Checked += self.on_mode
+        self.rbCircuit.Checked += self.on_mode
+        self.cbPanel.SelectionChanged += self.on_panel
+        self.cbCircuit.SelectionChanged += self.on_circuit_pick
         self.txtLoad.TextChanged += self.on_load_text
         self.btnSelectAll.Click += self.on_select_all
         self.btnSelectNone.Click += self.on_select_none
@@ -2316,6 +2562,7 @@ class FixWindow(forms.WPFWindow):
     def load(self, items, message=u""):
         self.items = items
         self.fill_classes()
+        self.fill_panels()
         self.filling = True
         try:
             self.set_items(self.cbCategory, [ALL] + sorted(
@@ -2348,6 +2595,43 @@ class FixWindow(forms.WPFWindow):
             self.cbClass.SelectedIndex = names.index(current)
         elif names:
             self.cbClass.SelectedIndex = 0
+
+    def fill_panels(self):
+        self.panels = project_panels()
+        self.filling = True
+        try:
+            self.set_items(self.cbPanel, [u"(pick a panel)"] +
+                           [label for label, _id in self.panels])
+        finally:
+            self.filling = False
+        self.fill_circuits()
+
+    def selected_panel_id(self):
+        index = self.cbPanel.SelectedIndex - 1
+        if 0 <= index < len(self.panels):
+            return self.panels[index][1]
+        return None
+
+    def fill_circuits(self):
+        panel_id = self.selected_panel_id()
+        self.circuits = panel_circuits(panel_id) if panel_id else []
+        self.cbCircuit.Items.Clear()
+        for label in [NEW_ALL, NEW_EACH] + [l for l, _i in self.circuits]:
+            self.cbCircuit.Items.Add(label)
+        self.cbCircuit.SelectedIndex = 0
+
+    @safe
+    def on_panel(self, sender, args):
+        if self.filling:
+            return
+        self.fill_circuits()
+        if self.selected_panel_id() is not None:
+            self.chkCircuit.IsChecked = True
+
+    @safe
+    def on_circuit_pick(self, sender, args):
+        if self.selected_panel_id() is not None:
+            self.chkCircuit.IsChecked = True
 
     # ---- parameter state -------------------------------------------------------
     def fill_param_state(self):
@@ -2407,7 +2691,8 @@ class FixWindow(forms.WPFWindow):
                 return False
             if search and search not in u" ".join(
                     [item.family, item.type_name, item.room, item.mark,
-                     str(item.id), item.value]).lower():
+                     str(item.id), item.value,
+                     item.circuit_text]).lower():
                 return False
             return True
         self.filtered = [i for i in self.items if ok(i)]
@@ -2418,6 +2703,9 @@ class FixWindow(forms.WPFWindow):
         if self.rbLoad.IsChecked == True:
             ordered = sorted(counts, key=lambda v: (
                 v != NO_LOAD, v.startswith(u"("), load_from_label(v)))
+        elif self.rbCircuit.IsChecked == True:
+            ordered = sorted(counts, key=lambda v: (
+                v != NO_CIRCUIT, v.startswith(u"("), natural_key(v)))
         else:
             ordered = sorted(counts, key=lambda v: (
                 v != EMPTY, is_approved_class(v), natural_key(v)))
@@ -2442,6 +2730,8 @@ class FixWindow(forms.WPFWindow):
             for value in ordered:
                 if self.rbLoad.IsChecked == True:
                     bad = value == NO_LOAD
+                elif self.rbCircuit.IsChecked == True:
+                    bad = value == NO_CIRCUIT
                 else:
                     bad = value == EMPTY or not is_approved_class(value)
                 self.groupList.Items.Add(self.group_item(
@@ -2459,6 +2749,10 @@ class FixWindow(forms.WPFWindow):
         """Groups a fixture is listed under (left panel)."""
         if self.rbLoad.IsChecked == True:
             return [item.load_text]
+        if self.rbCircuit.IsChecked == True:
+            if item.panel == NO_CIRCUIT:
+                return [item.circuit_text]
+            return [item.panel]
         if self.rbJac.IsChecked == True:
             return [item.value or EMPTY]
         keys = set()
@@ -2471,12 +2765,18 @@ class FixWindow(forms.WPFWindow):
     @safe
     def on_mode(self, sender, args):
         load_mode = self.rbLoad.IsChecked == True
+        circuit_mode = self.rbCircuit.IsChecked == True
         self.chkLoad.IsChecked = load_mode
-        self.chkClass.IsChecked = not load_mode
+        self.chkCircuit.IsChecked = circuit_mode
+        self.chkClass.IsChecked = not load_mode and not circuit_mode
         if not getattr(self, "items", None):
             return
-        self.group = NO_LOAD if load_mode and any(
-            i.load_missing for i in self.filtered) else None
+        if load_mode and any(i.load_missing for i in self.filtered):
+            self.group = NO_LOAD
+        elif circuit_mode and any(i.circuit_missing for i in self.filtered):
+            self.group = NO_CIRCUIT
+        else:
+            self.group = None
         self.refresh()
 
     @safe
@@ -2556,9 +2856,30 @@ class FixWindow(forms.WPFWindow):
             return
         set_class = self.chkClass.IsChecked == True
         set_load = self.chkLoad.IsChecked == True
-        if not set_class and not set_load:
-            self.status(u"Tick Classification and / or Apparent load.")
+        set_circuit = self.chkCircuit.IsChecked == True
+        if not set_class and not set_load and not set_circuit:
+            self.status(u"Tick Classification, Apparent load and / or "
+                        u"Circuit.")
             return
+        panel_id = target = circuit_label = None
+        if set_circuit:
+            panel_id = self.selected_panel_id()
+            if panel_id is None:
+                self.status(u"Pick the panel the fixtures go on.")
+                return
+            panel_label = self.panels[self.cbPanel.SelectedIndex - 1][0] \
+                .split(u"   [")[0]
+            index = self.cbCircuit.SelectedIndex
+            if index <= 0:
+                target = NEW_ALL
+                circuit_label = u"{} / new".format(panel_label)
+            elif index == 1:
+                target = NEW_EACH
+                circuit_label = u"{} / new (own)".format(panel_label)
+            else:
+                label, target = self.circuits[index - 2]
+                circuit_label = u"{} / {}".format(
+                    panel_label, label.split(u"  -  ")[0])
         name = class_id = None
         if set_class:
             index = self.cbClass.SelectedIndex
@@ -2581,13 +2902,16 @@ class FixWindow(forms.WPFWindow):
                 return
         write_conn = self.chkConn.IsChecked == True
         what = u" + ".join(([u"'{}'".format(name)] if set_class else []) +
-                           ([format_va(load)] if set_load else []))
-        entries = [(i, name, load) for i in items]
+                           ([format_va(load)] if set_load else []) +
+                           ([u"circuit {}".format(circuit_label)]
+                            if set_circuit else []))
+        entries = [(i, name if set_class else None, load) for i in items]
         if not preview_ok(u"Set {} on {} fixture(s)".format(what, len(items)),
-                          entries, write_conn, self.param_name()):
+                          entries, write_conn, self.param_name(),
+                          circuit_label):
             self.status(u"Cancelled - nothing changed.")
             return
-        changes = change_list(entries)
+        changes = change_list(entries, circuit_label)
 
         def work(active_uidoc):
             results = []
@@ -2604,6 +2928,11 @@ class FixWindow(forms.WPFWindow):
                                        "load")
                 summary.append(u"Apparent load {} set on {} fixture(s)."
                                .format(format_va(load), done))
+            if set_circuit:
+                done = connect_circuits(items, panel_id, target, results)
+                summary.append(u"{} fixture(s) connected to {}.".format(
+                    done, circuit_label))
+                self.fill_circuits()
             self.finish(u"Set {}".format(what), u"  ".join(summary), results,
                         items, changes)
         self.run_in_revit(work, u"Setting {}...".format(what))
@@ -2806,16 +3135,18 @@ class FixWindow(forms.WPFWindow):
                                    "%Y-%m-%d %H%M")))
         if not path:
             return
-        columns = [u"Value now", u"Apparent load", u"Level", u"Room",
+        columns = [u"Value now", u"Apparent load", u"Panel / circuit",
+                   u"Level", u"Room",
                    u"Category", u"Family",
                    u"Type", u"Parameter", u"Revit connector",
                    u"Other classification parameters", u"Mark", u"Id"]
-        rows = [[i.value or EMPTY, i.load_text, i.level, i.room,
+        rows = [[i.value or EMPTY, i.load_text, i.circuit_text, i.level,
+                 i.room,
                  i.category, i.family,
                  i.type_name, i.param_kind, i.connector, i.others_text,
                  i.mark, i.id] for i in self.listed]
         write_xlsx(path, [(u"Fixtures", columns, rows,
-                           [24, 14, 10, 24, 18, 32, 20, 10, 22, 50, 10,
+                           [24, 14, 20, 10, 24, 18, 32, 20, 10, 22, 50, 10,
                             10], 0)])
         self.status(u"Excel written: {}".format(path))
         try:
