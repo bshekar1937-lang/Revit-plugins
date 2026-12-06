@@ -75,7 +75,10 @@ __doc__ = (
 #     It filters everything the Level filter does; "Select these in Revit"
 #     selects every element matching both filters.
 #   - The summary cards are clickable: e.g. click "No apparent load" to
-#     show only those elements AND select them in Revit at once.
+#     show ONLY those elements (tree, schematic, fix list, rooms) AND select
+#     them in Revit at once. The active card is highlighted and a banner
+#     above the tabs says what is shown ("Show all issues" clears it).
+#     "No load classification" and "Classification = Other" are separate.
 #
 # Comments
 #   - Every fixture's Comments parameter is read and shown in the tree,
@@ -610,12 +613,21 @@ def level_ok(node):
 
 # Issue-type filter: None = every issue, otherwise text in the issue flag.
 ISSUE_FILTER = None
+# Each element issue is one exact flag, so every filter shows ONLY that
+# issue type (an element with two issues appears under both).
 ISSUE_FILTERS = (
     (None, u"All issues"),
     (u"NO LOAD", u"No apparent load"),
-    (u"CLASSIFICATION", u"No load classification"),
+    (u"NO CLASSIFICATION", u"No load classification"),
+    (u"CLASSIFICATION = OTHER", u"Classification = Other"),
     (u"NOT ON A CIRCUIT", u"Not on any circuit"),
 )
+
+
+def has_flag(record_or_node, flag):
+    issues = (record_or_node.issues if isinstance(record_or_node, Node)
+              else record_or_node["issue"].split(u" + "))
+    return flag in issues
 
 
 def issue_ok(node):
@@ -624,7 +636,7 @@ def issue_ok(node):
         return False
     if ISSUE_FILTER is None:
         return True
-    return any(ISSUE_FILTER in issue for issue in node.issues)
+    return ISSUE_FILTER in node.issues
 
 
 def level_records(records):
@@ -979,8 +991,14 @@ def annotate(node):
 
 
 def shows(node, issues_only):
+    """With an issue-type filter active only that issue is shown, whatever
+    the 'issues only' tick box says."""
     if node.kind == "element":
+        if ISSUE_FILTER is not None:
+            return level_ok(node) and issue_ok(node)
         return level_ok(node) and ((not issues_only) or issue_ok(node))
+    if ISSUE_FILTER is not None:
+        return node.issue_below > 0
     if LEVEL_FILTER is not None and node.level_count == 0:
         return False
     return (not issues_only) or node.has_issue or node.issue_below > 0
@@ -1480,7 +1498,7 @@ PREVIEW_XAML = u"""
     </Grid.RowDefinitions>
 
     <!-- Summary cards -->
-    <UniformGrid Grid.Row="0" Columns="6" Margin="0,0,0,10">
+    <UniformGrid Grid.Row="0" Columns="7" Margin="0,0,0,10">
       <Border Style="{StaticResource Card}" Margin="0,0,8,0">
         <StackPanel>
           <TextBlock x:Name="txtPanels" Style="{StaticResource StatValue}" Foreground="#1F4E9C" Text="0"/>
@@ -1512,6 +1530,13 @@ PREVIEW_XAML = u"""
         <StackPanel>
           <TextBlock x:Name="txtNoClass" Style="{StaticResource StatValue}" Foreground="#A16207" Text="0"/>
           <TextBlock Style="{StaticResource StatLabel}" Text="No load classification"/>
+        </StackPanel>
+      </Border>
+      <Border x:Name="cardOther" Style="{StaticResource Card}" Margin="0,0,8,0"
+              Cursor="Hand" ToolTip="Click: show only elements classified 'Other' and select them in Revit (only flagged when that option was ticked)">
+        <StackPanel>
+          <TextBlock x:Name="txtOther" Style="{StaticResource StatValue}" Foreground="#0F766E" Text="0"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="Classification = Other"/>
         </StackPanel>
       </Border>
       <Border x:Name="cardNotOn" Style="{StaticResource Card}"
@@ -1640,6 +1665,16 @@ PREVIEW_XAML = u"""
 
         <!-- Tabs -->
         <Border Grid.Row="1" Style="{StaticResource Card}" Padding="4">
+          <DockPanel>
+          <Border DockPanel.Dock="Top" x:Name="filterBanner" CornerRadius="5"
+                  Background="#EEF2FF" Padding="10,6" Margin="2,2,2,4">
+            <DockPanel>
+              <Button x:Name="btnClearFilter" DockPanel.Dock="Right" Style="{StaticResource Btn}"
+                      Margin="8,0,0,0" Padding="10,2" Content="Show all issues"/>
+              <TextBlock x:Name="txtFilterBanner" VerticalAlignment="Center"
+                         FontWeight="SemiBold" Foreground="#3730A3"/>
+            </DockPanel>
+          </Border>
           <TabControl x:Name="tabs" BorderThickness="0" Background="White">
             <TabItem Header="  Schematic preview  ">
               <DockPanel>
@@ -1698,6 +1733,7 @@ PREVIEW_XAML = u"""
               </DockPanel>
             </TabItem>
           </TabControl>
+          </DockPanel>
         </Border>
       </Grid>
     </Grid>
@@ -1969,9 +2005,14 @@ class PreviewWindow(forms.WPFWindow):
         self.cbLevel.SelectionChanged += self.on_level
         self.cbIssue.SelectionChanged += self.on_issue
         self.btnSelectFiltered.Click += self.on_select_all
-        for card, index in ((self.cardIssues, 0), (self.cardNoLoad, 1),
-                            (self.cardNoClass, 2), (self.cardNotOn, 3)):
+        self.cards = [self.cardIssues, self.cardNoLoad, self.cardNoClass,
+                      self.cardOther, self.cardNotOn]
+        self.card_style = [(card.Background, card.BorderBrush)
+                           for card in self.cards]
+        for index, card in enumerate(self.cards):
             card.MouseLeftButtonUp += self.card_handler(index)
+        self.btnClearFilter.Click += self.on_clear_filter
+        self.mark_card()
         if not auditor.records:
             self.status(u"No issues found - every element has a load and "
                         u"a classification.")
@@ -1986,11 +2027,13 @@ class PreviewWindow(forms.WPFWindow):
         self.txtChecked.Text = str(self.auditor.checked)
         self.txtIssues.Text = str(len(records))
         self.txtNoLoad.Text = str(sum(
-            1 for r in records if "NO LOAD" in r["issue"]))
+            1 for r in records if has_flag(r, u"NO LOAD")))
         self.txtNoClass.Text = str(sum(
-            1 for r in records if "CLASSIFICATION" in r["issue"]))
+            1 for r in records if has_flag(r, u"NO CLASSIFICATION")))
+        self.txtOther.Text = str(sum(
+            1 for r in records if has_flag(r, u"CLASSIFICATION = OTHER")))
         self.txtNotOn.Text = str(sum(
-            1 for r in records if "NOT ON A CIRCUIT" in r["issue"]))
+            1 for r in records if has_flag(r, u"NOT ON A CIRCUIT")))
 
     def status(self, text):
         self.txtStatus.Text = text
@@ -2018,7 +2061,33 @@ class PreviewWindow(forms.WPFWindow):
             set_level_filter(self.roots, None)
         self.cbLevel.SelectedIndex = selected
 
+    def mark_card(self):
+        """Highlights the card of the active issue filter + banner text."""
+        index = max(self.cbIssue.SelectedIndex, 0)
+        for position, card in enumerate(self.cards):
+            background, border = self.card_style[position]
+            if position == index:
+                card.BorderBrush = brush("#1F4E9C")
+                card.BorderThickness = Thickness(2.5)
+                card.Background = brush("#EEF2FF")
+            else:
+                card.BorderBrush = border
+                card.BorderThickness = Thickness(1)
+                card.Background = background
+        label = ISSUE_FILTERS[index][1]
+        self.txtFilterBanner.Text = u"SHOWING:  {}   -   {}   -   {} " \
+            u"element(s)".format(label.upper(), LEVEL_FILTER or u"All levels",
+                                 len(self.records()))
+        self.btnClearFilter.Visibility = (
+            System.Windows.Visibility.Collapsed if index == 0
+            else System.Windows.Visibility.Visible)
+
+    def on_clear_filter(self, sender, args):
+        self.cbIssue.SelectedIndex = 0
+
     def refresh_filtered(self):
+        if hasattr(self, "cards"):
+            self.mark_card()
         self.fill_summary()
         self.update_issue_counts()
         self.refresh()
@@ -2049,7 +2118,7 @@ class PreviewWindow(forms.WPFWindow):
         records = level_only_records(self.auditor.records)
         for index, (flag, label) in enumerate(ISSUE_FILTERS):
             count = sum(1 for r in records
-                        if flag is None or flag in r["issue"])
+                        if flag is None or has_flag(r, flag))
             self.cbIssue.Items[index].Content = u"{}   ({})".format(label,
                                                                  count)
 
