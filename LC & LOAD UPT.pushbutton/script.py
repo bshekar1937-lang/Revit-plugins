@@ -82,6 +82,11 @@ __doc__ = (
 #   - "Show in Revit 3D view": opens a "Load Audit 3D" view section-boxed
 #     (+1 m) around the picked element / branch (or the filtered problems)
 #     with the filtered problem elements in solid red.
+#   - "3D view on click": clicking one element (tree, schematic, 3D preview,
+#     fix list) opens a "Load Audit 3D - Element" view in Revit, section-boxed
+#     tightly around just that element (ELEMENT_3D_PAD_MM), the element in
+#     red, zoomed to fit. "Isolate element" hides everything else.
+#     Clicking a circuit / panel boxes its problem elements together.
 #
 # Level filter
 #   - Every fixture gets a level (its own level, its level parameters, or
@@ -2073,8 +2078,15 @@ PREVIEW_XAML = u"""
               <Button x:Name="btnFromRevit" Style="{StaticResource Btn}" Margin="0,0,0,6"
                       Content="Find Revit selection"
                       ToolTip="Select an element in Revit, then click to find it in the tree and schematic"/>
+              <Button x:Name="btnElement3d" Style="{StaticResource PrimaryBtn}" Margin="0,0,0,6"
+                      Content="3D view of element"
+                      ToolTip="Opens a Revit 3D view section-boxed around just this element (or the problems of this circuit / panel)"/>
               <CheckBox x:Name="chkFollow" IsChecked="True" Content="Show in Revit on click"
                         ToolTip="Clicking an item (tree, schematic, 3D, fix list) selects it and zooms to it in Revit"/>
+              <CheckBox x:Name="chkClick3d" IsChecked="True" Margin="0,4,0,0" Content="3D view on click"
+                        ToolTip="With 'Show in Revit on click': clicking an item opens its own Revit 3D view (section box around that element) instead of zooming in the current view"/>
+              <CheckBox x:Name="chkIsolate3d" IsChecked="False" Margin="0,4,0,0" Content="Isolate element"
+                        ToolTip="In the element 3D view, temporarily hide everything except the element(s)"/>
             </StackPanel>
           </Grid>
         </Border>
@@ -2470,6 +2482,113 @@ def show_in_revit_3d(focus_ids, problem_ids, red_ids):
     return view
 
 
+ELEMENT_3D_VIEW_NAME = u"Load Audit 3D - Element"
+ELEMENT_3D_PAD_MM = 1000      # section box margin around the element(s)
+ELEMENT_3D_MAX = 300          # more ids than this: box the first ones only
+_ELEMENT_3D_LAST = []         # ids coloured red last time (reset next time)
+
+
+def element_3d_view():
+    for candidate in DB.FilteredElementCollector(doc).OfClass(DB.View3D):
+        if not candidate.IsTemplate and candidate.Name == ELEMENT_3D_VIEW_NAME:
+            return candidate
+    return None
+
+
+def show_element_3d(element_ids, isolate):
+    """Finds / makes the 'Load Audit 3D - Element' view, section-boxes it
+    around just these elements and colours them red."""
+    element_ids = list(element_ids)[:ELEMENT_3D_MAX]
+    view = element_3d_view()
+    with revit.Transaction("Electrical Load Audit - element 3D view"):
+        if view is None:
+            view_type = next(
+                vt for vt in DB.FilteredElementCollector(doc).OfClass(
+                    DB.ViewFamilyType)
+                if vt.ViewFamily == DB.ViewFamily.ThreeDimensional)
+            view = DB.View3D.CreateIsometric(doc, view_type.Id)
+            view.Name = unique_view_name(ELEMENT_3D_VIEW_NAME)
+        if view.ViewTemplateId != DB.ElementId.InvalidElementId:
+            view.ViewTemplateId = DB.ElementId.InvalidElementId
+        try:
+            view.DisplayStyle = DB.DisplayStyle.ShadingWithEdges
+        except Exception:
+            pass
+        try:
+            view.DetailLevel = DB.ViewDetailLevel.Fine
+        except Exception:
+            pass
+        minimum = None
+        maximum = None
+        for element_id in element_ids:
+            element = doc.GetElement(element_id)
+            box = element.get_BoundingBox(None) if element else None
+            if box is None:
+                continue
+            if minimum is None:
+                minimum, maximum = box.Min, box.Max
+            else:
+                minimum = DB.XYZ(min(minimum.X, box.Min.X),
+                                 min(minimum.Y, box.Min.Y),
+                                 min(minimum.Z, box.Min.Z))
+                maximum = DB.XYZ(max(maximum.X, box.Max.X),
+                                 max(maximum.Y, box.Max.Y),
+                                 max(maximum.Z, box.Max.Z))
+        if minimum is None:
+            raise Exception(u"the element has no 3D geometry to show")
+        pad = mm_to_internal(ELEMENT_3D_PAD_MM)
+        section = DB.BoundingBoxXYZ()
+        section.Min = DB.XYZ(minimum.X - pad, minimum.Y - pad,
+                             minimum.Z - pad)
+        section.Max = DB.XYZ(maximum.X + pad, maximum.Y + pad,
+                             maximum.Z + pad)
+        view.IsSectionBoxActive = True
+        view.SetSectionBox(section)
+        # Previous element back to normal, the new one(s) red.
+        plain = DB.OverrideGraphicSettings()
+        for element_id in _ELEMENT_3D_LAST:
+            try:
+                view.SetElementOverrides(element_id, plain)
+            except Exception:
+                pass
+        red = DB.OverrideGraphicSettings()
+        red.SetProjectionLineColor(DB.Color(220, 0, 0))
+        red.SetProjectionLineWeight(6)
+        pattern = solid_fill_pattern_id()
+        if pattern != DB.ElementId.InvalidElementId:
+            try:
+                red.SetSurfaceForegroundPatternId(pattern)
+                red.SetSurfaceForegroundPatternColor(DB.Color(230, 30, 30))
+            except Exception:
+                pass
+        for element_id in element_ids:
+            try:
+                view.SetElementOverrides(element_id, red)
+            except Exception:
+                pass
+        del _ELEMENT_3D_LAST[:]
+        _ELEMENT_3D_LAST.extend(element_ids)
+        try:
+            if view.IsInTemporaryViewMode(
+                    DB.TemporaryViewMode.TemporaryHideIsolate):
+                view.DisableTemporaryViewMode(
+                    DB.TemporaryViewMode.TemporaryHideIsolate)
+            if isolate:
+                view.IsolateElementsTemporary(
+                    List[DB.ElementId](element_ids))
+        except Exception:
+            pass
+    return view, element_ids
+
+
+def zoom_view_to_fit(active_uidoc, view):
+    for ui_view in active_uidoc.GetOpenUIViews():
+        if ui_view.ViewId == view.Id:
+            ui_view.ZoomToFit()
+            return True
+    return False
+
+
 class RevitActionHandler(UI.IExternalEventHandler):
     """Runs queued work inside Revit's API context. The modeless panel may
     not touch the model directly; it queues a function and raises the event,
@@ -2477,8 +2596,12 @@ class RevitActionHandler(UI.IExternalEventHandler):
 
     def __init__(self):
         self.queue = []
+        self.later = []           # work for the NEXT Execute (after a view
+                                  # change requested now has happened)
 
     def Execute(self, uiapp):
+        self.queue.extend(self.later)
+        del self.later[:]
         while self.queue:
             work, on_error = self.queue.pop(0)
             try:
@@ -2569,6 +2692,7 @@ class PreviewWindow(forms.WPFWindow):
         self.roomList.MouseDoubleClick += self.on_room_double
         self.btnSelect.Click += self.on_select
         self.btnZoomTo.Click += self.on_zoom_to
+        self.btnElement3d.Click += self.on_element_3d
         self.btnSelectBranch.Click += self.on_select_branch
         self.btnSelectAll.Click += self.on_select_all
         self.btnReport.Click += self.on_report
@@ -3235,7 +3359,9 @@ class PreviewWindow(forms.WPFWindow):
                 and node is not self.last_followed):
             self.last_followed = node
             ids = self.follow_ids(node)
-            if ids:
+            if ids and self.chkClick3d.IsChecked == True:
+                self.element_3d(ids)
+            elif ids:
                 self.zoom_to(ids)
         self.current = node
         if getattr(self, "scene_ready", False) and self.tab3d.IsSelected:
@@ -3268,6 +3394,8 @@ class PreviewWindow(forms.WPFWindow):
         self.detComments.Text = node.comments or u"-"
         self.btnSelect.IsEnabled = node.element is not None
         self.btnZoomTo.IsEnabled = node.element is not None
+        self.btnElement3d.IsEnabled = (node.element is not None
+                                       or node.issue_below > 0)
         self.btnSelectBranch.IsEnabled = node.issue_below > 0 \
             or node.has_issue
 
@@ -3362,6 +3490,49 @@ class PreviewWindow(forms.WPFWindow):
             self.status(u"Zoomed to element {}.".format(
                 u", ".join(str(element_id_value(i)) for i in ids)))
         self.run_in_revit(work, u"Zooming...")
+
+    def element_3d(self, ids):
+        """Opens the element 3D view in Revit around these elements."""
+        ids = list(ids)
+        if not ids:
+            self.status(u"Nothing to show in 3D with the current filters.")
+            return
+        isolate = self.chkIsolate3d.IsChecked == True
+        modal = self.modal
+
+        def finish(active_uidoc, view, shown):
+            zoom_view_to_fit(active_uidoc, view)
+            self.status(u"3D view '{}': element {}{}.".format(
+                view.Name,
+                u", ".join(str(element_id_value(i)) for i in shown[:5]),
+                u" ... ({} in total)".format(len(shown))
+                if len(shown) > 5 else u""))
+
+        def work(active_uidoc):
+            view, shown = show_element_3d(ids, isolate)
+            active_uidoc.Selection.SetElementIds(List[DB.ElementId](shown))
+            switched = active_uidoc.ActiveView.Id == view.Id
+            if not switched:
+                try:
+                    active_uidoc.ActiveView = view
+                    switched = True
+                except Exception:
+                    active_uidoc.RequestViewChange(view)
+            if switched or modal:
+                finish(active_uidoc, view, shown)
+            else:
+                # The view opens once Revit is idle; zoom after that.
+                self.handler.later.append(
+                    (lambda later: finish(later, view, shown),
+                     self.on_revit_error))
+                self.revit_event.Raise()
+        self.run_in_revit(work, u"Opening the element 3D view...")
+
+    def on_element_3d(self, sender, args):
+        if self.current is None:
+            self.status(u"Click an element first.")
+            return
+        self.element_3d(self.follow_ids(self.current))
 
     def on_select(self, sender, args):
         self.select_ids(node_ids(self.current))
@@ -3835,7 +4006,7 @@ class PreviewWindow(forms.WPFWindow):
         if mode == "rotate" and args.ClickCount == 2:
             node = self.pick_3d(position)
             if node is not None:
-                self.zoom_to(node_ids(node))
+                self.element_3d(self.follow_ids(node))
 
     def on_3d_move(self, sender, args):
         if self.drag is None:
