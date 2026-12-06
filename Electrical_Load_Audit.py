@@ -189,6 +189,11 @@ import System
 clr.AddReference("PresentationFramework")
 clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
+try:
+    clr.AddReference("WindowsFormsIntegration")
+    from System.Windows.Forms.Integration import ElementHost
+except Exception:
+    ElementHost = None
 from System.Windows import (
     CornerRadius, FontWeights, SystemParameters, TextWrapping, Thickness
 )
@@ -198,7 +203,7 @@ from System.Windows.Controls import (
     StackPanel, TextBlock, TreeViewItem
 )
 from System.Windows.Documents import LineBreak, Run
-from System.Windows.Input import Cursors, Keyboard, ModifierKeys
+from System.Windows.Input import Cursors, Keyboard, ModifierKeys, Mouse
 # Int32Collection lives in System.Windows.Media (NOT Media3D).
 from System.Windows.Media import (
     BrushConverter, Color as WpfColor, Int32Collection, ScaleTransform,
@@ -2577,6 +2582,14 @@ class PreviewWindow(forms.WPFWindow):
         self.cbLevel.SelectionChanged += self.on_level
         self.cbIssue.SelectionChanged += self.on_issue
         self.cbCategory.SelectionChanged += self.on_category
+        for combo in (self.cbIssue, self.cbLevel, self.cbCategory):
+            combo.DropDownClosed += self.on_dropdown_closed
+        # Modeless window inside Revit: let text boxes receive keystrokes.
+        if ElementHost is not None:
+            try:
+                ElementHost.EnableModelessKeyboardInterop(self)
+            except Exception:
+                pass
         self.btnSelectFiltered.Click += self.on_select_all
         self.cards = [self.cardIssues, self.cardNoLoad, self.cardNoClass,
                       self.cardNonStd, self.cardOther, self.cardNotOn]
@@ -2742,6 +2755,13 @@ class PreviewWindow(forms.WPFWindow):
     def refresh_filtered(self):
         if self.loading:
             return
+        Mouse.OverrideCursor = Cursors.Wait     # big models take a moment
+        try:
+            self._refresh_filtered()
+        finally:
+            Mouse.OverrideCursor = None
+
+    def _refresh_filtered(self):
         if hasattr(self, "cards"):
             self.mark_card()
         self.fill_summary()
@@ -2788,7 +2808,9 @@ class PreviewWindow(forms.WPFWindow):
     def on_category(self, sender, args):
         if self.loading or getattr(self, "updating_category", False):
             return
-        index = max(self.cbCategory.SelectedIndex, 0)
+        if self.cbCategory.SelectedIndex < 0:
+            return              # list being refilled
+        index = self.cbCategory.SelectedIndex
         set_category_filter(self.roots, self.category_names[index])
         self.refresh_filtered()
 
@@ -2817,14 +2839,39 @@ class PreviewWindow(forms.WPFWindow):
         index = self.cbIssue.SelectedIndex
         if self.loading or index < 0:
             return
-        set_issue_filter(self.roots, ISSUE_FILTERS[index][0])
+        flag = ISSUE_FILTERS[index][0]
+        if flag == ISSUE_FILTER and sender is not None \
+                and getattr(self, "issue_applied", False):
+            return
+        set_issue_filter(self.roots, flag)
+        self.issue_applied = True
         self.refresh_filtered()
+
+    def on_dropdown_closed(self, sender, args):
+        """Backup: apply the picked option when the list closes, in case
+        the selection event did not get through."""
+        if self.loading:
+            return
+        if sender.Equals(self.cbIssue):
+            index = self.cbIssue.SelectedIndex
+            if index >= 0 and ISSUE_FILTERS[index][0] != ISSUE_FILTER:
+                self.issue_applied = False
+                self.on_issue(None, None)
+        elif sender.Equals(self.cbLevel):
+            index = max(self.cbLevel.SelectedIndex, 0)
+            if self.level_names[index] != LEVEL_FILTER:
+                self.on_level(None, None)
+        elif sender.Equals(self.cbCategory):
+            index = max(self.cbCategory.SelectedIndex, 0)
+            if index < len(self.category_names) and \
+                    self.category_names[index] != CATEGORY_FILTER:
+                self.on_category(None, None)
 
     def card_handler(self, index):
         def handler(sender, args):
             if self.cbIssue.SelectedIndex != index:
                 self.cbIssue.SelectedIndex = index      # runs on_issue
-            else:
+            if ISSUE_FILTERS[index][0] != ISSUE_FILTER:
                 self.on_issue(None, None)
             if self.chkAutoSelect.IsChecked != True:
                 self.on_select_all(None, None)
@@ -3832,6 +3879,38 @@ class PreviewWindow(forms.WPFWindow):
             self.status(u"Drafting view '{}' created and opened.".format(
                 view.Name))
         self.run_in_revit(work, u"Drawing the schematic...")
+
+
+def _safe_handler(handler):
+    """Shows any error of a panel event in the status bar and the output
+    window instead of failing silently."""
+    def wrapper(self, *args):
+        try:
+            return handler(self, *args)
+        except Exception as error:
+            import traceback
+            try:
+                self.status(u"ERROR in {}: {}  (details in the output "
+                            u"window)".format(handler.__name__, error))
+            except Exception:
+                pass
+            try:
+                output.print_md(u"### {} - panel error in `{}`".format(
+                    TITLE, handler.__name__))
+                output.print_code(traceback.format_exc())
+            except Exception:
+                pass
+    wrapper.__name__ = handler.__name__
+    wrapper.__doc__ = handler.__doc__
+    return wrapper
+
+
+for _name in list(PreviewWindow.__dict__.keys()):
+    if _name.startswith("on_") or _name in ("refresh_filtered",
+                                            "card_handler"):
+        _value = PreviewWindow.__dict__[_name]
+        if callable(_value) and _name != "card_handler":
+            setattr(PreviewWindow, _name, _safe_handler(_value))
 
 
 # =============================================================================
