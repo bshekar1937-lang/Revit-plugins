@@ -69,6 +69,14 @@ __doc__ = (
 #     report and the drafting view (its name and title carry the level).
 #     Panels / circuits stay visible when they feed fixtures on that level.
 #
+# Issue filter / selection
+#   - "Issue" drop-down: All issues / No apparent load / No load
+#     classification / Not on any circuit (counts for the current level).
+#     It filters everything the Level filter does; "Select these in Revit"
+#     selects every element matching both filters.
+#   - The summary cards are clickable: e.g. click "No apparent load" to
+#     show only those elements AND select them in Revit at once.
+#
 # Comments
 #   - Every fixture's Comments parameter is read and shown in the tree,
 #     details card, schematic boxes, fix list, CSV and output report (a
@@ -131,7 +139,8 @@ from System.Windows import (
     CornerRadius, FontWeights, SystemParameters, TextWrapping, Thickness
 )
 from System.Windows.Controls import (
-    Border, Canvas, ColumnDefinition, Grid, ListViewItem, Orientation,
+    Border, Canvas, ColumnDefinition, ComboBoxItem, Grid, ListViewItem,
+    Orientation,
     StackPanel, TextBlock, TreeViewItem
 )
 from System.Windows.Documents import LineBreak, Run
@@ -599,8 +608,47 @@ def level_ok(node):
     return LEVEL_FILTER is None or node.level == LEVEL_FILTER
 
 
+# Issue-type filter: None = every issue, otherwise text in the issue flag.
+ISSUE_FILTER = None
+ISSUE_FILTERS = (
+    (None, u"All issues"),
+    (u"NO LOAD", u"No apparent load"),
+    (u"CLASSIFICATION", u"No load classification"),
+    (u"NOT ON A CIRCUIT", u"Not on any circuit"),
+)
+
+
+def issue_ok(node):
+    """True when the node has an issue of the filtered type."""
+    if not node.issues:
+        return False
+    if ISSUE_FILTER is None:
+        return True
+    return any(ISSUE_FILTER in issue for issue in node.issues)
+
+
 def level_records(records):
+    """Problem records on the filtered level AND of the filtered type."""
+    return [record for record in records
+            if level_ok(record["node"]) and issue_ok(record["node"])]
+
+
+def level_only_records(records):
     return [record for record in records if level_ok(record["node"])]
+
+
+def set_issue_filter(roots, flag):
+    global ISSUE_FILTER
+    ISSUE_FILTER = flag
+    for root in roots:
+        annotate(root)
+
+
+def filter_label():
+    parts = [LEVEL_FILTER or u"All levels"]
+    if ISSUE_FILTER is not None:
+        parts.append(dict(ISSUE_FILTERS)[ISSUE_FILTER])
+    return u"  /  ".join(parts)
 
 
 def set_level_filter(roots, level_name):
@@ -923,7 +971,7 @@ def annotate(node):
         count += child.level_count
         if child.kind == "element" and level_ok(child):
             count += 1
-            if child.issues:
+            if issue_ok(child):
                 total += 1
     node.issue_below = total
     node.level_count = count
@@ -932,7 +980,7 @@ def annotate(node):
 
 def shows(node, issues_only):
     if node.kind == "element":
-        return level_ok(node) and ((not issues_only) or node.has_issue)
+        return level_ok(node) and ((not issues_only) or issue_ok(node))
     if LEVEL_FILTER is not None and node.level_count == 0:
         return False
     return (not issues_only) or node.has_issue or node.issue_below > 0
@@ -1092,7 +1140,7 @@ def report(roots, auditor, issues_only):
         "- No apparent load: **{}**  \n"
         "- No / unwanted load classification: **{}**  \n"
         "- Not connected to any circuit: **{}**".format(
-            doc.Title, LEVEL_FILTER or "All levels",
+            doc.Title, filter_label(),
             datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
             auditor.checked, len(records), no_load, no_class, not_on))
     output.print_md("## Hierarchy")
@@ -1349,7 +1397,7 @@ def draw_schematic(roots, auditor, issues_only):
         records = level_records(auditor.records)
         header = [
             u"ELECTRICAL LOAD AUDIT - {}  -  {}".format(
-                doc.Title, LEVEL_FILTER or u"All levels"),
+                doc.Title, filter_label()),
             u"{}   |   {} elements checked   |   {} with issues".format(
                 datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
                 auditor.checked, len(records)),
@@ -1445,25 +1493,29 @@ PREVIEW_XAML = u"""
           <TextBlock Style="{StaticResource StatLabel}" Text="Elements checked"/>
         </StackPanel>
       </Border>
-      <Border Style="{StaticResource Card}" Margin="0,0,8,0" Background="#FFF5F5" BorderBrush="#FCA5A5">
+      <Border x:Name="cardIssues" Style="{StaticResource Card}" Margin="0,0,8,0" Background="#FFF5F5" BorderBrush="#FCA5A5"
+              Cursor="Hand" ToolTip="Click: show all issues and select them in Revit">
         <StackPanel>
           <TextBlock x:Name="txtIssues" Style="{StaticResource StatValue}" Foreground="#C00000" Text="0"/>
           <TextBlock Style="{StaticResource StatLabel}" Text="Elements with issues"/>
         </StackPanel>
       </Border>
-      <Border Style="{StaticResource Card}" Margin="0,0,8,0">
+      <Border x:Name="cardNoLoad" Style="{StaticResource Card}" Margin="0,0,8,0"
+              Cursor="Hand" ToolTip="Click: show only elements with no apparent load and select them in Revit">
         <StackPanel>
           <TextBlock x:Name="txtNoLoad" Style="{StaticResource StatValue}" Foreground="#C2410C" Text="0"/>
           <TextBlock Style="{StaticResource StatLabel}" Text="No apparent load"/>
         </StackPanel>
       </Border>
-      <Border Style="{StaticResource Card}" Margin="0,0,8,0">
+      <Border x:Name="cardNoClass" Style="{StaticResource Card}" Margin="0,0,8,0"
+              Cursor="Hand" ToolTip="Click: show only elements with no load classification and select them in Revit">
         <StackPanel>
           <TextBlock x:Name="txtNoClass" Style="{StaticResource StatValue}" Foreground="#A16207" Text="0"/>
           <TextBlock Style="{StaticResource StatLabel}" Text="No load classification"/>
         </StackPanel>
       </Border>
-      <Border Style="{StaticResource Card}">
+      <Border x:Name="cardNotOn" Style="{StaticResource Card}"
+              Cursor="Hand" ToolTip="Click: show only elements not on any circuit and select them in Revit">
         <StackPanel>
           <TextBlock x:Name="txtNotOn" Style="{StaticResource StatValue}" Foreground="#6D28D9" Text="0"/>
           <TextBlock Style="{StaticResource StatLabel}" Text="Not on any circuit"/>
@@ -1487,6 +1539,13 @@ PREVIEW_XAML = u"""
                    VerticalAlignment="Center" FontWeight="SemiBold"/>
         <ComboBox x:Name="cbLevel" DockPanel.Dock="Left" Width="260"
                   VerticalAlignment="Center"/>
+        <TextBlock DockPanel.Dock="Left" Text="Issue" Margin="16,0,8,0"
+                   VerticalAlignment="Center" FontWeight="SemiBold"/>
+        <ComboBox x:Name="cbIssue" DockPanel.Dock="Left" Width="230"
+                  VerticalAlignment="Center"/>
+        <Button x:Name="btnSelectFiltered" DockPanel.Dock="Left" Style="{StaticResource Btn}"
+                Margin="8,0,0,0" Padding="10,3" Content="Select these in Revit"
+                ToolTip="Selects every element matching the Level and Issue filters"/>
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
           <Border Width="14" Height="10" Background="#EAF1FB" BorderBrush="#1F4E9C" BorderThickness="1.5" CornerRadius="2"/>
           <TextBlock Text="Panel" Margin="5,0,14,0"/>
@@ -1648,7 +1707,7 @@ PREVIEW_XAML = u"""
       <Button x:Name="btnBulkFix" DockPanel.Dock="Left" Style="{StaticResource Btn}"
               Background="#FEF3C7" BorderBrush="#F59E0B" FontWeight="SemiBold"
               Content="Fix loads in bulk..."/>
-      <Button x:Name="btnSelectAll" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Select all problem elements"/>
+      <Button x:Name="btnSelectAll" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Select filtered problem elements"/>
       <Button x:Name="btnReport" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Report to output window"/>
       <Button x:Name="btnCsv" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Export CSV..."/>
       <TextBlock x:Name="txtStatus" DockPanel.Dock="Left" VerticalAlignment="Center"
@@ -1740,7 +1799,7 @@ COMMENT_MODES = ("Add to existing", "Replace existing")
 
 def issue_nodes_below(node):
     found = []
-    if node.kind == "element" and node.issues:
+    if node.kind == "element" and issue_ok(node):
         found.append(node)
     for child in node.children:
         found.extend(issue_nodes_below(child))
@@ -1901,12 +1960,18 @@ class PreviewWindow(forms.WPFWindow):
 
         self.level_names = [None]
         self.fill_levels()
+        self.fill_issue_filter()
         self.fill_summary()
         self.refresh()
         self.fill_fix()
         self.fill_rooms()
         self.on_comment_preview(None, None)
         self.cbLevel.SelectionChanged += self.on_level
+        self.cbIssue.SelectionChanged += self.on_issue
+        self.btnSelectFiltered.Click += self.on_select_all
+        for card, index in ((self.cardIssues, 0), (self.cardNoLoad, 1),
+                            (self.cardNoClass, 2), (self.cardNotOn, 3)):
+            card.MouseLeftButtonUp += self.card_handler(index)
         if not auditor.records:
             self.status(u"No issues found - every element has a load and "
                         u"a classification.")
@@ -1916,7 +1981,7 @@ class PreviewWindow(forms.WPFWindow):
 
     # ---- summary ----------------------------------------------------------
     def fill_summary(self):
-        records = self.records()
+        records = level_only_records(self.auditor.records)
         self.txtPanels.Text = str(len(self.auditor.visited_panels))
         self.txtChecked.Text = str(self.auditor.checked)
         self.txtIssues.Text = str(len(records))
@@ -1953,16 +2018,56 @@ class PreviewWindow(forms.WPFWindow):
             set_level_filter(self.roots, None)
         self.cbLevel.SelectedIndex = selected
 
-    def on_level(self, sender, args):
-        index = max(self.cbLevel.SelectedIndex, 0)
-        set_level_filter(self.roots, self.level_names[index])
+    def refresh_filtered(self):
         self.fill_summary()
+        self.update_issue_counts()
         self.refresh()
         self.fill_fix()
         self.fill_rooms()
         self.on_comment_preview(None, None)
-        self.status(u"Level filter: {}".format(
-            self.level_names[index] or u"all levels"))
+        self.status(u"Showing: {}  -  {} problem element(s)".format(
+            filter_label(), len(self.records())))
+
+    def on_level(self, sender, args):
+        index = max(self.cbLevel.SelectedIndex, 0)
+        set_level_filter(self.roots, self.level_names[index])
+        self.refresh_filtered()
+
+    def fill_issue_filter(self):
+        selected = 0
+        for index, (flag, _label) in enumerate(ISSUE_FILTERS):
+            self.cbIssue.Items.Add(ComboBoxItem())
+            if flag == ISSUE_FILTER:
+                selected = index
+        self.update_issue_counts()
+        if selected == 0:
+            set_issue_filter(self.roots, None)
+        self.cbIssue.SelectedIndex = selected
+
+    def update_issue_counts(self):
+        """Issue drop-down labels carry counts for the current level."""
+        records = level_only_records(self.auditor.records)
+        for index, (flag, label) in enumerate(ISSUE_FILTERS):
+            count = sum(1 for r in records
+                        if flag is None or flag in r["issue"])
+            self.cbIssue.Items[index].Content = u"{}   ({})".format(label,
+                                                                 count)
+
+    def on_issue(self, sender, args):
+        index = self.cbIssue.SelectedIndex
+        if index < 0:
+            return
+        set_issue_filter(self.roots, ISSUE_FILTERS[index][0])
+        self.refresh_filtered()
+
+    def card_handler(self, index):
+        def handler(sender, args):
+            if self.cbIssue.SelectedIndex != index:
+                self.cbIssue.SelectedIndex = index      # runs on_issue
+            else:
+                self.on_issue(None, None)
+            self.on_select_all(None, None)
+        return handler
 
     # ---- tree -------------------------------------------------------------
     def refresh(self):
