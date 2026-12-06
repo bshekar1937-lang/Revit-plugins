@@ -32,20 +32,17 @@
 # template keep their own copy of it, so you can format the schedules that
 # use the chosen templates as well (formatting only - nothing regenerated,
 # circuit data and cell edits stay). One undoable step (Ctrl+Z).
-# JR STANDARD (first choice in the menu) gives the chosen templates the JR
-# Tools house style instead of copying from a source - e.g. on your MDB
-# template; then copy the MDB look to DB / SMDB with the second choice:
-#   title rows / INCOMING / OUTGOING  navy fill, white bold, centred
-#   column headings                   light blue fill, navy bold, centred
-#   panel info labels                 light blue fill, navy bold, left
-#   panel info values                 white, black, left
-#   circuit rows                      white / pale blue every other row,
-#                                     black, centred (load name / remarks
-#                                     columns left)
-#   footer labels + values            light blue labels, bold values;
-#                                     key totals (TCL, total diversified
-#                                     load, busbar) amber
-#   one font and one text size for the whole table (bigger titles kept)
+# JR STANDARD gives the ticked templates the approved JR look directly -
+# apply it to every MDB / SMDB / DB / lighting template in one go:
+#   title rows (project name / code, board name), INCOMING / OUTGOING /
+#   LOAD SUMMARY                      white, bold black, 12 pt titles,
+#                                     thick black lines above and below
+#   column headings + labels          pale blue #EAF1FA, bold black
+#   values and circuit rows           white, black (load name left)
+#   key totals (busbar, phase totals, TCL, MDL, TDL)
+#                                     pale amber #FFF7DD, bold
+#   lines                             thick black outline, thin inside
+#   Arial 7 pt (titles 12 pt)
 # Colours and font are set in JR_* below.
 # Same Revit project only (Transfer Project Standards > Panel Schedule
 # Templates brings a template into another project first).
@@ -60,7 +57,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v10 (one window with preview)"
+VERSION = u"2026-12-06 v11 (JR standard - simple)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -95,17 +92,24 @@ PARAM_TYPES = ("Parameter", "Inherited", "CombinedParameter",
                "CalculatedValue")
 
 
-# ---- JR standard ------------------------------------------------------------
+# ---- JR standard (simple, approved 2026-12-06) -------------------------------
+# Black text on white, one pale blue for headings and labels, pale amber for
+# key totals only, thick black lines round the table and its title / section
+# rows, thin grey lines inside. Arial, titles 12 pt bold, the rest 7 pt.
 JR_FONT = u"Arial"
-JR_NAVY = u"#1F3864"       # title fill, heading / label text
-JR_HEAD = u"#DCE8F6"       # heading + label fill
-JR_ZEBRA = u"#F4F7FB"      # every other circuit row (u"" = all white)
+JR_TEXT_PT = 7.0
+JR_TITLE_PT = 12.0
+JR_HEAD = u"#EAF1FA"       # column headings + labels
 JR_WHITE = u"#FFFFFF"
 JR_BLACK = u"#000000"
-JR_KEY_FILL = u"#FFF6D9"   # key totals
-JR_KEY_TEXT = u"#5C4400"
-JR_TITLES = ("incoming", "outgoing", "panelschedule", "distributionboard",
-             "mainDistributionboard".lower(), "loadschedule")
+JR_KEY_FILL = u"#FFF7DD"   # key totals: busbar, phase totals, TCL, MDL, TDL
+JR_KEY_TEXT = u"#000000"
+JR_KEYS = (u"tcl", u"mdl", u"tdl", u"busbar", u"perphase")   # SAME_MEANING
+JR_THIN_LINES = (u"Thin Lines",)                         # inside lines
+JR_HEAVY_LINES = (u"Wide Lines", u"Medium Lines")        # outline, titles
+JR_TITLES = ("incoming", "outgoing", "outgoingcircuits", "incomingcircuits",
+             "loadsummary", "panelschedule", "distributionboard",
+             "maindistributionboard", "loadschedule")
 JR_INFO_LABELS = ("paneltagno", "paneltag", "panelname", "panellocation",
                   "location", "fedfrom", "suppliedfrom", "voltage",
                   "voltagev", "spdtypeatincomer", "spdtype", "busbarrating",
@@ -124,8 +128,8 @@ CAPS_SWITCH = u"CAPITAL letters for labels and headings (units like kW, " \
               u"kVA, mm stay as written)"
 CAPS_KEEP = ("kW", "kVA", "kVAr", "kWh", "kA", "mA", "mm", "mm2", "sqmm",
              "Hz", "kV", "mV")
-MODE_JR = u"JR standard look  (navy / light blue / amber - for your MDB " \
-          u"template)"
+MODE_JR = u"JR standard  (black on white, pale blue headings, amber key " \
+          u"totals)"
 MODE_COPY = u"Copy the look of a template or schedule to others  (MDB -> " \
             u"DB / SMDB ...)"
 
@@ -554,46 +558,101 @@ def is_title(name, section, r, c, kind, text):
     return area[3] - area[1] >= max(2, width // 2)
 
 
+def title_row(section, r):
+    """A header row with at most two filled cells, one of them spanning
+    at least a third of the table (e.g. <Project Name> | <Project Code>)."""
+    width = section.LastColumnNumber - section.FirstColumnNumber + 1
+    filled, widest = 0, 0
+    for c in cols(section):
+        if is_child(section, r, c) or cell_class(section, r, c) == u"blank":
+            continue
+        top, left, bottom, right = merged_area(section, r, c)
+        filled += 1
+        widest = max(widest, right - left + 1)
+    return 0 < filled <= 2 and widest * 3 >= width and width >= 3
+
+
 def jr_look(name, section, r, c, kind, headings, left_cols):
     """{property: value} of the JR look for one cell, or None."""
     klass = cell_class(section, r, c)
     text = norm(text_of(section, r, c))
-    heading = dict(fill=JR_HEAD, text=JR_NAVY, bold=True, h=u"Center")
-    if is_title(name, section, r, c, kind, text):
-        return dict(fill=JR_NAVY, text=JR_WHITE, bold=True, h=u"Center",
-                    title=True)
-    if name in ("Summary", "Footer"):
+    plain = dict(fill=JR_WHITE, text=JR_BLACK, bold=False)
+    # title rows: header rows of one or two wide cells (project name /
+    # project code / board name)
+    if name == "Header" and klass != u"blank" and title_row(section, r):
+        _, left, _, right = merged_area(section, r, c)
         if klass == u"text":
-            return dict(fill=JR_HEAD, text=JR_NAVY, bold=True, h=u"Left")
+            align = u"Center"
+        elif right == section.LastColumnNumber and \
+                left > section.FirstColumnNumber:
+            align = u"Right"                       # e.g. <Project Code>
+        else:
+            align = u"Left"
+        return dict(plain, bold=True, h=align, title=True,
+                    heavy=(u"Top", u"Bottom"))
+    if text in JR_TITLES or is_title(name, section, r, c, kind, text):
+        return dict(plain, bold=True, h=u"Center", band=True,
+                    heavy=(u"Top", u"Bottom"))
+    key = meaning(label_left(section, r, c) or u"") \
+        if klass == u"param" else None
+    if key in JR_KEYS and name != "Body":
+        return dict(fill=JR_KEY_FILL, text=JR_KEY_TEXT, bold=True,
+                    h=u"Center")
+    if name in ("Summary", "Footer"):
+        if klass == u"text" and kind == u"heading":
+            return dict(fill=JR_HEAD, text=JR_BLACK, bold=True, h=u"Center")
+        if klass == u"text":
+            return dict(fill=JR_HEAD, text=JR_BLACK, bold=True, h=u"Left")
         if klass == u"param":
-            label = label_left(section, r, c) or u""
-            if any(label.startswith(k) for k in JR_KEY_LABELS):
-                return dict(fill=JR_KEY_FILL, text=JR_KEY_TEXT, bold=True,
-                            h=u"Center")
-            return dict(fill=JR_WHITE, text=JR_BLACK, bold=True,
-                        h=u"Center")
-        return dict(fill=JR_WHITE)
-    if klass == u"text" and (text in JR_INFO_LABELS or
-                             (kind == u"value" and name == "Header")):
-        return dict(fill=JR_HEAD, text=JR_NAVY, bold=True, h=u"Left")
+            return dict(plain, h=u"Center")
+        return dict(plain)
+    if klass == u"text" and kind == u"value":     # panel info labels
+        return dict(fill=JR_HEAD, text=JR_BLACK, bold=True, h=u"Left")
     if kind == u"heading":
-        return heading                    # blank cells too: continuous band
-    if klass == u"param" or (klass == u"text" and kind == u"value"):
+        return dict(fill=JR_HEAD, text=JR_BLACK, bold=True, h=u"Center")
+    if klass == u"param":
         if name == "Body":
-            zebra = JR_ZEBRA and (r - section.FirstRowNumber) % 2 == 1
-            return dict(fill=JR_ZEBRA if zebra else JR_WHITE, text=JR_BLACK,
-                        bold=False,
-                        h=u"Left" if headings.get(c) in left_cols
+            return dict(plain, h=u"Left" if headings.get(c) in left_cols
                         else u"Center")
-        label = label_left(section, r, c) or u""
-        if label.startswith("busbar"):
-            return dict(fill=JR_KEY_FILL, text=JR_KEY_TEXT, bold=True,
-                        h=u"Left")
-        return dict(fill=JR_WHITE, text=JR_BLACK, bold=False, h=u"Left")
-    return dict(fill=JR_WHITE) if kind == u"value" else None
+        return dict(plain, h=u"Left")
+    return dict(plain)
 
 
-def apply_look(section, r, c, look, groups, size, line):
+def line_styles():
+    """Line style name -> GraphicsStyle id (cell borders take these)."""
+    result = {}
+    try:
+        lines = DB.Category.GetCategory(doc, DB.BuiltInCategory.OST_Lines)
+        for sub in lines.SubCategories:
+            try:
+                style = sub.GetGraphicsStyle(DB.GraphicsStyleType.Projection)
+                if style is not None:
+                    result[sub.Name] = style.Id
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return result
+
+
+def jr_lines(data):
+    """(thin, heavy) border line styles."""
+    styles = line_styles()
+    thin = next((styles[n] for n in JR_THIN_LINES if n in styles), None) \
+        or common_line(data)
+    heavy = next((styles[n] for n in JR_HEAVY_LINES if n in styles), None) \
+        or thin
+    return thin, heavy
+
+
+def size_in_units(points, data):
+    """Text size in the unit the table uses (points, or feet)."""
+    sample = common_size(data)
+    return points / PT_PER_FT if sample is not None and 0 < sample < 0.5 \
+        else points
+
+
+def apply_look(section, r, c, look, groups, sizes, lines):
     try:
         if not section.AllowOverrideCellStyle(r, c):
             return False
@@ -604,20 +663,14 @@ def apply_look(section, r, c, look, groups, size, line):
     if u"Font" in groups:
         style.FontName = JR_FONT
         options.Font = True
-        if look.get("bold") is not None:
-            style.IsFontBold = look["bold"]
-            options.Bold = True
+        style.IsFontBold = bool(look.get("bold"))
+        options.Bold = True
         style.IsFontItalic = False
         options.Italics = True
         style.IsFontUnderline = False
         options.Underline = True
-        try:
-            keep = look.get("title") and size and style.TextSize > size
-        except Exception:
-            keep = False
-        if size and not keep:
-            style.TextSize = size
-            options.FontSize = True
+        style.TextSize = sizes[1] if look.get("title") else sizes[0]
+        options.FontSize = True
     if u"Colours" in groups:
         if look.get("fill"):
             style.BackgroundColor = to_color(look["fill"])
@@ -631,10 +684,12 @@ def apply_look(section, r, c, look, groups, size, line):
         style.FontVerticalAlignment = DB.VerticalAlignmentStyle.Middle
         options.HorizontalAlignment = True
         options.VerticalAlignment = True
-    if u"Borders" in groups and line is not None:
+    thin, heavy = lines
+    if u"Borders" in groups and thin is not None:
         for side in ("Top", "Bottom", "Left", "Right"):
             try:
-                setattr(style, "Border{}LineStyle".format(side), line)
+                setattr(style, "Border{}LineStyle".format(side),
+                        heavy if side in look.get("heavy", ()) else thin)
                 setattr(options, "Border{}LineStyle".format(side), True)
             except Exception:
                 pass
@@ -643,18 +698,20 @@ def apply_look(section, r, c, look, groups, size, line):
     return True
 
 
-def jr_table(data, groups, size=None, line=None):
-    """Give one table the JR look. -> counts"""
+def jr_table(data, groups):
+    """Give one table the JR standard look. -> counts"""
     counts = {u"title": 0, u"heading": 0, u"label": 0, u"value": 0,
               u"total": 0, u"locked": 0, u"no match": 0}
-    size = size or common_size(data)
-    line = line if line is not None else common_line(data)
+    sizes = (size_in_units(JR_TEXT_PT, data),
+             size_in_units(JR_TITLE_PT, data))
+    lines = jr_lines(data)
     headings = body_headings(data)
     left_cols = set(JR_LEFT_COLUMNS)
-    for name, section_type in SECTIONS:
+    present = [(n, t) for n, t in SECTIONS
+               if data.GetSectionData(t) is not None and
+               data.GetSectionData(t).NumberOfRows > 0]
+    for index, (name, section_type) in enumerate(present):
         section = data.GetSectionData(section_type)
-        if section is None or section.NumberOfRows == 0:
-            continue
         for r in rows(section):
             kind = row_kind(section, r)
             for c in cols(section):
@@ -665,17 +722,31 @@ def jr_table(data, groups, size=None, line=None):
                 if look is None:
                     counts[u"no match"] += 1
                     continue
+                # thick outline round the whole table
+                top, left, bottom, right = merged_area(section, r, c)
+                heavy = set(look.get("heavy", ()))
+                if left == section.FirstColumnNumber:
+                    heavy.add(u"Left")
+                if right == section.LastColumnNumber:
+                    heavy.add(u"Right")
+                if index == 0 and top == section.FirstRowNumber:
+                    heavy.add(u"Top")
+                if index == len(present) - 1 and \
+                        bottom == section.LastRowNumber:
+                    heavy.add(u"Bottom")
+                look["heavy"] = heavy
                 try:
-                    if not apply_look(section, r, c, look, groups, size,
-                                      line):
+                    if not apply_look(section, r, c, look, groups, sizes,
+                                      lines):
                         counts[u"locked"] += 1
                         continue
                 except Exception:
                     counts[u"locked"] += 1
                     continue
-                if look.get("title"):
+                if look.get("title") or look.get("band"):
                     counts[u"title"] += 1
-                elif name in ("Summary", "Footer"):
+                elif look.get("fill") == JR_KEY_FILL or \
+                        name in ("Summary", "Footer"):
                     counts[u"total"] += 1
                 elif look.get("h") == u"Left" and look.get("fill") == JR_HEAD:
                     counts[u"label"] += 1
@@ -2010,8 +2081,9 @@ MODES = [  # key, radio button name
     (u"jr", u"mode_jr"), (u"copy", u"mode_copy"), (u"rows", u"mode_rows"),
     (u"tidy", u"mode_tidy"), (u"fit", u"mode_fit")]
 MODE_NOTES = {
-    u"jr": u"Gives the ticked templates the JR house look: navy titles, light "
-           u"blue headings and labels, zebra circuit rows, amber key totals.",
+    u"jr": u"JR standard: black text on white, pale blue headings and "
+           u"labels, pale amber key totals (busbar, phase totals, TCL, MDL, "
+           u"TDL), thick black outline. Arial 7 pt, titles 12 pt.",
     u"copy": u"Copies the look of the source (e.g. your MDB) to the ticked "
              u"templates - matched by text, meaning, parameter and column.",
     u"rows": u"Adds the ticked header rows of the source (e.g. Project Name / "
@@ -2153,7 +2225,7 @@ CF_XAML = u"""
                 <RadioButton x:Name="mode_copy" GroupName="mode" Checked="mode_changed"
                              Content="Copy the look of a source (MDB &#8594; DB / SMDB / lighting)"/>
                 <RadioButton x:Name="mode_jr" GroupName="mode" Checked="mode_changed"
-                             Content="JR standard look (navy / light blue / amber)"/>
+                             Content="JR standard (black on white, pale blue headings)"/>
                 <RadioButton x:Name="mode_rows" GroupName="mode" Checked="mode_changed"
                              Content="Copy top rows (Project Name, Project Code ...)"/>
                 <RadioButton x:Name="mode_tidy" GroupName="mode" Checked="mode_changed"
