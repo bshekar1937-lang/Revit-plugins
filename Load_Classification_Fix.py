@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v9 (2026-12-06)"
+LC_FIX_VERSION = u"v10 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -3727,34 +3727,74 @@ SIMPLE_XAML = u"""
         <TextBlock Text="LC FIX  -  JAC_EL Load Classification" FontSize="20"
                    FontWeight="SemiBold" Foreground="White"/>
         <TextBlock FontSize="12" Foreground="#DBEAFE" Margin="0,2,0,0"
-                   Text="1  Every fixture gets the parameter     2  Lighting Fixtures = JAC_EL_Lighting     3  Electrical Fixtures: you choose per type"/>
+                   x:Name="txtSteps" Text="Step 1  fixtures without the parameter  (you decide)     Step 2  Lighting Fixtures = JAC_EL_Lighting     Step 3  Electrical Fixtures: you choose per type"/>
       </StackPanel>
     </Border>
 
-    <Grid Grid.Row="1" Margin="18,14,18,0">
+    <!-- ===== PAGE 1: fixtures without the parameter ===== -->
+    <Grid Grid.Row="1" Margin="18,14,18,0" x:Name="page1">
+      <Border Style="{StaticResource Card}" x:Name="card1">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
+              <TextBlock Text="1" Style="{StaticResource BadgeText}"/>
+            </Border>
+            <StackPanel VerticalAlignment="Center">
+              <TextBlock Text="Step 1 - fixtures WITHOUT the instance parameter  JAC_EL_Load Classification" Style="{StaticResource CardTitle}"/>
+              <TextBlock x:Name="txtParam" TextWrapping="Wrap" Margin="0,3,0,0"/>
+            </StackPanel>
+          </DockPanel>
+          <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0" LastChildFill="False">
+            <Button x:Name="btnTickAll" Style="{StaticResource SecondaryButton}" Content="Tick all"/>
+            <Button x:Name="btnTickNone" Style="{StaticResource SecondaryButton}" Content="Untick all"/>
+            <TextBlock x:Name="txtParamTicked" VerticalAlignment="Center" Margin="8,0,0,0"
+                       Foreground="#1D4ED8" FontWeight="SemiBold"/>
+            <Button x:Name="btnNext" DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Margin="0"
+                    Content="Next: step 2 + 3  &#x2192;"/>
+            <Button x:Name="btnParam" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}"
+                    Content="Add parameter to ticked"/>
+          </DockPanel>
+          <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="2,6,0,0"
+                     Text="Tick the family types that NEED the parameter (click rows). Unticked types are left without it and are skipped in step 2 + 3. Double-click a row to see those fixtures in Revit."/>
+          <ListView x:Name="missing" SelectionMode="Multiple" BorderBrush="#E2E8F0" FontSize="12">
+            <ListView.View>
+              <GridView>
+                <GridViewColumn Width="34">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <CheckBox IsHitTestVisible="False" Focusable="False"
+                                IsChecked="{Binding IsSelected, Mode=OneWay, RelativeSource={RelativeSource AncestorType=ListViewItem}}"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
+                <GridViewColumn Header="Category" Width="140" DisplayMemberBinding="{Binding category}"/>
+                <GridViewColumn Header="Family" Width="320" DisplayMemberBinding="{Binding family}"/>
+                <GridViewColumn Header="Type" Width="170" DisplayMemberBinding="{Binding type_name}"/>
+                <GridViewColumn Header="Fixtures" Width="70" DisplayMemberBinding="{Binding count}"/>
+                <GridViewColumn Header="Problem" Width="230">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <TextBlock Text="{Binding problem}" Foreground="{Binding color}" FontWeight="SemiBold"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
+                <GridViewColumn Header="Levels" Width="160" DisplayMemberBinding="{Binding levels}"/>
+              </GridView>
+            </ListView.View>
+          </ListView>
+        </DockPanel>
+      </Border>
+    </Grid>
+
+    <!-- ===== PAGE 2: lighting + electrical ===== -->
+    <Grid Grid.Row="1" Margin="18,14,18,0" x:Name="page2" Visibility="Collapsed">
       <Grid.RowDefinitions>
-        <RowDefinition Height="Auto"/>
         <RowDefinition Height="Auto"/>
         <RowDefinition Height="*"/>
       </Grid.RowDefinitions>
 
-      <!-- 1 parameter -->
-      <Border Grid.Row="0" Style="{StaticResource Card}" x:Name="card1">
-        <DockPanel>
-          <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
-            <TextBlock Text="1" Style="{StaticResource BadgeText}"/>
-          </Border>
-          <Button x:Name="btnParam" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0"
-                  Content="Add parameter"/>
-          <StackPanel VerticalAlignment="Center">
-            <TextBlock Text="Parameter  JAC_EL_Load Classification  (instance)" Style="{StaticResource CardTitle}"/>
-            <TextBlock x:Name="txtParam" TextWrapping="Wrap" Margin="0,3,0,0"/>
-          </StackPanel>
-        </DockPanel>
-      </Border>
-
       <!-- 2 lighting -->
-      <Border Grid.Row="1" Style="{StaticResource Card}" x:Name="card2">
+      <Border Grid.Row="0" Style="{StaticResource Card}" x:Name="card2">
         <DockPanel>
           <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
             <TextBlock Text="2" Style="{StaticResource BadgeText}"/>
@@ -3772,7 +3812,7 @@ SIMPLE_XAML = u"""
       </Border>
 
       <!-- 3 electrical -->
-      <Border Grid.Row="2" Style="{StaticResource Card}">
+      <Border Grid.Row="1" Style="{StaticResource Card}">
         <DockPanel>
           <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
             <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
@@ -3826,6 +3866,8 @@ SIMPLE_XAML = u"""
       <DockPanel>
         <Button x:Name="btnAdvanced" DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Margin="0"
                 Content="Advanced (all filters, loads, circuits)..."/>
+        <Button x:Name="btnBack" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Margin="0,0,18,0"
+                Content="&#x2190;  Step 1: parameter" Visibility="Collapsed"/>
         <CheckBox x:Name="chkConn" DockPanel.Dock="Left" IsChecked="True" VerticalAlignment="Center" Margin="0,0,18,0"
                   Content="Also write the Revit connector's Load Classification"/>
         <TextBlock x:Name="txtStatus" VerticalAlignment="Center" Style="{StaticResource Hint}" FontSize="12"/>
@@ -3884,6 +3926,34 @@ class TypeRow(object):
         self.hint = u", ".join(sorted(hints)[:4]) or u"-"
 
 
+class MissingRow(object):
+    """One family type whose fixtures lack the INSTANCE parameter."""
+
+    def __init__(self, members):
+        first = members[0]
+        self.items = members
+        self.type_id = first.type_id
+        self.category = first.category
+        self.family = first.family
+        self.type_name = first.type_name
+        self.count = len(members)
+        typed = sum(1 for i in members if i.param_kind == u"Type")
+        if typed == len(members):
+            values = sorted(set(i.value for i in members if i.value))
+            self.problem = u"TYPE parameter" + (
+                u"  (= {})".format(u", ".join(values[:2])) if values else u"")
+            self.color = "#C2410C"
+        elif typed:
+            self.problem = u"no parameter / TYPE"
+            self.color = "#B91C1C"
+        else:
+            self.problem = u"NO parameter"
+            self.color = "#B91C1C"
+        levels = sorted(set(i.level for i in members), key=level_sort_key)
+        self.levels = u", ".join(levels[:5]) + (u" ..." if len(levels) > 5
+                                                else u"")
+
+
 class SimpleWindow(forms.WPFWindow):
     def __init__(self, items):
         resources = XAML[XAML.index(u"<Window.Resources>"):
@@ -3902,11 +3972,18 @@ class SimpleWindow(forms.WPFWindow):
         self.items = items
         self.request = None
         self.syncing = False
+        self.skipped = set()      # type ids the user said need no parameter
         for label, _bic in TYPE_CATEGORIES:
             self.cbCat.Items.Add(label)
         self.cbCat.SelectedIndex = 0
         self.fill_classes()
         self.btnParam.Click += self.on_param
+        self.btnNext.Click += self.on_next
+        self.btnBack.Click += self.on_back
+        self.btnTickAll.Click += lambda s, a: self.missing.SelectAll()
+        self.btnTickNone.Click += lambda s, a: self.missing.UnselectAll()
+        self.missing.SelectionChanged += lambda s, a: self.update_param()
+        self.missing.MouseDoubleClick += self.on_type_zoom
         self.btnLight.Click += self.on_light
         self.btnTypes.Click += self.on_types
         self.btnAdvanced.Click += self.on_advanced
@@ -3920,6 +3997,8 @@ class SimpleWindow(forms.WPFWindow):
         self.types.MouseDoubleClick += self.on_type_zoom
         self.refresh()
         self.status(u"{} fixture(s) read.".format(len(items)))
+        if not self.missing_rows:
+            self.on_next(None, None)
 
     # ---- helpers ---------------------------------------------------------------
     def status(self, text):
@@ -3946,7 +4025,8 @@ class SimpleWindow(forms.WPFWindow):
         return (self.cbLight.Text or u"").strip()
 
     def lighting(self):
-        return [i for i in self.items if item_bic(i) == LIGHTING_BIC]
+        return [i for i in self.items if item_bic(i) == LIGHTING_BIC and
+                not self.skipped_item(i)]
 
     def refresh(self):
         self.fill_param()
@@ -3954,30 +4034,69 @@ class SimpleWindow(forms.WPFWindow):
         self.fill_types()
 
     def fill_param(self):
-        missing = [i for i in self.items if i.param_kind == u"Missing"]
-        typed = [i for i in self.items if i.param_kind == u"Type"]
-        if not missing and not typed:
-            self.txtParam.Text = (u"✔  All {} fixtures have it as an "
-                                  u"INSTANCE parameter.".format(
-                                      len(self.items)))
-            self.card1.Background = brush("#ECFDF5")
+        groups = {}
+        for item in self.items:
+            if item.param_kind != u"Instance":
+                groups.setdefault(item.type_id, []).append(item)
+        rows = [MissingRow(m) for m in groups.values()]
+        rows.sort(key=lambda r: (natural_key(r.category), natural_key(r.family),
+                                 natural_key(r.type_name)))
+        self.missing_rows = rows
+        self.missing.ItemsSource = List[object](rows)
+        for row in rows:
+            if row.type_id not in self.skipped:
+                self.missing.SelectedItems.Add(row)
+        count = sum(r.count for r in rows)
+        if not rows:
+            self.txtParam.Text = (u"\u2714  All {} fixtures have it as an "
+                                  u"INSTANCE parameter - go to step 2 + 3."
+                                  .format(len(self.items)))
             self.card1.BorderBrush = brush("#16A34A")
-            self.btnParam.Visibility = System.Windows.Visibility.Collapsed
         else:
-            parts = []
-            if missing:
-                parts.append(u"{} fixture(s) do NOT have it".format(
-                    len(missing)))
-            if typed:
-                parts.append(u"{} fixture(s) have it as TYPE (will be made "
-                             u"instance)".format(len(typed)))
-            self.txtParam.Text = u"✘  " + u",   ".join(parts) + \
-                u".   Values already there are kept."
-            self.card1.Background = brush("#FEF2F2")
+            self.txtParam.Text = (u"\u2718  {} fixture(s) in {} family "
+                                  u"type(s) do not have it (or have it as "
+                                  u"TYPE). Values already there are kept."
+                                  .format(count, len(rows)))
             self.card1.BorderBrush = brush("#DC2626")
-            self.btnParam.Visibility = System.Windows.Visibility.Visible
-            self.btnParam.Content = u"Add parameter to {} fixture(s)".format(
-                len(missing) + len(typed))
+        self.update_param()
+
+    def update_param(self):
+        rows = list(self.missing.SelectedItems)
+        count = sum(r.count for r in rows)
+        self.txtParamTicked.Text = u"{} type(s) ticked = {} fixture(s)" \
+            .format(len(rows), count)
+        self.btnParam.Content = u"Add parameter to {} fixture(s)".format(
+            count)
+        self.btnParam.IsEnabled = count > 0
+
+    def skipped_item(self, item):
+        """Fixture of a type the user decided needs no parameter."""
+        return item.param_kind != u"Instance" and item.type_id in self.skipped
+
+    def remember_choice(self):
+        ticked = set(r.type_id for r in self.missing.SelectedItems)
+        self.skipped = set(r.type_id for r in self.missing_rows
+                           if r.type_id not in ticked)
+
+    @safe
+    def on_next(self, sender, args):
+        if self.missing_rows:
+            self.remember_choice()
+        self.page1.Visibility = System.Windows.Visibility.Collapsed
+        self.page2.Visibility = System.Windows.Visibility.Visible
+        self.btnBack.Visibility = System.Windows.Visibility.Visible
+        self.fill_light()
+        self.fill_types()
+        if self.skipped:
+            self.status(u"{} family type(s) left without the parameter are "
+                        u"skipped in step 2 + 3.".format(len(self.skipped)))
+
+    @safe
+    def on_back(self, sender, args):
+        self.page2.Visibility = System.Windows.Visibility.Collapsed
+        self.page1.Visibility = System.Windows.Visibility.Visible
+        self.btnBack.Visibility = System.Windows.Visibility.Collapsed
+        self.fill_param()
 
     def fill_light(self):
         target = self.light_target()
@@ -4009,7 +4128,7 @@ class SimpleWindow(forms.WPFWindow):
         bic = TYPE_CATEGORIES[index][1]
         groups = {}
         for item in self.items:
-            if item_bic(item) == bic:
+            if item_bic(item) == bic and not self.skipped_item(item):
                 groups.setdefault(item.type_id, []).append(item)
         rows = [TypeRow(m) for m in groups.values()]
         if self.chkTodo.IsChecked == True:
@@ -4034,16 +4153,20 @@ class SimpleWindow(forms.WPFWindow):
     # ---- actions ----------------------------------------------------------------
     @safe
     def on_param(self, sender, args):
-        need = [i for i in self.items if i.param_kind != u"Instance"]
+        rows = list(self.missing.SelectedItems)
+        need = [i for r in rows for i in r.items]
         if not need:
+            self.status(u"Tick the family types that need the parameter.")
             return
         if not forms.alert(
                 u"Add 'JAC_EL_Load Classification' as an INSTANCE parameter "
-                u"to {} fixture(s)?\n\nFixtures that have it as TYPE are made "
-                u"instance (families are opened and loaded back). Values "
-                u"already there are kept.".format(len(need)),
+                u"to {} fixture(s) in {} family type(s)?\n\nFixtures that "
+                u"have it as TYPE are made instance (families are opened and "
+                u"loaded back). Values already there are kept.".format(
+                    len(need), len(rows)),
                 title=TITLE, yes=True, no=True):
             return
+        self.remember_choice()
         Mouse.OverrideCursor = System.Windows.Input.Cursors.Wait
         try:
             results = fix_parameter(need, item_categories(need))
@@ -4135,11 +4258,18 @@ class SimpleWindow(forms.WPFWindow):
             done = sum(1 for i in items if i.param_kind == u"Instance")
             text = u"Parameter: {} of {} fixture(s) now have it as " \
                 u"instance.".format(done, len(items))
+            others = sum(1 for i in self.items
+                         if i.type_id in self.skipped and
+                         i.param_kind == u"Instance")
+            if others:
+                text += (u"  Note: a project parameter is added per "
+                         u"CATEGORY, so {} fixture(s) of unticked types got "
+                         u"it too (left empty).".format(others))
         self.status(text)
 
     def on_type_zoom(self, sender, args):
         row = getattr(args.OriginalSource, "DataContext", None)
-        if not isinstance(row, TypeRow):
+        if not isinstance(row, (TypeRow, MissingRow)):
             return
         try:
             ids = List[DB.ElementId]([i.element_id for i in row.items])
