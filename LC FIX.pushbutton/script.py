@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v6 (2026-12-06)"
+LC_FIX_VERSION = u"v7 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -2139,6 +2139,8 @@ XAML = u"""
             <Button x:Name="btnSelectNone" Style="{StaticResource SecondaryButton}" Content="Untick all"/>
             <Button x:Name="btnZoom" Style="{StaticResource SecondaryButton}" Content="Show ticked in Revit"/>
             <Button x:Name="btnExcel" Style="{StaticResource SecondaryButton}" Content="Excel..."/>
+            <Button x:Name="btnLook" Style="{StaticResource SecondaryButton}" Content="Go to Revit (pan / zoom / select)..."
+                    ToolTip="Hides LC FIX so you can work in the Revit view. Fixtures you select there are ticked. Press Finish (or Esc) to come back."/>
             <TextBlock x:Name="txtSelected" DockPanel.Dock="Right" VerticalAlignment="Center"
                        FontSize="13" FontWeight="SemiBold" Foreground="#1D4ED8"/>
           </DockPanel>
@@ -2288,6 +2290,7 @@ XAML = u"""
 """
 
 EMPTY = u"<empty>"
+LOOK = u"look"           # preview / window -> "go to Revit" request
 FLOATING = False      # True = Revit usable while open (needs persistent engine)
 CHANGED = u"*changed*"
 NOT_DONE = u"*not done*"         # group of the fixtures changed by the last Apply
@@ -2373,6 +2376,9 @@ PREVIEW_XAML = u"""
       <TextBlock x:Name="txtNote" DockPanel.Dock="Left" VerticalAlignment="Center" Foreground="#64748B"
                  TextWrapping="Wrap" MaxWidth="700"/>
       <Button x:Name="btnCancel" DockPanel.Dock="Right" Content="Cancel" Padding="16,6" Background="White"/>
+      <Button x:Name="btnLook" DockPanel.Dock="Right" Padding="16,6" Margin="0,0,8,0" Background="White"
+              Content="Go to Revit (pan / zoom / select)..."
+              ToolTip="Hides LC FIX so you can work in the Revit view. Press Finish (or Esc) in Revit to come back - this preview opens again."/>
       <Button x:Name="btnApply" DockPanel.Dock="Right" Content="Apply" Padding="22,8" Margin="0,0,8,0"
               Background="#2563EB" Foreground="White" BorderBrush="#2563EB" FontWeight="SemiBold" Cursor="Hand"/>
     </DockPanel>
@@ -2389,6 +2395,7 @@ class PreviewRow(object):
         self.type_name = item.type_name
         self.comments = item.comments
         self.id = item.id
+        self.element_id = item.element_id
         self.arrow = u"\u2192"
         self.old_param = item.value or EMPTY
         self.old_conn = item.connector
@@ -2508,6 +2515,9 @@ class PreviewWindow(forms.WPFWindow):
         self.btnApply.Content = u"Apply to {} fixture(s)".format(len(rows))
         self.btnApply.Click += self.on_apply
         self.btnCancel.Click += lambda s, a: self.Close()
+        self.btnLook.Click += self.on_look
+        self.list.MouseDoubleClick += self.on_row_zoom
+        self.look = False
 
     def show_rows(self):
         shown = self.filters.apply(self.rows)
@@ -2517,12 +2527,31 @@ class PreviewWindow(forms.WPFWindow):
         self.ok = True
         self.Close()
 
+    def on_look(self, sender, args):
+        self.look = True
+        self.Close()
+
+    def on_row_zoom(self, sender, args):
+        row = getattr(args.OriginalSource, "DataContext", None)
+        if not isinstance(row, PreviewRow):
+            return
+        try:
+            ids = List[DB.ElementId]([row.element_id])
+            uidoc.Selection.SetElementIds(ids)
+            uidoc.ShowElements(ids)
+            uidoc.RefreshActiveView()
+        except Exception:
+            pass
+
 
 def preview_ok(head, entries, write_conn, param_name, circuit=None):
     """entries: [(item, classification name or None, load VA or None)];
-    circuit: label of the circuit the fixtures go on, or None."""
+    circuit: label of the circuit the fixtures go on, or None.
+    Returns True (apply), False (cancel) or LOOK (go to Revit first)."""
     window = PreviewWindow(head, entries, write_conn, param_name, circuit)
     window.ShowDialog()
+    if window.look:
+        return LOOK
     return window.ok
 
 
@@ -2867,6 +2896,9 @@ class FixWindow(forms.WPFWindow):
         self.btnZoom.Click += self.on_zoom
         self.btnFromOther.Click += self.on_from_other
         self.btnExcel.Click += self.on_excel
+        self.btnLook.Click += lambda s, a: self.go_to_revit()
+        self.request = None
+        self.resume_preview = False
         self.filters = HeaderFilter(self.list, lambda: self.group_listed,
                                     self.fill_list_filtered)
         self.group_listed = []
@@ -3337,9 +3369,14 @@ class FixWindow(forms.WPFWindow):
                            ([u"circuit {}".format(circuit_label)]
                             if set_circuit else []))
         entries = [(i, name if set_class else None, load) for i in items]
-        if not preview_ok(u"Set {} on {} fixture(s)".format(what, len(items)),
-                          entries, write_conn, self.param_name(),
-                          circuit_label):
+        answer = preview_ok(u"Set {} on {} fixture(s)".format(what,
+                                                              len(items)),
+                            entries, write_conn, self.param_name(),
+                            circuit_label)
+        if answer == LOOK:
+            self.go_to_revit(resume_preview=True)
+            return
+        if not answer:
             self.status(u"Cancelled - nothing changed.")
             return
         changes = change_list(entries, circuit_label)
@@ -3376,6 +3413,30 @@ class FixWindow(forms.WPFWindow):
             self.finish(u"Set {}".format(what), u"  ".join(summary), results,
                         items, changes)
         self.run_in_revit(work, u"Setting {}...".format(what))
+
+    def go_to_revit(self, resume_preview=False):
+        """Hides the window: main() then lets the user work in Revit (pan,
+        zoom, orbit, select) and shows the window again."""
+        if self.floating:
+            self.status(u"The window is floating - Revit is already usable.")
+            return
+        self.request = LOOK
+        self.resume_preview = resume_preview
+        self.Hide()          # ends ShowDialog; main() takes over
+
+    def back_from_revit(self, picked):
+        """picked: element ids selected in Revit (None = Esc, keep ticks)."""
+        if picked is not None:
+            known = set(i.id for i in self.items)
+            self.ticked = set(v for v in picked if v in known)
+        self.fill_list()
+        self.status(u"Back from Revit - {} fixture(s) ticked.".format(
+            len(self.ticked)))
+        if self.resume_preview and self.ticked:
+            self.resume_preview = False
+            self.Dispatcher.BeginInvoke(System.Action(
+                lambda: self.apply(self.ticked_items())))
+        self.resume_preview = False
 
     def ticked_items(self):
         return [i for i in self.items if i.id in self.ticked]
@@ -3459,10 +3520,14 @@ class FixWindow(forms.WPFWindow):
         if not rows:
             return
         write_conn = self.chkConn.IsChecked == True
-        if not preview_ok(u"Fill from '{}' on {} fixture(s)".format(
-                source, len(rows)),
-                [(i, mapping[i.other_value(source)], None) for i in rows],
-                write_conn, self.param_name()):
+        answer = preview_ok(u"Fill from '{}' on {} fixture(s)".format(
+            source, len(rows)),
+            [(i, mapping[i.other_value(source)], None) for i in rows],
+            write_conn, self.param_name())
+        if answer == LOOK:
+            self.go_to_revit()
+            return
+        if not answer:
             self.status(u"Cancelled - nothing changed.")
             return
         before = change_list([(i, mapping[i.other_value(source)], None)
@@ -3632,6 +3697,53 @@ class CategoryItem(forms.TemplateListItem):
         return self.item[0]
 
 
+class _FixtureFilter(UI.Selection.ISelectionFilter):
+    def __init__(self, ids):
+        self.ids = ids
+
+    def AllowElement(self, element):
+        try:
+            return element_id_value(element.Id) in self.ids
+        except Exception:
+            return False
+
+    def AllowReference(self, reference, position):
+        return False
+
+
+def work_in_revit(window):
+    """Revit is free here (the window is hidden): pan / zoom / orbit as
+    usual. The ticked fixtures are pre-selected; the selection when the user
+    presses Finish becomes the new ticks. Esc keeps the ticks as they were."""
+    ticked = [i for i in window.items if i.id in window.ticked]
+    ids = List[DB.ElementId]([i.element_id for i in ticked])
+    try:
+        if ids.Count:
+            uidoc.Selection.SetElementIds(ids)
+            uidoc.ShowElements(ids)
+    except Exception:
+        pass
+    allowed = set(i.id for i in window.items)
+    picked = None
+    try:
+        refs = List[DB.Reference]()
+        for item in ticked:
+            try:
+                refs.Add(DB.Reference(item.element))
+            except Exception:
+                pass
+        prompt = (u"LC FIX: work in the view (pan / zoom / orbit). Click "
+                  u"fixtures to tick / untick them, then press FINISH "
+                  u"(Esc = back without changes).")
+        result = uidoc.Selection.PickObjects(
+            UI.Selection.ObjectType.Element, _FixtureFilter(allowed),
+            prompt, refs)
+        picked = [element_id_value(r.ElementId) for r in result]
+    except Exception:
+        picked = None          # Esc / cancelled
+    window.back_from_revit(picked)
+
+
 def main():
     """Opens the panel straight away: Lighting Fixtures, Electrical
     Fixtures and Electrical Equipment (the ticked entries of CATEGORIES)."""
@@ -3646,8 +3758,13 @@ def main():
                        u"Preview & apply.".format(len(items)))
     if FLOATING:
         window.Show()
-    else:
+        return
+    while True:
+        window.request = None
         window.ShowDialog()
+        if window.request != LOOK:
+            break
+        work_in_revit(window)
 
 
 main()
