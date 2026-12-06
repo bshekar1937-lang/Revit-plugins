@@ -66,6 +66,18 @@ __doc__ = (
 #     red, panels in blue, room names in every element box. Uses the same
 #     "issues only" filter as the preview.
 #
+# 3D preview  (tab next to the schematic preview)
+#   - Fast WPF 3D view of the audited fixtures at their real positions:
+#     issues red, OK elements grey (optional), panels blue, the picked item
+#     yellow with lines from its panel to every element on its circuit(s).
+#     Follows the Level / Category / Issue filters. Left-drag rotate,
+#     right-drag pan, wheel zoom, click to pick (syncs tree / details),
+#     double-click to zoom to it in Revit; Fit all / Focus selected / Iso /
+#     Top buttons.
+#   - "Show in Revit 3D view": opens a "Load Audit 3D" view section-boxed
+#     (+1 m) around the picked element / branch (or the filtered problems)
+#     with the filtered problem elements in solid red.
+#
 # Level filter
 #   - Every fixture gets a level (its own level, its level parameters, or
 #     the nearest level below it) shown in boxes, details, fix list, rooms,
@@ -176,7 +188,17 @@ from System.Windows.Controls import (
 )
 from System.Windows.Documents import LineBreak, Run
 from System.Windows.Input import Cursors, Keyboard, ModifierKeys
-from System.Windows.Media import BrushConverter, ScaleTransform
+from System.Windows.Media import (
+    BrushConverter, Color as WpfColor, ScaleTransform, SolidColorBrush,
+    VisualTreeHelper
+)
+from System.Windows.Media.Media3D import (
+    AmbientLight, DiffuseMaterial, DirectionalLight, EmissiveMaterial,
+    GeometryModel3D, Int32Collection, MaterialGroup, MeshGeometry3D,
+    Model3DGroup, ModelVisual3D, PerspectiveCamera, Point3D,
+    Point3DCollection, RayMeshGeometry3DHitTestResult, Vector3D
+)
+import math
 from System.Windows.Shapes import Line as WpfLine
 
 
@@ -768,6 +790,7 @@ class Node(object):
         self.class_text = ""
         self.path = ""            # "MDB > DB-1 > 12" style path
         self.circuit = ""
+        self.pt = None            # (x, y, z) feet - for the 3D preview
         self.panel = ""           # panel feeding the element's circuit
         self.mark = ""
         self.level = ""
@@ -834,6 +857,16 @@ def collect_systems():
     return by_panel, fed_by, circuited
 
 
+def node_point(element):
+    try:
+        point = RoomFinder.element_point(element)
+    except Exception:
+        point = None
+    if point is None:
+        return None
+    return (point.X, point.Y, point.Z)
+
+
 def read_comments(element):
     parameter = element.get_Parameter(
         DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)
@@ -890,6 +923,7 @@ class Auditor(object):
         self.checked += 1
         node.title = shorten(family_type_name(element))
         node.room = self.rooms.find(element)
+        node.pt = node_point(element)
         node.load_text = format_va(data["load_va"]) if data["load_read"] \
             else "not read"
         node.class_text = ", ".join(data["classes"]) or "<None>"
@@ -969,6 +1003,7 @@ class Auditor(object):
         key = element_id_value(panel.Id)
         node.title = shorten(u"PANEL: " + label)
         node.room = self.rooms.find(panel)
+        node.pt = node_point(panel)
         node.level = element_level_name(panel)
         node.path = u"{} > {}".format(parent_path, label) if parent_path \
             else label
@@ -1772,6 +1807,39 @@ PREVIEW_XAML = u"""
                 </ScrollViewer>
               </DockPanel>
             </TabItem>
+            <TabItem x:Name="tab3d" Header="  3D preview  ">
+              <DockPanel>
+                <WrapPanel DockPanel.Dock="Top" Margin="6,6,6,6">
+                  <Button x:Name="btn3dFit" Style="{StaticResource Btn}" Padding="10,3" Content="Fit all"/>
+                  <Button x:Name="btn3dFocus" Style="{StaticResource Btn}" Padding="10,3" Content="Focus selected"/>
+                  <Button x:Name="btn3dIso" Style="{StaticResource Btn}" Padding="10,3" Content="Iso"/>
+                  <Button x:Name="btn3dTop" Style="{StaticResource Btn}" Padding="10,3" Content="Top"/>
+                  <CheckBox x:Name="chk3dOk" Content="Show OK elements" VerticalAlignment="Center" Margin="6,0,12,0"/>
+                  <CheckBox x:Name="chk3dLines" Content="Circuit lines of selection" IsChecked="True"
+                            VerticalAlignment="Center" Margin="0,0,12,0"/>
+                  <Button x:Name="btnRevit3d" Style="{StaticResource PrimaryBtn}" Padding="10,3"
+                          Content="Show in Revit 3D view"
+                          ToolTip="Opens a 'Load Audit 3D' view section-boxed to the selected item (or the filtered problems) with problem elements in red"/>
+                </WrapPanel>
+                <Grid>
+                  <Border x:Name="host3d" Background="#0F172A" ClipToBounds="True" Cursor="Cross">
+                    <Viewport3D x:Name="view3d"/>
+                  </Border>
+                  <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="8"
+                          Background="#CC0F172A" CornerRadius="4" Padding="8,5" IsHitTestVisible="False">
+                    <StackPanel>
+                      <TextBlock Foreground="#F87171" Text="&#9632; Issue (current filters)"/>
+                      <TextBlock Foreground="#CBD5E1" Text="&#9632; OK element"/>
+                      <TextBlock Foreground="#60A5FA" Text="&#9632; Panel / equipment"/>
+                      <TextBlock Foreground="#FACC15" Text="&#9632; Selected + its circuit"/>
+                    </StackPanel>
+                  </Border>
+                  <TextBlock x:Name="txt3dInfo" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                             Margin="8" Foreground="#94A3B8" IsHitTestVisible="False"
+                             Text="Left-drag: rotate   Right-drag: pan   Wheel: zoom   Click: pick   Double-click: zoom in Revit"/>
+                </Grid>
+              </DockPanel>
+            </TabItem>
             <TabItem Header="  Fix list  ">
               <DockPanel>
                 <Border DockPanel.Dock="Top" Background="#F8FAFC" BorderBrush="#E2E8F0"
@@ -2011,6 +2079,88 @@ def remove_comments(nodes, prefix):
     return removed, failed
 
 
+AUDIT_3D_VIEW_NAME = u"Load Audit 3D"
+
+
+def solid_fill_pattern_id():
+    for pattern in DB.FilteredElementCollector(doc).OfClass(
+            DB.FillPatternElement):
+        try:
+            if pattern.GetFillPattern().IsSolidFill:
+                return pattern.Id
+        except Exception:
+            continue
+    return DB.ElementId.InvalidElementId
+
+
+def show_in_revit_3d(focus_ids, problem_ids, red_ids):
+    """Finds / makes the 'Load Audit 3D' view, section-boxes it around the
+    focus elements (+1 m) and colours the filtered problems red."""
+    view = None
+    for candidate in DB.FilteredElementCollector(doc).OfClass(DB.View3D):
+        if not candidate.IsTemplate and candidate.Name == AUDIT_3D_VIEW_NAME:
+            view = candidate
+            break
+    with revit.Transaction("Electrical Load Audit - 3D view"):
+        if view is None:
+            view_type = next(
+                vt for vt in DB.FilteredElementCollector(doc).OfClass(
+                    DB.ViewFamilyType)
+                if vt.ViewFamily == DB.ViewFamily.ThreeDimensional)
+            view = DB.View3D.CreateIsometric(doc, view_type.Id)
+            view.Name = unique_view_name(AUDIT_3D_VIEW_NAME)
+        if view.ViewTemplateId != DB.ElementId.InvalidElementId:
+            view.ViewTemplateId = DB.ElementId.InvalidElementId
+        try:
+            view.DisplayStyle = DB.DisplayStyle.ShadingWithEdges
+        except Exception:
+            pass
+        minimum = None
+        maximum = None
+        for element_id in focus_ids:
+            element = doc.GetElement(element_id)
+            box = element.get_BoundingBox(None) if element else None
+            if box is None:
+                continue
+            if minimum is None:
+                minimum, maximum = box.Min, box.Max
+            else:
+                minimum = DB.XYZ(min(minimum.X, box.Min.X),
+                                 min(minimum.Y, box.Min.Y),
+                                 min(minimum.Z, box.Min.Z))
+                maximum = DB.XYZ(max(maximum.X, box.Max.X),
+                                 max(maximum.Y, box.Max.Y),
+                                 max(maximum.Z, box.Max.Z))
+        if minimum is not None:
+            pad = mm_to_internal(1000)
+            section = DB.BoundingBoxXYZ()
+            section.Min = DB.XYZ(minimum.X - pad, minimum.Y - pad,
+                                 minimum.Z - pad)
+            section.Max = DB.XYZ(maximum.X + pad, maximum.Y + pad,
+                                 maximum.Z + pad)
+            view.IsSectionBoxActive = True
+            view.SetSectionBox(section)
+        red = DB.OverrideGraphicSettings()
+        red.SetProjectionLineColor(DB.Color(220, 0, 0))
+        red.SetProjectionLineWeight(6)
+        pattern = solid_fill_pattern_id()
+        if pattern != DB.ElementId.InvalidElementId:
+            try:
+                red.SetSurfaceForegroundPatternId(pattern)
+                red.SetSurfaceForegroundPatternColor(DB.Color(230, 30, 30))
+            except Exception:
+                pass
+        plain = DB.OverrideGraphicSettings()
+        for element_id in problem_ids:
+            try:
+                view.SetElementOverrides(
+                    element_id, red if element_id_value(element_id) in red_ids
+                    else plain)
+            except Exception:
+                pass
+    return view
+
+
 class RevitActionHandler(UI.IExternalEventHandler):
     """Runs queued work inside Revit's API context. The modeless panel may
     not touch the model directly; it queues a function and raises the event,
@@ -2113,6 +2263,7 @@ class PreviewWindow(forms.WPFWindow):
         self.btnBulkFix.Click += self.on_bulk_fix
         self.btnRerun.Click += self.on_rerun
         self.btnFromRevit.Click += self.on_from_revit
+        self.init_3d()
         self.btnClose.Click += lambda sender, args: self.Close()
 
         for scope in COMMENT_SCOPES:
@@ -2378,6 +2529,9 @@ class PreviewWindow(forms.WPFWindow):
         self.issues_only = self.chkIssuesOnly.IsChecked == True
         self.build_tree()
         self.build_canvas()
+        self.scene_dirty = True
+        if self.tab3d.IsSelected:
+            self.build_3d(fit=False)
 
     def tree_header(self, node):
         style = NODE_STYLE[node.kind]
@@ -2659,6 +2813,8 @@ class PreviewWindow(forms.WPFWindow):
 
     def show_details(self, node):
         self.current = node
+        if getattr(self, "scene_ready", False) and self.tab3d.IsSelected:
+            self.update_3d_selection()
         style = NODE_STYLE[node.kind]
         self.detKind.Text = style[3]
         self.detKindBadge.Background = brush(
@@ -2937,6 +3093,386 @@ class PreviewWindow(forms.WPFWindow):
                 u"  {} failed - see the output window.".format(failed)
                 if failed else u""))
         self.run_in_revit(work, u"Fixing loads...")
+
+    # ---- 3D preview ---------------------------------------------------------
+    def init_3d(self):
+        self.scene_dirty = True
+        self.scene_ready = False
+        self.mesh_nodes = []          # [(mesh, [nodes])] for picking
+        self.parents = {}
+        self.yaw = math.radians(-135)
+        self.pitch = math.radians(35)
+        self.distance = 50.0
+        self.target = (0.0, 0.0, 0.0)
+        self.scene_center = (0.0, 0.0, 0.0)
+        self.scene_extent = 10.0
+        self.drag = None
+        self.camera = PerspectiveCamera()
+        self.camera.FieldOfView = 45
+        self.camera.UpDirection = Vector3D(0, 0, 1)
+        self.view3d.Camera = self.camera
+        self.scene_visual = ModelVisual3D()
+        self.select_visual = ModelVisual3D()
+        self.view3d.Children.Add(self.scene_visual)
+        self.view3d.Children.Add(self.select_visual)
+        self.host3d.MouseLeftButtonDown += self.on_3d_down
+        self.host3d.MouseRightButtonDown += self.on_3d_down
+        self.host3d.MouseMove += self.on_3d_move
+        self.host3d.MouseLeftButtonUp += self.on_3d_up
+        self.host3d.MouseRightButtonUp += self.on_3d_up
+        self.host3d.MouseWheel += self.on_3d_wheel
+        self.tabs.SelectionChanged += self.on_tab_changed
+        self.btn3dFit.Click += lambda s, a: self.fit_3d()
+        self.btn3dFocus.Click += lambda s, a: self.focus_3d()
+        self.btn3dIso.Click += lambda s, a: self.set_angles(-135, 35)
+        self.btn3dTop.Click += lambda s, a: self.set_angles(-90, 89)
+        self.chk3dOk.Checked += lambda s, a: self.build_3d(fit=False)
+        self.chk3dOk.Unchecked += lambda s, a: self.build_3d(fit=False)
+        self.chk3dLines.Checked += lambda s, a: self.update_3d_selection()
+        self.chk3dLines.Unchecked += lambda s, a: self.update_3d_selection()
+        self.btnRevit3d.Click += self.on_revit_3d
+
+    def on_tab_changed(self, sender, args):
+        if not self.tabs.Equals(args.OriginalSource):
+            return              # a combo box inside a tab, not the tabs
+        if not self.tab3d.IsSelected:
+            return
+        if self.scene_dirty:
+            self.build_3d(fit=not self.scene_ready)
+        else:
+            self.update_3d_selection()
+
+    @staticmethod
+    def metres(point):
+        return (point[0] * 0.3048, point[1] * 0.3048, point[2] * 0.3048)
+
+    def shown_3d(self):
+        """(issue nodes, ok nodes, panel nodes) for the current filters."""
+        issues, ok, panels = [], [], []
+        show_ok = self.chk3dOk.IsChecked == True
+        self.parents = {}
+
+        def walk(node, parent):
+            self.parents[id(node)] = parent
+            if node.pt is not None:
+                if node.kind == "element":
+                    if level_ok(node) and category_ok(node):
+                        if issue_ok(node):
+                            issues.append(node)
+                        elif show_ok and ISSUE_FILTER is None:
+                            ok.append(node)
+                elif node.kind == "panel" and shows(node, False):
+                    panels.append(node)
+            for child in node.children:
+                walk(child, node)
+
+        for root in self.roots:
+            walk(root, None)
+        return issues, ok, panels
+
+    @staticmethod
+    def add_box(positions, indices, centre, half):
+        base = positions.Count
+        x, y, z = centre
+        for dx, dy, dz in ((-1, -1, -1), (1, -1, -1), (1, 1, -1),
+                           (-1, 1, -1), (-1, -1, 1), (1, -1, 1),
+                           (1, 1, 1), (-1, 1, 1)):
+            positions.Add(Point3D(x + dx * half, y + dy * half,
+                                  z + dz * half))
+        for a, b, c in ((0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                        (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+                        (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)):
+            indices.Add(base + a)
+            indices.Add(base + b)
+            indices.Add(base + c)
+
+    @staticmethod
+    def add_bar(positions, indices, start, end, half):
+        """Thin square bar from start to end (a 3D 'line')."""
+        dx, dy, dz = (end[0] - start[0], end[1] - start[1],
+                      end[2] - start[2])
+        length = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if length < 1e-6:
+            return
+        d = (dx / length, dy / length, dz / length)
+        helper = (0.0, 0.0, 1.0) if abs(d[2]) < 0.9 else (1.0, 0.0, 0.0)
+        u = (d[1] * helper[2] - d[2] * helper[1],
+             d[2] * helper[0] - d[0] * helper[2],
+             d[0] * helper[1] - d[1] * helper[0])
+        ul = math.sqrt(sum(c * c for c in u))
+        u = tuple(c / ul * half for c in u)
+        v = (d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2],
+             d[0] * u[1] - d[1] * u[0])
+        base = positions.Count
+        for p in (start, end):
+            for su, sv in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                positions.Add(Point3D(p[0] + su * u[0] + sv * v[0],
+                                      p[1] + su * u[1] + sv * v[1],
+                                      p[2] + su * u[2] + sv * v[2]))
+        for a, b, c in ((0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+                        (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)):
+            indices.Add(base + a)
+            indices.Add(base + b)
+            indices.Add(base + c)
+
+    @staticmethod
+    def material(red, green, blue, glow=0.35):
+        colour = WpfColor.FromRgb(red, green, blue)
+        group = MaterialGroup()
+        group.Children.Add(DiffuseMaterial(SolidColorBrush(colour)))
+        group.Children.Add(EmissiveMaterial(SolidColorBrush(
+            WpfColor.FromRgb(int(red * glow), int(green * glow),
+                             int(blue * glow)))))
+        return group
+
+    def mesh_model(self, nodes, half, colour):
+        mesh = MeshGeometry3D()
+        positions = Point3DCollection()
+        indices = Int32Collection()
+        for node in nodes:
+            self.add_box(positions, indices, self.metres(node.pt), half)
+        mesh.Positions = positions
+        mesh.TriangleIndices = indices
+        model = GeometryModel3D(mesh, self.material(*colour))
+        model.BackMaterial = model.Material
+        self.mesh_nodes.append((mesh, list(nodes)))
+        return model
+
+    def build_3d(self, fit=False):
+        issues, ok, panels = self.shown_3d()
+        points = [self.metres(n.pt) for n in issues + ok + panels]
+        self.mesh_nodes = []
+        group = Model3DGroup()
+        group.Children.Add(AmbientLight(WpfColor.FromRgb(110, 110, 110)))
+        group.Children.Add(DirectionalLight(WpfColor.FromRgb(200, 200, 200),
+                                            Vector3D(-0.5, -0.8, -1.0)))
+        if points:
+            xs = [p[0] for p in points]
+            ys = [p[1] for p in points]
+            zs = [p[2] for p in points]
+            self.scene_center = ((min(xs) + max(xs)) / 2.0,
+                                 (min(ys) + max(ys)) / 2.0,
+                                 (min(zs) + max(zs)) / 2.0)
+            self.scene_extent = max(max(xs) - min(xs), max(ys) - min(ys),
+                                    max(zs) - min(zs), 5.0)
+        self.box_half = max(0.12, self.scene_extent * 0.0035)
+        if ok:
+            group.Children.Add(self.mesh_model(ok, self.box_half * 0.8,
+                                               (148, 163, 184)))
+        if issues:
+            group.Children.Add(self.mesh_model(issues, self.box_half,
+                                               (239, 68, 68)))
+        if panels:
+            group.Children.Add(self.mesh_model(panels, self.box_half * 2.2,
+                                               (59, 130, 246)))
+        self.scene_visual.Content = group
+        self.scene_dirty = False
+        self.scene_ready = True
+        missing = sum(1 for r in self.records() if r["node"].pt is None)
+        self.txt3dInfo.Text = (
+            u"{} issue(s), {} OK, {} panel(s){}   |   Left-drag: rotate   "
+            u"Right-drag: pan   Wheel: zoom   Click: pick   Double-click: "
+            u"zoom in Revit".format(
+                len(issues), len(ok), len(panels),
+                u", {} without location".format(missing) if missing
+                else u""))
+        if fit or not points:
+            self.fit_3d()
+        self.update_3d_selection()
+
+    def selection_nodes(self, node):
+        """(highlight nodes, line segments) for the picked node."""
+        if node is None:
+            return [], []
+        highlight = []
+        lines = []
+        panel = None
+        circuits = []
+        if node.kind == "element":
+            highlight = [node]
+            circuit = self.parents.get(id(node))
+            if circuit is not None and circuit.kind == "circuit":
+                circuits = [circuit]
+                panel = self.parents.get(id(circuit))
+        elif node.kind == "circuit":
+            circuits = [node]
+            panel = self.parents.get(id(node))
+        elif node.kind == "panel":
+            panel = node
+            circuits = [c for c in node.children if c.kind == "circuit"]
+            highlight = [node]
+        elif node.kind == "group":
+            highlight = [n for n in issue_nodes_below(node)
+                         if n.pt is not None]
+        if self.chk3dLines.IsChecked == True and panel is not None \
+                and panel.pt is not None:
+            start = self.metres(panel.pt)
+            for circuit in circuits:
+                for child in circuit.children:
+                    if child.pt is not None and level_ok(child) \
+                            and category_ok(child):
+                        lines.append((start, self.metres(child.pt)))
+                        if node.kind != "element":
+                            highlight.append(child)
+        return [n for n in highlight if n.pt is not None], lines
+
+    def update_3d_selection(self):
+        if not getattr(self, "scene_ready", False):
+            return
+        nodes, lines = self.selection_nodes(self.current)
+        if not nodes and not lines:
+            self.select_visual.Content = None
+            return
+        mesh = MeshGeometry3D()
+        positions = Point3DCollection()
+        indices = Int32Collection()
+        for node in nodes:
+            self.add_box(positions, indices, self.metres(node.pt),
+                         self.box_half * 1.6)
+        for start, end in lines[:3000]:
+            self.add_bar(positions, indices, start, end,
+                         self.box_half * 0.18)
+        mesh.Positions = positions
+        mesh.TriangleIndices = indices
+        model = GeometryModel3D(mesh, self.material(250, 204, 21, 0.6))
+        model.BackMaterial = model.Material
+        self.select_visual.Content = model
+
+    def update_camera(self):
+        cp = math.cos(self.pitch)
+        position = (self.target[0] + self.distance * cp * math.cos(self.yaw),
+                    self.target[1] + self.distance * cp * math.sin(self.yaw),
+                    self.target[2] + self.distance * math.sin(self.pitch))
+        self.camera.Position = Point3D(*position)
+        self.camera.LookDirection = Vector3D(self.target[0] - position[0],
+                                             self.target[1] - position[1],
+                                             self.target[2] - position[2])
+        self.camera.NearPlaneDistance = max(self.distance * 0.005, 0.01)
+        self.camera.FarPlaneDistance = self.distance * 50 + 1000
+
+    def fit_3d(self):
+        self.target = self.scene_center
+        self.distance = self.scene_extent * 1.4 + 5.0
+        self.update_camera()
+
+    def focus_3d(self):
+        nodes, _lines = self.selection_nodes(self.current)
+        if not nodes:
+            self.status(u"Pick an element, circuit or panel that has a "
+                        u"location first.")
+            return
+        points = [self.metres(n.pt) for n in nodes]
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        zs = [p[2] for p in points]
+        self.target = ((min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0,
+                       (min(zs) + max(zs)) / 2.0)
+        span = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+        self.distance = max(span * 1.6, 6.0)
+        self.update_camera()
+
+    def set_angles(self, yaw_degrees, pitch_degrees):
+        self.yaw = math.radians(yaw_degrees)
+        self.pitch = math.radians(pitch_degrees)
+        self.update_camera()
+
+    def on_3d_down(self, sender, args):
+        position = args.GetPosition(self.host3d)
+        mode = ("rotate" if args.ChangedButton ==
+                System.Windows.Input.MouseButton.Left else "pan")
+        self.drag = (mode, position, position)
+        self.host3d.CaptureMouse()
+        if mode == "rotate" and args.ClickCount == 2:
+            node = self.pick_3d(position)
+            if node is not None:
+                self.zoom_to(node_ids(node))
+
+    def on_3d_move(self, sender, args):
+        if self.drag is None:
+            return
+        mode, start, last = self.drag
+        position = args.GetPosition(self.host3d)
+        dx = position.X - last.X
+        dy = position.Y - last.Y
+        if mode == "rotate":
+            self.yaw -= dx * 0.008
+            self.pitch = max(-1.55, min(1.55, self.pitch + dy * 0.008))
+        else:
+            scale = self.distance * 0.0016
+            right = (-math.sin(self.yaw), math.cos(self.yaw), 0.0)
+            up = (-math.sin(self.pitch) * math.cos(self.yaw),
+                  -math.sin(self.pitch) * math.sin(self.yaw),
+                  math.cos(self.pitch))
+            # The model follows the mouse.
+            self.target = tuple(
+                self.target[i] - right[i] * dx * scale
+                + up[i] * dy * scale for i in range(3))
+        self.drag = (mode, start, position)
+        self.update_camera()
+
+    def on_3d_up(self, sender, args):
+        if self.drag is None:
+            return
+        mode, start, _last = self.drag
+        self.drag = None
+        self.host3d.ReleaseMouseCapture()
+        position = args.GetPosition(self.host3d)
+        moved = abs(position.X - start.X) + abs(position.Y - start.Y)
+        if mode == "rotate" and moved < 4:
+            node = self.pick_3d(position)
+            if node is not None:
+                self.select_node(node)
+
+    def on_3d_wheel(self, sender, args):
+        self.distance *= 0.88 if args.Delta > 0 else 1.0 / 0.88
+        self.distance = max(self.distance, 0.5)
+        self.update_camera()
+        args.Handled = True
+
+    def pick_3d(self, position):
+        try:
+            result = VisualTreeHelper.HitTest(self.view3d, position)
+        except Exception:
+            return None
+        if not isinstance(result, RayMeshGeometry3DHitTestResult):
+            return None
+        for mesh, nodes in self.mesh_nodes:
+            if mesh is result.MeshHit or mesh.Equals(result.MeshHit):
+                index = result.VertexIndex1 // 8
+                if 0 <= index < len(nodes):
+                    return nodes[index]
+        return None
+
+    def on_revit_3d(self, sender, args):
+        """Real Revit 3D view, section-boxed, problems coloured red."""
+        if self.current is not None and self.current.element is not None \
+                and self.current.kind == "element":
+            focus = [self.current]
+        elif self.current is not None:
+            focus = [n for n in issue_nodes_below(self.current)
+                     if level_ok(n) and category_ok(n)]
+        else:
+            focus = []
+        if not focus:
+            focus = [record["node"] for record in self.records()]
+        if not focus:
+            self.status(u"Nothing to show - no issues with these filters.")
+            return
+        focus_ids = [n.element.Id for n in focus]
+        problem_ids = [record["node"].element.Id
+                       for record in self.auditor.records]
+        red_ids = set(element_id_value(i) for i in
+                      [r["node"].element.Id for r in self.records()])
+
+        def work(active_uidoc):
+            view = show_in_revit_3d(focus_ids, problem_ids, red_ids)
+            active_uidoc.RequestViewChange(view)
+            active_uidoc.Selection.SetElementIds(
+                List[DB.ElementId](focus_ids))
+            self.status(u"Revit 3D view '{}' opened - {} element(s) in the "
+                        u"section box, problems in red.".format(
+                            view.Name, len(focus_ids)))
+        self.run_in_revit(work, u"Preparing the Revit 3D view...")
 
     def on_draw(self, sender, args):
         issues_only = self.chkIssuesOnly.IsChecked == True
