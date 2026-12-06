@@ -767,6 +767,7 @@ class Item(object):
         self.room = room_finder.find(element)
         self.panel, self.circuit = circuit_info(element)
         self.mark = param_string(element, "ALL_MODEL_MARK", u"")
+        self.change = u""           # result of the last Apply
         self.read()
 
     def read(self):
@@ -1494,6 +1495,13 @@ XAML = u"""
                     VirtualizingStackPanel.VirtualizationMode="Recycling">
             <ListView.View>
               <GridView>
+                <GridViewColumn Header="Last change" Width="230">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <TextBlock Text="{Binding change}" FontWeight="SemiBold" Foreground="#1D4ED8"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
                 <GridViewColumn Header="Level" Width="80" DisplayMemberBinding="{Binding level}"/>
                 <GridViewColumn Header="Room" Width="170" DisplayMemberBinding="{Binding room}"/>
                 <GridViewColumn Header="Category" Width="125" DisplayMemberBinding="{Binding category}"/>
@@ -1533,6 +1541,150 @@ XAML = u"""
 """
 
 EMPTY = u"<empty>"
+CHANGED = u"*changed*"         # group of the fixtures changed by the last Apply
+
+PREVIEW_XAML = u"""
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="LC FIX - preview of the change" Width="1250" Height="680"
+        MinWidth="800" MinHeight="400" WindowStartupLocation="CenterScreen"
+        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="13" ShowInTaskbar="False">
+  <Grid Margin="12">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <Border Grid.Row="0" Background="#1F4E9C" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+      <StackPanel>
+        <TextBlock x:Name="txtHead" Foreground="White" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <TextBlock x:Name="txtSub" Foreground="#DBEAFE" Margin="0,4,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
+    </Border>
+    <Border Grid.Row="1" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8"
+            Padding="10,6" Margin="0,0,0,8">
+      <TextBlock x:Name="txtSummary" TextWrapping="Wrap" FontFamily="Consolas"/>
+    </Border>
+    <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="4">
+      <ListView x:Name="list" BorderThickness="0" FontSize="12"
+                VirtualizingStackPanel.IsVirtualizing="True">
+        <ListView.View>
+          <GridView>
+            <GridViewColumn Header="Level" Width="70" DisplayMemberBinding="{Binding level}"/>
+            <GridViewColumn Header="Room" Width="150" DisplayMemberBinding="{Binding room}"/>
+            <GridViewColumn Header="Family" Width="220" DisplayMemberBinding="{Binding family}"/>
+            <GridViewColumn Header="Type" Width="110" DisplayMemberBinding="{Binding type_name}"/>
+            <GridViewColumn Header="Id" Width="75" DisplayMemberBinding="{Binding id}"/>
+            <GridViewColumn Header="Parameter now" Width="150" DisplayMemberBinding="{Binding old_param}"/>
+            <GridViewColumn Header="" Width="28" DisplayMemberBinding="{Binding arrow}"/>
+            <GridViewColumn Header="Parameter after">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate>
+                  <TextBlock Text="{Binding new_param}" FontWeight="SemiBold" Foreground="#15803D"/>
+                </DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn Header="Connector now" Width="140" DisplayMemberBinding="{Binding old_conn}"/>
+            <GridViewColumn Header="Connector after">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate>
+                  <TextBlock Text="{Binding new_conn}" FontWeight="SemiBold" Foreground="#15803D"/>
+                </DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
+          </GridView>
+        </ListView.View>
+      </ListView>
+    </Border>
+    <DockPanel Grid.Row="3" Margin="0,10,0,0" LastChildFill="False">
+      <TextBlock x:Name="txtNote" DockPanel.Dock="Left" VerticalAlignment="Center" Foreground="#64748B"
+                 TextWrapping="Wrap" MaxWidth="700"/>
+      <Button x:Name="btnCancel" DockPanel.Dock="Right" Content="Cancel" Padding="16,6" Background="White"/>
+      <Button x:Name="btnApply" DockPanel.Dock="Right" Content="Apply" Padding="22,6" Margin="0,0,8,0"
+              Background="#15803D" Foreground="White" FontWeight="SemiBold"/>
+    </DockPanel>
+  </Grid>
+</Window>
+"""
+
+
+class PreviewRow(object):
+    def __init__(self, item, new_name, write_conn):
+        self.level = item.level
+        self.room = item.room
+        self.family = item.family
+        self.type_name = item.type_name
+        self.id = item.id
+        self.old_param = item.value or EMPTY
+        self.arrow = u"\u2192"
+        same = (item.value or u"").lower() == new_name.lower()
+        self.new_param = u"(no change)" if same else new_name
+        self.old_conn = item.connector
+        if not write_conn:
+            self.new_conn = u"(not changed)"
+        elif not item.has_connector:
+            self.new_conn = u"(no power connector)"
+        elif [n.lower() for n in item.connector_names] == [new_name.lower()]:
+            self.new_conn = u"(no change)"
+        else:
+            self.new_conn = new_name
+
+
+class PreviewWindow(forms.WPFWindow):
+    """Shows exactly what will change; returns ok=True on Apply."""
+
+    def __init__(self, head, pairs, write_conn, param_name):
+        forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
+        self.ok = False
+        rows = [PreviewRow(item, name, write_conn) for item, name in pairs]
+        self.txtHead.Text = head
+        self.txtSub.Text = u"Parameter: '{}'{}".format(
+            param_name, u"   +   Revit connector Load Classification"
+            if write_conn else u"")
+        changes = {}
+        for item, name in pairs:
+            key = (item.value or EMPTY, name)
+            changes[key] = changes.get(key, 0) + 1
+        lines = [u"{:>5} fixture(s):  {}  \u2192  {}".format(count, old, new)
+                 for (old, new), count in sorted(changes.items())]
+        unchanged = sum(1 for r in rows if r.new_param == u"(no change)" and
+                        r.new_conn in (u"(no change)", u"(not changed)",
+                                       u"(no power connector)"))
+        if unchanged:
+            lines.append(u"{:>5} fixture(s) already have it (nothing to do)"
+                         .format(unchanged))
+        no_conn = sum(1 for r in rows if r.new_conn == u"(no power connector)")
+        if write_conn and no_conn:
+            lines.append(u"{:>5} fixture(s) have no power connector - only "
+                         u"the parameter is set".format(no_conn))
+        self.txtSummary.Text = u"\n".join(lines)
+        self.txtNote.Text = (u"Nothing is changed until you click Apply. "
+                             u"Families whose connector is not linked yet are "
+                             u"opened, linked and loaded back.")
+        self.list.ItemsSource = List[object](rows[:ROW_LIMIT])
+        self.btnApply.Content = u"Apply to {} fixture(s)".format(len(rows))
+        self.btnApply.Click += self.on_apply
+        self.btnCancel.Click += lambda s, a: self.Close()
+
+    def on_apply(self, sender, args):
+        self.ok = True
+        self.Close()
+
+
+def preview_ok(head, pairs, write_conn, param_name):
+    window = PreviewWindow(head, pairs, write_conn, param_name)
+    window.ShowDialog()
+    return window.ok
+
+
+def mark_changes(pairs):
+    """After Apply: 'old -> new  OK' or 'NOT APPLIED' per fixture."""
+    for item, old, new in pairs:
+        if (item.value or u"").lower() == new.lower():
+            item.change = u"{}  \u2192  {}   \u2714".format(old, new)
+        else:
+            item.change = u"{}  \u2192  {}   NOT APPLIED".format(old, new)
 
 
 class GroupRow(object):
@@ -1729,9 +1881,15 @@ class FixWindow(forms.WPFWindow):
         self.filling = True
         try:
             self.groupList.Items.Clear()
-            self.group_values = [None] + ordered
+            self.group_values = [None]
             self.groupList.Items.Add(self.group_item(
                 u"All fixtures", len(self.filtered), "#1E293B"))
+            changed = sum(1 for i in self.filtered if i.change)
+            if changed:
+                self.group_values.append(CHANGED)
+                self.groupList.Items.Add(self.group_item(
+                    u"Changed just now", changed, "#1D4ED8"))
+            self.group_values += ordered
             for value in ordered:
                 bad = value == EMPTY or not is_approved_class(value)
                 self.groupList.Items.Add(self.group_item(
@@ -1766,12 +1924,16 @@ class FixWindow(forms.WPFWindow):
     def fill_list(self):
         if self.group is None:
             self.listed = list(self.filtered)
+        elif self.group == CHANGED:
+            self.listed = [i for i in self.filtered if i.change]
         else:
             self.listed = [i for i in self.filtered
                            if (i.value or EMPTY) == self.group]
         self.list.ItemsSource = List[object](self.listed[:ROW_LIMIT])
         self.txtList.Text = u"2  Fixtures{}:  {}{}".format(
-            u"" if self.group is None else u" with '{}'".format(self.group),
+            u"" if self.group is None else (
+                u" changed just now" if self.group == CHANGED
+                else u" with '{}'".format(self.group)),
             len(self.listed),
             u"  (first {} shown - Apply uses all)".format(ROW_LIMIT)
             if len(self.listed) > ROW_LIMIT else u"")
@@ -1809,19 +1971,20 @@ class FixWindow(forms.WPFWindow):
                 u"'{}' is not {} - use it anyway?".format(
                     name, approved_label()), title=TITLE, yes=True, no=True):
             return
-        if not forms.alert(u"Set '{}' = '{}' on {} fixture(s){}?".format(
-                self.param_name(), name, len(items),
-                u" (and the Revit connector)" if write_conn else u""),
-                title=TITLE, yes=True, no=True):
+        if not preview_ok(u"Set '{}' on {} fixture(s)".format(
+                name, len(items)), [(i, name) for i in items], write_conn,
+                self.param_name()):
+            self.status(u"Cancelled - nothing changed.")
             return
+        before = [(i, i.value or EMPTY) for i in items]
 
         def work(active_uidoc):
             classification = doc.GetElement(class_id)
             summary, results = apply_pairs(
                 [(i, classification) for i in items], True, write_conn,
                 self.category_names)
-            self.group = None
-            self.finish(u"Set '{}'".format(name), summary, results, items)
+            self.finish(u"Set '{}'".format(name), summary, results, items,
+                        [(i, old, name) for i, old in before])
         self.run_in_revit(work, u"Setting '{}'...".format(name))
 
     @safe
@@ -1880,13 +2043,14 @@ class FixWindow(forms.WPFWindow):
         if not rows:
             return
         write_conn = self.chkConn.IsChecked == True
-        if not forms.alert(u"Fill '{}' on {} fixture(s) from '{}'?\n\n{}"
-                           .format(self.param_name(), len(rows), source,
-                                   u"\n".join(u"  {}  ->  {}".format(
-                                       v, mapping[v]) for v in values
-                                       if v in mapping)),
-                           title=TITLE, yes=True, no=True):
+        if not preview_ok(u"Fill from '{}' on {} fixture(s)".format(
+                source, len(rows)),
+                [(i, mapping[i.other_value(source)]) for i in rows],
+                write_conn, self.param_name()):
+            self.status(u"Cancelled - nothing changed.")
             return
+        before = [(i, i.value or EMPTY, mapping[i.other_value(source)])
+                  for i in rows]
 
         def work(active_uidoc):
             results = []
@@ -1897,12 +2061,11 @@ class FixWindow(forms.WPFWindow):
             summary, more = apply_pairs(pairs, True, write_conn,
                                         self.category_names)
             self.fill_classes()
-            self.group = None
             self.finish(u"Fill from '{}'".format(source), summary,
-                        results + more, rows)
+                        results + more, rows, before)
         self.run_in_revit(work, u"Filling from '{}'...".format(source))
 
-    def finish(self, title, summary, results, items=None):
+    def finish(self, title, summary, results, items=None, changes=None):
         _TYPE_PARAMS.clear()
         output.print_md(u"## LC FIX - {}".format(title))
         output.print_md(summary)
@@ -1913,10 +2076,19 @@ class FixWindow(forms.WPFWindow):
                 item.read()
             except Exception:
                 pass
+        if changes is not None:
+            for item in self.items:
+                item.change = u""
+            mark_changes(changes)
+            self.group = CHANGED
         self.refresh()
         failed = sum(1 for line in results if line.startswith(u"FAILED"))
-        self.status(summary + (u"  {} failed - see the output window."
-                               .format(failed) if failed else u""))
+        done = sum(1 for i in self.items if i.change.endswith(u"\u2714"))
+        self.status(summary + (u"  {} fixture(s) now show the new value - "
+                               u"see 'Changed just now'.".format(done)
+                               if changes is not None else u"") +
+                    (u"  {} failed - see the output window.".format(failed)
+                     if failed else u""))
 
     # ---- Revit ---------------------------------------------------------------
     def zoom_ids(self, ids):
