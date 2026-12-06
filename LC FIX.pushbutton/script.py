@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v13 (2026-12-06)"
+LC_FIX_VERSION = u"v14 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -3803,6 +3803,14 @@ SIMPLE_XAML = u"""
               <TextBlock x:Name="txtParam" TextWrapping="Wrap" Margin="0,4,0,0"/>
             </StackPanel>
           </DockPanel>
+<DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <TextBlock DockPanel.Dock="Left" Text="Search" Style="{StaticResource Label}"/>
+            <TextBox x:Name="txtSearch1" DockPanel.Dock="Left" Width="260" Margin="0,0,8,0"
+                     ToolTip="Type to filter the list"/>
+            <TextBlock DockPanel.Dock="Left" Text="in" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="cbSearch1" DockPanel.Dock="Left" Width="190" Margin="0,0,10,0"/>
+            <TextBlock x:Name="txtFound1" VerticalAlignment="Center" Foreground="#64748B"/>
+          </DockPanel>
           <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0" LastChildFill="False">
             <Button x:Name="btnTickAll" Style="{StaticResource SecondaryButton}" Content="Tick all"/>
             <Button x:Name="btnTickNone" Style="{StaticResource SecondaryButton}" Content="Untick all"/>
@@ -3885,6 +3893,14 @@ SIMPLE_XAML = u"""
             <CheckBox x:Name="chkTodo" DockPanel.Dock="Right" IsChecked="True" VerticalAlignment="Center"
                       HorizontalAlignment="Right" Content="Only types still to fix"/>
           </DockPanel>
+<DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <TextBlock DockPanel.Dock="Left" Text="Search" Style="{StaticResource Label}"/>
+            <TextBox x:Name="txtSearch3" DockPanel.Dock="Left" Width="260" Margin="0,0,8,0"
+                     ToolTip="Type to filter the list"/>
+            <TextBlock DockPanel.Dock="Left" Text="in" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="cbSearch3" DockPanel.Dock="Left" Width="190" Margin="0,0,10,0"/>
+            <TextBlock x:Name="txtFound3" VerticalAlignment="Center" Foreground="#64748B"/>
+          </DockPanel>
           <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
             <Button x:Name="btnTypes" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0"
                     Content="Set ticked types"/>
@@ -3941,6 +3957,56 @@ SIMPLE_XAML = u"""
   </Grid>
 </Window>
 """
+
+
+SEARCH_MODES = (u"List columns", u"Any parameter value", u"Parameter name")
+
+
+def _holder_params(holder, values, names):
+    if holder is None:
+        return
+    for parameter in holder.Parameters:
+        try:
+            names.append((parameter.Definition.Name or u"").lower())
+            text = parameter_text(parameter)
+            if not text:
+                text = parameter.AsValueString() or u""
+            if text:
+                values.append(text.lower())
+        except Exception:
+            continue
+
+
+def item_search_data(item):
+    """(all parameter values, all parameter names) in lower case, cached."""
+    data = getattr(item, "_search", None)
+    if data is None:
+        values = []
+        names = []
+        try:
+            element = item.element
+            _holder_params(element, values, names)
+            try:
+                _holder_params(element.Symbol, values, names)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        data = (u"\n".join(values), u"\n".join(names))
+        item._search = data
+    return data
+
+
+def row_matches(row, text, mode, columns):
+    """Search for one list row (a family type with its fixtures)."""
+    if not text:
+        return True
+    if mode == 1:
+        return any(text in item_search_data(i)[0] for i in row.items)
+    if mode == 2:
+        return any(text in item_search_data(i)[1] for i in row.items)
+    words = [cell_text(row, attr) for attr in columns]
+    return text in u" ".join(words).lower()
 
 
 def comments_summary(members):
@@ -4091,6 +4157,14 @@ class SimpleWindow(forms.WPFWindow):
             box = getattr(self, name)
             box.Checked += lambda s, a: self.show_missing()
             box.Unchecked += lambda s, a: self.show_missing()
+        for combo in (self.cbSearch1, self.cbSearch3):
+            for mode in SEARCH_MODES:
+                combo.Items.Add(mode)
+            combo.SelectedIndex = 0
+        self.txtSearch1.TextChanged += lambda s, a: self.show_missing()
+        self.cbSearch1.SelectionChanged += lambda s, a: self.show_missing()
+        self.txtSearch3.TextChanged += lambda s, a: self.show_types()
+        self.cbSearch3.SelectionChanged += lambda s, a: self.show_types()
         self.btnTickAll.Click += lambda s, a: self.tick_missing(True)
         self.btnTickNone.Click += lambda s, a: self.tick_missing(False)
         self.missing.SelectionChanged += self.on_missing_select
@@ -4190,11 +4264,29 @@ class SimpleWindow(forms.WPFWindow):
         return set(bic for name, bic in STEP1_CATEGORIES
                    if getattr(self, name).IsChecked == True)
 
+    def search(self, rows, box, combo, found, columns):
+        text = (box.Text or u"").strip().lower()
+        mode = max(0, combo.SelectedIndex)
+        if not text:
+            found.Text = u""
+            return rows
+        if mode:
+            Mouse.OverrideCursor = System.Windows.Input.Cursors.Wait
+        try:
+            result = [r for r in rows if row_matches(r, text, mode, columns)]
+        finally:
+            Mouse.OverrideCursor = None
+        found.Text = u"{} of {} type(s) match".format(len(result), len(rows))
+        return result
+
     def visible_missing(self):
-        """Rows of the ticked categories, after the column filters."""
+        """Rows of the ticked categories, after search + column filters."""
         cats = self.shown_categories()
-        return self.missing_filter.apply(
-            [r for r in self.missing_rows if r.bic in cats])
+        rows = [r for r in self.missing_rows if r.bic in cats]
+        rows = self.search(rows, self.txtSearch1, self.cbSearch1,
+                           self.txtFound1, ("category", "family", "type_name",
+                                            "problem", "levels", "comments"))
+        return self.missing_filter.apply(rows)
 
     def show_missing(self):
         shown = self.visible_missing()
@@ -4312,8 +4404,14 @@ class SimpleWindow(forms.WPFWindow):
         self.type_ticked &= known
         self.show_types()
 
+    def visible_types(self):
+        rows = self.search(self.rows, self.txtSearch3, self.cbSearch3,
+                           self.txtFound3, ("family", "type_name", "now",
+                                            "hint", "comments"))
+        return self.types_filter.apply(rows)
+
     def show_types(self):
-        shown = self.types_filter.apply(self.rows)
+        shown = self.visible_types()
         self.syncing = True
         try:
             self.types.ItemsSource = List[object](shown)
@@ -4431,6 +4529,7 @@ class SimpleWindow(forms.WPFWindow):
             output.print_md(u"- `{}`".format(line))
         _TYPE_PARAMS.clear()
         for item in items:
+            item._search = None          # values changed: search again
             try:
                 item.read()
             except Exception:
