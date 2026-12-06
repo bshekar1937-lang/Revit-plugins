@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v4 (2026-12-06)"
+LC_FIX_VERSION = u"v5 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -1037,6 +1037,11 @@ class Item(object):
     def read(self):
         element = self.element
         parameter, self.param_kind = jac_parameter(element)
+        try:
+            self.jac_name = parameter.Definition.Name if parameter \
+                else JAC_PARAM_NAME
+        except Exception:
+            self.jac_name = JAC_PARAM_NAME
         self.value = parameter_text(parameter)
         self.has_connector, names = connector_classes(element)
         self.connector_names = names
@@ -1091,8 +1096,14 @@ class Item(object):
                             else self.param_kind)
         self.param_color = {u"Missing": "#B91C1C", u"Type": "#C2410C"}.get(
             self.param_kind, "#334155")
-        self.value_label = self.value or u"<empty>"
+        if self.param_kind == u"Missing":
+            self.value_label = u"<no parameter>"
+        elif self.param_kind == u"Type":
+            self.value_label = u"{}  (TYPE)".format(self.value or u"<empty>")
+        else:
+            self.value_label = self.value or u"<empty>"
         self.value_color = ("#15803D" if self.value and
+                            self.param_kind == u"Instance" and
                             is_approved_class(self.value) else "#B91C1C")
         values = set()
         if self.value:
@@ -1109,8 +1120,8 @@ class Item(object):
         fixture: JAC_EL parameter, Revit connector, other parameters."""
         found = []
         if self.value:
-            found.append((u"JAC_EL ({})".format(
-                u"T" if self.param_kind == u"Type" else u"I"), self.value))
+            found.append((u"{} ({})".format(self.jac_name, self.param_kind),
+                          self.value))
         for name in self.connector_names:
             found.append((u"Revit connector", name))
         for name, kind, value in self.others:
@@ -1125,7 +1136,13 @@ class Item(object):
         if value is not None:
             names = [n for n, v in pairs if v == value]
             if names:
-                return u",  ".join(names)
+                jac = u"{} (Instance)".format(self.jac_name)
+                rest = [n for n in names if n != jac]
+                if jac in names:
+                    return u"\u2714 " + jac + (
+                        u"   also: " + u", ".join(rest) if rest else u"")
+                return u"\u2718 NOT in {} (Instance)  -  only in: {}".format(
+                    self.jac_name, u", ".join(rest))
         return u";  ".join(u"{} = {}".format(n, v) for n, v in pairs) or \
             u"(no classification in any parameter)"
 
@@ -2159,14 +2176,14 @@ XAML = u"""
                           </DataTemplate>
                         </GridViewColumn.CellTemplate>
                       </GridViewColumn>
-                      <GridViewColumn Header="Value now" Width="160">
+                      <GridViewColumn Header="JAC_EL_Load Classification (instance)" Width="230">
                         <GridViewColumn.CellTemplate>
                           <DataTemplate>
                             <TextBlock Text="{Binding value_label}" Foreground="{Binding value_color}" FontWeight="SemiBold"/>
                           </DataTemplate>
                         </GridViewColumn.CellTemplate>
                       </GridViewColumn>
-                      <GridViewColumn Header="Found in (parameter)" Width="230">
+                      <GridViewColumn Header="Found in (parameter)" Width="380">
                         <GridViewColumn.CellTemplate>
                           <DataTemplate>
                             <TextBlock Text="{Binding found_in}" Foreground="#7C3AED" FontWeight="SemiBold"/>
@@ -2820,7 +2837,7 @@ class FixWindow(forms.WPFWindow):
             for item in self.filtered:
                 for name, value in item.sources():
                     if self.rbJac.IsChecked == True and \
-                            not name.startswith(u"JAC_EL"):
+                            not JAC_PARAM_PATTERN.match(name):
                         continue
                     params = self.group_params.setdefault(value, {})
                     params[name] = params.get(name, 0) + 1
@@ -3306,13 +3323,14 @@ class FixWindow(forms.WPFWindow):
                                    "%Y-%m-%d %H%M")))
         if not path:
             return
-        columns = [u"Value now", u"Found in (parameter = value)",
+        columns = [u"JAC_EL_Load Classification (instance)",
+                   u"Found in (parameter = value)",
                    u"Apparent load", u"Panel / circuit",
                    u"Level", u"Room",
                    u"Category", u"Family",
                    u"Type", u"Parameter", u"Revit connector",
                    u"Other classification parameters", u"Mark", u"Id"]
-        rows = [[i.value or EMPTY, i.where(), i.load_text, i.circuit_text,
+        rows = [[i.value_label, i.where(), i.load_text, i.circuit_text,
                  i.level,
                  i.room,
                  i.category, i.family,
