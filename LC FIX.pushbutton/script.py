@@ -811,6 +811,12 @@ def connector_load(element):
     return total, unbalanced
 
 
+FIX_ALL = u"ALL TO FIX (no parameter or no JAC_EL classification)"
+FIX_MISSING = u"No JAC_EL parameter"
+FIX_TYPE = u"JAC_EL parameter is TYPE (made instance on apply)"
+FIX_NOJAC = u"No JAC_EL classification (empty / other value)"
+FIX_OK = u"OK - JAC_EL classification set"
+FIX_ORDER = (FIX_ALL, FIX_MISSING, FIX_TYPE, FIX_NOJAC, FIX_OK)
 NO_CIRCUIT = u"<no circuit>"
 NO_PANEL = u"<circuit without panel>"
 NEW_ALL = u"<NEW circuit - all ticked together>"
@@ -1068,6 +1074,10 @@ class Item(object):
             self.load_text = format_va(self.load_va)
             self.load_color = "#15803D"
             self.load_missing = False
+        self.param_label = (u"MISSING" if self.param_kind == u"Missing"
+                            else self.param_kind)
+        self.param_color = {u"Missing": "#B91C1C", u"Type": "#C2410C"}.get(
+            self.param_kind, "#334155")
         self.value_label = self.value or u"<empty>"
         self.value_color = ("#15803D" if self.value and
                             is_approved_class(self.value) else "#B91C1C")
@@ -2056,7 +2066,10 @@ XAML = u"""
                 <TextBlock DockPanel.Dock="Top" Text="Load classifications found"
                            FontWeight="SemiBold" Foreground="#334155" Margin="2,0,0,4"/>
                 <StackPanel DockPanel.Dock="Top" Margin="2,0,0,6">
-                  <RadioButton x:Name="rbAll" GroupName="mode" IsChecked="True" Margin="0,0,0,3"
+                  <RadioButton x:Name="rbFix" GroupName="mode" IsChecked="True" Margin="0,0,0,3"
+                               FontWeight="SemiBold" Foreground="#B91C1C"
+                               Content="TO FIX: no parameter / no JAC_EL classification"/>
+                  <RadioButton x:Name="rbAll" GroupName="mode" Margin="0,0,0,3"
                                Content="In ANY parameter (all names + connector)"/>
                   <RadioButton x:Name="rbJac" GroupName="mode" Margin="0,0,0,3"
                                Content="Only in the JAC_EL parameter"/>
@@ -2091,6 +2104,13 @@ XAML = u"""
                         <GridViewColumn.CellTemplate>
                           <DataTemplate>
                             <TextBlock Text="{Binding value_label}" Foreground="{Binding value_color}" FontWeight="SemiBold"/>
+                          </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                      </GridViewColumn>
+                      <GridViewColumn Header="Parameter" Width="80">
+                        <GridViewColumn.CellTemplate>
+                          <DataTemplate>
+                            <TextBlock Text="{Binding param_label}" Foreground="{Binding param_color}" FontWeight="SemiBold"/>
                           </DataTemplate>
                         </GridViewColumn.CellTemplate>
                       </GridViewColumn>
@@ -2373,6 +2393,12 @@ class PreviewWindow(forms.WPFWindow):
             lines.append(u"{:>5} fixture(s) are already on a circuit - they "
                          u"are NOT moved".format(placed))
         self.txtSummary.Text = u"\n".join(lines)
+        need = sum(1 for item, name, _l in entries
+                   if name is not None and item.param_kind != u"Instance")
+        if need:
+            lines.insert(0, u"{:>5} fixture(s) get the parameter first (added "
+                            u"/ made INSTANCE)".format(need))
+            self.txtSummary.Text = u"\n".join(lines)
         self.txtNote.Text = (u"Nothing is changed until you click Apply. "
                              u"Families whose connector is not linked yet are "
                              u"opened, linked to an INSTANCE parameter and "
@@ -2506,6 +2532,7 @@ class FixWindow(forms.WPFWindow):
         self.btnNewClass.Click += self.on_new_class
         self.btnApply.Click += self.on_apply
         self.rbAll.Checked += self.on_mode
+        self.rbFix.Checked += self.on_mode
         self.rbJac.Checked += self.on_mode
         self.rbLoad.Checked += self.on_mode
         self.rbCircuit.Checked += self.on_mode
@@ -2560,6 +2587,8 @@ class FixWindow(forms.WPFWindow):
         output.print_md(u"**LC FIX - failed:** `{}`".format(error))
 
     def load(self, items, message=u""):
+        if not self.items and self.rbFix.IsChecked == True:
+            self.group = FIX_ALL
         self.items = items
         self.fill_classes()
         self.fill_panels()
@@ -2706,6 +2735,8 @@ class FixWindow(forms.WPFWindow):
         elif self.rbCircuit.IsChecked == True:
             ordered = sorted(counts, key=lambda v: (
                 v != NO_CIRCUIT, v.startswith(u"("), natural_key(v)))
+        elif self.rbFix.IsChecked == True:
+            ordered = [v for v in FIX_ORDER if v in counts]
         else:
             ordered = sorted(counts, key=lambda v: (
                 v != EMPTY, is_approved_class(v), natural_key(v)))
@@ -2732,6 +2763,8 @@ class FixWindow(forms.WPFWindow):
                     bad = value == NO_LOAD
                 elif self.rbCircuit.IsChecked == True:
                     bad = value == NO_CIRCUIT
+                elif self.rbFix.IsChecked == True:
+                    bad = value != FIX_OK
                 else:
                     bad = value == EMPTY or not is_approved_class(value)
                 self.groupList.Items.Add(self.group_item(
@@ -2749,6 +2782,17 @@ class FixWindow(forms.WPFWindow):
         """Groups a fixture is listed under (left panel)."""
         if self.rbLoad.IsChecked == True:
             return [item.load_text]
+        if self.rbFix.IsChecked == True:
+            keys = []
+            if item.param_kind == u"Missing":
+                keys.append(FIX_MISSING)
+            elif item.param_kind == u"Type":
+                keys.append(FIX_TYPE)
+            if not item.value or not is_approved_class(item.value):
+                keys.append(FIX_NOJAC)
+            if keys:
+                return [FIX_ALL] + keys
+            return [FIX_OK]
         if self.rbCircuit.IsChecked == True:
             if item.panel == NO_CIRCUIT:
                 return [item.circuit_text]
@@ -2775,6 +2819,8 @@ class FixWindow(forms.WPFWindow):
             self.group = NO_LOAD
         elif circuit_mode and any(i.circuit_missing for i in self.filtered):
             self.group = NO_CIRCUIT
+        elif self.rbFix.IsChecked == True:
+            self.group = FIX_ALL
         else:
             self.group = None
         self.refresh()
@@ -2916,6 +2962,15 @@ class FixWindow(forms.WPFWindow):
         def work(active_uidoc):
             results = []
             summary = []
+            need = [i for i in items if i.param_kind != u"Instance"]
+            if set_class and need:
+                # Final fix in one go: add the parameter where missing and
+                # make TYPE parameters INSTANCE, then write the value.
+                results += fix_parameter(need, item_categories(need))
+                for item in need:
+                    item.read()
+                summary.append(u"Parameter fixed on {} fixture(s).".format(
+                    len(need)))
             if set_class:
                 classification = doc.GetElement(class_id)
                 text, more = apply_pairs(
