@@ -35,14 +35,14 @@
 # JR STANDARD gives the ticked templates the approved JR look directly -
 # apply it to every MDB / SMDB / DB / lighting template in one go:
 #   title rows (project name / code, board name), INCOMING / OUTGOING /
-#   LOAD SUMMARY                      white, bold black, 14 pt titles,
+#   LOAD SUMMARY                      white, bold black, 16 pt titles,
 #                                     thick black lines above and below
 #   column headings + labels          pale blue #EAF1FA, bold black
 #   values and circuit rows           white, black (load name left)
 #   key totals (busbar, phase totals, TCL, MDL, TDL)
 #                                     pale amber #FFF7DD, bold
 #   lines                             thick black outline, thin inside
-#   Arial 7 pt (title rows 14 pt bold, 12 mm high)
+#   Arial 7 pt (title rows 16 pt bold, 14 mm high, pale blue)
 # Colours and font are set in JR_* below.
 # Same Revit project only (Transfer Project Standards > Panel Schedule
 # Templates brings a template into another project first).
@@ -57,7 +57,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v18 (title rows 14 pt, 12 mm)"
+VERSION = u"2026-12-06 v19 (title rows 16 pt, 14 mm, blue)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -95,11 +95,11 @@ PARAM_TYPES = ("Parameter", "Inherited", "CombinedParameter",
 # ---- JR standard (simple, approved 2026-12-06) -------------------------------
 # Black text on white, one pale blue for headings and labels, pale amber for
 # key totals only, thick black lines round the table and its title / section
-# rows, thin grey lines inside. Arial 7 pt, title rows 14 pt bold, 12 mm high.
+# rows, thin grey lines inside. Arial 7 pt, title rows 16 pt bold, 14 mm high, pale blue.
 JR_FONT = u"Arial"
 JR_TEXT_PT = 7.0
-JR_TITLE_PT = 14.0        # title rows (Project Name / Code, board name)
-MDB_TITLE_ROW_MM = 12.0   # height of the two title rows
+JR_TITLE_PT = 16.0        # title rows (Project Name / Code, board name)
+MDB_TITLE_ROW_MM = 14.0   # height of the two title rows
 JR_HEAD = u"#EAF1FA"       # column headings + labels
 JR_WHITE = u"#FFFFFF"
 JR_BLACK = u"#000000"
@@ -590,8 +590,8 @@ def jr_look(name, section, r, c, kind, headings, left_cols):
             align = u"Right"                       # e.g. <Project Code>
         else:
             align = u"Left"
-        return dict(plain, bold=True, h=align, title=True,
-                    heavy=(u"Top", u"Bottom"))
+        return dict(plain, fill=JR_HEAD, bold=True, h=align, title=True,
+                    heavy=(u"Top", u"Bottom"))       # pale blue, approved
     if text in JR_TITLES or is_title(name, section, r, c, kind, text):
         return dict(plain, bold=True, h=u"Center", band=True,
                     heavy=(u"Top", u"Bottom"))
@@ -2612,7 +2612,7 @@ MODE_NOTES = {
             u"from the template afterwards so they show the new rows.",
     u"jr": u"JR standard: black text on white, pale blue headings and "
            u"labels, pale amber key totals (busbar, phase totals, TCL, MDL, "
-           u"TDL), thick black outline. Arial 7 pt, title rows 14 pt bold, 12 mm high.",
+           u"TDL), thick black outline. Arial 7 pt, title rows 16 pt bold, 14 mm high, pale blue.",
     u"copy": u"Copies the look of the source (e.g. your MDB) to the ticked "
              u"templates - matched by text, meaning, parameter and column.",
     u"rows": u"Adds the ticked header rows of the source (e.g. Project Name / "
