@@ -5,7 +5,8 @@ __doc__ = (
     "and lists every connected element whose power connector has no "
     "Apparent Load or no Load Classification. Each element is reported with "
     "its room (host model, linked model or MEP space). Results appear as a "
-    "clickable tree in the output window, and an optional 2D schematic is "
+    "preview panel (summary, searchable tree, live schematic, fix list, "
+    "issues by room, select / zoom in Revit), and a 2D schematic can be "
     "drawn in a new drafting view with the problem elements in red."
 )
 
@@ -37,14 +38,26 @@ __doc__ = (
 #   6. Optional: elements with a power connector that are NOT on any circuit
 #      are listed in their own group, sorted by room.
 #
-# Output
-#   - Output window: summary, an indented hierarchy tree (click an id to
-#     select / zoom to the element), a fix list table and issues per room.
-#   - Optional CSV export of the fix list.
-#   - Optional 2D schematic in a NEW drafting view (left-to-right tree,
-#     problem boxes and text in red, panels in blue, room names in every
-#     element box).
-#   - Optional: all problem elements are left selected in Revit.
+# Preview panel (opens after the audit, before anything is drawn)
+#   - Summary cards: panels, elements checked, issues, no load, no
+#     classification, not on a circuit.
+#   - Hierarchy tree with search box and "show only branches with issues";
+#     issue chips on every row, "n below" counts on panels / circuits.
+#   - Details card for the picked item with Select in model / Zoom to
+#     element / Select issues below (whole panel or circuit at once).
+#   - Tabs: SCHEMATIC PREVIEW (exactly the layout the drafting view will
+#     get; zoom slider, Fit, Ctrl + wheel, click a box to pick it,
+#     double-click to zoom to it in Revit), FIX LIST (sortable by
+#     hierarchy / room / issue / category / element) and ISSUES BY ROOM
+#     (double-click a room to select its problem elements).
+#   - Footer: select all problem elements, report to the pyRevit output
+#     window (clickable tree + tables), CSV export, and "Create drafting
+#     view schematic".
+#
+# Drafting view schematic
+#   - Left-to-right tree in a NEW drafting view, problem boxes and text in
+#     red, panels in blue, room names in every element box. Uses the same
+#     "issues only" filter as the preview.
 #
 # MODIFIES THE MODEL ONLY IF the schematic is drawn: one drafting view, its
 # detail lines / text notes and up to four "LoadAudit" text types are added
@@ -62,6 +75,24 @@ from Autodesk.Revit.DB.Electrical import ElectricalSystem, ElectricalSystemType
 from pyrevit import forms, revit, script
 
 from System.Collections.Generic import List
+
+# WPF - preview panel built partly in code.
+import clr
+import System
+clr.AddReference("PresentationFramework")
+clr.AddReference("PresentationCore")
+clr.AddReference("WindowsBase")
+from System.Windows import (
+    CornerRadius, FontWeights, SystemParameters, TextWrapping, Thickness
+)
+from System.Windows.Controls import (
+    Border, Canvas, ColumnDefinition, Grid, ListViewItem, Orientation,
+    StackPanel, TextBlock, TreeViewItem
+)
+from System.Windows.Documents import LineBreak, Run
+from System.Windows.Input import Cursors, Keyboard, ModifierKeys
+from System.Windows.Media import BrushConverter, ScaleTransform
+from System.Windows.Shapes import Line as WpfLine
 
 
 doc = revit.doc
@@ -468,6 +499,8 @@ class Node(object):
         self.class_text = ""
         self.path = ""            # "MDB > DB-1 > 12" style path
         self.circuit = ""
+        self.issue_below = 0      # element issues in the subtree
+        self.visible = []         # children shown in the current layout
         # layout
         self.x = 0.0
         self.y = 0.0
@@ -701,18 +734,33 @@ class Auditor(object):
         return root
 
 
-def prune(node):
-    """Keep only branches that lead to a problem."""
-    kept = []
+def annotate(node):
+    """Stores the number of element issues below every node."""
+    total = 0
     for child in node.children:
-        if prune(child):
-            kept.append(child)
-    node.children = kept
-    return node.has_issue or bool(kept)
+        annotate(child)
+        total += child.issue_below
+        if child.kind == "element" and child.issues:
+            total += 1
+    node.issue_below = total
+    return total
 
 
-def count_nodes(node):
-    return 1 + sum(count_nodes(child) for child in node.children)
+def shows(node, issues_only):
+    return (not issues_only) or node.has_issue or node.issue_below > 0
+
+
+def visible_children(node, issues_only):
+    return [child for child in node.children if shows(child, issues_only)]
+
+
+def visible_roots(roots, issues_only):
+    return [root for root in roots if shows(root, issues_only)]
+
+
+def count_visible(node, issues_only):
+    return 1 + sum(count_visible(child, issues_only)
+                   for child in visible_children(node, issues_only))
 
 
 # =============================================================================
@@ -737,17 +785,12 @@ class OptionItem(forms.TemplateListItem):
         return OPTION_LABELS[self.item]
 
 
+OPTION_ORDER = ("unconnected", "other_is_missing")
 OPTION_LABELS = {
-    "issues_only_tree": "Output window: show only branches with issues",
-    "draw": "Draw 2D schematic in a new drafting view",
-    "draw_issues_only": "Schematic: draw only branches with issues",
     "unconnected": "Also list elements not connected to any circuit",
     "other_is_missing": "Treat classification 'Other' as missing",
-    "select": "Select all problem elements in Revit when done",
-    "csv": "Export the fix list to CSV",
 }
-OPTION_DEFAULTS = ("issues_only_tree", "draw", "draw_issues_only",
-                   "unconnected", "select")
+OPTION_DEFAULTS = ("unconnected",)
 
 AUDIT_SYSTEMS = collect_systems()
 
@@ -783,11 +826,10 @@ def pick_panels():
 
 def pick_options():
     items = [OptionItem(key, checked=key in OPTION_DEFAULTS)
-             for key in ("issues_only_tree", "draw", "draw_issues_only",
-                         "unconnected", "other_is_missing", "select", "csv")]
+             for key in OPTION_ORDER]
     chosen = forms.SelectFromList.show(
         items, title=TITLE + " - options", multiselect=True,
-        button_name="Run audit", width=520, height=420)
+        button_name="Run audit", width=520, height=300)
     if chosen is None:
         raise SystemExit
     chosen = set(chosen)
@@ -843,7 +885,7 @@ def node_html(node, depth, issues_only):
     return rows
 
 
-def report(roots, auditor, options):
+def report(roots, auditor, issues_only):
     output.set_width(1300)
     output.print_md("# {}".format(TITLE))
     records = auditor.records
@@ -860,11 +902,11 @@ def report(roots, auditor, options):
             doc.Title, datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
             auditor.checked, len(records), no_load, no_class, not_on))
     output.print_md("## Hierarchy")
-    if options["issues_only_tree"]:
+    if issues_only:
         output.print_md("_Only branches that contain issues are shown._")
     html = []
     for root in roots:
-        html.extend(node_html(root, 0, options["issues_only_tree"]))
+        html.extend(node_html(root, 0, issues_only))
     if html:
         output.print_html(u"".join(html))
     else:
@@ -968,17 +1010,37 @@ def unique_view_name(base):
     return name
 
 
-def layout(node, depth, cursor):
-    """Places boxes left-to-right; returns the next free y (paper mm)."""
+def layout(node, depth, cursor, issues_only):
+    """Places boxes left-to-right; returns the next free y (paper mm).
+    Shared by the preview panel and the drafting view, so both match."""
     node.x = depth * COL_PITCH_MM
     node.h = (1 + len(node.lines)) * LINE_PITCH_MM + 2 * BOX_PAD_MM
     node.y = cursor
-    if not node.children:
+    node.visible = visible_children(node, issues_only)
+    if not node.visible:
         return cursor + node.h + ROW_GAP_MM
     child_cursor = cursor
-    for child in node.children:
-        child_cursor = layout(child, depth + 1, child_cursor)
+    for child in node.visible:
+        child_cursor = layout(child, depth + 1, child_cursor, issues_only)
     return max(child_cursor, cursor + node.h + ROW_GAP_MM)
+
+
+def layout_all(roots, issues_only):
+    """Lays out every root; returns (shown roots, width mm, height mm)."""
+    shown = visible_roots(roots, issues_only)
+    cursor = 0.0
+    width = 0.0
+
+    def widest(node):
+        right = node.x + BOX_W_MM
+        for child in node.visible:
+            right = max(right, widest(child))
+        return right
+
+    for root in shown:
+        cursor = layout(root, 0, cursor, issues_only) + ROW_GAP_MM * 3
+        width = max(width, widest(root))
+    return shown, width, cursor
 
 
 def anchor_y(node):
@@ -1051,19 +1113,19 @@ class Drawer(object):
         self.rectangle(node.x, y, BOX_W_MM, node.h, box_style)
         self.text(node.x + BOX_PAD_MM, y + BOX_PAD_MM,
                   u"\r".join([node.title] + node.lines), text_style)
-        if node.children:
+        if node.visible:
             bus_x = node.x + BOX_W_MM + (COL_PITCH_MM - BOX_W_MM) / 2.0
             parent_y = anchor_y(node) + top_offset
-            last_y = anchor_y(node.children[-1]) + top_offset
+            last_y = anchor_y(node.visible[-1]) + top_offset
             self.line(node.x + BOX_W_MM, parent_y, bus_x, parent_y)
             self.line(bus_x, parent_y, bus_x, last_y)
-            for child in node.children:
+            for child in node.visible:
                 child_y = anchor_y(child) + top_offset
                 self.line(bus_x, child_y, child.x, child_y)
                 self.draw_node(child, top_offset)
 
 
-def draw_schematic(roots, auditor):
+def draw_schematic(roots, auditor, issues_only):
     drafting_type = None
     for view_type in DB.FilteredElementCollector(doc).OfClass(
             DB.ViewFamilyType):
@@ -1075,9 +1137,7 @@ def draw_schematic(roots, auditor):
                     title=TITLE)
         return None
 
-    cursor = 0.0
-    for root in roots:
-        cursor = layout(root, 0, cursor) + ROW_GAP_MM * 3
+    roots = layout_all(roots, issues_only)[0]
 
     with revit.Transaction("Electrical Load Audit - schematic"):
         view = DB.ViewDrafting.Create(doc, drafting_type.Id)
@@ -1107,6 +1167,854 @@ def draw_schematic(roots, auditor):
         for root in roots:
             drawer.draw_node(root, top_offset)
     return view
+
+
+# =============================================================================
+# Preview panel
+# =============================================================================
+PX_PER_MM = 4.0                 # preview pixels per paper millimetre
+PREVIEW_LIMIT = 4000            # boxes drawn in the preview at most
+
+PREVIEW_XAML = u"""
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Electrical Load Audit - Preview" Width="1440" Height="900"
+        MinWidth="1000" MinHeight="620"
+        WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
+        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
+        Foreground="#1E293B" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="12,10"/>
+    </Style>
+    <Style x:Key="StatValue" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="24"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style x:Key="StatLabel" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="11"/>
+    </Style>
+    <Style x:Key="Btn" TargetType="Button">
+      <Setter Property="Padding" Value="14,6"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style x:Key="PrimaryBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Background" Value="#1F4E9C"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="BorderBrush" Value="#1F4E9C"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style x:Key="DetLabel" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="Margin" Value="0,2,10,2"/>
+    </Style>
+    <Style x:Key="DetValue" TargetType="TextBlock">
+      <Setter Property="Margin" Value="0,2,0,2"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+  </Window.Resources>
+
+  <Grid Margin="14">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <!-- Summary cards -->
+    <UniformGrid Grid.Row="0" Columns="6" Margin="0,0,0,10">
+      <Border Style="{StaticResource Card}" Margin="0,0,8,0">
+        <StackPanel>
+          <TextBlock x:Name="txtPanels" Style="{StaticResource StatValue}" Foreground="#1F4E9C" Text="0"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="Panels audited"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Card}" Margin="0,0,8,0">
+        <StackPanel>
+          <TextBlock x:Name="txtChecked" Style="{StaticResource StatValue}" Text="0"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="Elements checked"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Card}" Margin="0,0,8,0" Background="#FFF5F5" BorderBrush="#FCA5A5">
+        <StackPanel>
+          <TextBlock x:Name="txtIssues" Style="{StaticResource StatValue}" Foreground="#C00000" Text="0"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="Elements with issues"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Card}" Margin="0,0,8,0">
+        <StackPanel>
+          <TextBlock x:Name="txtNoLoad" Style="{StaticResource StatValue}" Foreground="#C2410C" Text="0"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="No apparent load"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Card}" Margin="0,0,8,0">
+        <StackPanel>
+          <TextBlock x:Name="txtNoClass" Style="{StaticResource StatValue}" Foreground="#A16207" Text="0"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="No load classification"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Card}">
+        <StackPanel>
+          <TextBlock x:Name="txtNotOn" Style="{StaticResource StatValue}" Foreground="#6D28D9" Text="0"/>
+          <TextBlock Style="{StaticResource StatLabel}" Text="Not on any circuit"/>
+        </StackPanel>
+      </Border>
+    </UniformGrid>
+
+    <!-- Toolbar -->
+    <Border Grid.Row="1" Style="{StaticResource Card}" Margin="0,0,0,10" Padding="10,8">
+      <DockPanel LastChildFill="False">
+        <Grid DockPanel.Dock="Left" Width="320">
+          <TextBox x:Name="txtSearch" Padding="6,4" VerticalContentAlignment="Center"/>
+          <TextBlock x:Name="txtSearchHint" Text="Search element, room, panel, circuit..."
+                     Foreground="#94A3B8" Margin="9,0,0,0" VerticalAlignment="Center"
+                     IsHitTestVisible="False"/>
+        </Grid>
+        <CheckBox x:Name="chkIssuesOnly" DockPanel.Dock="Left" IsChecked="True"
+                  Margin="16,0,0,0" VerticalAlignment="Center"
+                  Content="Show only branches with issues"/>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+          <Border Width="14" Height="10" Background="#EAF1FB" BorderBrush="#1F4E9C" BorderThickness="1.5" CornerRadius="2"/>
+          <TextBlock Text="Panel" Margin="5,0,14,0"/>
+          <Border Width="14" Height="10" Background="#F8FAFC" BorderBrush="#94A3B8" BorderThickness="1" CornerRadius="2"/>
+          <TextBlock Text="Circuit" Margin="5,0,14,0"/>
+          <Border Width="14" Height="10" Background="White" BorderBrush="#94A3B8" BorderThickness="1" CornerRadius="2"/>
+          <TextBlock Text="OK element" Margin="5,0,14,0"/>
+          <Border Width="14" Height="10" Background="#FFF1F1" BorderBrush="#C00000" BorderThickness="2" CornerRadius="2"/>
+          <TextBlock Text="Missing load / classification" Margin="5,0,14,0"/>
+          <Border Width="14" Height="10" Background="#FFF7E6" BorderBrush="#B7791F" BorderThickness="1.5" CornerRadius="2"/>
+          <TextBlock Text="Room group" Margin="5,0,0,0"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
+    <!-- Main area -->
+    <Grid Grid.Row="2">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="430" MinWidth="260"/>
+        <ColumnDefinition Width="8"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+
+      <Border Grid.Column="0" Style="{StaticResource Card}" Padding="4">
+        <DockPanel>
+          <TextBlock DockPanel.Dock="Top" Text="HIERARCHY" FontWeight="SemiBold"
+                     Foreground="#64748B" Margin="8,6,0,6"/>
+          <TreeView x:Name="tree" BorderThickness="0"/>
+        </DockPanel>
+      </Border>
+
+      <GridSplitter Grid.Column="1" Width="8" HorizontalAlignment="Stretch"
+                    Background="Transparent"/>
+
+      <Grid Grid.Column="2">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- Details -->
+        <Border Grid.Row="0" Style="{StaticResource Card}" Margin="0,0,0,10">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0">
+              <StackPanel Orientation="Horizontal">
+                <Border x:Name="detKindBadge" CornerRadius="3" Padding="6,1" Background="#E2E8F0" VerticalAlignment="Center">
+                  <TextBlock x:Name="detKind" Text="SELECT AN ITEM" FontSize="10" FontWeight="SemiBold"/>
+                </Border>
+                <TextBlock x:Name="detTitle" Text="Click a row in the tree, a box in the schematic or a line in the fix list"
+                           FontSize="15" FontWeight="SemiBold" Margin="10,0,0,0" VerticalAlignment="Center"/>
+              </StackPanel>
+              <Grid Margin="0,8,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource DetLabel}" Text="Room"/>
+                <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource DetValue}" x:Name="detRoom" FontWeight="SemiBold" Text="-"/>
+                <TextBlock Grid.Row="0" Grid.Column="2" Style="{StaticResource DetLabel}" Text="Path"/>
+                <TextBlock Grid.Row="0" Grid.Column="3" Style="{StaticResource DetValue}" x:Name="detPath" Text="-"/>
+                <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource DetLabel}" Text="Load"/>
+                <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource DetValue}" x:Name="detLoad" Text="-"/>
+                <TextBlock Grid.Row="1" Grid.Column="2" Style="{StaticResource DetLabel}" Text="Classification"/>
+                <TextBlock Grid.Row="1" Grid.Column="3" Style="{StaticResource DetValue}" x:Name="detClass" Text="-"/>
+                <TextBlock Grid.Row="2" Grid.Column="0" Style="{StaticResource DetLabel}" Text="Element"/>
+                <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource DetValue}" x:Name="detId" Text="-"/>
+                <TextBlock Grid.Row="2" Grid.Column="2" Style="{StaticResource DetLabel}" Text="Issues"/>
+                <TextBlock Grid.Row="2" Grid.Column="3" Style="{StaticResource DetValue}" x:Name="detIssue" Foreground="#C00000" FontWeight="SemiBold" Text="-"/>
+              </Grid>
+            </StackPanel>
+            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0,0,0">
+              <Button x:Name="btnSelect" Style="{StaticResource Btn}" Margin="0,0,0,6" Content="Select in model"/>
+              <Button x:Name="btnZoomTo" Style="{StaticResource Btn}" Margin="0,0,0,6" Content="Zoom to element"/>
+              <Button x:Name="btnSelectBranch" Style="{StaticResource Btn}" Margin="0" Content="Select issues below"/>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Tabs -->
+        <Border Grid.Row="1" Style="{StaticResource Card}" Padding="4">
+          <TabControl x:Name="tabs" BorderThickness="0" Background="White">
+            <TabItem Header="  Schematic preview  ">
+              <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="6,6,6,6">
+                  <TextBlock Text="Zoom" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                  <Slider x:Name="sldZoom" Width="200" Minimum="0.1" Maximum="3"
+                          Value="1" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="txtZoom" Text="100 %" Width="50" Margin="8,0,8,0" VerticalAlignment="Center"/>
+                  <Button x:Name="btnFit" Style="{StaticResource Btn}" Padding="10,3" Content="Fit"/>
+                  <Button x:Name="btn100" Style="{StaticResource Btn}" Padding="10,3" Content="100 %"/>
+                  <TextBlock Text="Ctrl + mouse wheel zooms  -  double-click a box to zoom to the element in Revit"
+                             Foreground="#94A3B8" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                </StackPanel>
+                <ScrollViewer x:Name="scroll" HorizontalScrollBarVisibility="Auto"
+                              VerticalScrollBarVisibility="Auto" Background="#FAFBFD">
+                  <Canvas x:Name="canvas" Background="#FAFBFD"/>
+                </ScrollViewer>
+              </DockPanel>
+            </TabItem>
+            <TabItem Header="  Fix list  ">
+              <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="6">
+                  <TextBlock Text="Sort by" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                  <ComboBox x:Name="cbSort" Width="160"/>
+                  <TextBlock Text="Double-click a row to zoom to the element"
+                             Foreground="#94A3B8" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                </StackPanel>
+                <Border DockPanel.Dock="Top" x:Name="fixHeader" Background="#F1F5F9" Padding="6,5"/>
+                <ListView x:Name="fixList" BorderThickness="0"/>
+              </DockPanel>
+            </TabItem>
+            <TabItem Header="  Issues by room  ">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Margin="6" Foreground="#94A3B8"
+                           Text="Double-click a room to select all of its problem elements in Revit"/>
+                <Border DockPanel.Dock="Top" x:Name="roomHeader" Background="#F1F5F9" Padding="6,5"/>
+                <ListView x:Name="roomList" BorderThickness="0"/>
+              </DockPanel>
+            </TabItem>
+          </TabControl>
+        </Border>
+      </Grid>
+    </Grid>
+
+    <!-- Footer -->
+    <DockPanel Grid.Row="3" Margin="0,10,0,0" LastChildFill="False">
+      <Button x:Name="btnSelectAll" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Select all problem elements"/>
+      <Button x:Name="btnReport" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Report to output window"/>
+      <Button x:Name="btnCsv" DockPanel.Dock="Left" Style="{StaticResource Btn}" Content="Export CSV..."/>
+      <TextBlock x:Name="txtStatus" DockPanel.Dock="Left" VerticalAlignment="Center"
+                 Foreground="#64748B" Margin="8,0,0,0"/>
+      <Button x:Name="btnClose" DockPanel.Dock="Right" Style="{StaticResource Btn}" Margin="0" Content="Close"/>
+      <Button x:Name="btnDraw" DockPanel.Dock="Right" Style="{StaticResource PrimaryBtn}"
+              Content="Create drafting view schematic"/>
+      <CheckBox x:Name="chkSelectAfter" DockPanel.Dock="Right" IsChecked="True"
+                VerticalAlignment="Center" Margin="0,0,12,0"
+                Content="Select problem elements after drawing"/>
+    </DockPanel>
+  </Grid>
+</Window>
+"""
+
+_BRUSHES = {}
+
+
+def brush(hex_value):
+    if hex_value not in _BRUSHES:
+        _BRUSHES[hex_value] = BrushConverter().ConvertFromString(hex_value)
+    return _BRUSHES[hex_value]
+
+
+# kind -> (background, border, title colour, badge text)
+NODE_STYLE = {
+    "panel": ("#EAF1FB", "#1F4E9C", "#1F4E9C", "PANEL"),
+    "circuit": ("#F8FAFC", "#94A3B8", "#334155", "CIRCUIT"),
+    "element": ("#FFFFFF", "#94A3B8", "#1E293B", "ELEMENT"),
+    "group": ("#FFF7E6", "#B7791F", "#7A4B00", "GROUP"),
+}
+ISSUE_STYLE = ("#FFF1F1", "#C00000", "#C00000")
+FIX_COLUMNS = (("Issue", 190), ("Element", 280), ("Room", 190),
+               ("Load", 90), ("Classification", 130), ("Circuit", 130),
+               ("Path", 320))
+ROOM_COLUMNS = (("Room", 320), ("Issues", 80), ("No load", 90),
+                ("No classification", 130), ("Not on circuit", 120))
+SORT_MODES = ("Hierarchy", "Room", "Issue", "Category", "Element")
+
+
+def row_grid(values, columns, colour="#1E293B", bold=False):
+    grid = Grid()
+    for index, (_label, width) in enumerate(columns):
+        column = ColumnDefinition()
+        column.Width = System.Windows.GridLength(width)
+        grid.ColumnDefinitions.Add(column)
+        block = TextBlock()
+        block.Text = u"{}".format(values[index])
+        block.TextTrimming = System.Windows.TextTrimming.CharacterEllipsis
+        block.Margin = Thickness(0, 0, 8, 0)
+        block.Foreground = brush(colour)
+        block.ToolTip = block.Text
+        if bold:
+            block.FontWeight = FontWeights.SemiBold
+        Grid.SetColumn(block, index)
+        grid.Children.Add(block)
+    return grid
+
+
+def node_ids(node):
+    if node is None or node.element is None:
+        return []
+    return [node.element.Id]
+
+
+def issue_ids_below(node):
+    found = []
+    if node.kind == "element" and node.issues:
+        found.append(node.element.Id)
+    for child in node.children:
+        found.extend(issue_ids_below(child))
+    return found
+
+
+def node_search_text(node):
+    parts = [node.title, node.room, node.path, node.class_text,
+             node.load_text, " ".join(node.issues)] + list(node.lines)
+    if node.element is not None:
+        parts.append(str(element_id_value(node.element.Id)))
+    return u" ".join(u"{}".format(part) for part in parts).lower()
+
+
+class PreviewWindow(forms.WPFWindow):
+    def __init__(self, roots, auditor):
+        forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
+        self.roots = roots
+        self.auditor = auditor
+        self.action = None
+        self.issues_only = True
+        self.select_after = True
+        self.current = None
+        self.items = {}           # id(node) -> TreeViewItem
+        self.boxes = {}           # id(node) -> Border
+        self.highlighted = None
+        self.syncing = False
+        try:
+            area = SystemParameters.WorkArea
+            self.Width = min(self.Width, area.Width - 20)
+            self.Height = min(self.Height, area.Height - 20)
+        except Exception:
+            pass
+
+        self.fill_summary()
+        for mode in SORT_MODES:
+            self.cbSort.Items.Add(mode)
+        self.cbSort.SelectedIndex = 0
+        self.fixHeader.Child = row_grid([c[0] for c in FIX_COLUMNS],
+                                        FIX_COLUMNS, "#475569", True)
+        self.roomHeader.Child = row_grid([c[0] for c in ROOM_COLUMNS],
+                                         ROOM_COLUMNS, "#475569", True)
+        self.zoom = ScaleTransform(1.0, 1.0)
+        self.canvas.LayoutTransform = self.zoom
+
+        self.txtSearch.TextChanged += self.on_search
+        self.chkIssuesOnly.Checked += self.on_filter
+        self.chkIssuesOnly.Unchecked += self.on_filter
+        self.tree.SelectedItemChanged += self.on_tree_select
+        self.tree.MouseDoubleClick += self.on_tree_double
+        self.sldZoom.ValueChanged += self.on_zoom
+        self.scroll.PreviewMouseWheel += self.on_wheel
+        self.btnFit.Click += self.on_fit
+        self.btn100.Click += lambda sender, args: self.set_zoom(1.0)
+        self.cbSort.SelectionChanged += lambda sender, args: self.fill_fix()
+        self.fixList.SelectionChanged += self.on_fix_select
+        self.fixList.MouseDoubleClick += self.on_fix_double
+        self.roomList.MouseDoubleClick += self.on_room_double
+        self.btnSelect.Click += self.on_select
+        self.btnZoomTo.Click += self.on_zoom_to
+        self.btnSelectBranch.Click += self.on_select_branch
+        self.btnSelectAll.Click += self.on_select_all
+        self.btnReport.Click += self.on_report
+        self.btnCsv.Click += self.on_csv
+        self.btnDraw.Click += self.on_draw
+        self.btnClose.Click += lambda sender, args: self.Close()
+
+        self.refresh()
+        self.fill_fix()
+        self.fill_rooms()
+        if not auditor.records:
+            self.status(u"No issues found - every element has a load and "
+                        u"a classification.")
+            self.chkIssuesOnly.IsChecked = False
+
+    # ---- summary ----------------------------------------------------------
+    def fill_summary(self):
+        records = self.auditor.records
+        self.txtPanels.Text = str(len(self.auditor.visited_panels))
+        self.txtChecked.Text = str(self.auditor.checked)
+        self.txtIssues.Text = str(len(records))
+        self.txtNoLoad.Text = str(sum(
+            1 for r in records if "NO LOAD" in r["issue"]))
+        self.txtNoClass.Text = str(sum(
+            1 for r in records if "CLASSIFICATION" in r["issue"]))
+        self.txtNotOn.Text = str(sum(
+            1 for r in records if "NOT ON A CIRCUIT" in r["issue"]))
+
+    def status(self, text):
+        self.txtStatus.Text = text
+
+    # ---- tree -------------------------------------------------------------
+    def refresh(self):
+        self.issues_only = self.chkIssuesOnly.IsChecked == True
+        self.build_tree()
+        self.build_canvas()
+
+    def tree_header(self, node):
+        style = NODE_STYLE[node.kind]
+        panel = StackPanel()
+        panel.Orientation = Orientation.Horizontal
+        badge = Border()
+        badge.CornerRadius = CornerRadius(3)
+        badge.Padding = Thickness(4, 0, 4, 0)
+        badge.Margin = Thickness(0, 1, 6, 1)
+        badge.Background = brush(style[0])
+        badge.BorderBrush = brush(style[1])
+        badge.BorderThickness = Thickness(1)
+        badge_text = TextBlock()
+        badge_text.Text = style[3][0]
+        badge_text.FontSize = 10
+        badge_text.FontWeight = FontWeights.Bold
+        badge_text.Foreground = brush(style[2])
+        badge.Child = badge_text
+        panel.Children.Add(badge)
+
+        title = TextBlock()
+        title.Text = node.title
+        title.Foreground = brush(ISSUE_STYLE[2] if node.has_issue
+                                 else style[2])
+        if node.kind in ("panel", "group") or node.has_issue:
+            title.FontWeight = FontWeights.SemiBold
+        panel.Children.Add(title)
+
+        if node.kind == "element":
+            room = TextBlock()
+            room.Text = u"   " + node.room
+            room.Foreground = brush("#64748B")
+            panel.Children.Add(room)
+        elif node.kind == "circuit" and node.lines:
+            name = TextBlock()
+            name.Text = u"   " + node.lines[0]
+            name.Foreground = brush("#64748B")
+            panel.Children.Add(name)
+
+        chip_text = None
+        if node.has_issue:
+            chip_text = u" + ".join(node.issues)
+        elif node.issue_below:
+            chip_text = u"{} below".format(node.issue_below)
+        if chip_text:
+            chip = Border()
+            chip.CornerRadius = CornerRadius(8)
+            chip.Padding = Thickness(6, 0, 6, 0)
+            chip.Margin = Thickness(8, 1, 0, 1)
+            chip.Background = brush("#C00000" if node.has_issue
+                                    else "#FDE7E7")
+            text = TextBlock()
+            text.Text = chip_text
+            text.FontSize = 10
+            text.Foreground = brush("#FFFFFF" if node.has_issue
+                                    else "#B91C1C")
+            chip.Child = text
+            panel.Children.Add(chip)
+        return panel
+
+    def build_item(self, node, query, forced, depth):
+        """Returns a TreeViewItem, or None when the node is filtered out."""
+        if not shows(node, self.issues_only):
+            return None
+        matched = forced or (not query) or (query in node_search_text(node))
+        child_items = []
+        for child in visible_children(node, self.issues_only):
+            item = self.build_item(child, query, matched and bool(query)
+                                   or forced, depth + 1)
+            if item is not None:
+                child_items.append(item)
+        if not matched and not child_items:
+            return None
+        item = TreeViewItem()
+        item.Header = self.tree_header(node)
+        item.Tag = node
+        for child_item in child_items:
+            item.Items.Add(child_item)
+        if query:
+            item.IsExpanded = bool(child_items) and not forced
+        else:
+            item.IsExpanded = depth < 1 or (node.issue_below > 0
+                                            and depth < 3)
+        self.items[id(node)] = item
+        return item
+
+    def build_tree(self):
+        self.items = {}
+        self.tree.Items.Clear()
+        query = (self.txtSearch.Text or u"").strip().lower()
+        count = 0
+        for root in self.roots:
+            item = self.build_item(root, query, False, 0)
+            if item is not None:
+                self.tree.Items.Add(item)
+                count += 1
+        if count == 0:
+            empty = TreeViewItem()
+            empty.Header = (u"No match" if query
+                            else u"No issues - nothing to show")
+            empty.Foreground = brush("#94A3B8")
+            self.tree.Items.Add(empty)
+
+    # ---- schematic preview -----------------------------------------------
+    def build_canvas(self):
+        self.canvas.Children.Clear()
+        self.boxes = {}
+        self.highlighted = None
+        shown = visible_roots(self.roots, self.issues_only)
+        total = sum(count_visible(root, self.issues_only) for root in shown)
+        if total > PREVIEW_LIMIT:
+            note = TextBlock()
+            note.Text = (u"{} boxes - too many to preview. Tick 'Show only "
+                         u"branches with issues' or audit fewer panels."
+                         .format(total))
+            note.Foreground = brush("#64748B")
+            note.Margin = Thickness(20)
+            self.canvas.Children.Add(note)
+            self.canvas.Width = 600
+            self.canvas.Height = 100
+            return
+        shown, width, height = layout_all(self.roots, self.issues_only)
+        margin = 4.0
+        self.canvas.Width = (width + 2 * margin) * PX_PER_MM
+        self.canvas.Height = (height + 2 * margin) * PX_PER_MM
+        for root in shown:
+            self.draw_box(root, margin)
+
+    def px(self, value_mm, margin):
+        return (value_mm + margin) * PX_PER_MM
+
+    def add_line(self, x1, y1, x2, y2, colour, margin):
+        line = WpfLine()
+        line.X1 = self.px(x1, margin)
+        line.Y1 = self.px(y1, margin)
+        line.X2 = self.px(x2, margin)
+        line.Y2 = self.px(y2, margin)
+        line.Stroke = brush(colour)
+        line.StrokeThickness = 1.3
+        self.canvas.Children.Add(line)
+
+    def draw_box(self, node, margin):
+        style = NODE_STYLE[node.kind]
+        background, border_colour, title_colour = (
+            ISSUE_STYLE if node.has_issue else style[:3])
+        box = Border()
+        box.Width = BOX_W_MM * PX_PER_MM
+        box.Height = node.h * PX_PER_MM
+        box.Background = brush(background)
+        box.BorderBrush = brush(border_colour)
+        box.BorderThickness = Thickness(2.0 if node.has_issue
+                                        or node.kind == "panel" else 1.0)
+        box.CornerRadius = CornerRadius(3)
+        box.Cursor = Cursors.Hand
+        box.Tag = (border_colour, box.BorderThickness)
+        text = TextBlock()
+        text.Margin = Thickness(BOX_PAD_MM * PX_PER_MM - 1,
+                                BOX_PAD_MM * PX_PER_MM - 2, 2, 0)
+        text.FontSize = TEXT_MM * PX_PER_MM * 1.3
+        text.LineHeight = LINE_PITCH_MM * PX_PER_MM
+        text.LineStackingStrategy = \
+            System.Windows.LineStackingStrategy.BlockLineHeight
+        text.TextWrapping = TextWrapping.NoWrap
+        title = Run(node.title)
+        title.FontWeight = FontWeights.Bold
+        title.Foreground = brush(title_colour)
+        text.Inlines.Add(title)
+        for line_text in node.lines:
+            text.Inlines.Add(LineBreak())
+            run = Run(line_text)
+            if line_text.startswith("!!"):
+                run.Foreground = brush("#C00000")
+                run.FontWeight = FontWeights.Bold
+            else:
+                run.Foreground = brush("#334155")
+            text.Inlines.Add(run)
+        box.Child = text
+        box.ToolTip = u"\n".join([node.title] + list(node.lines)
+                                 + ([u"Path: " + node.path]
+                                    if node.path else []))
+        box.MouseLeftButtonDown += self.box_handler(node)
+        Canvas.SetLeft(box, self.px(node.x, margin))
+        Canvas.SetTop(box, self.px(node.y, margin))
+        self.canvas.Children.Add(box)
+        self.boxes[id(node)] = box
+
+        if node.visible:
+            bus_x = node.x + BOX_W_MM + (COL_PITCH_MM - BOX_W_MM) / 2.0
+            parent_y = anchor_y(node)
+            last_y = anchor_y(node.visible[-1])
+            hot = node.issue_below > 0
+            colour = "#E57373" if hot else "#94A3B8"
+            self.add_line(node.x + BOX_W_MM, parent_y, bus_x, parent_y,
+                          colour, margin)
+            self.add_line(bus_x, parent_y, bus_x, last_y, colour, margin)
+            for child in node.visible:
+                child_hot = child.has_issue or child.issue_below > 0
+                self.add_line(bus_x, anchor_y(child), child.x,
+                              anchor_y(child),
+                              "#E57373" if child_hot else "#94A3B8", margin)
+                self.draw_box(child, margin)
+
+    def box_handler(self, node):
+        def handler(sender, args):
+            self.select_node(node, from_canvas=True)
+            if args.ClickCount == 2:
+                self.zoom_to(node_ids(node))
+        return handler
+
+    def highlight(self, node, scroll_into_view):
+        if self.highlighted is not None:
+            colour, thickness = self.highlighted.Tag
+            self.highlighted.BorderBrush = brush(colour)
+            self.highlighted.BorderThickness = thickness
+            self.highlighted = None
+        box = self.boxes.get(id(node)) if node is not None else None
+        if box is None:
+            return
+        box.BorderBrush = brush("#F59E0B")
+        box.BorderThickness = Thickness(3.5)
+        self.highlighted = box
+        if scroll_into_view:
+            box.BringIntoView()
+
+    def set_zoom(self, value):
+        self.sldZoom.Value = max(self.sldZoom.Minimum,
+                                 min(self.sldZoom.Maximum, value))
+
+    def on_zoom(self, sender, args):
+        self.zoom.ScaleX = self.sldZoom.Value
+        self.zoom.ScaleY = self.sldZoom.Value
+        self.txtZoom.Text = u"{:.0f} %".format(self.sldZoom.Value * 100)
+
+    def on_fit(self, sender, args):
+        if not self.canvas.Width or not self.canvas.Height:
+            return
+        width = max(self.scroll.ViewportWidth - 10, 50)
+        height = max(self.scroll.ViewportHeight - 10, 50)
+        self.set_zoom(min(width / self.canvas.Width,
+                          height / self.canvas.Height, 1.5))
+
+    def on_wheel(self, sender, args):
+        if ((Keyboard.Modifiers & ModifierKeys.Control)
+                == ModifierKeys.Control):
+            step = 1.1 if args.Delta > 0 else 1 / 1.1
+            self.set_zoom(self.sldZoom.Value * step)
+            args.Handled = True
+
+    # ---- selection / details ---------------------------------------------
+    def select_node(self, node, from_canvas=False):
+        item = self.items.get(id(node))
+        if item is not None:
+            parent = item.Parent
+            while isinstance(parent, TreeViewItem):
+                parent.IsExpanded = True
+                parent = parent.Parent
+            self.syncing = from_canvas
+            item.IsSelected = True
+            item.BringIntoView()
+            self.syncing = False
+        self.show_details(node)
+        self.highlight(node, not from_canvas)
+
+    def on_tree_select(self, sender, args):
+        item = self.tree.SelectedItem
+        node = getattr(item, "Tag", None) if item is not None else None
+        if not isinstance(node, Node):
+            return
+        self.show_details(node)
+        if not self.syncing:
+            self.highlight(node, True)
+
+    def on_tree_double(self, sender, args):
+        item = self.tree.SelectedItem
+        node = getattr(item, "Tag", None) if item is not None else None
+        if isinstance(node, Node):
+            self.zoom_to(node_ids(node))
+            args.Handled = True
+
+    def show_details(self, node):
+        self.current = node
+        style = NODE_STYLE[node.kind]
+        self.detKind.Text = style[3]
+        self.detKindBadge.Background = brush(
+            ISSUE_STYLE[0] if node.has_issue else style[0])
+        self.detKind.Foreground = brush(
+            ISSUE_STYLE[2] if node.has_issue else style[2])
+        self.detTitle.Text = node.title
+        self.detRoom.Text = node.room or u"-"
+        self.detPath.Text = node.path or u"-"
+        self.detLoad.Text = node.load_text or u"-"
+        self.detClass.Text = node.class_text or u"-"
+        if node.element is not None:
+            self.detId.Text = u"{}  ({})".format(
+                element_id_value(node.element.Id),
+                category_name(node.element) or node.kind)
+        else:
+            self.detId.Text = u"-"
+        if node.issues:
+            self.detIssue.Text = u" + ".join(node.issues)
+        elif node.issue_below:
+            self.detIssue.Text = u"{} element issue(s) below".format(
+                node.issue_below)
+        else:
+            self.detIssue.Text = u"None"
+        self.btnSelect.IsEnabled = node.element is not None
+        self.btnZoomTo.IsEnabled = node.element is not None
+        self.btnSelectBranch.IsEnabled = node.issue_below > 0 \
+            or node.has_issue
+
+    # ---- fix list / rooms --------------------------------------------------
+    def sorted_records(self):
+        records = list(self.auditor.records)
+        mode = self.cbSort.SelectedItem or "Hierarchy"
+        if mode == "Room":
+            records.sort(key=lambda r: natural_key(r["room"]))
+        elif mode == "Issue":
+            records.sort(key=lambda r: r["issue"])
+        elif mode == "Category":
+            records.sort(key=lambda r: (r["category"], natural_key(r["name"])))
+        elif mode == "Element":
+            records.sort(key=lambda r: natural_key(r["name"]))
+        return records
+
+    def fill_fix(self):
+        self.fixList.Items.Clear()
+        for record in self.sorted_records():
+            item = ListViewItem()
+            item.Content = row_grid(
+                [record["issue"], record["name"], record["room"],
+                 record["load"], record["classification"],
+                 record["circuit"], record["path"]], FIX_COLUMNS)
+            item.Tag = record
+            self.fixList.Items.Add(item)
+
+    def fill_rooms(self):
+        self.roomList.Items.Clear()
+        per_room = {}
+        for record in self.auditor.records:
+            per_room.setdefault(record["room"], []).append(record)
+        for room in sorted(per_room, key=natural_key):
+            group = per_room[room]
+            item = ListViewItem()
+            item.Content = row_grid([
+                room, len(group),
+                sum(1 for r in group if "NO LOAD" in r["issue"]),
+                sum(1 for r in group if "CLASSIFICATION" in r["issue"]),
+                sum(1 for r in group if "NOT ON A CIRCUIT" in r["issue"]),
+            ], ROOM_COLUMNS)
+            item.Tag = group
+            self.roomList.Items.Add(item)
+
+    def on_fix_select(self, sender, args):
+        item = self.fixList.SelectedItem
+        if item is not None:
+            self.select_node(item.Tag["node"])
+
+    def on_fix_double(self, sender, args):
+        item = self.fixList.SelectedItem
+        if item is not None:
+            self.zoom_to(node_ids(item.Tag["node"]))
+
+    def on_room_double(self, sender, args):
+        item = self.roomList.SelectedItem
+        if item is not None:
+            ids = [record["node"].element.Id for record in item.Tag]
+            self.select_ids(ids, u"room")
+
+    # ---- Revit actions ----------------------------------------------------
+    def select_ids(self, ids, what=u"element"):
+        if not ids:
+            return
+        try:
+            uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
+            self.status(u"{} {}(s) selected in Revit.".format(
+                len(ids), u"element" if what == u"room" else what))
+        except Exception as error:
+            self.status(u"Could not select: {}".format(error))
+
+    def zoom_to(self, ids):
+        if not ids:
+            return
+        try:
+            uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
+            uidoc.ShowElements(List[DB.ElementId](ids))
+            self.status(u"Zoomed to element {}.".format(
+                u", ".join(str(element_id_value(i)) for i in ids)))
+        except Exception as error:
+            self.status(u"Could not zoom: {}".format(error))
+
+    def on_select(self, sender, args):
+        self.select_ids(node_ids(self.current))
+
+    def on_zoom_to(self, sender, args):
+        self.zoom_to(node_ids(self.current))
+
+    def on_select_branch(self, sender, args):
+        if self.current is not None:
+            self.select_ids(issue_ids_below(self.current), u"problem element")
+
+    def on_select_all(self, sender, args):
+        self.select_ids([record["node"].element.Id
+                         for record in self.auditor.records],
+                        u"problem element")
+
+    def on_report(self, sender, args):
+        report(self.roots, self.auditor, self.issues_only)
+        self.status(u"Report written to the pyRevit output window.")
+
+    def on_csv(self, sender, args):
+        if not self.auditor.records:
+            self.status(u"Nothing to export - no issues.")
+            return
+        path = export_csv(self.auditor.records)
+        if path:
+            self.status(u"CSV saved: {}".format(path))
+
+    def on_search(self, sender, args):
+        self.txtSearchHint.Visibility = (
+            System.Windows.Visibility.Collapsed if self.txtSearch.Text
+            else System.Windows.Visibility.Visible)
+        self.build_tree()
+
+    def on_filter(self, sender, args):
+        self.refresh()
+
+    def on_draw(self, sender, args):
+        self.issues_only = self.chkIssuesOnly.IsChecked == True
+        self.select_after = self.chkSelectAfter.IsChecked == True
+        self.action = "draw"
+        self.Close()
 
 
 # =============================================================================
@@ -1141,43 +2049,30 @@ def main():
             group = auditor.unconnected_node()
             if group is not None:
                 nodes.append(group)
+    for node in nodes:
+        annotate(node)
 
-    report(nodes, auditor, options)
+    preview = PreviewWindow(nodes, auditor)
+    preview.ShowDialog()
+    if preview.action != "draw":
+        return
 
-    if options["csv"] and auditor.records:
-        path = export_csv(auditor.records)
-        if path:
-            output.print_md("CSV saved: `{}`".format(path))
-
-    view = None
-    if options["draw"]:
-        draw_nodes = nodes
-        if options["draw_issues_only"]:
-            draw_nodes = [node for node in nodes if prune(node)]
-        if not draw_nodes:
-            output.print_md("_Schematic not drawn - there are no issues._")
-        else:
-            total = sum(count_nodes(node) for node in draw_nodes)
-            if total <= LARGE_SCHEMATIC or forms.alert(
-                    "The schematic has {} boxes and may take a while to "
-                    "draw. Continue?".format(total), title=TITLE,
-                    yes=True, no=True):
-                view = draw_schematic(draw_nodes, auditor)
-                if view is not None:
-                    output.print_md(
-                        "## Schematic\nDrafting view created: {}".format(
-                            output.linkify(view.Id, view.Name)))
-
-    if options["select"] and auditor.records:
-        ids = List[DB.ElementId](
-            [record["node"].element.Id for record in auditor.records])
-        output.print_md("Problem elements: {}".format(output.linkify(
-            ids, "select all {} in the model".format(len(ids)))))
-
+    issues_only = preview.issues_only
+    if not visible_roots(nodes, issues_only):
+        forms.alert("Nothing to draw - there are no issues.", title=TITLE)
+        return
+    total = sum(count_visible(node, issues_only)
+                for node in visible_roots(nodes, issues_only))
+    if total > LARGE_SCHEMATIC and not forms.alert(
+            "The schematic has {} boxes and may take a while to draw. "
+            "Continue?".format(total), title=TITLE, yes=True, no=True):
+        return
+    view = draw_schematic(nodes, auditor, issues_only)
     if view is not None:
         uidoc.ActiveView = view
-    if options["select"] and auditor.records:
-        uidoc.Selection.SetElementIds(ids)
+        if auditor.records and preview.select_after:
+            uidoc.Selection.SetElementIds(List[DB.ElementId](
+                [record["node"].element.Id for record in auditor.records]))
 
 
 main()
