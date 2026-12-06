@@ -709,6 +709,14 @@ NONE_CLASS = u"<no classification>"
 KINDS = ((None, u"All fixtures"), (u"Instance", u"Instance parameter"),
          (u"Type", u"Type parameter"), (u"Missing", u"No parameter"))
 _TYPE_PARAMS = {}               # type id -> [(name, value)]
+CLASS_NAMES = set()             # lower-case names of project classifications
+
+
+def refresh_class_names():
+    CLASS_NAMES.clear()
+    for item in DB.FilteredElementCollector(doc).OfClass(
+            ElectricalLoadClassification):
+        CLASS_NAMES.add(item.Name.strip().lower())
 
 
 def other_class_parameters(holder):
@@ -720,12 +728,23 @@ def other_class_parameters(holder):
             name = parameter.Definition.Name or u""
         except Exception:
             continue
-        lowered = name.lower()
-        if not any(word in lowered for word in OTHER_PARAM_WORDS):
-            continue
         if JAC_PARAM_PATTERN.match(name):
             continue
-        found.append((name, parameter_text(parameter)))
+        lowered = name.lower()
+        if any(word in lowered for word in OTHER_PARAM_WORDS):
+            found.append((name, parameter_text(parameter)))
+            continue
+        # Any other text / classification parameter whose value is the name
+        # of a load classification in the project (whatever it is called).
+        try:
+            storage = parameter.StorageType
+        except Exception:
+            continue
+        if storage not in (DB.StorageType.String, DB.StorageType.ElementId):
+            continue
+        value = parameter_text(parameter)
+        if value and value.lower() in CLASS_NAMES:
+            found.append((name, value))
     found.sort(key=lambda pair: natural_key(pair[0]))
     return found
 
@@ -824,6 +843,8 @@ class Item(object):
 
 
 def collect_items(category_names):
+    refresh_class_names()
+    _TYPE_PARAMS.clear()
     finder = RoomFinder(doc)
     elements = []
     for name in category_names:
@@ -1651,10 +1672,16 @@ XAML = u"""
             <Border Grid.Column="0" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1"
                     CornerRadius="8" Padding="8" Margin="0,0,10,0">
               <DockPanel>
-                <TextBlock DockPanel.Dock="Top" Text="Current value in the parameter"
-                           FontWeight="SemiBold" Foreground="#334155" Margin="2,0,0,6"/>
+                <TextBlock DockPanel.Dock="Top" Text="Load classifications found"
+                           FontWeight="SemiBold" Foreground="#334155" Margin="2,0,0,4"/>
+                <StackPanel DockPanel.Dock="Top" Margin="2,0,0,6">
+                  <RadioButton x:Name="rbAll" GroupName="mode" IsChecked="True" Margin="0,0,0,3"
+                               Content="In ANY parameter (all names + connector)"/>
+                  <RadioButton x:Name="rbJac" GroupName="mode"
+                               Content="Only in the JAC_EL parameter"/>
+                </StackPanel>
                 <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="2,6,0,0"
-                           Text="Red = empty / not JAC_EL.  Click a value to list only those fixtures."/>
+                           Text="Red = empty / not JAC_EL.  Click a value to list the fixtures that have it (a fixture with values in several parameters appears under each)."/>
                 <ListBox x:Name="groupList" BorderThickness="0" Background="Transparent" FontSize="13"/>
               </DockPanel>
             </Border>
@@ -1932,6 +1959,8 @@ class FixWindow(forms.WPFWindow):
         self.btnFixParam.Click += self.on_fix_param
         self.btnNewClass.Click += self.on_new_class
         self.btnApply.Click += self.on_apply
+        self.rbAll.Checked += self.on_mode
+        self.rbJac.Checked += self.on_mode
         self.btnSelectAll.Click += self.on_select_all
         self.btnSelectNone.Click += self.on_select_none
         self.btnZoom.Click += self.on_zoom
@@ -2079,8 +2108,8 @@ class FixWindow(forms.WPFWindow):
         self.filtered = [i for i in self.items if ok(i)]
         counts = {}
         for item in self.filtered:
-            key = item.value or EMPTY
-            counts[key] = counts.get(key, 0) + 1
+            for key in self.group_keys(item):
+                counts[key] = counts.get(key, 0) + 1
         ordered = sorted(counts, key=lambda v: (
             v != EMPTY, is_approved_class(v), natural_key(v)))
         self.filling = True
@@ -2108,6 +2137,24 @@ class FixWindow(forms.WPFWindow):
         self.fill_list()
         self.fill_param_state()
 
+    def group_keys(self, item):
+        """Groups a fixture is listed under (left panel)."""
+        if self.rbJac.IsChecked == True:
+            return [item.value or EMPTY]
+        keys = set()
+        if item.value:
+            keys.add(item.value)
+        keys.update(item.connector_names)
+        keys.update(v for _n, _k, v in item.others if v)
+        return list(keys) or [EMPTY]
+
+    @safe
+    def on_mode(self, sender, args):
+        if not getattr(self, "items", None):
+            return
+        self.group = None
+        self.refresh()
+
     @staticmethod
     def group_item(label, count, color):
         block = TextBlock()
@@ -2133,7 +2180,7 @@ class FixWindow(forms.WPFWindow):
             self.listed = [i for i in self.filtered if i.change]
         else:
             self.listed = [i for i in self.filtered
-                           if (i.value or EMPTY) == self.group]
+                           if self.group in self.group_keys(i)]
         self.syncing = True
         try:
             shown = self.listed[:ROW_LIMIT]
