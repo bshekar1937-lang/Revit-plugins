@@ -38,7 +38,14 @@ __doc__ = (
 #   6. Optional: elements with a power connector that are NOT on any circuit
 #      are listed in their own group, sorted by room.
 #
-# Preview panel (opens after the audit, before anything is drawn)
+# Preview panel - MODELESS: it stays open while you keep working in Revit
+# (select, edit, run other commands). Every model action from the panel
+# (select, zoom, write comments, bulk fix, draw, re-run) is queued through
+# a Revit ExternalEvent and runs as soon as Revit is idle - finish or Esc
+# out of any running command first. "Re-run audit" reads the model again
+# after your manual fixes; "Find Revit selection" locates the element you
+# picked in Revit in the tree and schematic.
+#
 #   - Summary cards: panels, elements checked, issues, no load, no
 #     classification, not on a circuit.
 #   - Hierarchy tree with search box and "show only branches with issues";
@@ -137,11 +144,15 @@ __doc__ = (
 # Revit versions: 2023, 2024, 2025, 2026, 2027 (pyRevit, IronPython engine).
 # =============================================================================
 
+# Keeps this script's engine alive after it returns, so the MODELESS
+# preview panel (and its Revit actions) keep working while you use Revit.
+__persistentengine__ = True
+
 import codecs
 import datetime
 import re
 
-from Autodesk.Revit import DB
+from Autodesk.Revit import DB, UI
 from Autodesk.Revit.DB.Electrical import (
     ElectricalLoadClassification, ElectricalSystem, ElectricalSystemType
 )
@@ -1722,7 +1733,10 @@ PREVIEW_XAML = u"""
             <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0,0,0">
               <Button x:Name="btnSelect" Style="{StaticResource Btn}" Margin="0,0,0,6" Content="Select in model"/>
               <Button x:Name="btnZoomTo" Style="{StaticResource Btn}" Margin="0,0,0,6" Content="Zoom to element"/>
-              <Button x:Name="btnSelectBranch" Style="{StaticResource Btn}" Margin="0" Content="Select issues below"/>
+              <Button x:Name="btnSelectBranch" Style="{StaticResource Btn}" Margin="0,0,0,6" Content="Select issues below"/>
+              <Button x:Name="btnFromRevit" Style="{StaticResource Btn}" Margin="0"
+                      Content="Find Revit selection"
+                      ToolTip="Select an element in Revit, then click to find it in the tree and schematic"/>
             </StackPanel>
           </Grid>
         </Border>
@@ -1813,6 +1827,9 @@ PREVIEW_XAML = u"""
       <TextBlock x:Name="txtStatus" DockPanel.Dock="Left" VerticalAlignment="Center"
                  Foreground="#64748B" Margin="8,0,0,0"/>
       <Button x:Name="btnClose" DockPanel.Dock="Right" Style="{StaticResource Btn}" Margin="0" Content="Close"/>
+      <Button x:Name="btnRerun" DockPanel.Dock="Right" Style="{StaticResource Btn}"
+              Content="Re-run audit"
+              ToolTip="Read the model again after changes made in Revit"/>
       <Button x:Name="btnDraw" DockPanel.Dock="Right" Style="{StaticResource PrimaryBtn}"
               Content="Create drafting view schematic"/>
       <CheckBox x:Name="chkSelectAfter" DockPanel.Dock="Right" IsChecked="True"
@@ -1994,13 +2011,60 @@ def remove_comments(nodes, prefix):
     return removed, failed
 
 
+class RevitActionHandler(UI.IExternalEventHandler):
+    """Runs queued work inside Revit's API context. The modeless panel may
+    not touch the model directly; it queues a function and raises the event,
+    and Revit calls Execute() as soon as it is idle."""
+
+    def __init__(self):
+        self.queue = []
+
+    def Execute(self, uiapp):
+        while self.queue:
+            work, on_error = self.queue.pop(0)
+            try:
+                active = uiapp.ActiveUIDocument
+                if active is None or not active.Document.Equals(doc):
+                    raise Exception(u"switch back to the model '{}' - the "
+                                    u"panel works on that model".format(
+                                        doc.Title))
+                work(active)
+            except Exception as error:
+                on_error(error)
+
+    def GetName(self):
+        return TITLE
+
+
+class _NoProgressBar(object):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def update_progress(self, *args):
+        pass
+
+
+def progress_bar(title):
+    try:
+        return forms.ProgressBar(title=title)
+    except Exception:
+        return _NoProgressBar()
+
+
 class PreviewWindow(forms.WPFWindow):
-    def __init__(self, roots, auditor, message=u""):
+    def __init__(self, roots, auditor, panels, options, message=u""):
         forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
-        self.fix_plan = None
+        self.panels = panels          # audited panels (for re-runs)
+        self.options = options
         self.roots = roots
         self.auditor = auditor
-        self.action = None
+        self.loading = True
+        # Created here, inside the script's API context, as Revit requires.
+        self.handler = RevitActionHandler()
+        self.revit_event = UI.ExternalEvent.Create(self.handler)
         self.issues_only = True
         self.select_after = True
         self.current = None
@@ -2047,6 +2111,8 @@ class PreviewWindow(forms.WPFWindow):
         self.btnCsv.Click += self.on_csv
         self.btnDraw.Click += self.on_draw
         self.btnBulkFix.Click += self.on_bulk_fix
+        self.btnRerun.Click += self.on_rerun
+        self.btnFromRevit.Click += self.on_from_revit
         self.btnClose.Click += lambda sender, args: self.Close()
 
         for scope in COMMENT_SCOPES:
@@ -2062,15 +2128,6 @@ class PreviewWindow(forms.WPFWindow):
         self.btnWriteComments.Click += self.on_write_comments
         self.btnRemoveComments.Click += self.on_remove_comments
 
-        self.level_names = [None]
-        self.fill_levels()
-        self.fill_category_filter()
-        self.fill_issue_filter()
-        self.fill_summary()
-        self.refresh()
-        self.fill_fix()
-        self.fill_rooms()
-        self.on_comment_preview(None, None)
         self.cbLevel.SelectionChanged += self.on_level
         self.cbIssue.SelectionChanged += self.on_issue
         self.cbCategory.SelectionChanged += self.on_category
@@ -2082,13 +2139,82 @@ class PreviewWindow(forms.WPFWindow):
         for index, card in enumerate(self.cards):
             card.MouseLeftButtonUp += self.card_handler(index)
         self.btnClearFilter.Click += self.on_clear_filter
+        self.load_data(roots, auditor, message)
+
+    def load_data(self, roots, auditor, message=u""):
+        """Fills the panel - first time and after every re-run."""
+        self.loading = True
+        try:
+            self.roots = roots
+            self.auditor = auditor
+            self.current = None
+            for node in roots:
+                annotate(node)
+            self.level_names = [None]
+            self.fill_levels()
+            self.fill_category_filter()
+            self.fill_issue_filter()
+        finally:
+            self.loading = False
         self.mark_card()
+        self.fill_summary()
+        self.refresh()
+        self.fill_fix()
+        self.fill_rooms()
+        self.on_comment_preview(None, None)
         if not auditor.records:
             self.status(u"No issues found - every element has a load and "
                         u"a classification.")
-            self.chkIssuesOnly.IsChecked = False
         if message:
             self.status(message)
+
+    # ---- Revit actions (modeless: always through the external event) ------
+    def run_in_revit(self, work, busy_text):
+        """Queues work(uidoc) to run inside Revit's API context."""
+        self.handler.queue.append((work, self.on_revit_error))
+        self.status(busy_text + u"  (runs when Revit is idle - finish any "
+                                u"command you are in)")
+        self.revit_event.Raise()
+
+    def on_revit_error(self, error):
+        self.status(u"Revit action failed: {}".format(error))
+
+    def on_rerun(self, sender, args):
+        def work(active_uidoc):
+            nodes, auditor = run_audit(self.panels, self.options)
+            self.load_data(nodes, auditor, u"Audit re-run at {} - {} "
+                           u"problem element(s).".format(
+                               datetime.datetime.now().strftime("%H:%M"),
+                               len(auditor.records)))
+        self.run_in_revit(work, u"Re-running the audit...")
+
+    def on_from_revit(self, sender, args):
+        """Finds the element selected in Revit in the tree / schematic."""
+        def work(active_uidoc):
+            ids = set(element_id_value(i) for i in
+                      active_uidoc.Selection.GetElementIds())
+            if not ids:
+                self.status(u"Nothing is selected in Revit.")
+                return
+            found = []
+
+            def walk(node):
+                if (node.element is not None
+                        and element_id_value(node.element.Id) in ids):
+                    found.append(node)
+                for child in node.children:
+                    walk(child)
+
+            for root in self.roots:
+                walk(root)
+            if not found:
+                self.status(u"The Revit selection is not in this audit "
+                            u"(re-run the audit if it was just added).")
+                return
+            self.select_node(found[0])
+            self.status(u"Found {} of {} selected element(s) in the audit."
+                        .format(len(found), len(ids)))
+        self.run_in_revit(work, u"Reading the Revit selection...")
 
     # ---- summary ----------------------------------------------------------
     def fill_summary(self):
@@ -2113,6 +2239,7 @@ class PreviewWindow(forms.WPFWindow):
         return level_records(self.auditor.records)
 
     def fill_levels(self):
+        self.cbLevel.Items.Clear()
         found = levels_in(self.roots)
         self.level_names = [None]
         total_fixtures = sum(entry[0] for entry in found.values())
@@ -2159,6 +2286,8 @@ class PreviewWindow(forms.WPFWindow):
         self.cbIssue.SelectedIndex = 0
 
     def refresh_filtered(self):
+        if self.loading:
+            return
         if hasattr(self, "cards"):
             self.mark_card()
         self.fill_summary()
@@ -2171,6 +2300,8 @@ class PreviewWindow(forms.WPFWindow):
             filter_label(), len(self.records())))
 
     def on_level(self, sender, args):
+        if self.loading:
+            return
         index = max(self.cbLevel.SelectedIndex, 0)
         set_level_filter(self.roots, self.level_names[index])
         self.fill_category_filter()
@@ -2199,13 +2330,14 @@ class PreviewWindow(forms.WPFWindow):
         self.updating_category = False
 
     def on_category(self, sender, args):
-        if getattr(self, "updating_category", False):
+        if self.loading or getattr(self, "updating_category", False):
             return
         index = max(self.cbCategory.SelectedIndex, 0)
         set_category_filter(self.roots, self.category_names[index])
         self.refresh_filtered()
 
     def fill_issue_filter(self):
+        self.cbIssue.Items.Clear()
         selected = 0
         for index, (flag, _label) in enumerate(ISSUE_FILTERS):
             self.cbIssue.Items.Add(ComboBoxItem())
@@ -2227,7 +2359,7 @@ class PreviewWindow(forms.WPFWindow):
 
     def on_issue(self, sender, args):
         index = self.cbIssue.SelectedIndex
-        if index < 0:
+        if self.loading or index < 0:
             return
         set_issue_filter(self.roots, ISSUE_FILTERS[index][0])
         self.refresh_filtered()
@@ -2628,23 +2760,26 @@ class PreviewWindow(forms.WPFWindow):
     def select_ids(self, ids, what=u"element"):
         if not ids:
             return
-        try:
-            uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
+        ids = list(ids)
+
+        def work(active_uidoc):
+            active_uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
             self.status(u"{} {}(s) selected in Revit.".format(
                 len(ids), u"element" if what == u"room" else what))
-        except Exception as error:
-            self.status(u"Could not select: {}".format(error))
+        self.run_in_revit(work, u"Selecting {} element(s)...".format(
+            len(ids)))
 
     def zoom_to(self, ids):
         if not ids:
             return
-        try:
-            uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
-            uidoc.ShowElements(List[DB.ElementId](ids))
+        ids = list(ids)
+
+        def work(active_uidoc):
+            active_uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
+            active_uidoc.ShowElements(List[DB.ElementId](ids))
             self.status(u"Zoomed to element {}.".format(
                 u", ".join(str(element_id_value(i)) for i in ids)))
-        except Exception as error:
-            self.status(u"Could not zoom: {}".format(error))
+        self.run_in_revit(work, u"Zooming...")
 
     def on_select(self, sender, args):
         self.select_ids(node_ids(self.current))
@@ -2736,11 +2871,13 @@ class PreviewWindow(forms.WPFWindow):
                     len(targets), render_comment(template, targets[0]),
                     mode), title=TITLE, yes=True, no=True):
             return
-        written, failed = write_comments(targets, template, mode)
-        self.after_comment_change(targets)
-        self.status(u"Comments written on {} fixture(s){}.".format(
-            written, u", {} read-only / failed".format(failed)
-            if failed else u""))
+        def work(active_uidoc):
+            written, failed = write_comments(targets, template, mode)
+            self.after_comment_change(targets)
+            self.status(u"Comments written on {} fixture(s){}.".format(
+                written, u", {} read-only / failed".format(failed)
+                if failed else u""))
+        self.run_in_revit(work, u"Writing comments...")
 
     def on_remove_comments(self, sender, args):
         template = (self.txtCommentTemplate.Text or u"").strip()
@@ -2760,10 +2897,12 @@ class PreviewWindow(forms.WPFWindow):
                 u"Other comment text is kept.".format(prefix, len(hits)),
                 title=TITLE, yes=True, no=True):
             return
-        removed, failed = remove_comments(hits, prefix)
-        self.after_comment_change(hits)
-        self.status(u"Audit notes removed from {} fixture(s){}.".format(
-            removed, u", {} failed".format(failed) if failed else u""))
+        def work(active_uidoc):
+            removed, failed = remove_comments(hits, prefix)
+            self.after_comment_change(hits)
+            self.status(u"Audit notes removed from {} fixture(s){}.".format(
+                removed, u", {} failed".format(failed) if failed else u""))
+        self.run_in_revit(work, u"Removing audit notes...")
 
     def on_bulk_fix(self, sender, args):
         load_issues = [record["node"] for record in self.records()
@@ -2782,16 +2921,50 @@ class PreviewWindow(forms.WPFWindow):
         default = 2 if selected else (1 if below else 0)
         window = BulkFixWindow(scopes, default)
         window.ShowDialog()
-        if window.plan:
-            self.fix_plan = window.plan
-            self.action = "fix"
-            self.Close()
+        if not window.plan:
+            return
+        plan = window.plan
+
+        def work(active_uidoc):
+            summary, results = apply_bulk_fix(plan)
+            output.print_md("## Bulk load fix")
+            output.print_md(summary)
+            for line in results:
+                output.print_md(u"- `{}`".format(line))
+            failed = sum(1 for line in results if line.startswith("FAILED"))
+            nodes, auditor = run_audit(self.panels, self.options)
+            self.load_data(nodes, auditor, summary + (
+                u"  {} failed - see the output window.".format(failed)
+                if failed else u""))
+        self.run_in_revit(work, u"Fixing loads...")
 
     def on_draw(self, sender, args):
-        self.issues_only = self.chkIssuesOnly.IsChecked == True
-        self.select_after = self.chkSelectAfter.IsChecked == True
-        self.action = "draw"
-        self.Close()
+        issues_only = self.chkIssuesOnly.IsChecked == True
+        select_after = self.chkSelectAfter.IsChecked == True
+        shown = visible_roots(self.roots, issues_only)
+        if not shown:
+            self.status(u"Nothing to draw - no issues with these filters.")
+            return
+        total = sum(count_visible(node, issues_only) for node in shown)
+        if total > LARGE_SCHEMATIC and not forms.alert(
+                u"The schematic has {} boxes and may take a while to draw. "
+                u"Continue?".format(total), title=TITLE, yes=True, no=True):
+            return
+        records = list(self.records())
+
+        def work(active_uidoc):
+            view = draw_schematic(self.roots, self.auditor, issues_only)
+            if view is None:
+                return
+            active_uidoc.RequestViewChange(view)
+            if records and select_after:
+                active_uidoc.Selection.SetElementIds(List[DB.ElementId](
+                    [record["node"].element.Id for record in records]))
+            # The preview layout is shared with the drawing - redraw it.
+            self.build_canvas()
+            self.status(u"Drafting view '{}' created and opened.".format(
+                view.Name))
+        self.run_in_revit(work, u"Drawing the schematic...")
 
 
 # =============================================================================
@@ -3349,7 +3522,7 @@ def apply_bulk_fix(plan):
 
     family_links = {}
     reloaded = 0
-    with forms.ProgressBar(title=TITLE + " - preparing families...") as bar:
+    with progress_bar(TITLE + " - preparing families...") as bar:
         for index, entry in enumerate(by_family.values()):
             family = entry["family"]
             want_load = any(i["load"] is not None for i in entry["items"])
@@ -3442,7 +3615,7 @@ def run_audit(roots, options):
     global AUDIT_SYSTEMS
     AUDIT_SYSTEMS = collect_systems()       # fresh after a bulk fix
     auditor = Auditor(options)
-    with forms.ProgressBar(title=TITLE + " - reading circuits...") as bar:
+    with progress_bar(TITLE + " - reading circuits...") as bar:
         nodes = []
         for index, panel in enumerate(roots):
             nodes.append(auditor.panel_node(panel))
@@ -3460,43 +3633,10 @@ def main():
     panels = pick_panels()
     options = pick_options()
     roots = audit_roots(panels)
-
-    message = u""
-    while True:
-        nodes, auditor = run_audit(roots, options)
-        preview = PreviewWindow(nodes, auditor, message)
-        preview.ShowDialog()
-        if preview.action != "fix":
-            break
-        summary, results = apply_bulk_fix(preview.fix_plan)
-        output.print_md("## Bulk load fix")
-        output.print_md(summary)
-        for line in results:
-            output.print_md(u"- `{}`".format(line))
-        failed = sum(1 for line in results if line.startswith("FAILED"))
-        message = summary + (u"  {} failed - see the output window."
-                             .format(failed) if failed else u"")
-
-    if preview.action != "draw":
-        return
-
-    issues_only = preview.issues_only
-    if not visible_roots(nodes, issues_only):
-        forms.alert("Nothing to draw - there are no issues.", title=TITLE)
-        return
-    total = sum(count_visible(node, issues_only)
-                for node in visible_roots(nodes, issues_only))
-    if total > LARGE_SCHEMATIC and not forms.alert(
-            "The schematic has {} boxes and may take a while to draw. "
-            "Continue?".format(total), title=TITLE, yes=True, no=True):
-        return
-    view = draw_schematic(nodes, auditor, issues_only)
-    if view is not None:
-        uidoc.ActiveView = view
-        if level_records(auditor.records) and preview.select_after:
-            uidoc.Selection.SetElementIds(List[DB.ElementId](
-                [record["node"].element.Id
-                 for record in level_records(auditor.records)]))
+    nodes, auditor = run_audit(roots, options)
+    # MODELESS: the panel stays open while you keep working in Revit.
+    preview = PreviewWindow(nodes, auditor, roots, options)
+    preview.Show()
 
 
 main()
