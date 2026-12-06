@@ -585,6 +585,37 @@ def parameter_matches(parameter, element_parameter):
             return False
 
 
+def internal_to_va(value):
+    try:
+        return DB.UnitUtils.ConvertFromInternalUnits(
+            value, DB.UnitTypeId.VoltAmperes
+        )
+    except Exception:
+        try:
+            return DB.UnitUtils.ConvertFromInternalUnits(
+                value, DB.DisplayUnitType.DUT_VOLT_AMPERES
+            )
+        except Exception:
+            return value
+
+
+def format_va(value):
+    if value is None:
+        return "?"
+    if value >= 1000.0:
+        return "{:,.2f} kVA".format(value / 1000.0)
+    return "{:,.0f} VA".format(value)
+
+
+def va_to_internal(value):
+    try:
+        return DB.UnitUtils.ConvertToInternalUnits(
+            value, DB.UnitTypeId.VoltAmperes)
+    except Exception:
+        return DB.UnitUtils.ConvertToInternalUnits(
+            value, DB.DisplayUnitType.DUT_VOLT_AMPERES)
+
+
 # =============================================================================
 # Reading fixtures
 # =============================================================================
@@ -681,6 +712,32 @@ def connector_classes(element):
     return bool(connectors), names
 
 
+def connector_load(element):
+    """(apparent load in VA or None, per-phase connector?)"""
+    total = None
+    unbalanced = False
+    unbalanced_type = getattr(ElectricalSystemType, "PowerUnBalanced", None)
+    for connector in power_connectors(element):
+        try:
+            if connector.ElectricalSystemType == unbalanced_type:
+                unbalanced = True
+            info = connector.GetMEPConnectorInfo()
+        except Exception:
+            info = None
+        load = connector_value(info, "RBS_ELEC_APPARENT_LOAD")
+        phases = [connector_value(info, name) for name in (
+            "RBS_ELEC_APPARENT_LOAD_PHASE1", "RBS_ELEC_APPARENT_LOAD_PHASE2",
+            "RBS_ELEC_APPARENT_LOAD_PHASE3")]
+        phase_total = sum(p for p in phases if p is not None)
+        values = [v for v in (load, phase_total if any(
+            p is not None for p in phases) else None) if v is not None]
+        if values:
+            total = (total or 0.0) + max(values)
+    if total is not None:
+        total = internal_to_va(total)
+    return total, unbalanced
+
+
 def circuit_info(element):
     systems = None
     try:
@@ -705,6 +762,7 @@ def circuit_info(element):
 # "classification parameter" (other than the JAC_EL one).
 OTHER_PARAM_WORDS = (u"clas",)
 NO_SOURCE = u"(no classification parameter)"
+NO_LOAD = u"<no load>"
 NONE_CLASS = u"<no classification>"
 KINDS = ((None, u"All fixtures"), (u"Instance", u"Instance parameter"),
          (u"Type", u"Type parameter"), (u"Missing", u"No parameter"))
@@ -818,6 +876,19 @@ class Item(object):
         self.type_label = u"{} : {}".format(self.family, self.type_name)
         self.others = item_other_parameters(self.element)
         self.other_names = set(n for n, _k, _v in self.others)
+        self.load_va, self.unbalanced = connector_load(self.element)
+        if not self.has_connector:
+            self.load_text = u"(no power connector)"
+            self.load_color = "#94A3B8"
+            self.load_missing = False
+        elif not self.load_va or self.load_va <= 0.0:
+            self.load_text = NO_LOAD
+            self.load_color = "#B91C1C"
+            self.load_missing = True
+        else:
+            self.load_text = format_va(self.load_va)
+            self.load_color = "#15803D"
+            self.load_missing = False
         self.value_label = self.value or u"<empty>"
         self.value_color = ("#15803D" if self.value and
                             is_approved_class(self.value) else "#B91C1C")
@@ -1172,10 +1243,22 @@ def restore_values(snapshot, results):
 # =============================================================================
 # STEP 2 - writing classifications
 # =============================================================================
+CONNECTOR_KINDS = {
+    "class": ("RBS_ELEC_LOAD_CLASSIFICATION", u"Load Classification"),
+    "load": ("RBS_ELEC_APPARENT_LOAD", u"Apparent Load"),
+}
+
+
 def link_class_connector(family):
-    """Links the family's power connector Load Classification to a family
-    parameter (a new INSTANCE one when not linked yet). Returns
-    ((name, is_instance), reloaded)."""
+    return link_connector(family, "class")
+
+
+def link_connector(family, kind):
+    """Links the family's power connector Load Classification ("class") or
+    Apparent Load ("load") to a family parameter (a new INSTANCE one when not
+    linked yet or linked to a TYPE one). Returns ((name, is_instance),
+    reloaded)."""
+    built_in_name, base_name = CONNECTOR_KINDS[kind]
     if family.IsInPlace:
         raise Exception(u"in-place family - set it in the model")
     family_doc = doc.EditFamily(family)
@@ -1183,11 +1266,15 @@ def link_class_connector(family):
         connector = family_power_connector(family_doc)
         if connector is None:
             raise Exception(u"no power connector in the family")
+        if kind == "load" and \
+                str(connector.SystemClassification) == "PowerUnBalanced":
+            raise Exception(u"per-phase (unbalanced) connector - set the "
+                            u"phase loads in the family")
         manager = family_doc.FamilyManager
         element_parameter = connector.get_Parameter(
-            DB.BuiltInParameter.RBS_ELEC_LOAD_CLASSIFICATION)
+            getattr(DB.BuiltInParameter, built_in_name))
         if element_parameter is None:
-            raise Exception(u"connector has no Load Classification")
+            raise Exception(u"connector has no {}".format(base_name))
         linked = manager.GetAssociatedFamilyParameter(element_parameter)
         if linked is not None:
             if linked.Formula:
@@ -1196,18 +1283,17 @@ def link_class_connector(family):
             if linked.IsInstance:
                 return (linked.Definition.Name, True), False
             # Linked to a TYPE parameter -> moved to an instance one below.
-        transaction = DB.Transaction(family_doc, u"Link Load Classification")
+        transaction = DB.Transaction(family_doc, u"Link " + base_name)
         transaction.Start()
         try:
             if manager.CurrentType is None:
                 manager.NewType(family.Name)
             target = None
-            for name in (CLASS_PARAM_NAME, CLASS_PARAM_NAME + u" (Instance)",
-                         CLASS_PARAM_NAME + u" (LC FIX)"):
+            for name in (base_name, base_name + u" (Instance)",
+                         base_name + u" (LC FIX)"):
                 existing = manager.get_Parameter(name)
                 if existing is None:
-                    target = add_family_parameter(manager, name, "class",
-                                                  True)
+                    target = add_family_parameter(manager, name, kind, True)
                     break
                 if existing.IsInstance and not existing.Formula and \
                         parameter_matches(existing, element_parameter):
@@ -1222,7 +1308,9 @@ def link_class_connector(family):
                 for family_type in list(manager.Types):
                     try:
                         manager.CurrentType = family_type
-                        value = family_type.AsElementId(linked)
+                        value = (family_type.AsElementId(linked)
+                                 if kind == "class"
+                                 else family_type.AsDouble(linked))
                         if value is not None:
                             manager.Set(target, value)
                     except Exception:
@@ -1234,7 +1322,7 @@ def link_class_connector(family):
                         pass
             else:
                 seed_family_parameter(manager, target, element_parameter,
-                                      "class")
+                                      kind)
             manager.AssociateElementParameterToFamilyParameter(
                 element_parameter, target)
             transaction.Commit()
@@ -1248,12 +1336,18 @@ def link_class_connector(family):
         family_doc.Close(False)
 
 
-def family_connector_snapshot(family):
-    """[(element id, classification id)] of every placed instance."""
+def family_connector_snapshot(family, kind="class"):
+    """[(element id, value)] of every placed instance: classification id
+    ("class") or apparent load in internal units ("load")."""
     found = []
     for symbol_id in family.GetFamilySymbolIds():
         for element in DB.FilteredElementCollector(doc).WherePasses(
                 DB.FamilyInstanceFilter(doc, symbol_id)):
+            if kind == "load":
+                load, unbalanced = connector_load(element)
+                if load and not unbalanced:
+                    found.append((element.Id, va_to_internal(load)))
+                continue
             _has, names = connector_classes(element)
             if len(names) == 1:
                 item = find_classification(names[0])
@@ -1301,14 +1395,27 @@ def write_parameter(pairs, category_names, results):
     return done
 
 
-def write_connector(pairs, results):
-    """pairs: [(item, classification)] -> power connector Load
-    Classification (through the linked family parameter)."""
+def write_connector(pairs, results, kind="class"):
+    """pairs: [(item, value)] -> the power connector's Load Classification
+    (value = classification element) or Apparent Load (value = VA), through
+    the linked family parameter."""
+    label = u"Load Classification" if kind == "class" else u"Apparent Load"
+
+    def raw(value):
+        return value.Id if kind == "class" else va_to_internal(value)
+
+    def key_of(value):
+        return (element_id_value(value.Id) if kind == "class"
+                else round(float(value), 3))
     by_family = {}
     skipped = 0
-    for item, classification in pairs:
+    unbalanced = 0
+    for item, value in pairs:
         if not item.has_connector:
             skipped += 1
+            continue
+        if kind == "load" and item.unbalanced:
+            unbalanced += 1
             continue
         try:
             family = item.element.Symbol.Family
@@ -1317,38 +1424,40 @@ def write_connector(pairs, results):
             continue
         entry = by_family.setdefault(element_id_value(family.Id),
                                      [family, []])
-        entry[1].append((item, classification))
+        entry[1].append((item, value))
     if skipped:
-        results.append(u"SKIPPED {} fixture(s) without a power connector "
-                       u"(connector part)".format(skipped))
+        results.append(u"SKIPPED {} fixture(s) without a power connector"
+                       .format(skipped))
+    if unbalanced:
+        results.append(u"SKIPPED {} fixture(s) with per-phase (unbalanced) "
+                       u"loads - set them in the family".format(unbalanced))
     links = {}
-    keep = {}                  # family key -> [(element id, class id)]
+    keep = {}
     with progress_bar(TITLE + u" - linking families...") as bar:
         for index, (key, (family, members)) in enumerate(by_family.items()):
-            before = family_connector_snapshot(family)
+            before = family_connector_snapshot(family, kind)
             try:
-                link, reloaded = link_class_connector(family)
+                link, reloaded = link_connector(family, kind)
                 links[key] = link
                 if reloaded:
                     keep[key] = before
-                    results.append(u"OK      {}: connector Load "
-                                   u"Classification now on INSTANCE "
-                                   u"parameter '{}'".format(family.Name,
-                                                            link[0]))
+                    results.append(u"OK      {}: connector {} now on "
+                                   u"INSTANCE parameter '{}'".format(
+                                       family.Name, label, link[0]))
             except Exception as error:
                 results.append(u"FAILED  {}: {}".format(family.Name, error))
             bar.update_progress(index + 1, len(by_family))
     done = 0
-    with revit.Transaction(u"LC FIX - connector Load Classification"):
-        # Fixtures of relinked families keep their previous classification.
+    with revit.Transaction(u"LC FIX - connector " + label):
+        # Fixtures of relinked families keep their previous value.
         for key, before in keep.items():
             name = links[key][0]
-            for element_id, class_id in before:
+            for element_id, value in before:
                 element = doc.GetElement(element_id)
                 parameter = element.LookupParameter(name) if element else None
                 if parameter is not None and not parameter.IsReadOnly:
                     try:
-                        parameter.Set(class_id)
+                        parameter.Set(value)
                     except Exception:
                         pass
         for key, (family, members) in by_family.items():
@@ -1357,25 +1466,20 @@ def write_connector(pairs, results):
                 continue
             name, is_instance = link
             if not is_instance:
-                # Linked to a type parameter: only when every fixture of the
-                # type in this request gets the same value.
                 by_type = {}
-                for item, classification in members:
-                    by_type.setdefault(item.type_id, []).append(
-                        (item, classification))
-                for type_id, typed in by_type.items():
-                    values = set(element_id_value(c.Id) for _i, c in typed)
-                    if len(values) != 1:
+                for item, value in members:
+                    by_type.setdefault(item.type_id, []).append((item, value))
+                for typed in by_type.values():
+                    if len(set(key_of(v) for _i, v in typed)) != 1:
                         results.append(
                             u"FAILED  {}: connector is linked to TYPE "
                             u"parameter '{}' and the fixtures want different "
-                            u"classifications".format(typed[0][0].type_label,
-                                                      name))
+                            u"values".format(typed[0][0].type_label, name))
                         continue
-                    symbol = typed[0][0].element.Symbol
-                    parameter = symbol.LookupParameter(name)
+                    parameter = typed[0][0].element.Symbol.LookupParameter(
+                        name)
                     try:
-                        parameter.Set(typed[0][1].Id)
+                        parameter.Set(raw(typed[0][1]))
                         done += len(typed)
                         results.append(u"NOTE    {}: set on the TYPE (all "
                                        u"its instances)".format(
@@ -1384,7 +1488,7 @@ def write_connector(pairs, results):
                         results.append(u"FAILED  {}: {}".format(
                             typed[0][0].type_label, error))
                 continue
-            for item, classification in members:
+            for item, value in members:
                 element = doc.GetElement(item.element.Id)
                 parameter = element.LookupParameter(name)
                 if parameter is None or parameter.IsReadOnly:
@@ -1392,7 +1496,7 @@ def write_connector(pairs, results):
                         item.id, name))
                     continue
                 try:
-                    parameter.Set(classification.Id)
+                    parameter.Set(raw(value))
                     done += 1
                 except Exception as error:
                     results.append(u"FAILED  Id {}: {}".format(item.id, error))
@@ -1677,8 +1781,10 @@ XAML = u"""
                 <StackPanel DockPanel.Dock="Top" Margin="2,0,0,6">
                   <RadioButton x:Name="rbAll" GroupName="mode" IsChecked="True" Margin="0,0,0,3"
                                Content="In ANY parameter (all names + connector)"/>
-                  <RadioButton x:Name="rbJac" GroupName="mode"
+                  <RadioButton x:Name="rbJac" GroupName="mode" Margin="0,0,0,3"
                                Content="Only in the JAC_EL parameter"/>
+                  <RadioButton x:Name="rbLoad" GroupName="mode" FontWeight="SemiBold"
+                               Content="Apparent load (find missing loads)"/>
                 </StackPanel>
                 <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="2,6,0,0"
                            Text="Red = empty / not JAC_EL.  Click a value to list the fixtures that have it (a fixture with values in several parameters appears under each)."/>
@@ -1706,6 +1812,13 @@ XAML = u"""
                         <GridViewColumn.CellTemplate>
                           <DataTemplate>
                             <TextBlock Text="{Binding value_label}" Foreground="{Binding value_color}" FontWeight="SemiBold"/>
+                          </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                      </GridViewColumn>
+                      <GridViewColumn Header="Apparent load" Width="110">
+                        <GridViewColumn.CellTemplate>
+                          <DataTemplate>
+                            <TextBlock Text="{Binding load_text}" Foreground="{Binding load_color}" FontWeight="SemiBold"/>
                           </DataTemplate>
                         </GridViewColumn.CellTemplate>
                       </GridViewColumn>
@@ -1745,12 +1858,19 @@ XAML = u"""
         <Button x:Name="btnApply" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0"
                 Content="Preview &amp; apply to ticked"/>
         <WrapPanel VerticalAlignment="Center">
-          <TextBlock Text="Set to" Style="{StaticResource Label}"/>
-          <ComboBox x:Name="cbClass" Width="250" Margin="0,0,8,0"/>
+          <CheckBox x:Name="chkClass" IsChecked="True" VerticalAlignment="Center" Margin="0,0,6,0"/>
+          <TextBlock Text="Classification" Style="{StaticResource Label}"/>
+          <ComboBox x:Name="cbClass" Width="230" Margin="0,0,8,0"/>
           <Button x:Name="btnNewClass" Style="{StaticResource SecondaryButton}" Content="New..."/>
-          <CheckBox x:Name="chkConn" IsChecked="True" VerticalAlignment="Center" Margin="4,0,16,0"
-                    Content="Also set the Revit connector"
+          <CheckBox x:Name="chkConn" IsChecked="True" VerticalAlignment="Center" Margin="0,0,18,0"
+                    Content="+ Revit connector"
                     ToolTip="Writes the same classification to the power connector's Load Classification (families are linked + reloaded when needed)"/>
+          <Border Width="1" Background="#E2E8F0" Margin="0,2,18,2"/>
+          <CheckBox x:Name="chkLoad" IsChecked="False" VerticalAlignment="Center" Margin="0,0,6,0"/>
+          <TextBlock Text="Apparent load" Style="{StaticResource Label}"/>
+          <TextBox x:Name="txtLoad" Width="90" Margin="0,0,4,0"
+                   ToolTip="VA per fixture, e.g. 36   (1.2k = 1200 VA)"/>
+          <TextBlock Text="VA" VerticalAlignment="Center" Margin="0,0,18,0" Foreground="#334155"/>
           <Button x:Name="btnFromOther" Style="{StaticResource SecondaryButton}" Content="Fill ticked from other parameter..."
                   ToolTip="Ticked fixtures: take the value from another classification parameter (each value mapped once)"/>
         </WrapPanel>
@@ -1812,6 +1932,14 @@ PREVIEW_XAML = u"""
                 </DataTemplate>
               </GridViewColumn.CellTemplate>
             </GridViewColumn>
+            <GridViewColumn Header="Load now" Width="90" DisplayMemberBinding="{Binding old_load}"/>
+            <GridViewColumn Header="Load after">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate>
+                  <TextBlock Text="{Binding new_load}" FontWeight="SemiBold" Foreground="#15803D"/>
+                </DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
             <GridViewColumn Header="Connector now" Width="140" DisplayMemberBinding="{Binding old_conn}"/>
             <GridViewColumn Header="Connector after">
               <GridViewColumn.CellTemplate>
@@ -1837,58 +1965,96 @@ PREVIEW_XAML = u"""
 
 
 class PreviewRow(object):
-    def __init__(self, item, new_name, write_conn):
+    def __init__(self, item, new_name, new_load, write_conn):
         self.level = item.level
         self.room = item.room
         self.family = item.family
         self.type_name = item.type_name
         self.id = item.id
-        self.old_param = item.value or EMPTY
         self.arrow = u"\u2192"
-        same = (item.value or u"").lower() == new_name.lower()
-        self.new_param = u"(no change)" if same else new_name
+        self.old_param = item.value or EMPTY
         self.old_conn = item.connector
-        if not write_conn:
-            self.new_conn = u"(not changed)"
-        elif not item.has_connector:
-            self.new_conn = u"(no power connector)"
-        elif [n.lower() for n in item.connector_names] == [new_name.lower()]:
-            self.new_conn = u"(no change)"
+        self.old_load = item.load_text
+        if new_name is None:
+            self.new_param = self.new_conn = u"(not changed)"
         else:
-            self.new_conn = new_name
+            same = (item.value or u"").lower() == new_name.lower()
+            self.new_param = u"(no change)" if same else new_name
+            if not write_conn:
+                self.new_conn = u"(not changed)"
+            elif not item.has_connector:
+                self.new_conn = u"(no power connector)"
+            elif [n.lower() for n in item.connector_names] == \
+                    [new_name.lower()]:
+                self.new_conn = u"(no change)"
+            else:
+                self.new_conn = new_name
+        if new_load is None:
+            self.new_load = u"(not changed)"
+        elif not item.has_connector:
+            self.new_load = u"(no power connector)"
+        elif item.unbalanced:
+            self.new_load = u"(per-phase - set in family)"
+        elif item.load_va and abs(item.load_va - new_load) < 0.5:
+            self.new_load = u"(no change)"
+        else:
+            self.new_load = format_va(new_load)
 
 
 class PreviewWindow(forms.WPFWindow):
-    """Shows exactly what will change; returns ok=True on Apply."""
+    """Shows exactly what will change; ok=True on Apply."""
 
-    def __init__(self, head, pairs, write_conn, param_name):
+    def __init__(self, head, entries, write_conn, param_name):
         forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
         self.ok = False
-        rows = [PreviewRow(item, name, write_conn) for item, name in pairs]
+        rows = [PreviewRow(item, name, load, write_conn)
+                for item, name, load in entries]
         self.txtHead.Text = head
-        self.txtSub.Text = u"Parameter: '{}'{}".format(
-            param_name, u"   +   Revit connector Load Classification"
-            if write_conn else u"")
+        parts = []
+        if any(name is not None for _i, name, _l in entries):
+            parts.append(u"parameter '{}'".format(param_name))
+            if write_conn:
+                parts.append(u"Revit connector Load Classification")
+        if any(load is not None for _i, _n, load in entries):
+            parts.append(u"Revit connector Apparent Load")
+        self.txtSub.Text = u"Writes:  " + u"   +   ".join(parts)
         changes = {}
-        for item, name in pairs:
-            key = (item.value or EMPTY, name)
+        for item, name, load in entries:
+            old = []
+            new = []
+            if name is not None:
+                old.append(item.value or EMPTY)
+                new.append(name)
+            if load is not None:
+                old.append(item.load_text)
+                new.append(format_va(load))
+            key = (u" / ".join(old), u" / ".join(new))
             changes[key] = changes.get(key, 0) + 1
         lines = [u"{:>5} fixture(s):  {}  \u2192  {}".format(count, old, new)
                  for (old, new), count in sorted(changes.items())]
-        unchanged = sum(1 for r in rows if r.new_param == u"(no change)" and
-                        r.new_conn in (u"(no change)", u"(not changed)",
-                                       u"(no power connector)"))
+        quiet = (u"(no change)", u"(not changed)", u"(no power connector)",
+                 u"(per-phase - set in family)")
+        unchanged = sum(1 for r in rows if r.new_param in quiet and
+                        r.new_conn in quiet and r.new_load in quiet)
         if unchanged:
             lines.append(u"{:>5} fixture(s) already have it (nothing to do)"
                          .format(unchanged))
-        no_conn = sum(1 for r in rows if r.new_conn == u"(no power connector)")
-        if write_conn and no_conn:
+        no_conn = sum(1 for r in rows
+                      if u"(no power connector)" in (r.new_conn, r.new_load))
+        if no_conn:
             lines.append(u"{:>5} fixture(s) have no power connector - only "
-                         u"the parameter is set".format(no_conn))
+                         u"the parameter can be set".format(no_conn))
+        phase = sum(1 for r in rows
+                    if r.new_load == u"(per-phase - set in family)")
+        if phase:
+            lines.append(u"{:>5} fixture(s) have per-phase loads - set them "
+                         u"in the family".format(phase))
         self.txtSummary.Text = u"\n".join(lines)
         self.txtNote.Text = (u"Nothing is changed until you click Apply. "
                              u"Families whose connector is not linked yet are "
-                             u"opened, linked and loaded back.")
+                             u"opened, linked to an INSTANCE parameter and "
+                             u"loaded back - every fixture keeps its other "
+                             u"values.")
         self.list.ItemsSource = List[object](rows[:ROW_LIMIT])
         self.btnApply.Content = u"Apply to {} fixture(s)".format(len(rows))
         self.btnApply.Click += self.on_apply
@@ -1899,19 +2065,67 @@ class PreviewWindow(forms.WPFWindow):
         self.Close()
 
 
-def preview_ok(head, pairs, write_conn, param_name):
-    window = PreviewWindow(head, pairs, write_conn, param_name)
+def preview_ok(head, entries, write_conn, param_name):
+    """entries: [(item, classification name or None, load VA or None)]"""
+    window = PreviewWindow(head, entries, write_conn, param_name)
     window.ShowDialog()
     return window.ok
 
 
-def mark_changes(pairs):
-    """After Apply: 'old -> new  OK' or 'NOT APPLIED' per fixture."""
-    for item, old, new in pairs:
-        if (item.value or u"").lower() == new.lower():
-            item.change = u"{}  \u2192  {}   \u2714".format(old, new)
-        else:
-            item.change = u"{}  \u2192  {}   NOT APPLIED".format(old, new)
+def change_list(entries):
+    """Before Apply: [(item, old text, new text, name, load)]."""
+    found = []
+    for item, name, load in entries:
+        old = []
+        new = []
+        if name is not None:
+            old.append(item.value or EMPTY)
+            new.append(name)
+        if load is not None:
+            old.append(item.load_text)
+            new.append(format_va(load))
+        found.append((item, u" / ".join(old), u" / ".join(new), name, load))
+    return found
+
+
+def mark_changes(changes):
+    """After Apply: 'old -> new  (tick)' or 'NOT APPLIED' per fixture."""
+    for item, old, new, name, load in changes:
+        ok = True
+        if name is not None and (item.value or u"").lower() != name.lower():
+            ok = False
+        if load is not None and item.has_connector and not item.unbalanced \
+                and not (item.load_va and abs(item.load_va - load) < 0.5):
+            ok = False
+        item.change = u"{}  \u2192  {}   {}".format(
+            old, new, u"\u2714" if ok else u"NOT APPLIED")
+
+
+def parse_va(text):
+    """'36' -> 36.0, '1.2k' / '1.2 kVA' -> 1200.0, else None."""
+    text = (text or u"").strip().lower().replace(u",", u".")
+    text = text.replace(u"va", u"").strip()
+    factor = 1.0
+    if text.endswith(u"k"):
+        factor = 1000.0
+        text = text[:-1].strip()
+    try:
+        return float(text) * factor
+    except ValueError:
+        return None
+
+
+def load_from_label(label):
+    """Sort key for load groups: '1.20 kVA' -> 1200."""
+    text = (label or u"").replace(u",", u"")
+    try:
+        if text.endswith(u"kVA"):
+            return float(text[:-3]) * 1000.0
+        if text.endswith(u"VA"):
+            return float(text[:-2])
+    except ValueError:
+        pass
+    return -1.0
 
 
 class GroupRow(object):
@@ -1961,6 +2175,8 @@ class FixWindow(forms.WPFWindow):
         self.btnApply.Click += self.on_apply
         self.rbAll.Checked += self.on_mode
         self.rbJac.Checked += self.on_mode
+        self.rbLoad.Checked += self.on_mode
+        self.txtLoad.TextChanged += self.on_load_text
         self.btnSelectAll.Click += self.on_select_all
         self.btnSelectNone.Click += self.on_select_none
         self.btnZoom.Click += self.on_zoom
@@ -2110,8 +2326,12 @@ class FixWindow(forms.WPFWindow):
         for item in self.filtered:
             for key in self.group_keys(item):
                 counts[key] = counts.get(key, 0) + 1
-        ordered = sorted(counts, key=lambda v: (
-            v != EMPTY, is_approved_class(v), natural_key(v)))
+        if self.rbLoad.IsChecked == True:
+            ordered = sorted(counts, key=lambda v: (
+                v != NO_LOAD, v.startswith(u"("), load_from_label(v)))
+        else:
+            ordered = sorted(counts, key=lambda v: (
+                v != EMPTY, is_approved_class(v), natural_key(v)))
         self.filling = True
         try:
             self.groupList.Items.Clear()
@@ -2125,7 +2345,10 @@ class FixWindow(forms.WPFWindow):
                     u"Changed just now", changed, "#1D4ED8"))
             self.group_values += ordered
             for value in ordered:
-                bad = value == EMPTY or not is_approved_class(value)
+                if self.rbLoad.IsChecked == True:
+                    bad = value == NO_LOAD
+                else:
+                    bad = value == EMPTY or not is_approved_class(value)
                 self.groupList.Items.Add(self.group_item(
                     value, counts[value], "#B91C1C" if bad else "#15803D"))
             index = self.group_values.index(self.group) \
@@ -2139,6 +2362,8 @@ class FixWindow(forms.WPFWindow):
 
     def group_keys(self, item):
         """Groups a fixture is listed under (left panel)."""
+        if self.rbLoad.IsChecked == True:
+            return [item.load_text]
         if self.rbJac.IsChecked == True:
             return [item.value or EMPTY]
         keys = set()
@@ -2150,10 +2375,19 @@ class FixWindow(forms.WPFWindow):
 
     @safe
     def on_mode(self, sender, args):
+        load_mode = self.rbLoad.IsChecked == True
+        self.chkLoad.IsChecked = load_mode
+        self.chkClass.IsChecked = not load_mode
         if not getattr(self, "items", None):
             return
-        self.group = None
+        self.group = NO_LOAD if load_mode and any(
+            i.load_missing for i in self.filtered) else None
         self.refresh()
+
+    @safe
+    def on_load_text(self, sender, args):
+        if (self.txtLoad.Text or u"").strip():
+            self.chkLoad.IsChecked = True
 
     @staticmethod
     def group_item(label, count, color):
@@ -2218,35 +2452,62 @@ class FixWindow(forms.WPFWindow):
         self.run_in_revit(work, u"Creating '{}'...".format(name))
 
     def apply(self, items):
-        index = self.cbClass.SelectedIndex
-        if index < 0 or index >= len(self.classes):
-            self.status(u"Pick the classification to set (New... creates "
-                        u"one).")
-            return
         if not items:
             self.status(u"No fixtures to set.")
             return
-        name, class_id = self.classes[index]
-        write_conn = self.chkConn.IsChecked == True
-        if not is_approved_class(name) and not forms.alert(
-                u"'{}' is not {} - use it anyway?".format(
-                    name, approved_label()), title=TITLE, yes=True, no=True):
+        set_class = self.chkClass.IsChecked == True
+        set_load = self.chkLoad.IsChecked == True
+        if not set_class and not set_load:
+            self.status(u"Tick Classification and / or Apparent load.")
             return
-        if not preview_ok(u"Set '{}' on {} fixture(s)".format(
-                name, len(items)), [(i, name) for i in items], write_conn,
-                self.param_name()):
+        name = class_id = None
+        if set_class:
+            index = self.cbClass.SelectedIndex
+            if index < 0 or index >= len(self.classes):
+                self.status(u"Pick the classification to set (New... creates "
+                            u"one).")
+                return
+            name, class_id = self.classes[index]
+            if not is_approved_class(name) and not forms.alert(
+                    u"'{}' is not {} - use it anyway?".format(
+                        name, approved_label()),
+                    title=TITLE, yes=True, no=True):
+                return
+        load = None
+        if set_load:
+            load = parse_va(self.txtLoad.Text)
+            if load is None or load <= 0:
+                self.status(u"Type the apparent load in VA (e.g. 36, or 1.2k "
+                            u"for 1200 VA).")
+                return
+        write_conn = self.chkConn.IsChecked == True
+        what = u" + ".join(([u"'{}'".format(name)] if set_class else []) +
+                           ([format_va(load)] if set_load else []))
+        entries = [(i, name, load) for i in items]
+        if not preview_ok(u"Set {} on {} fixture(s)".format(what, len(items)),
+                          entries, write_conn, self.param_name()):
             self.status(u"Cancelled - nothing changed.")
             return
-        before = [(i, i.value or EMPTY) for i in items]
+        changes = change_list(entries)
 
         def work(active_uidoc):
-            classification = doc.GetElement(class_id)
-            summary, results = apply_pairs(
-                [(i, classification) for i in items], True, write_conn,
-                item_categories(items))
-            self.finish(u"Set '{}'".format(name), summary, results, items,
-                        [(i, old, name) for i, old in before])
-        self.run_in_revit(work, u"Setting '{}'...".format(name))
+            results = []
+            summary = []
+            if set_class:
+                classification = doc.GetElement(class_id)
+                text, more = apply_pairs(
+                    [(i, classification) for i in items], True, write_conn,
+                    item_categories(items))
+                results += more
+                summary.append(text)
+            if set_load:
+                done = write_connector([(i, load) for i in items], results,
+                                       "load")
+                summary.append(u"Apparent load {} set on {} fixture(s)."
+                               .format(format_va(load), done))
+            self.finish(u"Set {}".format(what), u"  ".join(summary), results,
+                        items, changes)
+        self.run_in_revit(work, u"Setting {}...".format(what))
 
     def ticked_items(self):
         return [i for i in self.items if i.id in self.ticked]
@@ -2332,12 +2593,12 @@ class FixWindow(forms.WPFWindow):
         write_conn = self.chkConn.IsChecked == True
         if not preview_ok(u"Fill from '{}' on {} fixture(s)".format(
                 source, len(rows)),
-                [(i, mapping[i.other_value(source)]) for i in rows],
+                [(i, mapping[i.other_value(source)], None) for i in rows],
                 write_conn, self.param_name()):
             self.status(u"Cancelled - nothing changed.")
             return
-        before = [(i, i.value or EMPTY, mapping[i.other_value(source)])
-                  for i in rows]
+        before = change_list([(i, mapping[i.other_value(source)], None)
+                              for i in rows])
 
         def work(active_uidoc):
             results = []
@@ -2423,14 +2684,17 @@ class FixWindow(forms.WPFWindow):
                                    "%Y-%m-%d %H%M")))
         if not path:
             return
-        columns = [u"Value now", u"Level", u"Room", u"Category", u"Family",
+        columns = [u"Value now", u"Apparent load", u"Level", u"Room",
+                   u"Category", u"Family",
                    u"Type", u"Parameter", u"Revit connector",
                    u"Other classification parameters", u"Mark", u"Id"]
-        rows = [[i.value or EMPTY, i.level, i.room, i.category, i.family,
+        rows = [[i.value or EMPTY, i.load_text, i.level, i.room,
+                 i.category, i.family,
                  i.type_name, i.param_kind, i.connector, i.others_text,
                  i.mark, i.id] for i in self.listed]
         write_xlsx(path, [(u"Fixtures", columns, rows,
-                           [24, 10, 24, 18, 32, 20, 10, 22, 50, 10, 10], 0)])
+                           [24, 14, 10, 24, 18, 32, 20, 10, 22, 50, 10,
+                            10], 0)])
         self.status(u"Excel written: {}".format(path))
         try:
             System.Diagnostics.Process.Start(path)
