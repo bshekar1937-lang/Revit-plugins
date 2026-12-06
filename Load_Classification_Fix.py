@@ -30,7 +30,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v16 (2026-12-06)"
+LC_FIX_VERSION = u"v17 (2026-12-06)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -2684,6 +2684,8 @@ HEADER_ATTRS = {
     u"Connector now": "old_conn", u"Connector after": "new_conn",
     u"Fixtures": "count", u"Problem": "problem", u"Levels": "levels",
     u"JAC_EL_Load Classification now": "now",
+    u"Apparent load now": "now", u"Circuit now (panel / number)": "now",
+    u"Power connector": "hint",
     u"Other parameters (hint)": "hint",
 }
 FILTER_MARK = u"  \u25BE"          # small arrow: click to filter
@@ -3778,8 +3780,12 @@ SIMPLE_XAML = u"""
       <StackPanel>
         <TextBlock Text="LC FIX  -  JAC_EL Load Classification" FontSize="20"
                    FontWeight="SemiBold" Foreground="White"/>
-        <TextBlock FontSize="12" Foreground="#DBEAFE" Margin="0,2,0,0"
-                   x:Name="txtSteps" Text="Step 1  fixtures without the parameter  (you decide)     Step 2  Lighting Fixtures = JAC_EL_Lighting     Step 3  Electrical Fixtures: you choose per type"/>
+        <WrapPanel Margin="0,8,0,0">
+          <Button x:Name="btnStep1" Style="{StaticResource SecondaryButton}" Content="1  Parameter"/>
+          <Button x:Name="btnStep2" Style="{StaticResource SecondaryButton}" Content="2 + 3  Classification"/>
+          <Button x:Name="btnStep4" Style="{StaticResource SecondaryButton}" Content="4  Missing loads"/>
+          <Button x:Name="btnStep5" Style="{StaticResource SecondaryButton}" Content="5  Missing circuits"/>
+        </WrapPanel>
       </StackPanel>
     </Border>
 
@@ -3945,6 +3951,140 @@ SIMPLE_XAML = u"""
       </Border>
     </Grid>
 
+
+    <!-- ===== page3 ===== -->
+    <Grid Grid.Row="1" Margin="18,14,18,0" x:Name="page3" Visibility="Collapsed">
+      <Border Style="{StaticResource Card}">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
+              <TextBlock Text="4" Style="{StaticResource BadgeText}"/>
+            </Border>
+            <ComboBox x:Name="cbCatL" DockPanel.Dock="Left" Width="190" Margin="0,0,10,0"/>
+            <TextBlock DockPanel.Dock="Left" Text="- fixtures with NO apparent load (per family type)" Style="{StaticResource CardTitle}"/>
+            <CheckBox x:Name="chkTodoL" DockPanel.Dock="Right" IsChecked="True" VerticalAlignment="Center"
+                      HorizontalAlignment="Right" Content="Only types still to fix"/>
+          </DockPanel>
+          <TextBlock DockPanel.Dock="Top" x:Name="txtInfoL" Margin="34,0,0,8" TextWrapping="Wrap"/>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <TextBlock DockPanel.Dock="Left" Text="Search" Style="{StaticResource Label}"/>
+            <TextBox x:Name="txtSearchL" DockPanel.Dock="Left" Width="260" Margin="0,0,8,0"/>
+            <TextBlock DockPanel.Dock="Left" Text="in" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="cbSearchL" DockPanel.Dock="Left" Width="190" Margin="0,0,10,0"/>
+            <TextBlock x:Name="txtFoundL" VerticalAlignment="Center" Foreground="#64748B"/>
+          </DockPanel>
+          <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+            <Button x:Name="btnSetL" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0"
+                    Content="Set ticked types"/>
+            <Button x:Name="btnTickAllL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Tick all"/>
+            <Button x:Name="btnTickNoneL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Untick all"/>
+            <Button x:Name="btnFilterL" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Filter column..."/>
+            <TextBlock DockPanel.Dock="Left" Text="Ticked types: apparent load =" Style="{StaticResource Label}" Margin="10,0,6,0"/>
+            <TextBox x:Name="txtLoadL" DockPanel.Dock="Left" Width="90" Margin="0,0,4,0"
+                     ToolTip="VA per fixture, e.g. 36   (1.2k = 1200 VA)"/>
+            <TextBlock DockPanel.Dock="Left" Text="VA" VerticalAlignment="Center" Margin="0,0,12,0"/>
+            <TextBlock x:Name="txtTickedL" VerticalAlignment="Center" Foreground="#1D4ED8" FontWeight="SemiBold"/>
+          </DockPanel>
+          <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="2,6,0,0"
+                     Text="Click rows to tick them (several at once is fine). Double-click a row to see those fixtures in Revit."/>
+          <ListView x:Name="listL" SelectionMode="Multiple" BorderBrush="#E2E8F0" FontSize="12">
+            <ListView.View>
+              <GridView>
+                <GridViewColumn Width="34">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <CheckBox IsHitTestVisible="False" Focusable="False"
+                                IsChecked="{Binding IsSelected, Mode=OneWay, RelativeSource={RelativeSource AncestorType=ListViewItem}}"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
+                <GridViewColumn Header="Category" Width="130" DisplayMemberBinding="{Binding category}"/>
+                <GridViewColumn Header="Family" Width="290" DisplayMemberBinding="{Binding family}"/>
+                <GridViewColumn Header="Type" Width="150" DisplayMemberBinding="{Binding type_name}"/>
+                <GridViewColumn Header="Fixtures" Width="70" DisplayMemberBinding="{Binding count}"/>
+                <GridViewColumn Header="Apparent load now" Width="260">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <TextBlock Text="{Binding now}" Foreground="{Binding color}" FontWeight="SemiBold"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
+                <GridViewColumn Header="Power connector" Width="120" DisplayMemberBinding="{Binding hint}"/>
+                <GridViewColumn Header="Levels" Width="150" DisplayMemberBinding="{Binding levels}"/>
+                <GridViewColumn Header="Comments" Width="240" DisplayMemberBinding="{Binding comments}"/>
+              </GridView>
+            </ListView.View>
+          </ListView>
+        </DockPanel>
+      </Border>
+    </Grid>
+
+    <!-- ===== page4 ===== -->
+    <Grid Grid.Row="1" Margin="18,14,18,0" x:Name="page4" Visibility="Collapsed">
+      <Border Style="{StaticResource Card}">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <Border DockPanel.Dock="Left" Style="{StaticResource Badge}">
+              <TextBlock Text="5" Style="{StaticResource BadgeText}"/>
+            </Border>
+            <ComboBox x:Name="cbCatC" DockPanel.Dock="Left" Width="190" Margin="0,0,10,0"/>
+            <TextBlock DockPanel.Dock="Left" Text="- fixtures NOT on a circuit (per family type)" Style="{StaticResource CardTitle}"/>
+            <CheckBox x:Name="chkTodoC" DockPanel.Dock="Right" IsChecked="True" VerticalAlignment="Center"
+                      HorizontalAlignment="Right" Content="Only types still to fix"/>
+          </DockPanel>
+          <TextBlock DockPanel.Dock="Top" x:Name="txtInfoC" Margin="34,0,0,8" TextWrapping="Wrap"/>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <TextBlock DockPanel.Dock="Left" Text="Search" Style="{StaticResource Label}"/>
+            <TextBox x:Name="txtSearchC" DockPanel.Dock="Left" Width="260" Margin="0,0,8,0"/>
+            <TextBlock DockPanel.Dock="Left" Text="in" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="cbSearchC" DockPanel.Dock="Left" Width="190" Margin="0,0,10,0"/>
+            <TextBlock x:Name="txtFoundC" VerticalAlignment="Center" Foreground="#64748B"/>
+          </DockPanel>
+          <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+            <Button x:Name="btnSetC" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="0"
+                    Content="Set ticked types"/>
+            <Button x:Name="btnTickAllC" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Tick all"/>
+            <Button x:Name="btnTickNoneC" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Untick all"/>
+            <Button x:Name="btnFilterC" DockPanel.Dock="Left" Style="{StaticResource SecondaryButton}" Content="Filter column..."/>
+            <TextBlock DockPanel.Dock="Left" Text="Panel" Style="{StaticResource Label}" Margin="10,0,6,0"/>
+            <ComboBox x:Name="cbPanelC" DockPanel.Dock="Left" Width="200" Margin="0,0,8,0"/>
+            <ComboBox x:Name="cbCircuitC" DockPanel.Dock="Left" Width="240" Margin="0,0,12,0"
+                      ToolTip="New circuit for all ticked fixtures, one new circuit per fixture, or an existing circuit of the panel"/>
+            <TextBlock x:Name="txtTickedC" VerticalAlignment="Center" Foreground="#1D4ED8" FontWeight="SemiBold"/>
+          </DockPanel>
+          <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="2,6,0,0"
+                     Text="Click rows to tick them (several at once is fine). Double-click a row to see those fixtures in Revit."/>
+          <ListView x:Name="listC" SelectionMode="Multiple" BorderBrush="#E2E8F0" FontSize="12">
+            <ListView.View>
+              <GridView>
+                <GridViewColumn Width="34">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <CheckBox IsHitTestVisible="False" Focusable="False"
+                                IsChecked="{Binding IsSelected, Mode=OneWay, RelativeSource={RelativeSource AncestorType=ListViewItem}}"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
+                <GridViewColumn Header="Category" Width="130" DisplayMemberBinding="{Binding category}"/>
+                <GridViewColumn Header="Family" Width="290" DisplayMemberBinding="{Binding family}"/>
+                <GridViewColumn Header="Type" Width="150" DisplayMemberBinding="{Binding type_name}"/>
+                <GridViewColumn Header="Fixtures" Width="70" DisplayMemberBinding="{Binding count}"/>
+                <GridViewColumn Header="Circuit now (panel / number)" Width="260">
+                  <GridViewColumn.CellTemplate>
+                    <DataTemplate>
+                      <TextBlock Text="{Binding now}" Foreground="{Binding color}" FontWeight="SemiBold"/>
+                    </DataTemplate>
+                  </GridViewColumn.CellTemplate>
+                </GridViewColumn>
+                <GridViewColumn Header="Apparent load" Width="120" DisplayMemberBinding="{Binding hint}"/>
+                <GridViewColumn Header="Levels" Width="150" DisplayMemberBinding="{Binding levels}"/>
+                <GridViewColumn Header="Comments" Width="240" DisplayMemberBinding="{Binding comments}"/>
+              </GridView>
+            </ListView.View>
+          </ListView>
+        </DockPanel>
+      </Border>
+    </Grid>
     <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" Padding="18,10">
       <DockPanel>
         <Button x:Name="btnAdvanced" DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}" Margin="0"
@@ -4111,6 +4251,49 @@ class MissingRow(object):
                                                 else u"")
 
 
+ALL_CATS = u"All categories"
+STEP_CATEGORIES = ((u"Lighting Fixtures", "OST_LightingFixtures"),
+                   (u"Electrical Fixtures", "OST_ElectricalFixtures"),
+                   (u"Electrical Equipment", "OST_ElectricalEquipment"))
+
+
+def value_summary(members, attr):
+    counts = {}
+    for item in members:
+        key = getattr(item, attr, u"") or u"-"
+        counts[key] = counts.get(key, 0) + 1
+    return u",  ".join(u"{} ({})".format(k, v) for k, v in sorted(
+        counts.items(), key=lambda pair: (-pair[1], natural_key(pair[0]))))
+
+
+class StepRow(object):
+    """One family type in the load / circuit steps."""
+
+    def __init__(self, members, kind):
+        first = members[0]
+        self.items = members
+        self.type_id = first.type_id
+        self.category = first.category
+        self.bic = item_bic(first)
+        self.family = first.family
+        self.type_name = first.type_name
+        self.count = len(members)
+        self.comments = comments_summary(members)
+        levels = sorted(set(i.level for i in members), key=level_sort_key)
+        self.levels = u", ".join(levels[:5]) + (u" ..." if len(levels) > 5
+                                                else u"")
+        if kind == "load":
+            self.now = value_summary(members, "load_text")
+            self.ok = not any(i.load_missing for i in members)
+            self.hint = u"yes" if all(i.has_connector for i in members) \
+                else u"some without"
+        else:
+            self.now = value_summary(members, "circuit_text")
+            self.ok = not any(i.circuit_missing for i in members)
+            self.hint = value_summary(members, "load_text")
+        self.color = "#15803D" if self.ok else "#B91C1C"
+
+
 class SimpleWindow(forms.WPFWindow):
     # same Revit-call machinery as the advanced window
     run_in_revit = FixWindow.__dict__["run_in_revit"]
@@ -4188,6 +4371,7 @@ class SimpleWindow(forms.WPFWindow):
         self.btnLight.Click += self.on_light
         self.btnTypes.Click += self.on_types
         self.btnAdvanced.Click += self.on_advanced
+        self.setup_steps()
         self.btnGoRevit.Click += self.on_go_revit
         if floating:
             self.btnGoRevit.Visibility = System.Windows.Visibility.Collapsed
@@ -4357,21 +4541,291 @@ class SimpleWindow(forms.WPFWindow):
     def on_next(self, sender, args):
         if self.missing_rows:
             self.remember_choice()
-        self.page1.Visibility = System.Windows.Visibility.Collapsed
-        self.page2.Visibility = System.Windows.Visibility.Visible
-        self.btnBack.Visibility = System.Windows.Visibility.Visible
-        self.fill_light()
-        self.fill_types()
+        if getattr(self, "pages", None):
+            self.show_page(1)
+        else:
+            self.page1.Visibility = System.Windows.Visibility.Collapsed
+            self.page2.Visibility = System.Windows.Visibility.Visible
+            self.fill_light()
+            self.fill_types()
         if self.skipped:
             self.status(u"{} family type(s) left without the parameter are "
                         u"skipped in step 2 + 3.".format(len(self.skipped)))
 
+    # ---- steps 4 + 5 (loads, circuits) ------------------------------------------
+    def setup_steps(self):
+        self.pages = [self.page1, self.page2, self.page3, self.page4]
+        self.step_buttons = [self.btnStep1, self.btnStep2, self.btnStep4,
+                             self.btnStep5]
+        for index, button in enumerate(self.step_buttons):
+            button.Click += (lambda n: lambda s, a: self.show_page(n))(index)
+        self.step_rows = {"L": [], "C": []}
+        self.step_ticked = {"L": set(), "C": set()}
+        self.step_filters = {}
+        for key, kind in (("L", "load"), ("C", "circuit")):
+            combo = getattr(self, "cbCat" + key)
+            combo.Items.Add(ALL_CATS)
+            for label, _bic in STEP_CATEGORIES:
+                combo.Items.Add(label)
+            combo.SelectedIndex = 0
+            search = getattr(self, "cbSearch" + key)
+            for mode in SEARCH_MODES:
+                search.Items.Add(mode)
+            search.SelectedIndex = 0
+            listview = getattr(self, "list" + key)
+            self.step_filters[key] = HeaderFilter(
+                listview, (lambda k: lambda: self.step_rows[k])(key),
+                (lambda k: lambda: self.show_step(k))(key))
+            refill = (lambda k: lambda s, a: self.fill_step(k))(key)
+            reshow = (lambda k: lambda s, a: self.show_step(k))(key)
+            combo.SelectionChanged += refill
+            getattr(self, "chkTodo" + key).Checked += refill
+            getattr(self, "chkTodo" + key).Unchecked += refill
+            getattr(self, "txtSearch" + key).TextChanged += reshow
+            search.SelectionChanged += reshow
+            listview.SelectionChanged += (lambda k: lambda s, a:
+                                          self.on_step_select(k, a))(key)
+            listview.MouseDoubleClick += self.on_type_zoom
+            getattr(self, "btnTickAll" + key).Click += \
+                (lambda k: lambda s, a: self.tick_step(k, True))(key)
+            getattr(self, "btnTickNone" + key).Click += \
+                (lambda k: lambda s, a: self.tick_step(k, False))(key)
+            getattr(self, "btnFilter" + key).Click += \
+                (lambda k: lambda s, a: self.step_filters[k].choose_column())(
+                    key)
+        self.btnSetL.Click += self.on_set_load
+        self.btnSetC.Click += self.on_set_circuit
+        self.cbPanelC.SelectionChanged += lambda s, a: self.fill_step_circuits()
+        self.fill_step_panels()
+        self.current_page = 0
+        self.mark_step(0)
+
+    def mark_step(self, index):
+        for number, button in enumerate(self.step_buttons):
+            button.Background = brush("#DBEAFE" if number == index
+                                      else "#FFFFFF")
+
+    @safe
+    def show_page(self, index):
+        if index == self.current_page:
+            return
+        if self.current_page == 0 and self.missing_rows:
+            self.remember_choice()
+        for number, page in enumerate(self.pages):
+            page.Visibility = System.Windows.Visibility.Visible \
+                if number == index else System.Windows.Visibility.Collapsed
+        self.btnBack.Visibility = System.Windows.Visibility.Collapsed
+        self.current_page = index
+        self.mark_step(index)
+        if index == 0:
+            self.fill_param()
+        elif index == 1:
+            self.fill_light()
+            self.fill_types()
+        elif index == 2:
+            self.fill_step("L")
+        else:
+            self.fill_step("C")
+
+    def fill_step(self, key):
+        index = getattr(self, "cbCat" + key).SelectedIndex
+        bic = STEP_CATEGORIES[index - 1][1] if index > 0 else None
+        kind = "load" if key == "L" else "circuit"
+        groups = {}
+        for item in self.items:
+            if bic and item_bic(item) != bic:
+                continue
+            if not item.has_connector:
+                continue        # no power connector: no load / circuit
+            groups.setdefault(item.type_id, []).append(item)
+        rows = [StepRow(m, kind) for m in groups.values()]
+        total = sum(1 for r in rows for i in r.items
+                    if (i.load_missing if key == "L" else i.circuit_missing))
+        if getattr(self, "chkTodo" + key).IsChecked == True:
+            rows = [r for r in rows if not r.ok]
+        rows.sort(key=lambda r: (r.ok, natural_key(r.category),
+                                 natural_key(r.family),
+                                 natural_key(r.type_name)))
+        self.step_rows[key] = rows
+        known = set(r.type_id for r in rows)
+        self.step_ticked[key] &= known
+        info = getattr(self, "txtInfo" + key)
+        what = u"NO apparent load" if key == "L" else u"NOT on a circuit"
+        if total:
+            info.Text = u"\u2718  {} fixture(s) have {}.".format(total, what)
+            info.Foreground = brush("#B91C1C")
+        else:
+            info.Text = u"\u2714  No fixture has {} here.".format(what)
+            info.Foreground = brush("#15803D")
+        self.show_step(key)
+
+    def visible_step(self, key):
+        rows = self.search(self.step_rows[key],
+                           getattr(self, "txtSearch" + key),
+                           getattr(self, "cbSearch" + key),
+                           getattr(self, "txtFound" + key),
+                           ("category", "family", "type_name", "now", "hint",
+                            "levels", "comments"))
+        return self.step_filters[key].apply(rows)
+
+    def show_step(self, key):
+        listview = getattr(self, "list" + key)
+        shown = self.visible_step(key)
+        self.syncing = True
+        try:
+            listview.ItemsSource = List[object](shown)
+            for row in shown:
+                if row.type_id in self.step_ticked[key]:
+                    listview.SelectedItems.Add(row)
+        finally:
+            self.syncing = False
+        self.update_step(key)
+
+    def on_step_select(self, key, args):
+        if self.syncing:
+            return
+        for row in args.AddedItems:
+            self.step_ticked[key].add(row.type_id)
+        for row in args.RemovedItems:
+            self.step_ticked[key].discard(row.type_id)
+        self.update_step(key)
+
+    def tick_step(self, key, on):
+        for row in self.visible_step(key):
+            if on:
+                self.step_ticked[key].add(row.type_id)
+            else:
+                self.step_ticked[key].discard(row.type_id)
+        self.show_step(key)
+
+    def step_items(self, key):
+        """Fixtures still to fix in the ticked types."""
+        rows = [r for r in self.step_rows[key]
+                if r.type_id in self.step_ticked[key]]
+        if key == "L":
+            return rows, [i for r in rows for i in r.items if i.load_missing]
+        return rows, [i for r in rows for i in r.items if i.circuit_missing]
+
+    def update_step(self, key):
+        rows, items = self.step_items(key)
+        getattr(self, "txtTicked" + key).Text = \
+            u"{} type(s) ticked = {} fixture(s) to set".format(len(rows),
+                                                              len(items))
+        button = getattr(self, "btnSet" + key)
+        button.Content = u"Set {} fixture(s)".format(len(items))
+        button.IsEnabled = len(items) > 0
+
+    def fill_step_panels(self):
+        self.step_panels = project_panels()
+        self.cbPanelC.Items.Clear()
+        self.cbPanelC.Items.Add(u"(pick a panel)")
+        for label, _id in self.step_panels:
+            self.cbPanelC.Items.Add(label)
+        self.cbPanelC.SelectedIndex = 0
+        self.fill_step_circuits()
+
+    def step_panel_id(self):
+        index = self.cbPanelC.SelectedIndex - 1
+        if 0 <= index < len(self.step_panels):
+            return self.step_panels[index]
+        return None
+
+    def fill_step_circuits(self):
+        panel = self.step_panel_id()
+        self.step_circuits = panel_circuits(panel[1]) if panel else []
+        self.cbCircuitC.Items.Clear()
+        for label in [NEW_ALL, NEW_EACH] + [l for l, _i in
+                                            self.step_circuits]:
+            self.cbCircuitC.Items.Add(label)
+        self.cbCircuitC.SelectedIndex = 0
+
+    @safe
+    def on_set_load(self, sender, args):
+        rows, items = self.step_items("L")
+        if not items:
+            forms.alert(u"Tick the family types to set first.", title=TITLE)
+            return
+        load = parse_va(self.txtLoadL.Text)
+        if load is None or load <= 0:
+            forms.alert(u"Type the apparent load per fixture in VA first "
+                        u"(e.g. 36, or 1.2k for 1200 VA) - box next to "
+                        u"'apparent load ='.", title=TITLE)
+            self.txtLoadL.Focus()
+            return
+        entries = [(i, None, load) for i in items]
+
+        def answered(answer):
+            if answer is not True:
+                self.status(u"Cancelled - nothing changed.")
+                return
+
+            def work(active_uidoc):
+                results = []
+                done = write_connector([(i, load) for i in items], results,
+                                       "load")
+                results.insert(0, u"OK      apparent load {} written on {} "
+                                  u"fixture(s)".format(format_va(load), done))
+                self.after(u"Apparent load {}".format(format_va(load)),
+                           items, results, check=lambda i: i.load_va and
+                           abs(i.load_va - load) < 0.5,
+                           label=format_va(load))
+            self.run_in_revit(work, u"Setting {} on {} fixture(s)...".format(
+                format_va(load), len(items)))
+        ask_preview(self, answered, u"{} type(s): apparent load {} on {} "
+                    u"fixture(s)".format(len(rows), format_va(load),
+                                         len(items)),
+                    entries, False, JAC_PARAM_NAME, allow_look=False)
+
+    @safe
+    def on_set_circuit(self, sender, args):
+        rows, items = self.step_items("C")
+        if not items:
+            forms.alert(u"Tick the family types to connect first.",
+                        title=TITLE)
+            return
+        panel = self.step_panel_id()
+        if panel is None:
+            forms.alert(u"Pick the panel first (box next to 'Panel').",
+                        title=TITLE)
+            self.cbPanelC.Focus()
+            self.cbPanelC.IsDropDownOpen = True
+            return
+        panel_label, panel_id = panel
+        panel_label = panel_label.split(u"   [")[0]
+        index = self.cbCircuitC.SelectedIndex
+        if index <= 0:
+            target, label = NEW_ALL, u"{} / new".format(panel_label)
+        elif index == 1:
+            target, label = NEW_EACH, u"{} / new (own)".format(panel_label)
+        else:
+            name, target = self.step_circuits[index - 2]
+            label = u"{} / {}".format(panel_label, name.split(u"  -  ")[0])
+        entries = [(i, None, None) for i in items]
+
+        def answered(answer):
+            if answer is not True:
+                self.status(u"Cancelled - nothing changed.")
+                return
+
+            def work(active_uidoc):
+                results = []
+                done = connect_circuits(items, panel_id, target, results)
+                results.insert(0, u"OK      {} fixture(s) connected to {}"
+                               .format(done, label))
+                self.fill_step_circuits()
+                self.after(u"Circuit {}".format(label), items, results,
+                           check=lambda i: not i.circuit_missing,
+                           label=u"on a circuit")
+            self.run_in_revit(work, u"Connecting {} fixture(s)...".format(
+                len(items)))
+        ask_preview(self, answered, u"{} type(s): connect {} fixture(s) to "
+                    u"{}".format(len(rows), len(items), label),
+                    entries, False, JAC_PARAM_NAME, circuit=label,
+                    allow_look=False)
+
     @safe
     def on_back(self, sender, args):
-        self.page2.Visibility = System.Windows.Visibility.Collapsed
-        self.page1.Visibility = System.Windows.Visibility.Visible
-        self.btnBack.Visibility = System.Windows.Visibility.Collapsed
-        self.fill_param()
+        self.show_page(0)
 
     def fill_light(self):
         target = self.light_target()
@@ -4548,7 +5002,8 @@ class SimpleWindow(forms.WPFWindow):
             what, target, len(items)), entries, write_conn, JAC_PARAM_NAME,
             allow_look=False)
 
-    def after(self, title, items, results, target=None):
+    def after(self, title, items, results, target=None, check=None,
+              label=u""):
         output.print_md(u"## LC FIX - {}".format(title))
         for line in results:
             output.print_md(u"- `{}`".format(line))
@@ -4567,7 +5022,19 @@ class SimpleWindow(forms.WPFWindow):
             pass
         self.fill_classes()
         self.refresh()
-        if target:
+        if check is not None:
+            done = sum(1 for i in items if check(i))
+            text = u"{}: checked in the model - {} of {} fixture(s) now " \
+                u"{}.".format(title, done, len(items), label)
+            if done < len(items):
+                text += u"  {} NOT updated - see the output window.".format(
+                    len(items) - done)
+            page = getattr(self, "current_page", 0)
+            if page == 2:
+                self.fill_step("L")
+            elif page == 3:
+                self.fill_step("C")
+        elif target:
             done = sum(1 for i in items if item_ok(i, target))
             text = u"{}: checked in the model - {} of {} fixture(s) now " \
                 u"'{}'.".format(title, done, len(items), target)
