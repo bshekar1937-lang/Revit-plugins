@@ -65,7 +65,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v11 (JR standard - simple)"
+VERSION = u"2026-12-06 v12 (MDB layout)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -589,7 +589,8 @@ def jr_look(name, section, r, c, kind, headings, left_cols):
     # project code / board name)
     if name == "Header" and klass != u"blank" and title_row(section, r):
         _, left, _, right = merged_area(section, r, c)
-        if klass == u"text":
+        if klass == u"text" or (left == section.FirstColumnNumber and
+                                right == section.LastColumnNumber):
             align = u"Center"
         elif right == section.LastColumnNumber and \
                 left > section.FirstColumnNumber:
@@ -606,6 +607,9 @@ def jr_look(name, section, r, c, kind, headings, left_cols):
     if key in JR_KEYS and name != "Body":
         return dict(fill=JR_KEY_FILL, text=JR_KEY_TEXT, bold=True,
                     h=u"Center")
+    if name in ("Summary", "Footer") and klass == u"text" and \
+            text_of(section, r, c).strip().startswith(u"*"):
+        return dict(plain, bold=True, h=u"Center")      # note row
     if name in ("Summary", "Footer"):
         if klass == u"text" and kind == u"heading":
             return dict(fill=JR_HEAD, text=JR_BLACK, bold=True, h=u"Center")
@@ -763,6 +767,282 @@ def jr_table(data, groups):
                 else:
                     counts[u"value"] += 1
     return counts
+
+
+# =============================================================================
+# MDB layout (approved JR MDB standard, 2026-12-06)
+# -----------------------------------------------------------------------------
+# Builds the structure of the approved MDB image into an MDB template:
+#   * title rows      <Project Name> | <Project Code>
+#                     MAIN DISTRIBUTION BOARD SCHEDULE - <Panel Name>
+#   * standard labels TOTAL LOAD PER PHASE (kW), TOTAL CONNECTED LOAD (TCL)
+#                     IN kVA, DEMAND FACTOR, MAXIMUM DEMAND LOAD (MDL) IN
+#                     kVA, OVERALL DIVERSITY FACTOR, TOTAL DIVERSIFIED LOAD
+#                     (TDL) IN kVA (labels with a value next to them)
+#   * LOAD SUMMARY    title row above the load summary
+#   * note row        * TCL SHALL INCLUDE ... at the bottom
+# Rows that are already there are left alone; nothing is removed, values and
+# formulas stay. Formulas that do not exist cannot be made by a script
+# (Revit API) - they are listed so you can add them once in Revit.
+# =============================================================================
+MODE_MDB = u"MDB layout  (title rows, LOAD SUMMARY, TCL / DF / MDL / ODF / " \
+           u"TDL labels, note row) + JR standard look"
+MDB_TITLE = u"MAIN DISTRIBUTION BOARD SCHEDULE - "
+MDB_SUMMARY_TITLE = u"LOAD SUMMARY"
+MDB_NOTE = u"* TCL SHALL INCLUDE ALL LOADS PROPOSED TO BE INSTALLED " \
+           u"INCLUDING STANDBY"
+MDB_LABELS = {          # SAME_MEANING key -> standard label
+    u"tcl": u"TOTAL CONNECTED LOAD (TCL) IN kVA",
+    u"df": u"DEMAND FACTOR",
+    u"mdl": u"MAXIMUM DEMAND LOAD (MDL) IN kVA",
+    u"odf": u"OVERALL DIVERSITY FACTOR",
+    u"tdl": u"TOTAL DIVERSIFIED LOAD (TDL) IN kVA",
+    u"perphase": u"TOTAL LOAD PER PHASE (kW)"}
+MDB_KEY_ORDER = (u"tcl", u"df", u"mdl", u"odf", u"tdl")
+MDB_KEY_NAMES = {u"tcl": u"TCL", u"df": u"Demand factor", u"mdl": u"MDL",
+                 u"odf": u"Overall diversity factor", u"tdl": u"TDL"}
+
+
+def value_right(section, r, c):
+    """True when the next filled cell right of (r, c) holds a value
+    (parameter / formula). ':' cells in between are skipped."""
+    right = merged_area(section, r, c)[3]
+    for cc in range(right + 1, section.LastColumnNumber + 1):
+        if is_child(section, r, cc):
+            continue
+        klass = cell_class(section, r, cc)
+        if klass == u"param":
+            return True
+        if klass == u"text" and norm(text_of(section, r, cc)):
+            return False
+    return False
+
+
+def find_param(data, names):
+    """(param id, category id) of the first parameter cell in the table
+    whose parameter name (letters / digits) is one of names."""
+    for _, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0:
+            continue
+        for r in rows(section):
+            for c in cols(section):
+                if cell_type(section, r, c) not in (u"Parameter",
+                                                    u"Inherited"):
+                    continue
+                pid = param_key(section, r, c)
+                if pid is None:
+                    continue
+                pid = section.GetCellParamId(r, c)
+                if norm(param_name(pid)) in names:
+                    return pid, section.GetCellCategoryId(r, c)
+    return None
+
+
+def builtin_param(param, category):
+    return (DB.ElementId(getattr(DB.BuiltInParameter, param)),
+            DB.ElementId(getattr(DB.BuiltInCategory, category)))
+
+
+def merge_row(section, r, left, right):
+    if right > left:
+        section.MergeCells(DB.TableMergedCell(r, left, r, right))
+
+
+def title_height(data):
+    return (JR_TITLE_PT * FIT_LINE + FIT_PAD_V_PT) / PT_PER_FT
+
+
+def row_texts(section, r):
+    return [norm(text_of(section, r, c)) for c in cols(section)
+            if not is_child(section, r, c)]
+
+
+def mdb_titles(data, done, missing):
+    section = data.GetSectionData(DB.SectionType.Header)
+    if section is None or section.NumberOfColumns == 0:
+        missing.append(u"no header section - title rows not added")
+        return
+    first, last = section.FirstColumnNumber, section.LastColumnNumber
+    top = section.FirstRowNumber
+    project_row, has_title = None, False
+    project_ids = set()
+    for param in ("PROJECT_NAME", "PROJECT_NUMBER"):
+        try:
+            project_ids.add(id_value(builtin_param(
+                param, "OST_ProjectInformation")[0]))
+        except Exception:
+            pass
+    if section.NumberOfRows > 0:
+        for r in range(top, min(section.LastRowNumber, top + 3) + 1):
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                kind = cell_type(section, r, c)
+                text = norm(text_of(section, r, c))
+                if u"schedule" in text or u"distributionboard" in text or \
+                        kind == u"CombinedParameter":
+                    has_title = True
+                key = param_key(section, r, c)
+                if kind in (u"Parameter", u"Inherited") and \
+                        project_row is None and key is not None and \
+                        (key in project_ids or norm(param_name(
+                            section.GetCellParamId(r, c)))
+                         .startswith(u"project")):
+                    project_row = r
+    if not has_title:
+        r = project_row + 1 if project_row is not None else top
+        section.InsertRow(r)
+        panel = find_param(data, (u"panelname",)) or \
+            builtin_param("RBS_ELEC_PANEL_NAME", "OST_ElectricalEquipment")
+        try:
+            from System.Collections.Generic import List
+            parts = List[DB.TableCellCombinedParameterData]()
+            part = DB.TableCellCombinedParameterData.Create()
+            part.ParamId, part.CategoryId = panel
+            part.Prefix = MDB_TITLE
+            part.Separator = part.Suffix = part.SampleValue = u""
+            parts.Add(part)
+            try:
+                section.SetCellType(r, first, DB.CellType.CombinedParameter)
+            except Exception:
+                pass
+            section.SetCellCombinedParameters(r, first, parts)
+            done.append(u"title row 'MAIN DISTRIBUTION BOARD SCHEDULE - "
+                        u"<Panel Name>' added")
+        except Exception:
+            section.SetCellText(r, first, MDB_TITLE.rstrip(u" -"))
+            done.append(u"title row 'MAIN DISTRIBUTION BOARD SCHEDULE' added "
+                        u"(panel name could not be joined to it)")
+        merge_row(section, r, first, last)
+        section.SetRowHeight(r, title_height(data))
+    if project_row is None:
+        section.InsertRow(top)
+        name = find_param(data, (u"projectname",)) or \
+            builtin_param("PROJECT_NAME", "OST_ProjectInformation")
+        code = find_param(data, (u"projectcode", u"projectnumber")) or \
+            builtin_param("PROJECT_NUMBER", "OST_ProjectInformation")
+        half = first + (last - first + 1) // 2
+        try:
+            section.SetCellParamIdAndCategoryId(top, first, name[0], name[1])
+            section.SetCellParamIdAndCategoryId(top, half, code[0], code[1])
+            merge_row(section, top, first, half - 1)
+            merge_row(section, top, half, last)
+            section.SetRowHeight(top, title_height(data))
+            done.append(u"title row <Project Name> | <Project Code> added")
+        except Exception as error:
+            section.RemoveRow(top)
+            missing.append(u"<Project Name> / <Project Code> row could not "
+                           u"be added ({})".format(error))
+
+
+def mdb_labels(data, done, missing):
+    found = set()
+    for name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if section is None or section.NumberOfRows == 0 or name == "Body":
+            continue
+        for r in rows(section):
+            for c in cols(section):
+                if is_child(section, r, c) or \
+                        cell_type(section, r, c) != u"Text":
+                    continue
+                raw = text_of(section, r, c).strip()
+                key = meaning(norm(raw))
+                if key not in MDB_LABELS or not value_right(section, r, c):
+                    continue
+                found.add(key)
+                new = MDB_LABELS[key]
+                low = norm(raw)
+                if u"kva" in norm(new) and u"kva" not in low and \
+                        u"kw" in low:
+                    new = new.replace(u"kVA", u"kW")
+                if name == "Header" and key != u"perphase":
+                    continue        # header info is left as it is
+                if raw != new:
+                    section.SetCellText(r, c, new)
+                    done.append(u"label '{}' -> '{}'".format(raw, new))
+    for key in MDB_KEY_ORDER:
+        if key not in found:
+            missing.append(u"{} not found (a label with its value next to "
+                           u"it) - add the calculated value once in Revit's "
+                           u"template editor, a script cannot create "
+                           u"formulas".format(MDB_KEY_NAMES[key]))
+    return found
+
+
+def has_text(data, word, names=("Summary", "Footer")):
+    for name, section_type in SECTIONS:
+        section = data.GetSectionData(section_type)
+        if name not in names or section is None:
+            continue
+        for r in rows(section):
+            if any(word in t for t in row_texts(section, r)):
+                return True
+    return False
+
+
+def insert_text_row(section, r, text):
+    if section.NumberOfRows > 0 and hasattr(section, "CanInsertRow") and \
+            not section.CanInsertRow(r):
+        raise ValueError(u"Revit does not allow a row there")
+    section.InsertRow(r)
+    first, last = section.FirstColumnNumber, section.LastColumnNumber
+    section.SetCellText(r, first, text)
+    merge_row(section, r, first, last)
+
+
+def mdb_summary_title(data, done, missing):
+    if has_text(data, u"loadsummary"):
+        return
+    summary = data.GetSectionData(DB.SectionType.Summary)
+    footer = data.GetSectionData(DB.SectionType.Footer)
+    if summary is not None and summary.NumberOfRows > 0:
+        section, where, r = summary, u"summary", summary.FirstRowNumber
+    elif footer is not None and footer.NumberOfColumns > 0:
+        section, where, r = footer, u"footer", footer.FirstRowNumber
+        for rr in rows(footer):          # above the TCL / DF ... block
+            if any(meaning(t) in MDB_KEY_ORDER
+                   for t in row_texts(footer, rr) if t):
+                r = rr
+                break
+    else:
+        missing.append(u"no summary / footer section for 'LOAD SUMMARY'")
+        return
+    try:
+        insert_text_row(section, r, MDB_SUMMARY_TITLE)
+        done.append(u"'LOAD SUMMARY' title row added ({})".format(where))
+    except Exception as error:
+        missing.append(u"'LOAD SUMMARY' row could not be added ({})"
+                       .format(error))
+
+
+def mdb_note(data, done, missing):
+    if has_text(data, u"shallinclude",
+                ("Header", "Body", "Summary", "Footer")):
+        return
+    footer = data.GetSectionData(DB.SectionType.Footer)
+    if footer is None or footer.NumberOfColumns == 0:
+        missing.append(u"no footer section for the note row")
+        return
+    r = footer.LastRowNumber + 1 if footer.NumberOfRows > 0 \
+        else footer.FirstRowNumber
+    try:
+        insert_text_row(footer, r, MDB_NOTE)
+        done.append(u"note row added at the bottom")
+    except Exception as error:
+        missing.append(u"note row could not be added ({})".format(error))
+
+
+def mdb_layout(data):
+    """Give one MDB template the approved structure. -> (done, missing)"""
+    done, missing = [], []
+    for step in (mdb_titles, mdb_labels, mdb_summary_title, mdb_note):
+        try:
+            step(data, done, missing)
+        except Exception as error:
+            missing.append(u"{}: {}".format(step.__name__, error))
+    return done, missing
 
 
 # =============================================================================
@@ -1717,9 +1997,11 @@ def run():
 
 def run_menu():
     mode = forms.CommandSwitchWindow.show(
-        [MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT],
+        [MODE_MDB, MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT],
         message=u"Copy Format - " + VERSION)
-    if mode == MODE_JR:
+    if mode == MODE_MDB:
+        run_jr(layout=True)
+    elif mode == MODE_JR:
         run_jr()
     elif mode == MODE_COPY:
         run_copy()
@@ -1918,7 +2200,7 @@ def with_schedules(items, targets, also):
     return tables
 
 
-def run_jr():
+def run_jr(layout=False):
     items = all_items()
     if not items:
         forms.alert(u"No panel schedule templates in this project.",
@@ -1947,6 +2229,11 @@ def run_jr():
     try:
         for label, element in tables:
             data = get_table(element)
+            if layout and is_template(element):
+                done, missing = mdb_layout(data)
+                problems.extend(u"{}: {}".format(label, m) for m in missing)
+                for line in done:
+                    output.print_md(u"- {}: {}".format(label, line))
             try:
                 results.append((label, jr_table(data, groups)))
             except Exception as error:
@@ -2086,9 +2373,15 @@ PREVIEW_BODY_ROWS = 14        # circuit rows shown in the preview
 PREVIEW_WIDTH_PX = 860.0      # widest section is drawn this wide
 
 MODES = [  # key, radio button name
-    (u"jr", u"mode_jr"), (u"copy", u"mode_copy"), (u"rows", u"mode_rows"),
+    (u"mdb", u"mode_mdb"), (u"jr", u"mode_jr"), (u"copy", u"mode_copy"), (u"rows", u"mode_rows"),
     (u"tidy", u"mode_tidy"), (u"fit", u"mode_fit")]
 MODE_NOTES = {
+    u"mdb": u"MDB layout as the approved image: adds the title rows "
+            u"(<Project Name> | <Project Code>, MAIN DISTRIBUTION BOARD "
+            u"SCHEDULE - <Panel Name>), LOAD SUMMARY title, standard TCL / "
+            u"DF / MDL / ODF / TDL and TOTAL LOAD PER PHASE labels and the "
+            u"note row - only where missing - then the JR standard look. "
+            u"Tick the MDB template(s).",
     u"jr": u"JR standard: black text on white, pale blue headings and "
            u"labels, pale amber key totals (busbar, phase totals, TCL, MDL, "
            u"TDL), thick black outline. Arial 7 pt, titles 12 pt.",
@@ -2230,6 +2523,8 @@ CF_XAML = u"""
                 <TextBlock Text="What to do" Style="{StaticResource HeadText}"/>
               </StackPanel></Border>
               <StackPanel Margin="12,8">
+                <RadioButton x:Name="mode_mdb" GroupName="mode" Checked="mode_changed"
+                             Content="MDB layout as the approved image (+ JR standard look)"/>
                 <RadioButton x:Name="mode_copy" GroupName="mode" Checked="mode_changed"
                              Content="Copy the look of a source (MDB &#8594; DB / SMDB / lighting)"/>
                 <RadioButton x:Name="mode_jr" GroupName="mode" Checked="mode_changed"
@@ -2369,21 +2664,29 @@ def look_cells(counts):
 def process(element, data, s, prep):
     """Run the chosen mode (+ capitals, fit) on one table's data.
     -> {look, caps, fit, rows}"""
-    out = {u"look": None, u"caps": None, u"fit": None, u"rows": None}
+    out = {u"look": None, u"caps": None, u"fit": None, u"rows": None,
+           u"layout": None, u"missing": None}
     if s.mode == u"rows":
         added, skipped = prep["rows"].place(data, s.size_text)
         out[u"rows"] = u"already there" if added is None else \
             u"{} added{}".format(added, u", {} cell(s) no room".format(
                 skipped) if skipped else u"")
         return out
-    if s.mode == u"jr" and s.groups:
+    if s.mode == u"mdb":
+        if is_template(element):
+            done, missing = mdb_layout(data)
+            out[u"layout"] = done
+            out[u"missing"] = missing
+        if s.groups:
+            out[u"look"] = look_cells(jr_table(data, s.groups))
+    elif s.mode == u"jr" and s.groups:
         out[u"look"] = look_cells(jr_table(data, s.groups))
     elif s.mode == u"copy" and s.groups:
         out[u"look"] = look_cells(format_table(prep["source"], data,
                                                s.groups))
     elif s.mode == u"tidy":
         out[u"look"] = tidy_table(data)
-    if s.caps and s.mode in (u"jr", u"copy", u"tidy"):
+    if s.caps and s.mode in (u"jr", u"copy", u"tidy", u"mdb"):
         out[u"caps"] = caps_table(data)
     if s.fit or s.mode == u"fit":
         out[u"fit"] = fit_table(element, data)
@@ -2701,9 +3004,9 @@ class CopyFormatWindow(forms.WPFWindow):
         from System.Windows import Visibility
         self.rows_card.Visibility = Visibility.Visible if mode == u"rows" \
             else Visibility.Collapsed
-        self.groups_panel.IsEnabled = mode in (u"jr", u"copy")
-        self.opt_caps.IsEnabled = mode in (u"jr", u"copy", u"tidy")
-        self.opt_fit.IsEnabled = mode in (u"jr", u"copy", u"tidy")
+        self.groups_panel.IsEnabled = mode in (u"jr", u"copy", u"mdb")
+        self.opt_caps.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
+        self.opt_fit.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
         self.tab_source.IsEnabled = uses_source
         if not uses_source and self.tab_source.IsChecked:
             self.tab_after.IsChecked = True
@@ -2924,6 +3227,9 @@ def summary_text(out):
         parts.append(u"fit: " + (u", ".join(bits) if bits else u"all fit"))
     if out.get(u"rows"):
         parts.append(u"rows: " + out[u"rows"])
+    if out.get(u"layout") is not None:
+        parts.insert(0, u"layout: " + (u"; ".join(out[u"layout"]) or
+                                        u"already as the standard"))
     return u"; ".join(parts) or u"no change"
 
 
@@ -2947,13 +3253,15 @@ def apply_settings(items, targets, s):
                 continue
             save_table(label, element, data, problems)
             results.append((label, out))
+            for line in out.get(u"missing") or ():
+                problems.append(u"{}: {}".format(label, line))
         regen = reapply_step(items, targets, problems)
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
-    titles = {u"jr": u"JR standard look", u"copy": u"copy the look",
+    titles = {u"mdb": u"MDB layout + JR standard", u"jr": u"JR standard look", u"copy": u"copy the look",
               u"rows": u"copy top rows", u"tidy": u"tidy text",
               u"fit": u"fit text"}
     output.print_md(u"## Copy Format - {} - {}".format(titles[s.mode],
