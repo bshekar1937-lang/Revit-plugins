@@ -32,12 +32,14 @@ __doc__ = (
 #      family, on an SPN board the single-phase one (TPN / SPN read from
 #      the board's family / type name, else its distribution system).
 #      Rooms without a DB fall back to room-name words (e.g. APARTMENT).
-#   5. CONNECT - each dummy load is circuited to the room's DB:
-#        1. the DB whose LOCATION parameter names the room (e.g.
-#           "STANDARD KING ROOM 422") on the same LEVEL (L04 = H L04);
-#        2. else the DB standing inside / on the outline of the room.
+#   5. CONNECT - each dummy load is circuited to the room's DB, always on
+#      the same level (L04 = H L04):
+#        1. the DB inside the room region (outline, or within 150 mm);
+#        2. else the DB whose LOCATION names the room ("... ROOM 422");
+#        3. else the DB numbered after the room (DB-A1-L01-21 -> 121);
+#        4. else the wall-mounted DB 300 / 600 mm from the room.
 #      ("one load per DB" when a room has several; or <No circuit> / a
-#      fixed panel.) The preview shows "(by Location)" / "(by position)".
+#      fixed panel.) The preview shows how each DB was matched.
 #   6. REPLACE BULK LOADS - spare circuits whose Load Name contains the
 #      keyword (default "Bulk Load") and bulk-load families are removed
 #      from a DB only once its dummy load is CONNECTED (a full DB gets its
@@ -836,8 +838,11 @@ def nearest_panel_text(area, panels):
     if best is None:
         return u"no DB on this floor (check 'DB name starts with')"
     to_m = 0.3048
-    return u"no DB in this room (nearest {} {:.1f} m away, {:+.1f} m)".format(
-        panel_label(best[1]), best[0] * to_m, best[2] * to_m)
+    owner = PANEL_OWNER.get(element_id_value(best[1].Id))
+    went = u", given to room {} by {}".format(*owner) if owner else \
+        u", not matched to any room"
+    return u"no DB in this room (nearest {} {:.1f} m away{})".format(
+        panel_label(best[1]), best[0] * to_m, went)
 
 
 LEVEL_NUMBER = re.compile(r"(\d+)(?!.*\d)")
@@ -889,12 +894,14 @@ def match_by_location(panel, areas, floor_rooms):
     return None
 
 
-def match_by_position(panel, floor_rooms):
+def match_by_position(panel, floor_rooms, min_ring=0.0, max_ring=1e9):
     """Room whose outline contains the DB (at the DB's height and at the
     room's floor height), else the room reached first at 150 / 300 /
     600 mm around it (wall-mounted DBs sit in the wall)."""
     probe = mm_to_internal(ROOM_PROBE_MM)
-    for _, points in panel_probe_rings(panel):
+    for distance, points in panel_probe_rings(panel):
+        if distance < min_ring or distance > max_ring:
+            continue
         for point in points:            # front first, then behind, sides
             for area in floor_rooms:
                 if area.contains(point) or area.contains(
@@ -922,17 +929,45 @@ def same_floor(panel, area):
         mm_to_internal(STOREY_MAX_MM)
 
 
+STRICT_RING_MM = 150.0         # 'inside the room region'
+
+
+def digits(text):
+    return u"".join(ch for ch in (text or u"") if ch.isdigit())
+
+
+def match_by_numbering(panel, floor_rooms):
+    """Board numbered after its room: DB-A1-L01-21 on level 1 -> room 121,
+    DB-D1-L10-05 on level 10 -> room 1005."""
+    numbers = re.findall(r"\d+", panel_label(panel))
+    if not numbers:
+        return None
+    tail = numbers[-1]
+    level = panel_level_number(panel)
+    if level is None:
+        named = re.search(r"L(\d+)", normalise(panel_label(panel)))
+        level = int(named.group(1)) if named else None
+    if level is None:
+        return None
+    for area in floor_rooms:
+        number = digits(parameter_text(area, "Number"))
+        head = number[:-len(tail)] if number.endswith(tail) else u""
+        if head and int(head) == level:
+            return area
+    return None
+
+
 def assign_panels(areas, panels):
-    """{area key: [DBs]} - each DB goes to ONE room:
-      1. LOCATION + LEVEL: the room named in the DB's Location parameter,
-         on the DB's level (the floor it stands on, or the level with the
-         same number - L04 = H L04);
-      2. POSITION: else the room on its floor whose outline contains it,
-         or that is reached first around it (wall-mounted DBs).
+    """{area key: [DBs]} - each DB goes to ONE room on its own level:
+      1. POSITION: the room whose outline contains it (or within 150 mm);
+      2. LOCATION: the room named in its Location parameter (L04 = H L04);
+      3. NUMBERING: DB-..-L01-21 -> room 121;
+      4. POSITION (wall): the room reached first at 300 / 600 mm around.
     All rooms on the levels compete, so a DB of a corridor / electrical
     room is never handed to an apartment."""
     result = {}
     methods = {}
+    PANEL_OWNER.clear()
     floors = room_floors(areas)
     for panel in panels:
         floor_rooms = rooms_on_floor_of(panel, floors)
@@ -942,16 +977,26 @@ def assign_panels(areas, panels):
             floor_rooms = [a for a in floor_rooms
                            if not area_level_numbers(a) or
                            number in area_level_numbers(a)]
-        owner = match_by_location(panel, areas, floor_rooms)
-        method = u"Location"
-        if owner is None and floor_rooms:
-            owner = match_by_position(panel, floor_rooms)
-            method = u"position"
-        if owner is not None and not same_floor(panel, owner):
-            owner = None                # safety net - wrong floor
+        owner, method = None, u""
+        for method, find in (
+                (u"position", lambda: match_by_position(
+                    panel, floor_rooms, max_ring=STRICT_RING_MM)),
+                (u"Location", lambda: match_by_location(
+                    panel, areas, floor_rooms)),
+                (u"numbering", lambda: match_by_numbering(
+                    panel, floor_rooms)),
+                (u"position (wall)", lambda: match_by_position(
+                    panel, floor_rooms, min_ring=STRICT_RING_MM + 1))):
+            owner = find()
+            if owner is not None and not same_floor(panel, owner):
+                owner = None            # safety net - wrong floor
+            if owner is not None:
+                break
         if owner is not None:
             result.setdefault(owner.key, []).append(panel)
             methods[element_id_value(panel.Id)] = method
+            PANEL_OWNER[element_id_value(panel.Id)] = (
+                parameter_text(owner, "Number"), method)
     for key, items in result.items():   # nearest to the room point first
         area = [a for a in areas if a.key == key][0]
         centre = area.point
@@ -963,6 +1008,7 @@ def assign_panels(areas, panels):
 
 
 PANEL_MATCH_METHOD = {}     # DB id -> 'Location' / 'position' (for tables)
+PANEL_OWNER = {}            # DB id -> (room number, method)
 
 
 # =============================================================================
