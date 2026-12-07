@@ -3248,8 +3248,8 @@ SETUP_XAML = """
                           IsChecked="True"
                           Content="Also what the chosen boards feed (their DBs and isolators)"/>
                 <CheckBox x:Name="cbTreeMdbOnly" Margin="0,6,0,0"
-                          Content="MDB feeders only (MDB to board, along the busbar)"
-                          ToolTip="Only the feeders straight from the MDB to the boards it feeds: a quick check of the busbar routes."/>
+                          Content="MDB and its directly connected elements only"
+                          ToolTip="Only what is on the MDB's own circuits: SMDBs / DBs (along the busbar), isolators, chillers, pumps and any other load. Nothing further down."/>
                 <CheckBox x:Name="cbTreeView" Margin="0,8,0,0"
                           Content="Also draw the single-line diagram in a Revit drafting view"/>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
@@ -4617,10 +4617,10 @@ def node_level_id(node, bands):
 
 
 def filter_tree_mdb_feeders(nodes):
-    """Only the main boards and the boards they feed directly."""
+    """Only the main boards and every element on their circuits (boards,
+    isolators, loads)."""
     kept = [node for node in nodes
-            if node.parent is None
-            or (node.depth == 1 and node.kind == "panel")]
+            if node.parent is None or node.depth == 1]
     kept_set = set(kept)
     for node in kept:
         node.children = [child for child in node.children
@@ -4682,11 +4682,19 @@ def build_tree(roots, by_panel, isolators_by_id):
 
     def children_of(node):
         panel_id = element_id_value(node.element.Id)
-        boards, isolators = [], []
+        boards, isolators, loads = [], [], []
         seen = set()
         for number, member in by_panel.get(panel_id, []):
             key = element_id_value(member.Id)
             if key in seen or key in placed:
+                continue
+            if node.kind == "main" and not is_isolator(member) and not (
+                    is_category(member, BuiltInCategory.OST_ElectricalEquipment)
+                    or destination_type(member) == "panel"):
+                # the MDB: every element on its circuits is reported
+                # (chillers, pumps, lifts, ... not only boards)
+                seen.add(key)
+                loads.append((member, number))
                 continue
             if is_isolator(member):
                 seen.add(key)
@@ -4711,13 +4719,16 @@ def build_tree(roots, by_panel, isolators_by_id):
                   for member, number in boards]
         result += [TreeNode(member, node, number, "isolator")
                    for member, number in isolators]
+        loads.sort(key=lambda pair: get_name(pair[0]).lower())
+        result += [TreeNode(member, node, number, "load")
+                   for member, number in loads]
         return result
 
     def walk(node):
         ordered.append(node)
         placed.add(element_id_value(node.element.Id))
-        if node.kind == "isolator":
-            return                          # the tree stops at isolators
+        if node.kind in ("isolator", "load"):
+            return              # the tree stops at isolators and loads
         node.children = children_of(node)
         for child in node.children:
             placed.add(element_id_value(child.element.Id))
@@ -4758,6 +4769,7 @@ def measure_tree(nodes, values, detail_lines, bands):
 
 
 KIND_LABELS = {"main": u"Main board", "panel": u"Board / DB",
+               "load": u"Load / equipment",
                "isolator": u"Isolator"}
 
 
@@ -6792,6 +6804,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     rows = tree_rows(nodes)
     boards = [node for node in nodes if node.kind == "panel"]
     isolators = [node for node in nodes if node.kind == "isolator"]
+    loads = [node for node in nodes if node.kind == "load"]
     measured = [node for node in nodes if node.route is not None]
     missing = [node for node in nodes
                if node.parent is not None and node.route is None]
@@ -6801,9 +6814,11 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
             doc.Title, u", ".join(get_name(root) for root in roots),
             u"    Reported: {} (with the boards feeding them)".format(
                 level_suffix[3:]) if level_suffix else u""),
-        u"{} board(s) / DB(s) and {} isolator(s) fed from the main board(s); "
+        u"{} board(s) / DB(s), {} isolator(s){} fed from the main board(s); "
         u"{} connection(s) measured, total cable {:.1f} m{}.".format(
-            len(boards), len(isolators), len(measured), metres(total),
+            len(boards), len(isolators),
+            u" and {} other load(s) on the MDB circuits".format(len(loads))
+            if loads else u"", len(measured), metres(total),
             u"; {} NOT measured".format(len(missing)) if missing else u""),
         u"Levels (top to bottom): " + u";  ".join(
             u"{} - {} board(s), {} isolator(s)".format(
@@ -6907,25 +6922,29 @@ def feeders_by_board(by_panel):
 
 
 def quick_check_connections(chosen_ids, panels_by_id, by_panel, mdb_only):
-    """(source, board, circuit) for each board chosen: the feeder into it.
-    A chosen board fed by nothing (an MDB): the feeders out of it."""
+    """(source, element, circuit) for each board chosen: the feeder into
+    it. A main board (MDB, or a board fed by nothing): every element on its
+    circuits."""
     fed = feeders_by_board(by_panel)
     connections = []
     seen = set()
     for board_id in chosen_ids:
         pairs = []
-        if board_id in fed and fed[board_id][0] in panels_by_id:
+        board = panels_by_id.get(board_id)
+        is_main = board is not None and MDB_PATTERN.search(
+            get_name(board) or u"")
+        if (not is_main and board_id in fed
+                and fed[board_id][0] in panels_by_id):
             source_id, number = fed[board_id]
-            pairs.append((source_id, board_id, number))
+            pairs.append((source_id, panels_by_id[board_id], number))
         else:
+            # a main board: every element on its circuits
             for number, member in by_panel.get(board_id, []):
-                member_id = element_id_value(member.Id)
-                if member_id in panels_by_id:
-                    pairs.append((board_id, member_id, number))
-        for source_id, target_id, number in pairs:
+                pairs.append((board_id, member, number))
+        for source_id, target, number in pairs:
             source = panels_by_id[source_id]
-            target = panels_by_id[target_id]
-            if mdb_only and not is_board_feeder(source, target):
+            target_id = element_id_value(target.Id)
+            if mdb_only and not MDB_PATTERN.search(get_name(source) or u""):
                 continue
             if (source_id, target_id) in seen:
                 continue
@@ -6948,8 +6967,8 @@ def run_quick_check(values, panels, detail_lines):
             source = panels_by_id.get(fed.get(key, (None,))[0])
             if values.get("tree_mdb_only"):
                 is_main = MDB_PATTERN.search(get_name(panel) or u"")
-                if not ((source is not None
-                         and is_board_feeder(source, panel)) or is_main):
+                if not ((source is not None and MDB_PATTERN.search(
+                        get_name(source) or u"")) or is_main):
                     continue
             label = u"{}   |   {}   |   {}".format(
                 get_name(panel), get_level_name(panel) or u"-",
