@@ -1382,6 +1382,11 @@ def destination_type(element):
         return "isolator"
     if is_category(element, BuiltInCategory.OST_ElectricalEquipment):
         return "panel"
+    try:
+        if is_dummy_load(element):
+            return "panel"      # stands for a board, none found near it
+    except Exception:
+        pass
     for builtin in EQUIPMENT_CATEGORIES:
         if is_category(element, builtin):
             return "equipment"
@@ -2119,7 +2124,116 @@ def collect_circuits():
             if element_id_value(member.Id) == base_id:
                 continue
             by_panel.setdefault(base_id, []).append((number, member))
-    return by_panel
+    return substitute_dummy_loads(by_panel)
+
+
+# A dummy load placed at a board and circuited from the MDB stands for that
+# board (typical levels): the MDB feeds the board there.
+DUMMY_WORDS = ("dummy",)
+DUMMY_REACH_MM = 15000.0        # board this close to the dummy load, in plan
+DUMMY_LEVEL_MM = 3000.0         # ... and this close in height
+DUMMY_LINKS = {}                # board id -> name of the dummy load
+
+
+_DUMMY_TYPES = {}
+
+
+def is_dummy_load(element):
+    """Its name, comments or family / type name says dummy (load)."""
+    try:
+        type_key = element_id_value(element.GetTypeId())
+    except Exception:
+        type_key = None
+    if type_key is None or type_key not in _DUMMY_TYPES:
+        texts = [family_type_name(element) or u""]
+        texts.extend(element_type_names(element))
+        joined = u" ".join(texts).lower()
+        found = any(word in joined for word in DUMMY_WORDS)
+        if type_key is None:
+            if found:
+                return True
+        else:
+            _DUMMY_TYPES[type_key] = found
+    if type_key is not None and _DUMMY_TYPES[type_key]:
+        return True
+    joined = u"{} {}".format(get_name(element) or u"",
+                             get_comments(element) or u"").lower()
+    return any(word in joined for word in DUMMY_WORDS)
+
+
+def board_for_dummy(dummy, boards):
+    """The board a dummy load stands for: the nearest board (not a dummy)
+    on its level, within reach. None if there is none."""
+    point = equipment_point(dummy)
+    if point is None:
+        return None
+    level_id = get_element_level_id(dummy)
+    best = None
+    for board, board_point, board_level in boards:
+        if board_point is None:
+            continue
+        if level_id is not None and board_level is not None:
+            if board_level != level_id:
+                continue
+        elif abs(board_point[2] - point[2]) > feet(DUMMY_LEVEL_MM):
+            continue
+        gap = plan_distance(point, board_point)
+        if gap > feet(DUMMY_REACH_MM):
+            continue
+        if best is None or gap < best[0]:
+            best = (gap, board)
+    return best[1] if best is not None else None
+
+
+def substitute_dummy_loads(by_panel):
+    """Put the board in place of each dummy load on a circuit. A board
+    that is fed by a real circuit already keeps that; the dummy load is
+    then left out."""
+    DUMMY_LINKS.clear()
+    _DUMMY_TYPES.clear()
+    dummies = []
+    for members in by_panel.values():
+        for _, member in members:
+            try:
+                if is_dummy_load(member):
+                    dummies.append(member)
+            except Exception:
+                continue
+    if not dummies:
+        return by_panel
+    dummy_ids = set(element_id_value(dummy.Id) for dummy in dummies)
+    boards = []
+    for board in collect_panels():
+        if element_id_value(board.Id) in dummy_ids or is_dummy_load(board):
+            continue
+        boards.append((board, equipment_point(board),
+                       get_element_level_id(board)))
+    fed = set()
+    for members in by_panel.values():
+        for _, member in members:
+            key = element_id_value(member.Id)
+            if key not in dummy_ids and is_category(
+                    member, BuiltInCategory.OST_ElectricalEquipment):
+                fed.add(key)
+    result = {}
+    for base_id, members in by_panel.items():
+        kept = []
+        for number, member in members:
+            if element_id_value(member.Id) not in dummy_ids:
+                kept.append((number, member))
+                continue
+            board = board_for_dummy(member, boards)
+            if board is None:
+                kept.append((number, member))   # stays a dummy load
+                continue
+            board_id = element_id_value(board.Id)
+            if board_id in fed or board_id == base_id:
+                continue        # the board is fed by a real circuit
+            fed.add(board_id)
+            DUMMY_LINKS[board_id] = get_name(member)
+            kept.append((number, board))
+        result[base_id] = kept
+    return result
 
 
 def isolators_behind(elements, isolators_by_id):
@@ -2216,6 +2330,13 @@ def make_route(source, destination, circuit, measurement, joins):
             metres(measurement["gap"] - jump)))
     if measurement["detail"] > EPSILON:
         notes.append("follows detail lines")
+    try:
+        dummy = DUMMY_LINKS.get(element_id_value(destination.Id))
+    except Exception:
+        dummy = None
+    if dummy:
+        notes.append(u"fed through dummy load {} (circuit to the dummy "
+                     u"load at this board)".format(dummy))
     if measurement["riser"] > EPSILON:
         notes.append("through shaft")
     return {
@@ -4570,7 +4691,8 @@ def build_tree(roots, by_panel, isolators_by_id):
             if is_isolator(member):
                 seen.add(key)
                 isolators.append((member, number))
-            elif is_category(member, BuiltInCategory.OST_ElectricalEquipment):
+            elif (is_category(member, BuiltInCategory.OST_ElectricalEquipment)
+                  or destination_type(member) == "panel"):
                 seen.add(key)
                 boards.append((member, number))
             elif isolators_by_id and any(
@@ -6778,8 +6900,7 @@ def feeders_by_board(by_panel):
     fed = {}
     for source_id, members in by_panel.items():
         for number, member in members:
-            if is_category(member, BuiltInCategory.OST_ElectricalEquipment) \
-                    or is_isolator(member):
+            if destination_type(member) in ("panel", "isolator"):
                 fed.setdefault(element_id_value(member.Id),
                                (source_id, number))
     return fed
