@@ -62,6 +62,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 
 from Autodesk.Revit import DB
@@ -1926,7 +1927,7 @@ def measure_connections(network, values, bands, connections):
                 pass
     routes.sort(key=lambda item: (item["source_name"].lower(),
                                   item["destination_name"].lower()))
-    return {"routes": routes, "unreachable": unreachable,
+    return {"routes": routes, "unreachable": unreachable, "bands": bands,
             "cancelled": cancelled}
 
 
@@ -3419,12 +3420,16 @@ class ResultWindow(forms.WPFWindow):
         if not path.lower().endswith(".xlsx"):
             path += ".xlsx"
         try:
-            problem = write_routes_xlsx(path, routes)
+            problem = write_routes_xlsx(path, routes,
+                                        self.result.get("bands"))
             self.exported.append(path)
             open_file(path)
             self.update_banner(u"Saved {} with a sketch of every route{}."
                                .format(path, u" (some sketches failed: {})"
                                        .format(problem) if problem else u""))
+            return
+        except SketchesCancelled:
+            self.update_banner(u"Cancelled - no Excel file was written.")
             return
         except Exception as error:
             self.update_banner(u"Could not write the Excel file ({}) - "
@@ -4088,6 +4093,420 @@ def write_xlsx(path, sheets):
     return path
 
 
+# ----- Plan images from Revit: architecture greyed, our route clear -------------
+# For each route and each level it runs on, a temporary copy of that level's
+# plan view is cropped to the route, everything but electrical equipment and
+# cable trays is set to halftone (links and CAD imports too), annotation is
+# hidden, the route is drawn in its red / magenta styles, the source and
+# destination are filled green / orange and labelled, and the view is
+# exported as a PNG. The temporary views are deleted again afterwards.
+PLAN_IMAGE_PIXELS = 1400
+PLAN_IMAGE_LEVELS = 3           # at most this many levels pictured per route
+KEEP_CATEGORIES = (
+    BuiltInCategory.OST_ElectricalEquipment, BuiltInCategory.OST_CableTray,
+    BuiltInCategory.OST_CableTrayFitting, BuiltInCategory.OST_Lines,
+    BuiltInCategory.OST_TextNotes,
+)
+
+
+def route_pieces_by_level(route, bands):
+    """[(level id, [(group, points)])] in route order: the level of every
+    piece of the route (an end branch belongs to its equipment's level;
+    a rise belongs to both levels it joins)."""
+    pieces = route.get("pieces") or []
+    found = []
+    by_level = {}
+
+    def add(level_id, piece):
+        if level_id is None:
+            return
+        if level_id not in by_level:
+            by_level[level_id] = []
+            found.append(level_id)
+        by_level[level_id].append(piece)
+
+    for index, (group, points) in enumerate(pieces):
+        if not points:
+            continue
+        if group == "riser":
+            add(bands.band_of_height(points[0][2]), (group, points))
+            add(bands.band_of_height(points[-1][2]), (group, points))
+            continue
+        level_id = bands.band_of_height(
+            sum(point[2] for point in points) / len(points))
+        if group == "branch" and index in (0, len(pieces) - 1):
+            end = route.get("source") if index == 0 \
+                else route.get("destination")
+            if end is not None:
+                level_id = get_element_level_id(end) or level_id
+        add(level_id, (group, points))
+    return [(level_id, by_level[level_id]) for level_id in found]
+
+
+def _solid_fill_id():
+    for pattern in FilteredElementCollector(doc).OfClass(
+            DB.FillPatternElement):
+        try:
+            if pattern.GetFillPattern().IsSolidFill:
+                return pattern.Id
+        except Exception:
+            continue
+    return None
+
+
+def _grey_out(sketch_view):
+    """Halftone everything except our electrical elements; hide notes,
+    tags, grids and the like."""
+    keep = set(int(builtin) for builtin in KEEP_CATEGORIES)
+    halftone = DB.OverrideGraphicSettings()
+    halftone.SetHalftone(True)
+    for category in doc.Settings.Categories:
+        try:
+            category_id = element_id_value(category.Id)
+            if category_id in keep:
+                continue
+            if category.CategoryType == DB.CategoryType.Model:
+                if sketch_view.CanCategoryBeHidden(category.Id):
+                    sketch_view.SetCategoryOverrides(category.Id, halftone)
+            elif category.CategoryType == DB.CategoryType.Annotation:
+                if sketch_view.CanCategoryBeHidden(category.Id):
+                    sketch_view.SetCategoryHidden(category.Id, True)
+        except Exception:
+            continue
+    # linked models (the architecture) and CAD imports, element by element
+    for kind in (DB.RevitLinkInstance, DB.ImportInstance):
+        try:
+            for element in FilteredElementCollector(
+                    doc, sketch_view.Id).OfClass(kind):
+                try:
+                    sketch_view.SetElementOverrides(element.Id, halftone)
+                except Exception:
+                    continue
+        except Exception:
+            continue
+
+
+def _highlight(sketch_view, element, rgb, solid):
+    settings = DB.OverrideGraphicSettings()
+    colour = Color(rgb[0], rgb[1], rgb[2])
+    settings.SetProjectionLineColor(colour)
+    settings.SetProjectionLineWeight(10)
+    if solid is not None:
+        for setter, value in (("SetSurfaceForegroundPatternId", solid),
+                              ("SetSurfaceForegroundPatternColor", colour),
+                              ("SetProjectionFillPatternId", solid),
+                              ("SetProjectionFillColor", colour)):
+            try:
+                getattr(settings, setter)(value)
+            except Exception:
+                continue
+    sketch_view.SetElementOverrides(element.Id, settings)
+
+
+def _set_crop(sketch_view, points):
+    crop = sketch_view.CropBox
+    to_view = crop.Transform.Inverse
+    local = [to_view.OfPoint(to_xyz(point)) for point in points]
+    low_x, high_x = min(p.X for p in local), max(p.X for p in local)
+    low_y, high_y = min(p.Y for p in local), max(p.Y for p in local)
+    margin = feet(4000.0)
+    low_x, high_x, low_y, high_y = (low_x - margin, high_x + margin,
+                                    low_y - margin, high_y + margin)
+    # at least 14 m x 9 m, and not too thin
+    width = max(high_x - low_x, feet(14000.0))
+    height = max(high_y - low_y, feet(9000.0), width * 0.45)
+    width = max(width, height * 1.2)
+    centre_x, centre_y = (low_x + high_x) / 2.0, (low_y + high_y) / 2.0
+    crop.Min = XYZ(centre_x - width / 2.0, centre_y - height / 2.0,
+                   crop.Min.Z)
+    crop.Max = XYZ(centre_x + width / 2.0, centre_y + height / 2.0,
+                   crop.Max.Z)
+    sketch_view.CropBoxActive = True
+    sketch_view.CropBoxVisible = False
+    try:
+        sketch_view.get_Parameter(
+            BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE).Set(0)
+    except Exception:
+        pass
+    sketch_view.CropBox = crop
+
+
+def _make_sketch_view(base, name, route, pieces, styles, solid, note_type,
+                      marks):
+    sketch_view = doc.GetElement(base.Duplicate(
+        DB.ViewDuplicateOption.Duplicate))
+    try:
+        sketch_view.ViewTemplateId = ElementId.InvalidElementId
+    except Exception:
+        pass
+    try:
+        sketch_view.Name = name
+    except Exception:
+        pass
+    _grey_out(sketch_view)
+    points = [point for _, piece_points in pieces for point in piece_points]
+    ends = []
+    for element, rgb in ((route.get("source"), SKETCH_GREEN),
+                         (route.get("destination"), SKETCH_ORANGE)):
+        if element is None:
+            continue
+        location = equipment_point(element)
+        if location is not None and any(
+                plan_distance(location, point) < feet(20000.0)
+                for point in points):
+            ends.append((element, rgb, location))
+            points.append(location)
+    _set_crop(sketch_view, points)
+    short_curve = doc.Application.ShortCurveTolerance
+    for group, piece_points in pieces:
+        if group == "riser":
+            centre = flatten(piece_points[0], sketch_view)
+            radius = feet(450.0)
+            for start in (0.0, math.pi):
+                try:
+                    arc = doc.Create.NewDetailCurve(sketch_view, DB.Arc.Create(
+                        centre, radius, start, start + math.pi, XYZ.BasisX,
+                        XYZ.BasisY))
+                    arc.LineStyle = styles["riser"] or styles["tray"]
+                except Exception:
+                    pass
+            rise = piece_points[-1][2] - piece_points[0][2]
+            target = _level_at(marks, piece_points[-1][2])
+            if note_type is not None:
+                try:
+                    DB.TextNote.Create(
+                        doc, sketch_view.Id,
+                        centre + XYZ(radius * 1.4, radius * 1.4, 0),
+                        u"{} {} ({:.1f} m)".format(
+                            u"\u2191" if rise > 0 else u"\u2193",
+                            target or u"", metres(abs(rise))), note_type.Id)
+                except Exception:
+                    pass
+            continue
+        cleaned = clean_polyline([flatten(point, sketch_view)
+                                  for point in piece_points], short_curve)
+        for first, second in zip(cleaned, cleaned[1:]):
+            try:
+                detail = doc.Create.NewDetailCurve(
+                    sketch_view, Line.CreateBound(first, second))
+                detail.LineStyle = styles["tray" if group == "tray"
+                                          else "branch"]
+            except Exception:
+                continue
+    for element, rgb, location in ends:
+        try:
+            _highlight(sketch_view, element, rgb, solid)
+        except Exception:
+            pass
+        if note_type is not None:
+            try:
+                DB.TextNote.Create(doc, sketch_view.Id,
+                                   flatten(location, sketch_view)
+                                   + XYZ(feet(600.0), feet(-600.0), 0),
+                                   get_name(element), note_type.Id)
+            except Exception:
+                pass
+    return sketch_view
+
+
+def export_plan_images(routes, bands, folder, progress=None):
+    """{route index: [(level name, png path)]}: the plan images of every
+    route, made in temporary views that are deleted again."""
+    if bands is None:
+        return {}, None
+    plans = PlanViews()
+    jobs = []
+    for index, route in enumerate(routes):
+        if route is None:
+            continue
+        for level_id, pieces in route_pieces_by_level(
+                route, bands)[:PLAN_IMAGE_LEVELS]:
+            base = plans.for_level(level_id)
+            if base is not None:
+                jobs.append((index, level_id, pieces, base))
+    if not jobs:
+        return {}, u"no plan views for the route levels"
+    stamp = u"{:06d}".format(int(time.time()) % 1000000)
+    made = []               # (route index, level name, view name, view id)
+    problem = None
+    group = DB.TransactionGroup(doc, "Route sketches")
+    group.Start()
+    try:
+        transaction = Transaction(doc, "Route sketch views")
+        transaction.Start()
+        try:
+            styles = {
+                "tray": get_line_style(ROUTE_STYLE_NAME, (255, 0, 0), 6),
+                "branch": get_line_style(BRANCH_STYLE_NAME, (255, 0, 255),
+                                         5),
+                "riser": get_line_style(u"Auto Cable Riser", (37, 99, 235),
+                                        5),
+            }
+            solid = _solid_fill_id()
+            note_type = _text_note_type()
+            for number, (index, level_id, pieces, base) in enumerate(jobs):
+                name = u"Cable route sketch {} {:04d}".format(stamp, number)
+                try:
+                    sketch_view = _make_sketch_view(
+                        base, name, routes[index], pieces, styles, solid,
+                        note_type, routes[index].get("level_marks", []))
+                    made.append((index, level_name_of_id(level_id),
+                                 sketch_view.Name, sketch_view.Id))
+                except Exception as error:
+                    if problem is None:
+                        problem = u"{}".format(error)
+            transaction.Commit()
+        except Exception:
+            if transaction.GetStatus() == DB.TransactionStatus.Started:
+                transaction.RollBack()
+            raise
+        if progress is not None:
+            progress(u"Exporting {} plan image(s)...".format(len(made)))
+        found = {}
+        if made:
+            from System.Collections.Generic import List
+            options = DB.ImageExportOptions()
+            options.ExportRange = DB.ExportRange.SetOfViews
+            options.SetViewsAndSheets(List[ElementId]([item[3]
+                                                      for item in made]))
+            options.FilePath = os.path.join(folder, "plan")
+            options.HLRandWFViewsFileType = DB.ImageFileType.PNG
+            options.ShadowViewsFileType = DB.ImageFileType.PNG
+            options.ImageResolution = DB.ImageResolution.DPI_150
+            options.ZoomType = DB.ZoomFitType.FitToPage
+            options.FitDirection = DB.FitDirectionType.Horizontal
+            options.PixelSize = PLAN_IMAGE_PIXELS
+            doc.ExportImage(options)
+            files = os.listdir(folder)
+            for index, level_name, view_name, _ in made:
+                token = view_name.replace(u" ", u"")
+                for file_name in files:
+                    if (file_name.lower().endswith(".png")
+                            and token in file_name.replace(u" ", u"")
+                            .replace(u"-", u"")):
+                        found.setdefault(index, []).append(
+                            (level_name, os.path.join(folder, file_name)))
+                        break
+        cleanup = Transaction(doc, "Remove route sketch views")
+        cleanup.Start()
+        for item in made:
+            try:
+                doc.Delete(item[3])
+            except Exception:
+                pass
+        cleanup.Commit()
+        group.Assimilate()
+        return found, problem
+    except Exception as error:
+        try:
+            group.RollBack()
+        except Exception:
+            pass
+        return {}, u"{}".format(error)
+
+
+# ----- Preview: look at the sketches before the Excel file is written ----------
+PREVIEW_XAML = u"""
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Route sketches - preview" Width="1280" Height="900"
+        WindowStartupLocation="CenterScreen" Background="#F8FAFC">
+  <Grid Margin="14">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <DockPanel Grid.Row="0" Margin="0,0,0,10">
+      <Button x:Name="btnPrevious" DockPanel.Dock="Left" Content="&lt; Previous"
+              Padding="12,4" Margin="0,0,8,0"/>
+      <Button x:Name="btnNext" DockPanel.Dock="Right" Content="Next &gt;"
+              Padding="12,4" Margin="8,0,0,0"/>
+      <ComboBox x:Name="cbRoute" FontSize="14"/>
+    </DockPanel>
+    <Border Grid.Row="1" Background="White" BorderBrush="#CBD5E1"
+            BorderThickness="1">
+      <ScrollViewer HorizontalScrollBarVisibility="Auto"
+                    VerticalScrollBarVisibility="Auto">
+        <Image x:Name="imgSketch" Stretch="Uniform"
+               StretchDirection="DownOnly"/>
+      </ScrollViewer>
+    </Border>
+    <DockPanel Grid.Row="2" Margin="0,10,0,0">
+      <Button x:Name="btnCancel" DockPanel.Dock="Right" Content="Cancel"
+              Padding="16,6" Margin="8,0,0,0"/>
+      <Button x:Name="btnProceed" DockPanel.Dock="Right"
+              Content="Proceed - write the Excel file" Padding="16,6"
+              FontWeight="Bold"/>
+      <TextBlock x:Name="tbInfo" VerticalAlignment="Center"
+                 Foreground="#475569" TextWrapping="Wrap"/>
+    </DockPanel>
+  </Grid>
+</Window>
+"""
+
+
+class SketchPreview(forms.WPFWindow):
+    """Every sketch, one at a time; Proceed or Cancel."""
+
+    def __init__(self, entries, note):
+        forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
+        self.entries = entries
+        self.proceed = False
+        for title, _, _ in entries:
+            item = ComboBoxItem()
+            item.Content = title
+            self.cbRoute.Items.Add(item)
+        self.tbInfo.Text = u"{} sketch(es).{}".format(
+            len(entries), u"  " + note if note else u"")
+        self.cbRoute.SelectionChanged += self.on_pick
+        self.btnPrevious.Click += lambda sender, args: self.step(-1)
+        self.btnNext.Click += lambda sender, args: self.step(1)
+        self.btnProceed.Click += self.on_proceed
+        self.btnCancel.Click += self.on_cancel
+        self.cbRoute.SelectedIndex = 0
+
+    def step(self, offset):
+        count = self.cbRoute.Items.Count
+        if count:
+            self.cbRoute.SelectedIndex = (self.cbRoute.SelectedIndex
+                                          + offset) % count
+
+    def on_pick(self, sender, args):
+        index = self.cbRoute.SelectedIndex
+        if index < 0:
+            return
+        from System import Uri
+        from System.Windows.Media.Imaging import BitmapImage, BitmapCacheOption
+        bitmap = BitmapImage()
+        bitmap.BeginInit()
+        bitmap.CacheOption = BitmapCacheOption.OnLoad   # file can be removed
+        bitmap.UriSource = Uri(self.entries[index][2])
+        bitmap.EndInit()
+        self.imgSketch.Source = bitmap
+
+    def on_proceed(self, sender, args):
+        self.proceed = True
+        self.Close()
+
+    def on_cancel(self, sender, args):
+        self.proceed = False
+        self.Close()
+
+
+class SketchesCancelled(Exception):
+    pass
+
+
+def preview_sketches(entries, note=u""):
+    """True to go on and write the file."""
+    if not entries:
+        return True
+    window = SketchPreview(entries, note)
+    window.ShowDialog()
+    return window.proceed
+
+
 # ----- Route sketches: one picture per distance, for Excel ----------------------
 # Left: the route in plan (as drawn in the model: tray red, branch magenta,
 # risers marked with their rise). Right: the cable "unrolled" along its length
@@ -4186,6 +4605,20 @@ class DotNetCanvas(object):
                                  single(x), single(y))
         return width
 
+    def image(self, path, x, y, w, h):
+        """A picture file fitted (aspect kept) and centred in the box."""
+        from System.Drawing import Image as DrawingImage
+        picture = DrawingImage.FromFile(path)
+        try:
+            scale = min(w / float(picture.Width), h / float(picture.Height))
+            pw, ph = picture.Width * scale, picture.Height * scale
+            single = self._types[7]
+            self.graphics.DrawImage(picture, single(x + (w - pw) / 2.0),
+                                    single(y + (h - ph) / 2.0), single(pw),
+                                    single(ph))
+        finally:
+            picture.Dispose()
+
     def save(self, path):
         from System.Drawing.Imaging import ImageFormat
         self.graphics.Flush()
@@ -4195,6 +4628,13 @@ class DotNetCanvas(object):
 
 
 SKETCH_CANVAS = DotNetCanvas        # tests swap in another canvas
+
+
+def _export_plan_images(routes, bands, folder):
+    return export_plan_images(routes, bands, folder)
+
+
+EXPORT_PLAN_IMAGES = _export_plan_images    # tests swap this too
 
 
 def _nice_length(metres_per_pixel, target_pixels=110.0):
@@ -4348,8 +4788,8 @@ def _sketch_profile(canvas, route, left, top, width, height):
             canvas.line(left + 1, y_floor, left + width - 1, y_floor,
                         SKETCH_LIGHT, 1.0, True)
         # named at the top of its band: where its ceiling trays run
-        canvas.text(left + 8, y_top + 2 if y_floor - y_top > 30
-                    else y_floor - 15, name, 11, SKETCH_GREY, True)
+        canvas.text(left + 8, y_top + 2 if y_floor - y_top >= 15
+                    else y_floor - 13, name, 11, SKETCH_GREY, True)
     for kind, s0, z0, s1, z1, length in segments:
         colour = LEG_COLOURS.get(kind, SKETCH_INK)
         x0, y0, x1, y1 = x_of(s0), y_of(z0), x_of(s1), y_of(z1)
@@ -4371,8 +4811,49 @@ def _sketch_profile(canvas, route, left, top, width, height):
         metres(along)), 10, SKETCH_GREY, False, "right")
 
 
+PLAN_SKETCH_W, PLAN_SKETCH_H = 1300, 840
+
+
+def sketch_size(route):
+    if route.get("plan_images"):
+        return PLAN_SKETCH_W, PLAN_SKETCH_H
+    return SKETCH_W, SKETCH_H
+
+
+def _sketch_revit_plans(canvas, route, left, top, width, height):
+    """The plan images exported from Revit, one tile per level."""
+    images = route["plan_images"]
+    gap = 10.0
+    tile = (width - gap * (len(images) - 1)) / len(images)
+    for number, (level_name, path) in enumerate(images):
+        x = left + number * (tile + gap)
+        canvas.rect(x, top, tile, height, None, SKETCH_LIGHT)
+        canvas.text(x + 8, top + 6, u"PLAN - {}".format(level_name), 12,
+                    SKETCH_GREY, True)
+        try:
+            canvas.image(path, x + 4, top + 26, tile - 8, height - 30)
+        except Exception:
+            canvas.text(x + tile / 2.0, top + height / 2.0,
+                        u"image could not be read", 12, SKETCH_GREY, False,
+                        "center")
+
+
 def draw_route_sketch(canvas, route):
-    canvas.rect(0, 0, SKETCH_W, SKETCH_H, (255, 255, 255), None)
+    width, height = sketch_size(route)
+    if route.get("plan_images"):
+        _draw_sketch_frame(canvas, route, width, height)
+        _sketch_revit_plans(canvas, route, 10, 44, width - 20, 470)
+        _sketch_profile(canvas, route, 10, 524, width - 20, height - 564)
+        return
+    _draw_sketch_frame(canvas, route, width, height)
+    panel_top, panel_height = 44, SKETCH_H - 84
+    _sketch_plan(canvas, route, 10, panel_top, 470, panel_height)
+    _sketch_profile(canvas, route, 490, panel_top, SKETCH_W - 500,
+                    panel_height)
+
+
+def _draw_sketch_frame(canvas, route, width, height):
+    canvas.rect(0, 0, width, height, (255, 255, 255), None)
     canvas.text(14, 10, u"{}  \u2192  {}".format(
         route.get("source_name", u""), route.get("destination_name", u"")),
         17, SKETCH_INK, True)
@@ -4383,15 +4864,11 @@ def draw_route_sketch(canvas, route):
     parts.append(u"branch {:.2f}".format(metres(route.get("branch", 0.0))))
     if route.get("drops", 0.0) > EPSILON:
         parts.append(u"drops {:.2f}".format(metres(route["drops"])))
-    canvas.text(SKETCH_W - 14, 12, u"Cable {:.2f} m  =  {}".format(
+    canvas.text(width - 14, 12, u"Cable {:.2f} m  =  {}".format(
         metres(route.get("total", 0.0)), u" + ".join(parts)), 14,
         SKETCH_BLUE, True, "right")
-    panel_top, panel_height = 44, SKETCH_H - 84
-    _sketch_plan(canvas, route, 10, panel_top, 470, panel_height)
-    _sketch_profile(canvas, route, 490, panel_top, SKETCH_W - 500,
-                    panel_height)
     x = 14.0
-    y = SKETCH_H - 28
+    y = height - 28
     for colour, name, dashed in ((SKETCH_RED, u"Along the tray", False),
                                  (SKETCH_MAGENTA, u"Branch from the tray",
                                   False),
@@ -4400,29 +4877,40 @@ def draw_route_sketch(canvas, route):
         canvas.line(x, y + 8, x + 26, y + 8, colour, 3.2, dashed)
         x += 32 + canvas.text(x + 32, y, name, 12, SKETCH_INK) + 22
     canvas.rect(x, y + 2, 12, 12, SKETCH_GREEN, SKETCH_INK)
-    x += 18 + canvas.text(x + 18, y, u"Start", 12, SKETCH_INK) + 22
+    x += 18 + canvas.text(x + 18, y, u"Start (source)", 12, SKETCH_INK) + 22
     canvas.rect(x, y + 2, 12, 12, SKETCH_ORANGE, SKETCH_INK)
-    canvas.text(x + 18, y, u"End", 12, SKETCH_INK)
+    x += 18 + canvas.text(x + 18, y, u"End (destination)", 12, SKETCH_INK)
+    if route.get("plan_images"):
+        canvas.text(x + 22, y, u"Grey: architecture and other services",
+                    12, SKETCH_GREY)
     note = route.get("note") or u""
     if u"CHECK" in note:
-        canvas.text(SKETCH_W - 14, y, u"CHECK - see the note", 12, SKETCH_RED,
+        canvas.text(width - 14, y, u"CHECK - see the note", 12, SKETCH_RED,
                     True, "right")
 
 
-def render_sketches(routes, folder):
-    """{index: png path} for the routes that could be drawn, and the first
-    problem met (or None)."""
+def render_sketches(routes, folder, bands=None):
+    """{index: (png path, width, height)} for the routes that could be
+    drawn, and the first problem met (or None)."""
     found = {}
     problem = None
+    plan_folder = os.path.join(folder, "plans")
+    try:
+        os.makedirs(plan_folder)
+        plan_images, problem = EXPORT_PLAN_IMAGES(routes, bands, plan_folder)
+    except Exception as error:
+        plan_images, problem = {}, u"plan images: {}".format(error)
     for index, route in enumerate(routes):
         if route is None:
             continue
+        route["plan_images"] = plan_images.get(index, [])
         try:
-            canvas = SKETCH_CANVAS(SKETCH_W, SKETCH_H)
+            width, height = sketch_size(route)
+            canvas = SKETCH_CANVAS(width, height)
             draw_route_sketch(canvas, route)
             path = os.path.join(folder, "sketch{}.png".format(index + 1))
             canvas.save(path)
-            found[index] = path
+            found[index] = (path, width, height)
         except Exception as error:
             if problem is None:
                 problem = u"{}".format(error)
@@ -4432,23 +4920,26 @@ def render_sketches(routes, folder):
 
 
 SKETCH_SHEET = u"Route sketches"
-SKETCH_ROWS = 25                # rows (about 17 px each) one sketch takes
+def sketch_rows(height):
+    """Rows (about 17 px each) a sketch of this height takes, plus room."""
+    return int(math.ceil(height / 17.0)) + 4
 
 
 def sketch_sheet(entries):
-    """entries: [(title, subtitle, png path)]. Returns the sheet and the
+    """entries: [(title, subtitle, png, width, height)]. Returns the sheet
+    and the
     cell each entry starts at (for 'view' links)."""
     rows = []
     bold = set()
     images = []
     starts = []
-    for title, subtitle, png in entries:
+    for title, subtitle, png, width, height in entries:
         bold.add(len(rows))
         starts.append(u"'{}'!B{}".format(SKETCH_SHEET, len(rows) + 2))
         rows.append((u"", title))
         rows.append((u"", subtitle))
-        images.append((png, len(rows) + 1, 1, SKETCH_W, SKETCH_H))
-        rows.extend([()] * SKETCH_ROWS)
+        images.append((png, len(rows) + 1, 1, width, height))
+        rows.extend([()] * sketch_rows(height))
     sheet = (SKETCH_SHEET,
              (u"", u"Route sketches - click 'view' in the table to jump to "
                    u"a route. Plan on the left, the cable unrolled against "
@@ -4458,12 +4949,13 @@ def sketch_sheet(entries):
     return sheet, starts
 
 
-def add_sketches(sheets, table_index, routes, link_column, titles):
+def add_sketches(sheets, table_index, routes, link_column, titles,
+                 bands=None, preview=True):
     """Draw a sketch per route, add the sketch sheet, and turn the
     link column of the table into 'view' links. Returns (temp folder,
     problem)."""
     folder = tempfile.mkdtemp(prefix="cable_sketches_")
-    pictures, problem = render_sketches(routes, folder)
+    pictures, problem = render_sketches(routes, folder, bands)
     name, header, rows, widths, bold = sheets[table_index][:5]
     extras = dict(sheets[table_index][5]) if len(sheets[table_index]) > 5 \
         else {}
@@ -4471,10 +4963,18 @@ def add_sketches(sheets, table_index, routes, link_column, titles):
     order = []
     for index in sorted(pictures):
         route = routes[index]
+        path, width, height = pictures[index]
         entries.append((titles[index], u"Cable {:.2f} m:  {}".format(
             metres(route["total"]), route.get("legs") or u""),
-            pictures[index]))
+            path, width, height))
         order.append(index)
+    if preview and entries and not preview_sketches(
+            [(title, subtitle, path) for title, subtitle, path, _, _
+             in entries],
+            u"Some plan images could not be made: {}".format(problem)
+            if problem else u""):
+        remove_folder(folder)
+        raise SketchesCancelled()
     links = {}
     new_rows = []
     if entries:
@@ -4500,15 +5000,16 @@ def remove_folder(folder):
         pass
 
 
-def write_routes_xlsx(path, routes):
-    """The routes table with a sketch of every route."""
+def write_routes_xlsx(path, routes, bands=None):
+    """The routes table with a sketch of every route (previewed first)."""
     header = tuple(EXPORT_HEADER) + (u"Sketch",)
     rows = export_rows(routes)
     widths = [22, 10, 26, 10, 12, 30, 24, 30, 9, 11, 13, 12, 11, 12, 50, 90,
               8]
     sheets = [(u"Cable routes", header, rows, widths, ())]
     titles = [route_title(route) for route in routes]
-    folder, problem = add_sketches(sheets, 0, routes, len(header) - 1, titles)
+    folder, problem = add_sketches(sheets, 0, routes, len(header) - 1, titles,
+                                   bands)
     try:
         write_xlsx(path, sheets)
     finally:
@@ -5292,10 +5793,15 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         folder, problem = add_sketches(
             sheets, 0, [node.route for node in nodes], len(TREE_HEADER) - 1,
             [u"{} \u2192 {}".format(node.parent.name, node.name)
-             if node.parent is not None else node.name for node in nodes])
+             if node.parent is not None else node.name for node in nodes],
+            bands)
         if problem:
             errors.append(u"Some route sketches could not be drawn: {}"
                           .format(problem))
+    except SketchesCancelled:
+        forms.alert(u"Cancelled - no Excel or PDF file was written.",
+                    title=TITLE)
+        return
     except Exception as error:
         errors.append(u"Route sketches: {}".format(error))
     try:
