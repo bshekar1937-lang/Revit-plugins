@@ -144,6 +144,12 @@ DEFAULT_BUSBAR_WORDS = "BUD, busbar, bus bar, bus duct, busduct, busway, BBT"
 # A board is fed off the busbar (tap-off box) only if it is this close to it;
 # further away, no busbar joins it and the feeder runs on the cable trays.
 BUSBAR_TAP_MM = 5000.0
+# Where the busbar does not reach the board, the feeder leaves it at a tap-off
+# point and runs on the cable trays: a tray within this distance of the
+# busbar can take it. Cable tray costs this much more than busbar when
+# choosing the path, so the feeder stays on the busbar as far as it can.
+BUSBAR_TO_TRAY_MM = 3000.0
+CABLE_AFTER_BUSBAR_WEIGHT = 4.0
 
 DEFAULT_SETTINGS = {
     "dest_feeds": "1",          # panels / boards fed by the source panel
@@ -252,6 +258,41 @@ def in_band(z, band):
     return band is None or band[0] - EPSILON <= z <= band[1] + EPSILON
 
 
+def parameter_on(a, b, point):
+    """0..1 along a -> b of the point nearest this one (3D)."""
+    d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    squared = d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    if squared < 1e-12:
+        return 0.0
+    t = ((point[0] - a[0]) * d[0] + (point[1] - a[1]) * d[1]
+         + (point[2] - a[2]) * d[2]) / squared
+    return max(0.0, min(1.0, t))
+
+
+def closest_on_segments(a0, a1, b0, b1):
+    """(s, t): parameters of the closest points of segments a and b."""
+    u = (a1[0] - a0[0], a1[1] - a0[1], a1[2] - a0[2])
+    v = (b1[0] - b0[0], b1[1] - b0[1], b1[2] - b0[2])
+    w = (a0[0] - b0[0], a0[1] - b0[1], a0[2] - b0[2])
+
+    def dot(p, q):
+        return p[0] * q[0] + p[1] * q[1] + p[2] * q[2]
+
+    a, b, c, d, e = dot(u, u), dot(u, v), dot(v, v), dot(u, w), dot(v, w)
+    denominator = a * c - b * b
+    if a < 1e-12 and c < 1e-12:
+        return 0.0, 0.0
+    if a < 1e-12:
+        return 0.0, max(0.0, min(1.0, e / c))
+    if c < 1e-12:
+        return max(0.0, min(1.0, -d / a)), 0.0
+    s = (b * e - c * d) / denominator if denominator > 1e-12 else 0.0
+    s = max(0.0, min(1.0, s))
+    t = max(0.0, min(1.0, (b * s + e) / c))
+    s = max(0.0, min(1.0, (b * t - d) / a))
+    return s, t
+
+
 def branch_length(tray, tray_point, point):
     """Plan length of the branch from a tray to a point, run square to the
     tray: straight out at right angles, plus any run in line with the tray
@@ -306,6 +347,7 @@ class RouteNetwork(object):
         # a busbar is tapped straight off its vertical riser; cable never
         # branches off a vertical riser tray
         self.branch_from_vertical = False
+        self.edge_tag = None        # extra keys for the edges being added
 
     # ----- nodes and edges ---------------------------------------------------
     def _bucket(self, point, space, offset=(0, 0, 0)):
@@ -353,6 +395,8 @@ class RouteNetwork(object):
             return
         forward = {"from": node_a, "to": node_b, "length": length,
                    "kind": kind, "id": owner_id, "points": list(points)}
+        if self.edge_tag:
+            forward.update(self.edge_tag)
         forward.update(extra)
         backward = dict(forward)
         backward["from"] = node_b
@@ -482,7 +526,7 @@ class RouteNetwork(object):
                 for tray_index in self.segments_near(point, feet(1500.0),
                                                      "tray"):
                     tray = self.segments[tray_index]
-                    if self.is_vertical(tray):
+                    if self.is_vertical(tray) or tray.get("busbar"):
                         continue
                     t = self.plan_parameter(tray, point)
                     tray_point = lerp(tray["a"], tray["b"], t)
@@ -603,7 +647,8 @@ class RouteNetwork(object):
             options = []
             for tray_index in indices:
                 tray = self.segments[tray_index]
-                if not allow_vertical and self.is_vertical(tray):
+                if (not allow_vertical and not tray.get("busbar")
+                        and self.is_vertical(tray)):
                     continue
                 t = self.plan_parameter(tray, point, point[2])
                 tray_point = lerp(tray["a"], tray["b"], t)
@@ -654,6 +699,7 @@ class RouteNetwork(object):
         centre = ((low_x + high_x) / 2.0, (low_y + high_y) / 2.0, 0.0)
         reach = feet(reach_mm)
         radius = plan_distance(box[0], box[1]) / 2.0 + reach
+        busbar_shaft = bool(self.edge_tag and self.edge_tag.get("busbar"))
         stops = []
         for band in sorted(bands, key=lambda item: item[0]):
             if z_range is not None and (band[1] < z_range[0]
@@ -664,6 +710,9 @@ class RouteNetwork(object):
                 tray = self.segments[tray_index]
                 if self.is_vertical(tray):
                     continue
+                if bool(tray.get("busbar")) != busbar_shaft:
+                    continue    # a busbar riser joins busbars, a cable
+                                # riser joins cable trays
                 t = self.plan_parameter(tray, centre)
                 tray_point = lerp(tray["a"], tray["b"], t)
                 if not in_band(tray_point[2], band):
@@ -715,6 +764,66 @@ class RouteNetwork(object):
                 return segment["band"]
         return None
 
+    # ----- busbar to cable tray ---------------------------------------------------
+    def link_busbar_to_trays(self, reach_mm):
+        """Tap-off points: where a cable tray comes within reach of the
+        busbar, a feeder can leave the busbar there and go on along the
+        tray. Joined at the closest approach of each busbar / tray pair and
+        at the ends of either one, square (plan run + vertical)."""
+        reach = feet(reach_mm)
+        busbars = [index for index, segment in enumerate(self.segments)
+                   if segment["kind"] == "tray" and segment.get("busbar")]
+        made = 0
+        for bus_index in busbars:
+            bus = self.segments[bus_index]
+            middle = lerp(bus["a"], bus["b"], 0.5)
+            radius = plan_distance(bus["a"], bus["b"]) / 2.0 + reach
+            for tray_index in self.segments_near(middle, radius, "tray"):
+                tray = self.segments[tray_index]
+                if tray.get("busbar"):
+                    continue
+                pairs = [closest_on_segments(bus["a"], bus["b"],
+                                             tray["a"], tray["b"])]
+                for end in (tray["a"], tray["b"]):
+                    pairs.append((parameter_on(bus["a"], bus["b"], end),
+                                  parameter_on(tray["a"], tray["b"], end)))
+                for end in (bus["a"], bus["b"]):
+                    pairs.append((parameter_on(bus["a"], bus["b"], end),
+                                  parameter_on(tray["a"], tray["b"], end)))
+                joined = set()
+                for t_bus, t_tray in pairs:
+                    p_bus = lerp(bus["a"], bus["b"], t_bus)
+                    p_tray = lerp(tray["a"], tray["b"], t_tray)
+                    plan = plan_distance(p_bus, p_tray)
+                    vertical = abs(p_bus[2] - p_tray[2])
+                    if plan + vertical > reach:
+                        continue
+                    bus_node = self.station(bus_index, t_bus)
+                    tray_node = self.station(tray_index, t_tray)
+                    if (bus_node, tray_node) in joined:
+                        continue
+                    joined.add((bus_node, tray_node))
+                    first = self.points[bus_node]
+                    second = self.points[tray_node]
+                    length = (plan_distance(first, second)
+                              + abs(first[2] - second[2]))
+                    self.add_edge(bus_node, tray_node, length, "tap", -1,
+                                  [first, (first[0], first[1], second[2]),
+                                   second],
+                                  weight=length * BRANCH_WEIGHT)
+                    made += 1
+        self.tap_count = made
+        return made
+
+    def weight_cable_after_busbar(self, factor):
+        """Make the cable trays dearer than the busbar, so a feeder stays
+        on the busbar as far as it goes."""
+        for edges in self.graph.values():
+            for edge in edges:
+                if edge.get("busbar") or edge["kind"] in ("drop", "tap"):
+                    continue
+                edge["weight"] = edge.get("weight", edge["length"]) * factor
+
     # ----- finishing -----------------------------------------------------------
     def finalize(self):
         """Edges between consecutive stations of every segment."""
@@ -733,8 +842,13 @@ class RouteNetwork(object):
                             kind = "riser"      # a modelled vertical tray
                     else:
                         length = plan_distance(first, second)
-                    self.add_edge(previous, node, length, kind,
-                                  segment["id"], [first, second])
+                    if segment.get("busbar"):
+                        self.add_edge(previous, node, length, kind,
+                                      segment["id"], [first, second],
+                                      busbar=True)
+                    else:
+                        self.add_edge(previous, node, length, kind,
+                                      segment["id"], [first, second])
                 previous = node
 
     def components(self):
@@ -848,12 +962,25 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
     edges = network.path_to(reach, destination_node)
     if not edges:
         return None
-    tray = riser = branch = drops = gap = detail = 0.0
+    tray = riser = branch = drops = gap = detail = busbar = tap = 0.0
+    busbar_run = 0.0
     legs = []           # (kind, length, z from, z to): the route leg by leg
     for edge in edges:
         kind = edge["kind"]
         edge_points = edge["points"]
-        if kind in ("tray", "fitting", "gap"):
+        if edge.get("busbar") and kind in ("tray", "fitting"):
+            busbar += edge["length"]
+            busbar_run += edge["length"]
+            middle = sum(point[2] for point in edge_points) / len(edge_points)
+            legs.append(("busbar", edge["length"], middle, middle))
+        elif edge.get("busbar") and kind == "riser":
+            busbar += edge["length"]
+            legs.append(("rise", edge["length"], edge_points[0][2],
+                         edge_points[-1][2]))
+        elif kind == "tap":
+            legs.append(("tap", edge["length"], edge_points[0][2],
+                         edge_points[-1][2]))
+        elif kind in ("tray", "fitting", "gap"):
             middle = sum(point[2] for point in edge_points) / len(edge_points)
             legs.append(("tray", edge["length"], middle, middle))
         elif kind == "riser":
@@ -878,6 +1005,9 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
         elif kind in ("detail", "link"):
             branch += edge["length"]
             detail += edge["length"]
+        elif kind == "tap":
+            branch += edge["length"]
+            tap += edge["length"]
         elif kind == "drop":
             branch += edge.get("plan", 0.0)
             if edge.get("cross_level"):
@@ -911,8 +1041,9 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
         for point in edge["points"]:
             if not points or distance3(points[-1], point) > 1e-6:
                 points.append(point)
-        group = ("branch" if edge["kind"] in ("drop", "detail", "link")
-                 else "riser" if edge["kind"] == "riser" else "tray")
+        group = ("branch" if edge["kind"] in ("drop", "detail", "link", "tap")
+                 else "riser" if edge["kind"] == "riser"
+                 else "busbar" if edge.get("busbar") else "tray")
         if edge.get("cross_level"):
             # the run under the slab is drawn on the tray's level, the rise
             # through the slab is vertical
@@ -947,7 +1078,8 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
         "gap": gap, "detail": detail,
         "total": tray + riser + branch + drops, "points": points,
         "pieces": pieces, "estimated": estimated, "backup": backup,
-        "transfers": transfers, "legs": legs,
+        "transfers": transfers, "legs": legs, "busbar": busbar, "tap": tap,
+        "busbar_run": busbar_run,
     }
 
 
@@ -1517,8 +1649,10 @@ def busbar_settings(values):
             busbar_matcher(values.get("busbar_words", DEFAULT_BUSBAR_WORDS)))
 
 
-def add_trays_and_fittings(network, keep):
-    """Cable trays and their fittings for which keep(element) is True."""
+def add_trays_and_fittings(network, keep, busbar=False):
+    """Cable trays and their fittings for which keep(element) is True
+    (busbar: they are busbar runs, marked so on the network)."""
+    network.edge_tag = {"busbar": True} if busbar else None
     for tray in collect_trays():
         if not keep(tray):
             continue
@@ -1529,8 +1663,12 @@ def add_trays_and_fittings(network, keep):
         except Exception:
             continue
         tray_id = element_id_value(tray.Id)
-        network.add_segment("tray", tray_id, start, end, TRAY_SPACE,
-                            half_width=tray_half_width(tray), element=tray)
+        index = network.add_segment("tray", tray_id, start, end, TRAY_SPACE,
+                                    half_width=tray_half_width(tray),
+                                    element=tray)
+        if busbar:
+            network.segments[index]["busbar"] = True
+            network.busbar_count = getattr(network, "busbar_count", 0) + 1
         network.tray_elements[tray_id] = (tray, start, end)
 
     for fitting in collect_fittings():
@@ -1549,6 +1687,24 @@ def add_trays_and_fittings(network, keep):
         except Exception:
             corner = None
         network.add_fitting(element_id_value(fitting.Id), points, corner)
+    network.edge_tag = None
+
+
+def add_busbar_risers(network, values, bands):
+    """Vertical busbar runs join the busbars of every level they pass."""
+    level_bands = list(bands.band.values())
+    stacks = vertical_tray_stacks(network, busbar=True)
+    network.busbar_riser_count = len(stacks)
+    network.edge_tag = {"busbar": True}
+    for key, stack in stacks.items():
+        half = max(stack["half"], feet(150.0))
+        box = ((stack["x"] - half, stack["y"] - half),
+               (stack["x"] + half, stack["y"] + half))
+        network.add_shaft(("busbar riser", key), box, level_bands,
+                          values["shaft_reach"],
+                          (stack["low"] - feet(1500.0),
+                           stack["high"] + feet(1500.0)), modelled=True)
+    network.edge_tag = None
 
 
 def build_busbar_network(values, bands):
@@ -1558,25 +1714,21 @@ def build_busbar_network(values, bands):
     use_busbar, matcher = busbar_settings(values)
     network = RouteNetwork(values["tolerance"])
     network.tray_elements = {}
-    network.branch_from_vertical = True
     network.is_busbar = True
     add_trays_and_fittings(network, lambda element: is_busbar(element,
-                                                              matcher))
-    level_bands = list(bands.band.values())
-    stacks = vertical_tray_stacks(network)
-    network.riser_tray_count = len(stacks)
-    for key, stack in stacks.items():
-        half = max(stack["half"], feet(150.0))
-        box = ((stack["x"] - half, stack["y"] - half),
-               (stack["x"] + half, stack["y"] + half))
-        network.add_shaft(("busbar riser", key), box, level_bands,
-                          values["shaft_reach"],
-                          (stack["low"] - feet(1500.0),
-                           stack["high"] + feet(1500.0)), modelled=True)
+                                                              matcher),
+                           busbar=True)
+    add_busbar_risers(network, values, bands)
+    network.riser_tray_count = network.busbar_riser_count
     return network
 
 
-def build_network(values, detail_lines, bands):
+def build_network(values, detail_lines, bands, with_busbar=False):
+    """The cable trays (never the busbar), detail lines and risers.
+
+    with_busbar: also the busbar and its risers, joined to the cable trays
+    at tap-off points, for feeders that run on the busbar as far as it goes
+    and on the cable trays from there."""
     network = RouteNetwork(values["tolerance"])
     network.tray_elements = {}
     use_busbar, matcher = busbar_settings(values)
@@ -1633,6 +1785,13 @@ def build_network(values, detail_lines, bands):
                           values["shaft_reach"],
                           (stack["low"] - feet(1500.0),
                            stack["high"] + feet(1500.0)), modelled=True)
+    if with_busbar and use_busbar:
+        add_trays_and_fittings(network,
+                               lambda element: is_busbar(element, matcher),
+                               busbar=True)
+        add_busbar_risers(network, values, bands)
+        network.link_busbar_to_trays(BUSBAR_TO_TRAY_MM)
+        network.prefer_busbar = True
     return network
 
 
@@ -1647,13 +1806,16 @@ def riser_trays_inside(stacks, box, reach):
     return False
 
 
-def vertical_tray_stacks(network):
+def vertical_tray_stacks(network, busbar=False):
     """Vertical tray segments grouped by plan position (300 mm grid):
-    {key: {"x", "y", "low", "high", "half"}}."""
+    {key: {"x", "y", "low", "high", "half"}}. busbar: the vertical busbar
+    runs instead of the cable trays."""
     stacks = {}
     size = feet(300.0)
     for segment in network.segments:
         if segment["kind"] != "tray":
+            continue
+        if bool(segment.get("busbar")) != busbar:
             continue
         a, b = segment["a"], segment["b"]
         if plan_distance(a, b) > feet(50.0) or abs(a[2] - b[2]) < feet(500.0):
@@ -1957,6 +2119,8 @@ def measure_connections(network, values, bands, connections, busbar=False):
 
     network.finalize()
     network.bridge_gaps(values["bridge_gap"])
+    if getattr(network, "prefer_busbar", False):
+        network.weight_cable_after_busbar(CABLE_AFTER_BUSBAR_WEIGHT)
 
     by_source = {}
     for source, destination, circuit in connections:
@@ -2020,10 +2184,9 @@ def measure_connections(network, values, bands, connections, busbar=False):
                     continue
                 route = make_route(source, destination, circuit,
                                    measurement, (source_how, destination_how))
-                if busbar:
-                    mark_busbar_route(route)
-                route["legs"] = legs_text(measurement.get("legs", []), bands,
-                                          u"busbar" if busbar else u"tray")
+                if measurement.get("busbar", 0.0) > EPSILON:
+                    mark_busbar_route(route, measurement)
+                route["legs"] = legs_text(measurement.get("legs", []), bands)
                 route["leg_list"] = measurement.get("legs", [])
                 route["level_marks"] = level_marks(bands, measurement)
                 routes.append(route)
@@ -2040,13 +2203,29 @@ def measure_connections(network, values, bands, connections, busbar=False):
             "cancelled": cancelled}
 
 
-def mark_busbar_route(route):
-    route["via"] = "busbar"
+def mark_busbar_route(route, measurement):
+    """A feeder on the busbar: all the way, or to a tap-off and then on
+    along the cable trays."""
+    busbar = measurement.get("busbar", 0.0)
+    run = measurement.get("busbar_run", 0.0)
+    cable_tray = max(measurement["tray"] - run, 0.0)
+    cable_rise = max(measurement["riser"] - (busbar - run), 0.0)
+    route["busbar"] = busbar
+    route["busbar_run"] = run
     notes = [note for note in route["note"].split("; ")
              if note and note != "through shaft"]
-    first = u"along the busbar (bus duct)"
-    if route["riser"] > EPSILON:
-        first += u", up the busbar riser"
+    if cable_tray + cable_rise > feet(100.0) or measurement.get("tap", 0.0) \
+            > EPSILON:
+        route["via"] = "busbar + tray"
+        first = (u"busbar (bus duct) {:.2f} m to the tap-off, then cable "
+                 u"{:.2f} m along the cable trays to the board".format(
+                     metres(busbar), metres(cable_tray + cable_rise
+                                            + measurement.get("tap", 0.0))))
+    else:
+        route["via"] = "busbar"
+        first = u"along the busbar (bus duct)"
+        if busbar - run > EPSILON:
+            first += u", up the busbar riser"
     route["note"] = u"; ".join([first] + notes)
 
 
@@ -2088,6 +2267,21 @@ def measure_all(values, detail_lines, bands, connections):
             done = set(key(route["source"], route["destination"],
                            route["circuit"]) for route in busbar_routes)
             missed = [item for item in feeders if key(*item) not in done]
+    # A board the busbar does not reach: the feeder runs on the busbar to
+    # the tap-off nearest the board, then along the cable trays.
+    hybrid = None
+    if (missed and not cancelled and busbar_network is not None
+            and busbar_network.tray_count):
+        feeder_network = build_network(values, detail_lines, bands,
+                                       with_busbar=True)
+        hybrid = measure_connections(feeder_network, values, bands, missed)
+        cancelled = hybrid["cancelled"]
+        for route in hybrid["routes"]:
+            if route.get("via"):
+                busbar_routes.append(route)
+        done = set(key(route["source"], route["destination"],
+                       route["circuit"]) for route in busbar_routes)
+        missed = [item for item in missed if key(*item) not in done]
     if cancelled:
         result = {"routes": busbar_routes, "unreachable": [], "bands": bands,
                   "cancelled": True}
@@ -2108,6 +2302,8 @@ def measure_all(values, detail_lines, bands, connections):
                               item["destination_name"].lower()))
     result["busbar_network"] = busbar_network
     result["busbar_routes"] = len(busbar_routes)
+    result["busbar_partly"] = len([route for route in busbar_routes
+                                   if route.get("via") == "busbar + tray"])
     result["busbar_feeders"] = len(feeders)
     return network, result
 
@@ -2163,13 +2359,16 @@ def legs_text(legs, bands, run_word=u"tray"):
     """'B02: tray 35.2 m > up 9.5 m to MEZZ > MEZZ: tray 62.0 m > ...'."""
     merged = []         # [kind, length, z from, z to, level]
     for kind, length, z_from, z_to in legs:
-        level = level_name_of_height(bands, z_from) if kind == "tray" else None
+        level = (level_name_of_height(bands, z_from)
+                 if kind in ("tray", "busbar") else None)
         if merged:
             last = merged[-1]
             same_way = kind == "rise" and last[0] == "rise" and (
                 (z_to - z_from) * (last[3] - last[2]) >= 0)
-            if last[0] == kind and (kind in ("branch", "gap") or same_way
-                                    or (kind == "tray" and last[4] == level)):
+            if last[0] == kind and (kind in ("branch", "gap", "tap")
+                                    or same_way
+                                    or (kind in ("tray", "busbar")
+                                        and last[4] == level)):
                 last[1] += length
                 last[3] = z_to
                 continue
@@ -2178,9 +2377,13 @@ def legs_text(legs, bands, run_word=u"tray"):
     for kind, length, z_from, z_to, level in merged:
         if metres(length) < 0.05:
             continue
-        if kind == "tray":
-            parts.append(u"{}: {} {:.1f} m".format(level, run_word,
-                                                   metres(length)))
+        if kind in ("tray", "busbar"):
+            parts.append(u"{}: {} {:.1f} m".format(
+                level, u"busbar" if kind == "busbar" else run_word,
+                metres(length)))
+        elif kind == "tap":
+            parts.append(u"tap-off to cable tray {:.1f} m".format(
+                metres(length)))
         elif kind == "rise":
             parts.append(u"{} {:.1f} m to {}".format(
                 u"up" if z_to > z_from else u"down", metres(length),
@@ -2337,11 +2540,13 @@ def report_lines(result, values, network):
         busbar_network = result.get("busbar_network")
         lines.append(
             u"Busbar: {} busbar run(s), {} busbar riser(s); {} of {} MDB "
-            u"feeder(s) measured along the busbar, the rest along the cable "
-            u"trays (flagged CHECK).".format(
+            u"feeder(s) on the busbar ({} of them on to the board along the "
+            u"cable trays from a tap-off); the rest along the cable trays "
+            u"(flagged CHECK).".format(
                 getattr(busbar_network, "tray_count", 0),
                 getattr(busbar_network, "riser_tray_count", 0),
-                result.get("busbar_routes", 0), result["busbar_feeders"])
+                result.get("busbar_routes", 0), result["busbar_feeders"],
+                result.get("busbar_partly", 0))
             if getattr(busbar_network, "tray_count", 0) else
             u"Busbar: no busbar found (cable tray types named {}) - MDB "
             u"feeders measured along the cable trays.".format(
@@ -3797,7 +4002,8 @@ def draw_routes(routes, bands, branch_only):
                     detail = doc.Create.NewDetailCurve(
                         target_view,
                         Line.CreateBound(cleaned[index], cleaned[index + 1]))
-                    detail.LineStyle = styles[group]
+                    detail.LineStyle = styles["tray" if group == "busbar"
+                                              else group]
                     summary["created"] += 1
                     if group == "branch":
                         summary["branches"] += 1
@@ -4499,7 +4705,8 @@ def _make_sketch_view(base, name, route, pieces, styles, solid, note_type,
             try:
                 detail = doc.Create.NewDetailCurve(
                     sketch_view, Line.CreateBound(first, second))
-                detail.LineStyle = styles["tray" if group == "tray"
+                detail.LineStyle = styles["tray" if group in ("tray",
+                                                              "busbar")
                                           else "branch"]
             except Exception:
                 continue
@@ -4730,8 +4937,10 @@ SKETCH_GREEN = (22, 163, 74)
 SKETCH_INK = (15, 23, 42)
 SKETCH_GREY = (100, 116, 139)
 SKETCH_LIGHT = (203, 213, 225)
+SKETCH_TEAL = (13, 148, 136)
 LEG_COLOURS = {"tray": SKETCH_RED, "branch": SKETCH_MAGENTA,
-               "rise": SKETCH_BLUE, "gap": SKETCH_ORANGE}
+               "rise": SKETCH_BLUE, "gap": SKETCH_ORANGE,
+               "busbar": SKETCH_TEAL, "tap": SKETCH_MAGENTA}
 
 
 class DotNetCanvas(object):
@@ -4889,12 +5098,13 @@ def _sketch_plan(canvas, route, left, top, width, height):
             if abs(metres(rise)) >= 0.05:
                 risers.append((at(points[0]), rise, points[-1][2]))
             continue
-        colour = SKETCH_RED if group == "tray" else SKETCH_MAGENTA
+        colour = {"tray": SKETCH_RED, "busbar": SKETCH_TEAL}.get(
+            group, SKETCH_MAGENTA)
         mapped = [at(point) for point in points]
         for (x1, y1), (x2, y2) in zip(mapped, mapped[1:]):
             if abs(x1 - x2) + abs(y1 - y2) > 0.2:
                 canvas.line(x1, y1, x2, y2, colour,
-                            3.2 if group == "tray" else 2.4)
+                            3.2 if group in ("tray", "busbar") else 2.4)
     marks = route.get("level_marks", [])
     for (x, y), rise, top_z in risers:
         canvas.circle(x, y, 7, (255, 255, 255), SKETCH_BLUE, 2.4)
@@ -4945,7 +5155,7 @@ def _profile_segments(legs):
             segments.append(["rise", along, z_from, along, z_to, length])
             level = z_to
             continue
-        if kind == "tray":
+        if kind in ("tray", "busbar"):
             level = z_from
         if (segments and segments[-1][0] == kind and kind != "rise"
                 and abs(segments[-1][2] - level) < 1e-6):
@@ -5064,30 +5274,44 @@ def draw_route_sketch(canvas, route):
 
 def _draw_sketch_frame(canvas, route, width, height):
     canvas.rect(0, 0, width, height, (255, 255, 255), None)
-    canvas.text(14, 10, u"{}  \u2192  {}".format(
-        route.get("source_name", u""), route.get("destination_name", u"")),
-        17, SKETCH_INK, True)
-    run = u"busbar" if route.get("via") == "busbar" else u"tray"
-    parts = [u"{} {:.2f}".format(run, metres(route.get("tray", 0.0)))]
+    title = u"{}  \u2192  {}".format(
+        route.get("source_name", u""), route.get("destination_name", u""))
+    canvas.text(14, 10, title, 17, SKETCH_INK, True)
+    via = route.get("via")
+    run = u"busbar" if via == "busbar" else u"tray"
+    if via == "busbar + tray":
+        busbar_run = route.get("busbar_run", 0.0)
+        parts = [u"busbar {:.2f}".format(metres(busbar_run)),
+                 u"tray {:.2f}".format(metres(max(
+                     route.get("tray", 0.0) - busbar_run, 0.0)))]
+    else:
+        parts = [u"{} {:.2f}".format(run, metres(route.get("tray", 0.0)))]
     if route.get("riser", 0.0) > EPSILON:
         parts.append(u"level difference {:.2f}".format(
             metres(route["riser"])))
     parts.append(u"branch {:.2f}".format(metres(route.get("branch", 0.0))))
     if route.get("drops", 0.0) > EPSILON:
         parts.append(u"drops {:.2f}".format(metres(route["drops"])))
-    canvas.text(width - 14, 12, u"{} {:.2f} m  =  {}".format(
-        u"Feeder" if run == u"busbar" else u"Cable",
-        metres(route.get("total", 0.0)), u" + ".join(parts)), 14,
-        SKETCH_BLUE, True, "right")
+    header = u"{} {:.2f} m  =  {}".format(
+        u"Feeder" if via else u"Cable",
+        metres(route.get("total", 0.0)), u" + ".join(parts))
+    if (canvas.text_width(title, 17, True)
+            + canvas.text_width(header, 14, True) + 50 <= width):
+        canvas.text(width - 14, 12, header, 14, SKETCH_BLUE, True, "right")
+    else:   # long names: the lengths go under the title, smaller
+        canvas.text(width - 14, 27, header, 12, SKETCH_BLUE, True, "right")
     x = 14.0
     y = height - 28
-    for colour, name, dashed in ((SKETCH_RED, u"Along the " + run, False),
-                                 (SKETCH_MAGENTA, u"Branch from the " + run,
-                                  False),
-                                 (SKETCH_BLUE, u"Level change ({})".format(
-                                     u"busbar riser" if run == u"busbar"
-                                     else u"riser"), False),
-                                 (SKETCH_ORANGE, u"Gap - check", True)):
+    legend = [(SKETCH_RED, u"Along the tray", False),
+              (SKETCH_MAGENTA, u"Branch", False),
+              (SKETCH_BLUE, u"Level change (riser)", False),
+              (SKETCH_ORANGE, u"Gap - check", True)]
+    if via == "busbar":
+        legend[0] = (SKETCH_TEAL, u"Along the busbar", False)
+        legend[2] = (SKETCH_BLUE, u"Busbar riser", False)
+    elif via:
+        legend.insert(0, (SKETCH_TEAL, u"Busbar", False))
+    for colour, name, dashed in legend:
         canvas.line(x, y + 8, x + 26, y + 8, colour, 3.2, dashed)
         x += 32 + canvas.text(x + 32, y, name, 12, SKETCH_INK) + 22
     canvas.rect(x, y + 2, 12, 12, SKETCH_GREEN, SKETCH_INK)
