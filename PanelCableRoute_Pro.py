@@ -1508,12 +1508,26 @@ def build_network(values, detail_lines, bands):
 
     # Shafts: where the cables go from one level to the next.
     level_bands = list(bands.band.values())
+    stacks = vertical_tray_stacks(network)
+    network.riser_tray_count = len(stacks)
+    network.named_shafts_used = 0
+    network.named_shafts_ignored = 0
     for shaft_id, box in collect_shafts():
-        network.add_shaft(shaft_id, box, level_bands, values["shaft_reach"])
+        # Only a riser that carries electrical cable trays: a named shaft or
+        # opening counts only if a vertical cable tray runs up inside it.
+        # (With no vertical cable tray in the whole model, every named
+        # shaft is used, so levels can still be joined.)
+        if stacks and not riser_trays_inside(stacks, box,
+                                             feet(values["shaft_reach"])):
+            network.named_shafts_ignored += 1
+            continue
+        if network.add_shaft(shaft_id, box, level_bands,
+                             values["shaft_reach"]):
+            network.named_shafts_used += 1
     # Vertical cable trays (riser trays in a shaft) join every level they
     # pass: the horizontal tray on each level comes off the riser near it,
     # even where the two were not modelled touching.
-    for key, stack in vertical_tray_stacks(network).items():
+    for key, stack in stacks.items():
         half = max(stack["half"], feet(150.0))
         box = ((stack["x"] - half, stack["y"] - half),
                (stack["x"] + half, stack["y"] + half))
@@ -1522,6 +1536,17 @@ def build_network(values, detail_lines, bands):
                           (stack["low"] - feet(1500.0),
                            stack["high"] + feet(1500.0)), modelled=True)
     return network
+
+
+def riser_trays_inside(stacks, box, reach):
+    """True if a vertical cable tray stack stands in (or within reach of)
+    this shaft's plan box."""
+    (low_x, low_y), (high_x, high_y) = box
+    for stack in stacks.values():
+        if (low_x - reach <= stack["x"] <= high_x + reach
+                and low_y - reach <= stack["y"] <= high_y + reach):
+            return True
+    return False
 
 
 def vertical_tray_stacks(network):
@@ -2077,7 +2102,13 @@ def report_lines(result, values, network):
         "Branch from the nearest tray on the equipment's level (flagged over "
         "{:g} mm), unless a detail line ends within {:g} mm of it.".format(
             values["branch_max"], values["detail_reach"]),
-        "Shafts joining the levels: {}".format(network.shaft_count),
+        "Risers joining the levels: {} vertical cable tray stack(s); {} "
+        "named shaft(s) / opening(s) with cable trays used{}".format(
+            getattr(network, "riser_tray_count", 0),
+            getattr(network, "named_shafts_used", 0),
+            u"; {} without cable trays ignored".format(
+                network.named_shafts_ignored)
+            if getattr(network, "named_shafts_ignored", 0) else u""),
         "Detail lines used: {}".format(
             "all styles" if values["detail_style"] == ANY_STYLE
             else values["detail_style"]),
@@ -2457,7 +2488,7 @@ SETUP_XAML = """
           <StackPanel>
             <TextBlock Text="How the length is measured" Style="{StaticResource CardTitle}"/>
             <TextBlock TextWrapping="Wrap" Foreground="#334155"
-                       Text="Total = tray route + level difference + branch (+ drops if ticked). The cable stays on the tray and leaves it at the point nearest the destination, then runs square to the tray to it (or along your detail line). Level difference is added only when the destination is on another level, through the nearest shaft. No allowance."/>
+                       Text="Total = tray route + level difference + branch (+ drops if ticked). The cable stays on the tray and leaves it at the point nearest the destination, then runs square to the tray to it (or along your detail line). Level difference is added only when the destination is on another level: the route rises through the risers that carry electrical cable trays (vertical cable trays) and follows any transfer trays on the way. Named shafts without cable trays are ignored. No allowance."/>
             <TextBlock x:Name="tbModelSummary" Style="{StaticResource Hint}"
                        Margin="0,10,0,0"/>
           </StackPanel>
@@ -3002,6 +3033,12 @@ class ResultWindow(forms.WPFWindow):
             meta.Style = self.FindResource("RowMeta")
             meta.Text = u"  |  ".join(meta_parts)
             details.Children.Add(meta)
+        if route.get("legs"):
+            legs = TextBlock()
+            legs.Style = self.FindResource("RowMeta")
+            legs.Text = u"Route: {}".format(route["legs"])
+            legs.TextWrapping = TextWrapping.Wrap
+            details.Children.Add(legs)
 
         kind = TextBlock()
         kind.Style = self.FindResource("RowMeta")
@@ -4800,8 +4837,8 @@ def main():
     output.print_md("## Routes")
     output.print_md("| Source panel | Destination | Level | Comments | "
                     "Circuit | Tray (m) | Riser (m) | Branch (m) | Drops (m) "
-                    "| **Total (m)** | Note |")
-    output.print_md("|---|---|---|---|---|---:|---:|---:|---:|---:|---|")
+                    "| **Total (m)** | Route (level by level) | Note |")
+    output.print_md("|---|---|---|---|---|---:|---:|---:|---:|---:|---|---|")
     for route in routes:
         try:
             source_link = output.linkify(route["source"].Id,
@@ -4813,14 +4850,14 @@ def main():
             destination_link = route["destination_name"]
         output.print_md(
             u"| {} | {} | {} | {} | {} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | "
-            u"**{:.2f}** | {} |".format(
+            u"**{:.2f}** | {} | {} |".format(
                 source_link, destination_link,
                 route["destination_level"] or "-",
                 (route["comments"] or "-").replace(u"|", u"/"),
                 route["circuit"] or "-", metres(route["tray"]),
                 metres(route["riser"]), metres(route["branch"]),
                 metres(route["drops"]), metres(route["total"]),
-                route["note"] or ""))
+                route.get("legs") or "-", route["note"] or ""))
     if result["unreachable"]:
         output.print_md("## Not reached")
         for element, reason in result["unreachable"]:
