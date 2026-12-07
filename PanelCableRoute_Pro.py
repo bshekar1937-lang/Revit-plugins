@@ -144,11 +144,17 @@ NOT_CABLE_SHAFT_WORDS = ("hvac", "lift", "duct", "plumb", "drain", "garbage",
 
 # Cable tray types / fittings with these words in the family or type name are
 # busbar (bus duct) runs, not cable trays. Short words match whole words only.
-# (busbars here: cable trays with Service Type "BUD", e.g. BUD 200x225)
-DEFAULT_BUSBAR_WORDS = "BUD, busbar, bus bar, bus duct, busduct, busway, BBT"
+# (busbars here: cable tray type ELE-CTF-Busbar-CH2, Service Type "BUD",
+# ELE_SequenceNumber "BB-A1-02")
+DEFAULT_BUSBAR_WORDS = ("busbar, bus bar, BUD, BB-A, bus duct, busduct, "
+                        "busway, BBT")
 # word lists saved by earlier versions: brought up to date when loaded
 OLD_BUSBAR_WORDS = ("BB, BUD, busbar, bus bar, bus duct, busduct, busway, "
-                    "BBT",)
+                    "BBT",
+                    "BUD, busbar, bus bar, bus duct, busduct, busway, BBT")
+# Busbar runs closer than this are joined (a fitting left out or a short
+# gap at an elbow), so the busbar is one run from the MDB to the riser.
+BUSBAR_BRIDGE_MM = 2000.0
 # A board is fed off the busbar (tap-off box) only if it is this close to it;
 # further away, no busbar joins it and the feeder runs on the cable trays.
 BUSBAR_TAP_MM = 5000.0
@@ -987,7 +993,7 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
     for edge in edges:
         kind = edge["kind"]
         edge_points = edge["points"]
-        if edge.get("busbar") and kind in ("tray", "fitting"):
+        if edge.get("busbar") and kind in ("tray", "fitting", "gap"):
             busbar += edge["length"]
             busbar_run += edge["length"]
             middle = sum(point[2] for point in edge_points) / len(edge_points)
@@ -1673,8 +1679,8 @@ def element_type_names(element):
     """Family name, type name and 'family : type' of an element's type."""
     names = []
     symbol = get_symbol(element)
-    for getter in (lambda: symbol.FamilyName, lambda: symbol.Name,
-                   lambda: symbol.Family.Name,
+    for getter in (lambda: family_name_of(symbol),
+                   lambda: type_name_of(symbol),
                    lambda: family_type_name(element)):
         try:
             name = getter()
@@ -1797,6 +1803,10 @@ def add_trays_and_fittings(network, keep, busbar=False):
         if busbar:
             network.segments[index]["busbar"] = True
             network.busbar_count = getattr(network, "busbar_count", 0) + 1
+            if not hasattr(network, "busbar_names"):
+                network.busbar_names = {}
+            name = family_type_name(tray)
+            network.busbar_names[name] = network.busbar_names.get(name, 0) + 1
         network.tray_elements[tray_id] = (tray, start, end)
 
     for fitting in collect_fittings():
@@ -2010,13 +2020,46 @@ def get_level_name(element):
         return ""
 
 
+def type_name_of(symbol):
+    """An element type's name. (In IronPython symbol.Name fails for some
+    types, cable tray types among them: read it other ways too.)"""
+    if symbol is None:
+        return u""
+    for getter in (lambda: DB.Element.Name.GetValue(symbol),
+                   lambda: symbol.Name,
+                   lambda: _parameter_text(_builtin_parameter(
+                       symbol, BuiltInParameter.SYMBOL_NAME_PARAM)),
+                   lambda: _parameter_text(_builtin_parameter(
+                       symbol, BuiltInParameter.ALL_MODEL_TYPE_NAME))):
+        try:
+            name = getter()
+        except Exception:
+            name = None
+        if name:
+            return name
+    return u""
+
+
+def family_name_of(symbol):
+    """The family name of a type (system families: FamilyName)."""
+    if symbol is None:
+        return u""
+    for getter in (lambda: symbol.Family.Name, lambda: symbol.FamilyName,
+                   lambda: _parameter_text(_builtin_parameter(
+                       symbol, BuiltInParameter.ALL_MODEL_FAMILY_NAME))):
+        try:
+            name = getter()
+        except Exception:
+            name = None
+        if name:
+            return name
+    return u""
+
+
 def family_type_name(element):
     symbol = get_symbol(element)
-    try:
-        family = symbol.Family.Name if symbol is not None else ""
-        type_name = symbol.Name if symbol is not None else ""
-    except Exception:
-        family, type_name = "", ""
+    family = family_name_of(symbol)
+    type_name = type_name_of(symbol)
     if family and type_name:
         return u"{} : {}".format(family, type_name)
     return family or type_name or category_name(element)
@@ -2246,7 +2289,12 @@ def measure_connections(network, values, bands, connections, busbar=False):
         attached[key] = (node, how)
 
     network.finalize()
-    network.bridge_gaps(values["bridge_gap"])
+    if busbar:
+        network.edge_tag = {"busbar": True}     # a gap in the busbar
+        network.bridge_gaps(max(values["bridge_gap"], BUSBAR_BRIDGE_MM))
+        network.edge_tag = None
+    else:
+        network.bridge_gaps(values["bridge_gap"])
     if getattr(network, "prefer_busbar", False):
         network.weight_cable_after_busbar(CABLE_AFTER_BUSBAR_WEIGHT)
 
@@ -2357,6 +2405,49 @@ def mark_busbar_route(route, measurement):
     route["note"] = u"; ".join([first] + notes)
 
 
+def nearest_busbar(network, point):
+    """(distance plan + vertical, segment index) of the busbar nearest
+    this point, or None."""
+    best = None
+    for index, segment in enumerate(network.segments):
+        if segment["kind"] != "tray":
+            continue
+        t = parameter_on(segment["a"], segment["b"], point)
+        near = lerp(segment["a"], segment["b"], t)
+        gap = plan_distance(near, point) + abs(near[2] - point[2])
+        if best is None or gap < best[0]:
+            best = (gap, index)
+    return best
+
+
+def busbar_diagnosis(network, source, destination):
+    """Why a feeder found no busbar path, in words."""
+    try:
+        component = network.components()[0]
+    except Exception:
+        component = {}
+    parts = []
+    groups = []
+    for element in (source, destination):
+        point = equipment_point(element)
+        found = nearest_busbar(network, point) if point is not None else None
+        if found is None:
+            return u"no busbar near the boards"
+        gap, index = found
+        groups.append(component.get(network.segments[index]["stations"][0][1]))
+        parts.append(u"{} is {:.1f} m from the nearest busbar{}".format(
+            get_name(element), metres(gap),
+            u" (more than {:g} m: not taken as fed off it)".format(
+                BUSBAR_TAP_MM / 1000.0)
+            if gap > feet(BUSBAR_TAP_MM) else u""))
+    if groups[0] is None or groups[0] != groups[1]:
+        parts.append(u"the busbar near {} is not joined to the busbar near "
+                     u"{} - a gap, a missing fitting or a riser not reaching "
+                     u"the level".format(get_name(source),
+                                         get_name(destination)))
+    return u", ".join(parts)
+
+
 def is_board_feeder(source, destination):
     """A feeder from a main board (MDB) to another board: on the busbar."""
     try:
@@ -2424,8 +2515,11 @@ def measure_all(values, detail_lines, bands, connections):
                        route["circuit"]) in missed_keys:
                     route["note"] = u"; ".join(
                         note for note in (
-                            u"CHECK - no busbar joins these boards: measured "
-                            u"along the cable trays", route["note"]) if note)
+                            u"CHECK - no busbar path, measured along the "
+                            u"cable trays: " + busbar_diagnosis(
+                                busbar_network, route["source"],
+                                route["destination"]),
+                            route["note"]) if note)
         result["routes"] = sorted(
             busbar_routes + result["routes"],
             key=lambda item: (item["source_name"].lower(),
@@ -2679,12 +2773,15 @@ def busbar_summary(result, values):
     if not result.get("busbar_feeders"):
         return u"Busbar: no MDB to board feeders to measure."
     busbar_network = result.get("busbar_network")
+    names = getattr(busbar_network, "busbar_names", {})
+    shown = u", ".join(u"{} ({})".format(name, count) for name, count in
+                       sorted(names.items(), key=lambda item: -item[1])[:3])
     return (
-            u"Busbar: {} busbar run(s), {} busbar riser(s); {} of {} MDB "
+            u"Busbar: {} busbar run(s) [{}], {} busbar riser(s); {} of {} MDB "
             u"feeder(s) on the busbar ({} of them on to the board along the "
             u"cable trays from a tap-off); the rest along the cable trays "
             u"(flagged CHECK).".format(
-                getattr(busbar_network, "tray_count", 0),
+                getattr(busbar_network, "tray_count", 0), shown,
                 getattr(busbar_network, "riser_tray_count", 0),
                 result.get("busbar_routes", 0), result["busbar_feeders"],
                 result.get("busbar_partly", 0))
@@ -5183,8 +5280,10 @@ PREVIEW_XAML = u"""
       <Button x:Name="btnProceed" DockPanel.Dock="Right"
               Content="Proceed - write the Excel file" Padding="16,6"
               FontWeight="Bold"/>
-      <TextBlock x:Name="tbInfo" VerticalAlignment="Center"
-                 Foreground="#475569" TextWrapping="Wrap"/>
+      <TextBox x:Name="tbInfo" VerticalAlignment="Center" IsReadOnly="True"
+               BorderThickness="0" Background="Transparent"
+               Foreground="#475569" TextWrapping="Wrap" MaxHeight="90"
+               VerticalScrollBarVisibility="Auto"/>
     </DockPanel>
   </Grid>
 </Window>
@@ -5205,8 +5304,9 @@ class SketchPreview(forms.WPFWindow):
             item = ComboBoxItem()
             item.Content = title
             self.cbRoute.Items.Add(item)
-        self.tbInfo.Text = u"{} sketch(es).{}".format(
+        self.info = u"{} sketch(es).{}".format(
             len(entries), u"  " + note if note else u"")
+        self.tbInfo.Text = self.info
         self.cbRoute.SelectionChanged += self.on_pick
         self.btnPrevious.Click += lambda sender, args: self.step(-1)
         self.btnNext.Click += lambda sender, args: self.step(1)
@@ -5224,6 +5324,9 @@ class SketchPreview(forms.WPFWindow):
         index = self.cbRoute.SelectedIndex
         if index < 0:
             return
+        subtitle = self.entries[index][1]
+        self.tbInfo.Text = self.info + (u"\n" + subtitle if subtitle
+                                        else u"")
         from System import Uri
         from System.Windows.Media.Imaging import BitmapImage, BitmapCacheOption
         bitmap = BitmapImage()
@@ -5738,8 +5841,10 @@ def add_sketches(sheets, table_index, routes, link_column, titles,
             path, width, height))
         order.append(index)
     if preview and entries and not preview_sketches(
-            [(title, subtitle, path) for title, subtitle, path, _, _
-             in entries],
+            [(title, u"{}\n{}".format(subtitle,
+                                      routes[index].get("note") or u""),
+              path) for (title, subtitle, path, _, _), index
+             in zip(entries, order)],
             u"Some plan images could not be made: {}".format(problem)
             if problem else u""):
         remove_folder(folder)
@@ -6766,7 +6871,9 @@ def run_quick_check(values, panels, detail_lines):
         pictures, problem = render_sketches(routes, folder, bands)
         entries = [(u"{}   {:.2f} m".format(route_title(routes[index]),
                                             metres(routes[index]["total"])),
-                    u"", pictures[index][0]) for index in sorted(pictures)]
+                    u"{}\n{}".format(routes[index].get("legs") or u"",
+                                     routes[index].get("note") or u""),
+                    pictures[index][0]) for index in sorted(pictures)]
         note = u"  ".join(line for line in lines if line)
         if problem:
             note += u"  (Some plan images could not be made: {})".format(
