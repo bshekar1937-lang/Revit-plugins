@@ -107,6 +107,7 @@ ROUTE_STYLE_NAME = "Auto Cable Route - Red"       # along the trays
 BRANCH_STYLE_NAME = "Auto Cable Branch"           # tray to equipment
 TOOL_STYLE_NAMES = (ROUTE_STYLE_NAME, BRANCH_STYLE_NAME)
 ANY_STYLE = "<Any line style>"
+BACKUP_WEIGHT = 1.0e5       # feet: a backup branch is used only if nothing else
 
 # A level's band runs from a little below it up to the next level: trays and
 # detail lines in that band serve equipment on that level.
@@ -533,10 +534,9 @@ class RouteNetwork(object):
                            end_point],
                           attach="detail", plan=gap, vertical=0.0)
             found_detail = True
-        if found_detail:
-            return node, "detail"
-
         # --- 2. branch from the nearest tray on this level ---
+        # (with a detail line found, this is only a backup with a heavy
+        # weight: it is used only if that detail line reaches no tray)
         # Vertical riser trays are for going between levels, never for a
         # branch: they always reach the equipment's height, so they would
         # otherwise win every time and pull every route to the riser.
@@ -549,17 +549,19 @@ class RouteNetwork(object):
             options = self._tray_options(point, None, True)
             attach = "estimate"
         if not options:
-            return node, None
+            return node, ("detail" if found_detail else None)
         nearest = min(option[1] for option in options)
         if nearest > feet(branch_max_mm):
             attach = "estimate"
+        if found_detail:
+            attach = "backup"
         reach = nearest + feet(BRANCH_SLACK_MM)
         options = [option for option in options if option[1] <= reach]
         options.sort(key=lambda item: item[0])
         for _, plan, tray_index, t, tray_point in options[:6]:
             self._drop_to_tray(node, point, tray_index, t, tray_point, plan,
                                attach)
-        return node, attach
+        return node, ("detail" if found_detail else attach)
 
     def _tray_options(self, point, band, allow_vertical):
         """(branch + drop, plan branch, tray, t, tray point) for the trays
@@ -641,7 +643,8 @@ class RouteNetwork(object):
                       [point, (point[0], point[1], tray_point[2]), corner,
                        tray_point],
                       attach=attach, plan=plan, vertical=vertical,
-                      weight=plan * BRANCH_WEIGHT + vertical)
+                      weight=plan * BRANCH_WEIGHT + vertical
+                      + (BACKUP_WEIGHT if attach == "backup" else 0.0))
 
     def _space_band(self, space):
         for segment in self.segments:
@@ -831,11 +834,12 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
             pieces.append((group, list(edge["points"])))
     estimated = any(edge.get("attach") == "estimate"
                     for edge in (first, last))
+    backup = any(edge.get("attach") == "backup" for edge in (first, last))
     return {
         "tray": tray, "riser": riser, "branch": branch, "drops": drops,
         "gap": gap, "detail": detail,
         "total": tray + riser + branch + drops, "points": points,
-        "pieces": pieces, "estimated": estimated,
+        "pieces": pieces, "estimated": estimated, "backup": backup,
     }
 
 
@@ -876,6 +880,35 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
                                        destination_node)
     if not from_source or not from_destination:
         return None
+    directions = {}
+
+    def direction_at(node):
+        """Plan direction of the tray (or line) the route leaves at node."""
+        if node not in directions:
+            found = (1.0, 0.0)
+            for edge in network.graph.get(node, ()):
+                if edge["kind"] not in ("tray", "fitting", "gap", "detail",
+                                        "link"):
+                    continue
+                a, b = edge["points"][0], edge["points"][-1]
+                length = plan_distance(a, b)
+                if length > feet(50.0):
+                    found = ((b[0] - a[0]) / length, (b[1] - a[1]) / length)
+                    break
+            directions[node] = found
+        return directions[node]
+
+    def square_crossing(point_a, point_b, node_a):
+        """Along the tray at a, then square to it - never diagonal.
+        Returns (along, across, corner)."""
+        ux, uy = direction_at(node_a)
+        dx, dy = point_b[0] - point_a[0], point_b[1] - point_a[1]
+        along = dx * ux + dy * uy
+        across = abs(-dx * uy + dy * ux)
+        corner = (point_a[0] + ux * along, point_a[1] + uy * along,
+                  point_a[2])
+        return abs(along), across, corner
+
     best = None
     lowest_source = from_source[0][0]
     for cost_b, node_b in from_destination:
@@ -886,12 +919,18 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
             if best is not None and cost_a + cost_b >= best[0]:
                 break
             point_a = network.points[node_a]
-            plan = plan_distance(point_a, point_b)
             vertical = abs(point_a[2] - point_b[2])
+            if best is not None and (
+                    cost_a + cost_b + vertical
+                    + plan_distance(point_a, point_b) * BRANCH_WEIGHT
+                    >= best[0]):
+                continue        # cannot win even in a straight line
+            along, across, _ = square_crossing(point_a, point_b, node_a)
             # weighted like a branch, so the trays are used as far as they go
-            total = cost_a + cost_b + plan * BRANCH_WEIGHT + vertical
+            total = cost_a + cost_b + (along + across) * BRANCH_WEIGHT \
+                + vertical
             if best is None or total < best[0]:
-                best = (total, node_a, node_b, plan + vertical)
+                best = (total, node_a, node_b, along + across + vertical)
     if best is None:
         return None
     _, node_a, node_b, jump = best
@@ -902,7 +941,8 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
                       add_drops) if node_b != destination_node else None) or \
         _empty_measurement(network.points[destination_node])
     point_a, point_b = network.points[node_a], network.points[node_b]
-    corner = (point_b[0], point_b[1], point_a[2])
+    _, _, corner = square_crossing(point_a, point_b, node_a)
+    above_b = (point_b[0], point_b[1], point_a[2])
     result = {}
     for key in ("tray", "riser", "branch", "drops", "detail", "gap"):
         result[key] = first[key] + second[key]
@@ -910,13 +950,14 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
     result["gap"] += jump
     result["tray"] += jump              # counted with the run, like a gap
     result["total"] = first["total"] + second["total"] + jump
-    result["points"] = (list(first["points"]) + [corner] +
+    result["points"] = (list(first["points"]) + [corner, above_b] +
                         list(reversed(second["points"])))
     result["pieces"] = (list(first["pieces"]) +
-                        [("branch", [point_a, corner, point_b])] +
+                        [("branch", [point_a, corner, above_b, point_b])] +
                         [(group, list(reversed(points)))
                          for group, points in reversed(second["pieces"])])
     result["estimated"] = first["estimated"] or second["estimated"]
+    result["backup"] = first.get("backup") or second.get("backup")
     return result
 
 
@@ -1255,8 +1296,34 @@ def collect_detail_lines():
         except Exception:
             continue
         found.append({"element": element, "level_id": level_id,
-                      "style": style, "curve": curve})
+                      "style": style, "curve": curve,
+                      "dashed": is_dashed_style(element.LineStyle)})
     return found
+
+
+_DASHED_STYLES = {}
+
+
+def is_dashed_style(line_style):
+    """True for a dashed / dotted / hidden line style: those are outlines
+    and hidden edges, never cable branches."""
+    if line_style is None:
+        return False
+    key = element_id_value(line_style.Id)
+    if key in _DASHED_STYLES:
+        return _DASHED_STYLES[key]
+    dashed = False
+    try:
+        pattern_id = line_style.GraphicsStyleCategory.GetLinePatternId(
+            GraphicsStyleType.Projection)
+        if (pattern_id is not None
+                and pattern_id != ElementId.InvalidElementId
+                and pattern_id != DB.LinePatternElement.GetSolidPatternId()):
+            dashed = True
+    except Exception:
+        dashed = False
+    _DASHED_STYLES[key] = dashed
+    return dashed
 
 
 def detail_line_heights(detail_lines):
@@ -1323,6 +1390,8 @@ def build_network(values, detail_lines, bands):
     for item in detail_lines:
         if style != ANY_STYLE and item["style"] != style:
             continue
+        if style == ANY_STYLE and item.get("dashed"):
+            continue        # dashed outlines / hidden lines are not cables
         level_id = item["level_id"]
         band = bands.band.get(level_id)
         space = ("D", level_id)
@@ -1527,6 +1596,9 @@ def make_route(source, destination, circuit, measurement, joins):
             " and ".join(name for name, how in
                          (("source", joins[0]), ("destination", joins[1]))
                          if how == "estimate") or "an end"))
+    if measurement.get("backup"):
+        notes.append("CHECK - the detail line drawn to it reaches no tray: "
+                     "measured as a branch from the nearest tray instead")
     jump = measurement.get("jump", 0.0)
     if jump > EPSILON:
         notes.append("CHECK - trays not connected: includes {:.2f} m straight "
