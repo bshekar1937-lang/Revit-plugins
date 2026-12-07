@@ -86,13 +86,7 @@ from System.Windows import (
 )
 from System.Windows.Controls import (
     Border, Button, CheckBox, ColumnDefinition, ComboBoxItem, Grid,
-    ListBoxItem, Orientation, StackPanel, TextBlock
-)
-from System.Windows.Media import Color as MediaColor, SolidColorBrush
-from System.Windows.Media.Media3D import (
-    AmbientLight, DiffuseMaterial, DirectionalLight, GeometryModel3D,
-    MeshGeometry3D, Model3DGroup, ModelVisual3D, PerspectiveCamera, Point3D,
-    ScaleTransform3D, Transform3DGroup, TranslateTransform3D, Vector3D
+    Orientation, StackPanel, TextBlock
 )
 
 
@@ -207,10 +201,9 @@ def logged(name, function):
 LOGGED_STEPS = (
     "collect_panels", "collect_isolators", "collect_detail_lines",
     "collect_circuits", "plan_connections", "pick_connections",
-    "quick_check_connections", "find_main_boards", "build_tree",
+    "find_main_boards", "build_tree",
     "busbar_info", "busbar_lengths", "build_network", "build_busbar_network",
     "measure_all", "measure_tree", "measure_connections", "busbar_diagnosis",
-    "render_sketches", "_plan_image_batch", "preview_sketches",
     "write_xlsx", "write_routes_xlsx", "write_tree_pdf", "draw_sld_view",
     "draw_routes", "report_lines",
 )
@@ -329,8 +322,6 @@ DEFAULT_SETTINGS = {
     "add_drops": "0",           # vertical tray-to-equipment drops, same level
     "branch_only": "0",         # draw only the branch lines, not the tray run
     "tree_view": "1",           # distribution tree: also a drafting view
-    "sketches": "1",            # route pictures in the preview and Excel
-    "plan_images": "0",         # ... with Revit plan views (temporary views)
     "busbar": "1",              # MDB / busbar -> board feeders on the busbar
     "busbar_words": DEFAULT_BUSBAR_WORDS,
     "busbar_boards": DEFAULT_BUSBAR_BOARDS,
@@ -3638,123 +3629,6 @@ def _finish_report_lines(lines, result, network, routes):
 
 
 # =============================================================================
-# 3D PREVIEW GEOMETRY (nothing is drawn in the model)
-# =============================================================================
-VIEW_COLOURS = {
-    "tray": (80, 148, 163, 184),
-    "panel": (235, 37, 99, 235),
-    "route": (210, 34, 211, 238),
-    "estimate": (235, 249, 115, 22),
-    "selected": (255, 250, 204, 21),
-}
-PRESET_VIEWS = {"iso": (35.0, 26.0), "top": (90.0, 88.0),
-                "front": (0.0, 3.0), "side": (90.0, 3.0)}
-BOX_TRIANGLES = (
-    (0, 1, 5), (0, 5, 4), (3, 7, 6), (3, 6, 2), (0, 4, 7), (0, 7, 3),
-    (1, 2, 6), (1, 6, 5), (0, 3, 2), (0, 2, 1), (4, 5, 6), (4, 6, 7),
-)
-ROUTE_TUBE_MM = 45.0
-SELECTED_TUBE_MM = 110.0
-MAX_SCENE_BOXES = 24000
-
-
-def media_brush(argb):
-    return SolidColorBrush(MediaColor.FromArgb(*argb))
-
-
-def vector_cross(first, second):
-    return (first[1] * second[2] - first[2] * second[1],
-            first[2] * second[0] - first[0] * second[2],
-            first[0] * second[1] - first[1] * second[0])
-
-
-def vector_unit(vector):
-    length = math.sqrt(sum(value * value for value in vector))
-    if length <= 1e-12:
-        return None
-    return tuple(value / length for value in vector)
-
-
-def prism_corners(start, end, normal, up):
-    corners = []
-    for point in (start, end):
-        for sign_n, sign_u in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
-            corners.append(tuple(point[axis] + sign_n * normal[axis]
-                                 + sign_u * up[axis] for axis in range(3)))
-    return corners
-
-
-def axis_box_corners(low, high):
-    middle_y = (low[1] + high[1]) / 2.0
-    middle_z = (low[2] + high[2]) / 2.0
-    return prism_corners((low[0], middle_y, middle_z),
-                         (high[0], middle_y, middle_z),
-                         (0.0, (high[1] - low[1]) / 2.0, 0.0),
-                         (0.0, 0.0, (high[2] - low[2]) / 2.0))
-
-
-def tube_corners(start, end, half_width, half_height=None):
-    direction = vector_unit(tuple(end[axis] - start[axis]
-                                  for axis in range(3)))
-    if direction is None:
-        return None
-    helper = (0.0, 0.0, 1.0) if abs(direction[2]) < 0.9 else (1.0, 0.0, 0.0)
-    normal = vector_unit(vector_cross(direction, helper))
-    if normal is None:
-        return None
-    up = vector_unit(vector_cross(normal, direction)) or (0.0, 0.0, 1.0)
-    half_height = half_width if half_height is None else half_height
-    return prism_corners(start, end,
-                         tuple(value * half_width for value in normal),
-                         tuple(value * half_height for value in up))
-
-
-def add_box(mesh, corners):
-    base = mesh.Positions.Count
-    for corner in corners:
-        mesh.Positions.Add(Point3D(corner[0], corner[1], corner[2]))
-    for triangle in BOX_TRIANGLES:
-        for index in triangle:
-            mesh.TriangleIndices.Add(base + index)
-
-
-def add_polyline(mesh, points, half_width, cloud, limit):
-    added = 0
-    previous = None
-    for current in points:
-        if previous is not None and distance3(previous, current) > half_width:
-            corners = tube_corners(previous, current, half_width)
-            if corners is not None:
-                add_box(mesh, corners)
-                cloud.extend(corners)
-                added += 1
-                if added >= limit:
-                    return added
-        previous = current
-    return added
-
-
-def shaded_model(mesh, argb):
-    material = DiffuseMaterial(media_brush(argb))
-    model = GeometryModel3D(mesh, material)
-    model.BackMaterial = material
-    return model
-
-
-def tray_prism(data):
-    tray, start, end = data
-    width = height = feet(100.0)
-    try:
-        width = max(tray.get_Parameter(
-            BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM).AsDouble(), feet(1.0))
-        height = max(tray.get_Parameter(
-            BuiltInParameter.RBS_CABLETRAY_HEIGHT_PARAM).AsDouble(), feet(1.0))
-    except Exception:
-        pass
-    return tube_corners(start, end, width / 2.0, height / 2.0)
-
-
-# =============================================================================
 # SETUP DIALOG
 # =============================================================================
 COMMON_STYLES = """
@@ -3958,19 +3832,9 @@ SETUP_XAML = """
                           ToolTip="Only what is on the MDB's own circuits: SMDBs / DBs (along the busbar), isolators, chillers, pumps and any other load - and the boards on a busbar board (BB-A1-02) it feeds. Nothing further down."/>
                 <CheckBox x:Name="cbTreeView" Margin="0,8,0,0"
                           Content="Also draw the single-line diagram in a Revit drafting view"/>
-                <CheckBox x:Name="cbSketches" Margin="0,10,0,0"
-                          Content="With images: a picture of each route (preview and Excel)"
-                          ToolTip="Ticked: a sketch of every route is shown before saving and added to the Excel file. Not ticked: no images at all - only the lengths and the route level by level (fastest, nothing is drawn)."/>
-                <CheckBox x:Name="cbPlanImages" Margin="20,4,0,0"
-                          IsEnabled="{Binding IsChecked, ElementName=cbSketches}"
-                          Content="Also the Revit plan view in each picture (slow - can close Revit on big models)"
-                          ToolTip="Ticked: for every route and level, a temporary copy of the plan view is made (architecture greyed out) and saved as an image - 8 views at a time, then removed again. Heavy on large models with linked architecture. Not ticked: the picture is drawn by the tool only (plan of the route + its length level by level), no Revit views are made."/>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                   <Button x:Name="btnTree" Content="Distribution tree from MDB..."
                           Style="{StaticResource SecondaryButton}"/>
-                  <Button x:Name="btnQuick" Content="Quick check..."
-                          Margin="8,0,0,0" Style="{StaticResource SecondaryButton}"
-                          ToolTip="Pick a board (or the MDB, for every board it feeds): its feeder is measured and shown at once - no file is written unless you ask."/>
                 </StackPanel>
               </StackPanel>
             </Border>
@@ -4098,8 +3962,6 @@ class SetupWindow(forms.WPFWindow):
         self.cbDrops.IsChecked = settings["add_drops"] == "1"
         self.cbBranchOnly.IsChecked = settings["branch_only"] == "1"
         self.cbTreeView.IsChecked = settings["tree_view"] == "1"
-        self.cbSketches.IsChecked = settings["sketches"] == "1"
-        self.cbPlanImages.IsChecked = settings["plan_images"] == "1"
         self.cbBusbar.IsChecked = settings["busbar"] == "1"
         self.tbBusbarWords.Text = settings["busbar_words"]
         self.tbBusbarBoards.Text = settings["busbar_boards"]
@@ -4124,7 +3986,6 @@ class SetupWindow(forms.WPFWindow):
         self.update_tree_boards_text()
         self.btnPick.Click += self.on_pick
         self.btnTree.Click += self.on_tree
-        self.btnQuick.Click += self.on_quick
         self.btnRun.Click += self.on_run
         self.btnCancel.Click += self.on_cancel
         self.update_scope_text()
@@ -4231,9 +4092,6 @@ class SetupWindow(forms.WPFWindow):
             "add_drops": self.cbDrops.IsChecked == True,
             "branch_only": self.cbBranchOnly.IsChecked == True,
             "tree_view": self.cbTreeView.IsChecked == True,
-            "sketches": self.cbSketches.IsChecked == True,
-            "plan_images": (self.cbSketches.IsChecked == True
-                            and self.cbPlanImages.IsChecked == True),
             "busbar": self.cbBusbar.IsChecked == True,
             "busbar_words": (self.tbBusbarWords.Text or u"").strip()
             or DEFAULT_BUSBAR_WORDS,
@@ -4283,15 +4141,6 @@ class SetupWindow(forms.WPFWindow):
         except ValueError as error:
             forms.alert(str(error), title=TITLE, warn_icon=True)
 
-    def on_quick(self, sender, args):
-        try:
-            self.values = self.collect(False, True)
-            self.values["tree"] = False
-            self.values["quick"] = True
-            self.Close()
-        except ValueError as error:
-            forms.alert(str(error), title=TITLE, warn_icon=True)
-
     def on_cancel(self, sender, args):
         self.values = None
         self.Close()
@@ -4303,8 +4152,6 @@ def values_to_settings(values):
                 "dest_other", "draw_lines", "add_drops", "branch_only",
                 "tree_view", "busbar"):
         settings[key] = "1" if values[key] else "0"
-    for key, default in (("sketches", True), ("plan_images", False)):
-        settings[key] = "1" if values.get(key, default) else "0"
     settings["busbar_words"] = values["busbar_words"]
     settings["busbar_boards"] = values.get("busbar_boards", u"")
     for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
@@ -4433,38 +4280,6 @@ RESULT_XAML = """
         </Border>
       </TabItem>
 
-      <TabItem x:Name="tab3d">
-        <Border Style="{StaticResource Card}">
-          <StackPanel>
-            <Grid Margin="0,0,0,8">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-              </Grid.ColumnDefinitions>
-              <TextBlock Style="{StaticResource Hint}" VerticalAlignment="Center"
-                         Text="Grey: trays.  Blue: panels / equipment.  Cyan: routes.  Orange: routes to check.  Yellow: the route picked in the table."/>
-              <StackPanel Grid.Column="1" Orientation="Horizontal">
-                <Button x:Name="btnViewIso" Content="Iso" Style="{StaticResource SmallButton}"/>
-                <Button x:Name="btnViewTop" Content="Top" Style="{StaticResource SmallButton}"/>
-                <Button x:Name="btnViewFront" Content="Front" Style="{StaticResource SmallButton}"/>
-                <Button x:Name="btnViewSide" Content="Side" Style="{StaticResource SmallButton}"/>
-                <Button x:Name="btnViewFit" Content="Fit" Style="{StaticResource SmallButton}"/>
-              </StackPanel>
-            </Grid>
-            <Border x:Name="brd3d" Background="#0F172A" CornerRadius="8"
-                    Height="440" ClipToBounds="True">
-              <Viewport3D x:Name="vp3d" ClipToBounds="True"/>
-            </Border>
-            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-              <CheckBox x:Name="cbShowTrays" IsChecked="True" Content="Trays" Margin="0,0,14,0"/>
-              <CheckBox x:Name="cbShowPanels" IsChecked="True" Content="Panels" Margin="0,0,14,0"/>
-              <CheckBox x:Name="cbShowAllRoutes" IsChecked="True" Content="All routes" Margin="0,0,14,0"/>
-              <TextBlock x:Name="tb3dStatus" Style="{StaticResource Hint}" VerticalAlignment="Center"/>
-            </StackPanel>
-          </StackPanel>
-        </Border>
-      </TabItem>
-
       <TabItem x:Name="tabIssues">
         <Border Style="{StaticResource Card}">
           <Grid>
@@ -4543,30 +4358,6 @@ class ResultWindow(forms.WPFWindow):
             self.MaxHeight = SystemParameters.WorkArea.Height - 20
         except Exception:
             pass
-        self.azimuth, self.elevation = PRESET_VIEWS["iso"]
-        self.distance = 24.0
-        self.target = [0.0, 0.0, 0.0]
-        self.drag_mode = None
-        self.drag_origin = None
-        self.camera = PerspectiveCamera()
-        self.camera.FieldOfView = 45.0
-        self.vp3d.Camera = self.camera
-        self.brd3d.MouseLeftButtonDown += self.on_view_down
-        self.brd3d.MouseRightButtonDown += self.on_view_down
-        self.brd3d.MouseLeftButtonUp += self.on_view_up
-        self.brd3d.MouseRightButtonUp += self.on_view_up
-        self.brd3d.MouseMove += self.on_view_move
-        self.brd3d.MouseWheel += self.on_view_wheel
-        for button, preset in ((self.btnViewIso, "iso"),
-                               (self.btnViewTop, "top"),
-                               (self.btnViewFront, "front"),
-                               (self.btnViewSide, "side")):
-            button.Click += self.preset_handler(preset)
-        self.btnViewFit.Click += self.on_view_fit
-        for check in (self.cbShowTrays, self.cbShowPanels,
-                      self.cbShowAllRoutes):
-            check.Checked += self.on_view_option
-            check.Unchecked += self.on_view_option
         self.cbSort.SelectedIndex = 0
         self.cbSort.SelectionChanged += self.on_table_changed
         self.tbFilter.TextChanged += self.on_table_changed
@@ -4602,7 +4393,6 @@ class ResultWindow(forms.WPFWindow):
         estimated = len([route for route in self.routes
                          if route["estimated"]])
         self.tabRoutes.Header = "Routes ({})".format(len(self.routes))
-        self.tab3d.Header = "3D preview"
         self.tabIssues.Header = "Overview and issues ({})".format(
             len(self.result["unreachable"]) + estimated)
         self.tbHeadline.Text = (
@@ -4615,7 +4405,6 @@ class ResultWindow(forms.WPFWindow):
         self.show_routes()
         self.show_issues()
         self.update_banner()
-        self.build_scene()
 
     def update_banner(self, message=None):
         if message is None:
@@ -4647,9 +4436,8 @@ class ResultWindow(forms.WPFWindow):
     def show_routes(self):
         self.spRoutes.Children.Clear()
         self.shown = self.filtered_routes()
-        note = "Showing {} of {} route(s). Click a row to pick it out in the " \
-               "3D preview.".format(min(len(self.shown), MAX_TABLE_ROWS),
-                                    len(self.routes))
+        note = "Showing {} of {} route(s). Click a row to see its lengths." \
+            .format(min(len(self.shown), MAX_TABLE_ROWS), len(self.routes))
         if len(self.shown) > MAX_TABLE_ROWS:
             note += " Narrow the filter or export to see them all."
         self.tbRouteStatus.Text = note
@@ -4795,7 +4583,6 @@ class ResultWindow(forms.WPFWindow):
         def handler(sender, args):
             self.picked = None if route is self.picked else route
             self.show_routes()
-            self.build_scene()
             if self.picked is not None:
                 self.update_banner(
                     u"{}: tray {:.2f} + riser {:.2f} + branch {:.2f} + drops "
@@ -4837,159 +4624,6 @@ class ResultWindow(forms.WPFWindow):
 
     def on_table_changed(self, sender, args):
         self.show_routes()
-        self.build_scene()
-
-    def on_view_option(self, sender, args):
-        self.build_scene()
-
-    # ----- 3D --------------------------------------------------------------------
-    def build_scene(self):
-        try:
-            self.vp3d.Children.Clear()
-            meshes = dict((key, MeshGeometry3D()) for key in VIEW_COLOURS)
-            cloud = []
-            tray_cloud = []
-            boxes = 0
-            if self.cbShowAllRoutes.IsChecked == True:
-                drawn = list(self.shown or self.routes)
-            else:
-                drawn = [self.picked] if self.picked is not None else []
-            for route in drawn:
-                if route is self.picked:
-                    key, half = "selected", feet(SELECTED_TUBE_MM) / 2.0
-                elif route["estimated"]:
-                    key, half = "estimate", feet(ROUTE_TUBE_MM) / 2.0
-                else:
-                    key, half = "route", feet(ROUTE_TUBE_MM) / 2.0
-                boxes += add_polyline(meshes[key], route["points"], half,
-                                      cloud, max(MAX_SCENE_BOXES - boxes, 1))
-                if boxes >= MAX_SCENE_BOXES:
-                    break
-            if self.cbShowPanels.IsChecked == True:
-                seen = set()
-                for route in drawn:
-                    for element in (route["source"], route["destination"]):
-                        key = element_id_value(element.Id)
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        box = element_box(element)
-                        if box is None:
-                            continue
-                        corners = axis_box_corners(box[0], box[1])
-                        add_box(meshes["panel"], corners)
-                        cloud.extend(corners)
-            if self.cbShowTrays.IsChecked == True:
-                for data in self.network.tray_elements.values():
-                    if boxes >= MAX_SCENE_BOXES:
-                        break
-                    corners = tray_prism(data)
-                    if corners is None:
-                        continue
-                    add_box(meshes["tray"], corners)
-                    tray_cloud.extend(corners)
-                    boxes += 1
-            group = Model3DGroup()
-            group.Children.Add(AmbientLight(MediaColor.FromArgb(255, 112, 112,
-                                                                120)))
-            group.Children.Add(DirectionalLight(
-                MediaColor.FromArgb(255, 215, 215, 220),
-                Vector3D(-1.0, -1.4, -2.2)))
-            group.Children.Add(DirectionalLight(
-                MediaColor.FromArgb(255, 120, 120, 128),
-                Vector3D(1.6, 1.0, 0.6)))
-            for key in ("tray", "panel", "route", "estimate", "selected"):
-                if meshes[key].Positions.Count:
-                    group.Children.Add(shaded_model(meshes[key],
-                                                    VIEW_COLOURS[key]))
-            self.scene_transform(group, cloud or tray_cloud)
-            visual = ModelVisual3D()
-            visual.Content = group
-            self.vp3d.Children.Add(visual)
-            self.update_camera()
-            self.tb3dStatus.Text = ("drag to orbit, right-drag to pan, "
-                                    "wheel to zoom")
-        except Exception as error:
-            self.tb3dStatus.Text = "3D preview unavailable ({})".format(error)
-
-    def scene_transform(self, group, cloud):
-        if not cloud:
-            return
-        lows = [min(corner[axis] for corner in cloud) for axis in range(3)]
-        highs = [max(corner[axis] for corner in cloud) for axis in range(3)]
-        centre = [(lows[axis] + highs[axis]) / 2.0 for axis in range(3)]
-        extent = max([highs[axis] - lows[axis] for axis in range(3)]
-                     + [EPSILON])
-        scale = 10.0 / extent
-        transform = Transform3DGroup()
-        transform.Children.Add(TranslateTransform3D(-centre[0], -centre[1],
-                                                    -centre[2]))
-        transform.Children.Add(ScaleTransform3D(scale, scale, scale))
-        group.Transform = transform
-
-    def update_camera(self):
-        azimuth = math.radians(self.azimuth)
-        elevation = math.radians(max(-89.0, min(89.0, self.elevation)))
-        offset = (self.distance * math.cos(elevation) * math.cos(azimuth),
-                  self.distance * math.cos(elevation) * math.sin(azimuth),
-                  self.distance * math.sin(elevation))
-        self.camera.Position = Point3D(self.target[0] + offset[0],
-                                       self.target[1] + offset[1],
-                                       self.target[2] + offset[2])
-        self.camera.LookDirection = Vector3D(-offset[0], -offset[1],
-                                             -offset[2])
-        self.camera.UpDirection = Vector3D(0.0, 0.0, 1.0)
-
-    def preset_handler(self, preset):
-        def handler(sender, args):
-            self.azimuth, self.elevation = PRESET_VIEWS[preset]
-            self.update_camera()
-        return handler
-
-    def on_view_fit(self, sender, args):
-        self.distance = 24.0
-        self.target = [0.0, 0.0, 0.0]
-        self.update_camera()
-
-    def on_view_down(self, sender, args):
-        self.drag_mode = ("pan" if args.ChangedButton.ToString() == "Right"
-                          else "orbit")
-        self.drag_origin = args.GetPosition(self.brd3d)
-        self.brd3d.CaptureMouse()
-
-    def on_view_up(self, sender, args):
-        self.drag_mode = None
-        self.brd3d.ReleaseMouseCapture()
-
-    def on_view_move(self, sender, args):
-        if self.drag_mode is None or self.drag_origin is None:
-            return
-        position = args.GetPosition(self.brd3d)
-        delta_x = position.X - self.drag_origin.X
-        delta_y = position.Y - self.drag_origin.Y
-        self.drag_origin = position
-        if self.drag_mode == "orbit":
-            self.azimuth = (self.azimuth - delta_x * 0.4) % 360.0
-            self.elevation = max(-89.0, min(89.0,
-                                            self.elevation + delta_y * 0.4))
-        else:
-            azimuth = math.radians(self.azimuth)
-            elevation = math.radians(self.elevation)
-            right = (-math.sin(azimuth), math.cos(azimuth), 0.0)
-            forward = (-math.cos(elevation) * math.cos(azimuth),
-                       -math.cos(elevation) * math.sin(azimuth),
-                       -math.sin(elevation))
-            up = vector_cross(right, forward)
-            step = self.distance * 0.0016
-            for axis in range(3):
-                self.target[axis] -= right[axis] * delta_x * step
-                self.target[axis] += up[axis] * delta_y * step
-        self.update_camera()
-
-    def on_view_wheel(self, sender, args):
-        factor = 0.88 if args.Delta > 0 else 1.0 / 0.88
-        self.distance = max(1.5, min(240.0, self.distance * factor))
-        self.update_camera()
 
     # ----- export / close --------------------------------------------------------
     def on_copy(self, sender, args):
@@ -5040,18 +4674,10 @@ class ResultWindow(forms.WPFWindow):
         if not path.lower().endswith(".xlsx"):
             path += ".xlsx"
         try:
-            problem = write_routes_xlsx(path, routes,
-                                        self.result.get("bands"))
+            write_routes_xlsx(path, routes, self.result.get("bands"))
             self.exported.append(path)
             open_file(path)
-            self.update_banner(u"Saved {}{}{}.".format(
-                path, u" with a sketch of every route"
-                if PICTURES["sketches"] else u" (without images)",
-                u" (some sketches failed: {})".format(problem)
-                if problem else u""))
-            return
-        except SketchesCancelled:
-            self.update_banner(u"Cancelled - no Excel file was written.")
+            self.update_banner(u"Saved {}.".format(path))
             return
         except Exception as error:
             self.update_banner(u"Could not write the Excel file ({}) - "
@@ -5543,7 +5169,7 @@ TREE_HEADER = (
     u"Model level", u"Comments", u"Family : type", u"Tray route (m)",
     u"Level difference / riser (m)", u"Branch (m)", u"Vertical drops (m)",
     u"Cable length (m)", u"Note",
-    u"Level change", u"Route (level by level)", u"Sketch",
+    u"Level change", u"Route (level by level)",
 )
 
 
@@ -5568,7 +5194,6 @@ def tree_rows(nodes):
             (route["note"] if route else node.problem) or u"",
             level_change(node) if hasattr(node, "level_name") else u"",
             route.get("legs", u"") if route else u"",
-            u"",                            # 'view' link to the sketch
         ))
     return rows
 
@@ -5823,1182 +5448,12 @@ def write_xlsx(path, sheets):
     return path
 
 
-# ----- Plan images from Revit: architecture greyed, our route clear -------------
-# For each route and each level it runs on, a temporary copy of that level's
-# plan view is cropped to the route, everything but electrical equipment and
-# cable trays is set to halftone (links and CAD imports too), annotation is
-# hidden, the route is drawn in its red / magenta styles, the source and
-# destination are filled green / orange and labelled, and the view is
-# exported as a PNG. The temporary views are then rolled back: the model is
-# left exactly as it was, with nothing added to the undo list.
-PLAN_IMAGE_PIXELS = 1400
-PLAN_IMAGE_LEVELS = 3           # at most this many levels pictured per route
-# Temporary plan views are made, exported and dropped this many at a time:
-# hundreds of views (with the linked architecture) held at once and
-# exported in one go can run Revit out of memory and close it.
-PLAN_IMAGE_BATCH = 8
-KEEP_CATEGORIES = (
-    BuiltInCategory.OST_ElectricalEquipment, BuiltInCategory.OST_CableTray,
-    BuiltInCategory.OST_CableTrayFitting, BuiltInCategory.OST_Lines,
-    BuiltInCategory.OST_TextNotes,
-)
-
-
-def route_pieces_by_level(route, bands):
-    """[(level id, [(group, points)])] in route order: the level of every
-    piece of the route (an end branch belongs to its equipment's level;
-    a rise belongs to both levels it joins)."""
-    pieces = route.get("pieces") or []
-    found = []
-    by_level = {}
-
-    def add(level_id, piece):
-        if level_id is None:
-            return
-        if level_id not in by_level:
-            by_level[level_id] = []
-            found.append(level_id)
-        by_level[level_id].append(piece)
-
-    for index, (group, points) in enumerate(pieces):
-        if not points:
-            continue
-        if group == "riser":
-            add(bands.band_of_height(points[0][2]), (group, points))
-            add(bands.band_of_height(points[-1][2]), (group, points))
-            continue
-        level_id = bands.band_of_height(
-            sum(point[2] for point in points) / len(points))
-        if group == "branch" and index in (0, len(pieces) - 1):
-            end = route.get("source") if index == 0 \
-                else route.get("destination")
-            if end is not None:
-                level_id = get_element_level_id(end) or level_id
-        add(level_id, (group, points))
-    return [(level_id, by_level[level_id]) for level_id in found]
-
-
-def _solid_fill_id():
-    for pattern in FilteredElementCollector(doc).OfClass(
-            DB.FillPatternElement):
-        try:
-            if pattern.GetFillPattern().IsSolidFill:
-                return pattern.Id
-        except Exception:
-            continue
+def write_routes_xlsx(path, routes, bands=None):
+    """The routes table in an Excel file."""
+    widths = [22, 10, 26, 10, 12, 30, 24, 30, 9, 11, 13, 12, 11, 12, 50, 90]
+    write_xlsx(path, [(u"Cable routes", tuple(EXPORT_HEADER),
+                       export_rows(routes), widths, ())])
     return None
-
-
-def _grey_out(sketch_view):
-    """Halftone everything except our electrical elements; hide notes,
-    tags, grids and the like."""
-    keep = set(int(builtin) for builtin in KEEP_CATEGORIES)
-    halftone = DB.OverrideGraphicSettings()
-    halftone.SetHalftone(True)
-    for category in doc.Settings.Categories:
-        try:
-            category_id = element_id_value(category.Id)
-            if category_id in keep:
-                continue
-            if category.CategoryType == DB.CategoryType.Model:
-                if sketch_view.CanCategoryBeHidden(category.Id):
-                    sketch_view.SetCategoryOverrides(category.Id, halftone)
-            elif category.CategoryType == DB.CategoryType.Annotation:
-                if sketch_view.CanCategoryBeHidden(category.Id):
-                    sketch_view.SetCategoryHidden(category.Id, True)
-        except Exception:
-            continue
-    # linked models (the architecture) and CAD imports, element by element
-    for kind in (DB.RevitLinkInstance, DB.ImportInstance):
-        try:
-            for element in FilteredElementCollector(
-                    doc, sketch_view.Id).OfClass(kind):
-                try:
-                    sketch_view.SetElementOverrides(element.Id, halftone)
-                except Exception:
-                    continue
-        except Exception:
-            continue
-
-
-def _highlight(sketch_view, element, rgb, solid):
-    settings = DB.OverrideGraphicSettings()
-    colour = Color(rgb[0], rgb[1], rgb[2])
-    settings.SetProjectionLineColor(colour)
-    settings.SetProjectionLineWeight(10)
-    if solid is not None:
-        for setter, value in (("SetSurfaceForegroundPatternId", solid),
-                              ("SetSurfaceForegroundPatternColor", colour),
-                              ("SetProjectionFillPatternId", solid),
-                              ("SetProjectionFillColor", colour)):
-            try:
-                getattr(settings, setter)(value)
-            except Exception:
-                continue
-    sketch_view.SetElementOverrides(element.Id, settings)
-
-
-def _set_crop(sketch_view, points):
-    crop = sketch_view.CropBox
-    to_view = crop.Transform.Inverse
-    local = [to_view.OfPoint(to_xyz(point)) for point in points]
-    low_x, high_x = min(p.X for p in local), max(p.X for p in local)
-    low_y, high_y = min(p.Y for p in local), max(p.Y for p in local)
-    margin = feet(4000.0)
-    low_x, high_x, low_y, high_y = (low_x - margin, high_x + margin,
-                                    low_y - margin, high_y + margin)
-    # at least 14 m x 9 m, and not too thin
-    width = max(high_x - low_x, feet(14000.0))
-    height = max(high_y - low_y, feet(9000.0), width * 0.45)
-    width = max(width, height * 1.2)
-    centre_x, centre_y = (low_x + high_x) / 2.0, (low_y + high_y) / 2.0
-    crop.Min = XYZ(centre_x - width / 2.0, centre_y - height / 2.0,
-                   crop.Min.Z)
-    crop.Max = XYZ(centre_x + width / 2.0, centre_y + height / 2.0,
-                   crop.Max.Z)
-    sketch_view.CropBoxActive = True
-    sketch_view.CropBoxVisible = False
-    try:
-        sketch_view.get_Parameter(
-            BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE).Set(0)
-    except Exception:
-        pass
-    sketch_view.CropBox = crop
-
-
-def _make_sketch_view(base, name, route, pieces, styles, solid, note_type,
-                      marks):
-    sketch_view = doc.GetElement(base.Duplicate(
-        DB.ViewDuplicateOption.Duplicate))
-    try:
-        sketch_view.ViewTemplateId = ElementId.InvalidElementId
-    except Exception:
-        pass
-    try:
-        sketch_view.Name = name
-    except Exception:
-        pass
-    _grey_out(sketch_view)
-    points = [point for _, piece_points in pieces for point in piece_points]
-    ends = []
-    for element, rgb in ((route.get("source"), SKETCH_GREEN),
-                         (route.get("destination"), SKETCH_ORANGE)):
-        if element is None:
-            continue
-        location = equipment_point(element)
-        if location is not None and any(
-                plan_distance(location, point) < feet(20000.0)
-                for point in points):
-            ends.append((element, rgb, location))
-            points.append(location)
-    _set_crop(sketch_view, points)
-    short_curve = doc.Application.ShortCurveTolerance
-    for group, piece_points in pieces:
-        if group == "riser":
-            centre = flatten(piece_points[0], sketch_view)
-            radius = feet(450.0)
-            for start in (0.0, math.pi):
-                try:
-                    arc = doc.Create.NewDetailCurve(sketch_view, DB.Arc.Create(
-                        centre, radius, start, start + math.pi, XYZ.BasisX,
-                        XYZ.BasisY))
-                    arc.LineStyle = styles["riser"] or styles["tray"]
-                except Exception:
-                    pass
-            rise = piece_points[-1][2] - piece_points[0][2]
-            target = _level_at(marks, piece_points[-1][2])
-            if note_type is not None:
-                try:
-                    DB.TextNote.Create(
-                        doc, sketch_view.Id,
-                        centre + XYZ(radius * 1.4, radius * 1.4, 0),
-                        u"{} {} ({:.1f} m)".format(
-                            u"\u2191" if rise > 0 else u"\u2193",
-                            target or u"", metres(abs(rise))), note_type.Id)
-                except Exception:
-                    pass
-            continue
-        cleaned = clean_polyline([flatten(point, sketch_view)
-                                  for point in piece_points], short_curve)
-        for first, second in zip(cleaned, cleaned[1:]):
-            try:
-                detail = doc.Create.NewDetailCurve(
-                    sketch_view, Line.CreateBound(first, second))
-                detail.LineStyle = styles[group if group in ("tray",
-                                                             "busbar")
-                                          else "branch"]
-            except Exception:
-                continue
-    for element, rgb, location in ends:
-        try:
-            _highlight(sketch_view, element, rgb, solid)
-        except Exception:
-            pass
-        if note_type is not None:
-            try:
-                DB.TextNote.Create(doc, sketch_view.Id,
-                                   flatten(location, sketch_view)
-                                   + XYZ(feet(600.0), feet(-600.0), 0),
-                                   get_name(element), note_type.Id)
-            except Exception:
-                pass
-    return sketch_view
-
-
-def export_plan_images(routes, bands, folder, progress=None):
-    """({route index: [(level name, png path)]}, first problem or None):
-    the plan images of every route, made in temporary views.
-
-    The views are made PLAN_IMAGE_BATCH at a time, each batch in a
-    transaction group that is rolled back as soon as its images are saved:
-    the model is never changed, nothing goes in the undo list, and Revit
-    lets go of one batch before the next is made (hundreds of views held
-    and exported at once can run it out of memory).
-    progress(done, total): called before each batch; False stops there,
-    and the routes left get no plan image."""
-    if bands is None:
-        return {}, None
-    plans = PlanViews()
-    jobs = []
-    for index, route in enumerate(routes):
-        if route is None:
-            continue
-        for level_id, pieces in route_pieces_by_level(
-                route, bands)[:PLAN_IMAGE_LEVELS]:
-            base = plans.for_level(level_id)
-            if base is not None:
-                jobs.append((index, level_id, pieces, base))
-    if not jobs:
-        return {}, u"no plan views for the route levels"
-    stamp = u"{:06d}".format(int(time.time()) % 1000000)
-    found = {}
-    problem = None
-    for first in range(0, len(jobs), PLAN_IMAGE_BATCH):
-        if progress is not None and progress(first, len(jobs)) is False:
-            problem = problem or (u"stopped after {} of {} plan images - "
-                                  u"the other sketches have none".format(
-                                      first, len(jobs)))
-            break
-        images, trouble = _plan_image_batch(
-            jobs[first:first + PLAN_IMAGE_BATCH], first, routes, stamp,
-            folder)
-        for index, picture in images:
-            found.setdefault(index, []).append(picture)
-        if problem is None:
-            problem = trouble
-        if (first // PLAN_IMAGE_BATCH) % 10 == 9:
-            collect_garbage()
-    return found, problem
-
-
-def _plan_image_batch(batch, first_number, routes, stamp, folder):
-    """One batch of plan images: the views made in a transaction group,
-    exported, and the group rolled back. ([(route index, (level name, png
-    path))], first problem or None)."""
-    made = []               # (route index, level name, view name, view id)
-    images = []
-    problem = None
-    group = DB.TransactionGroup(doc, "Route sketches")
-    group.Start()
-    try:
-        transaction = Transaction(doc, "Route sketch views")
-        transaction.Start()
-        try:
-            styles = {
-                "tray": get_line_style(ROUTE_STYLE_NAME, (255, 0, 0), 6),
-                "branch": get_line_style(BRANCH_STYLE_NAME, (255, 0, 255),
-                                         5),
-                "busbar": get_line_style(BUSBAR_STYLE_NAME, (13, 148, 136),
-                                         7),
-                "riser": get_line_style(u"Auto Cable Riser", (37, 99, 235),
-                                        5),
-            }
-            solid = _solid_fill_id()
-            note_type = _text_note_type()
-            for number, (index, level_id, pieces, base) in enumerate(
-                    batch, first_number):
-                name = u"Cable route sketch {} {:04d}".format(stamp, number)
-                try:
-                    sketch_view = _make_sketch_view(
-                        base, name, routes[index], pieces, styles, solid,
-                        note_type, routes[index].get("level_marks", []))
-                    made.append((index, level_name_of_id(level_id),
-                                 sketch_view.Name, sketch_view.Id))
-                except Exception as error:
-                    if problem is None:
-                        problem = u"{}".format(error)
-            transaction.Commit()
-        except Exception:
-            if transaction.GetStatus() == DB.TransactionStatus.Started:
-                transaction.RollBack()
-            raise
-        if made:
-            options = DB.ImageExportOptions()
-            options.ExportRange = DB.ExportRange.SetOfViews
-            options.SetViewsAndSheets(List[ElementId]([item[3]
-                                                      for item in made]))
-            # a name of its own for each batch (a batch of one view may be
-            # saved under this name alone)
-            options.FilePath = os.path.join(folder, "plan{:04d}".format(
-                first_number))
-            options.HLRandWFViewsFileType = DB.ImageFileType.PNG
-            options.ShadowViewsFileType = DB.ImageFileType.PNG
-            options.ImageResolution = DB.ImageResolution.DPI_150
-            options.ZoomType = DB.ZoomFitType.FitToPage
-            options.FitDirection = DB.FitDirectionType.Horizontal
-            options.PixelSize = PLAN_IMAGE_PIXELS
-            before = set(os.listdir(folder))
-            doc.ExportImage(options)
-            files = [file_name for file_name in os.listdir(folder)
-                     if file_name not in before
-                     and file_name.lower().endswith(".png")]
-            for index, level_name, view_name, _ in made:
-                token = view_name.replace(u" ", u"")
-                matched = [file_name for file_name in files
-                           if token in file_name.replace(u" ", u"")
-                           .replace(u"-", u"")]
-                if not matched and len(made) == 1 and len(files) == 1:
-                    matched = files     # one view: Revit may not name it
-                if matched:
-                    images.append((index, (level_name, os.path.join(
-                        folder, matched[0]))))
-    except Exception as error:
-        if problem is None:
-            problem = u"{}".format(error)
-    finally:
-        # the views were only needed for the pictures: drop them all
-        try:
-            group.RollBack()
-        except Exception:
-            pass
-    return images, problem
-
-
-# ----- Preview: look at the sketches before the Excel file is written ----------
-PREVIEW_XAML = u"""
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Route sketches - preview" Width="1280" Height="900"
-        WindowStartupLocation="CenterScreen" Background="#F8FAFC">
-  <Grid Margin="14">
-    <Grid.RowDefinitions>
-      <RowDefinition Height="Auto"/>
-      <RowDefinition Height="*"/>
-      <RowDefinition Height="Auto"/>
-    </Grid.RowDefinitions>
-    <DockPanel Grid.Row="0" Margin="0,0,0,10">
-      <Button x:Name="btnPrevious" DockPanel.Dock="Left" Content="&lt; Previous"
-              Padding="12,4" Margin="0,0,8,0"/>
-      <Button x:Name="btnNext" DockPanel.Dock="Right" Content="Next &gt;"
-              Padding="12,4" Margin="8,0,0,0"/>
-      <TextBlock x:Name="tbTitle" FontSize="15" FontWeight="Bold"
-                 VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-    </DockPanel>
-    <Grid Grid.Row="1">
-      <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="330"/>
-        <ColumnDefinition Width="10"/>
-        <ColumnDefinition Width="*"/>
-      </Grid.ColumnDefinitions>
-      <DockPanel Grid.Column="0">
-        <StackPanel DockPanel.Dock="Top">
-          <TextBlock Text="Find a panel (part of the name, e.g. L05 or SMDB)"
-                     Foreground="#475569" Margin="0,0,0,4"/>
-          <TextBox x:Name="tbSearch" FontSize="13" Padding="4,3"/>
-          <WrapPanel Margin="0,6,0,0">
-            <CheckBox x:Name="cbOnlyCheck" Content="Only CHECK"
-                      Margin="0,0,12,4"
-                      ToolTip="Only the routes with something to check (gap, no busbar, long branch...)."/>
-            <CheckBox x:Name="cbOnlyBusbar" Content="Only busbar"
-                      Margin="0,0,12,4"
-                      ToolTip="Only the routes along the busbar."/>
-            <CheckBox x:Name="cbNoBusbar" Content="Not on busbar"
-                      Margin="0,0,0,4"
-                      ToolTip="Only the routes that do not use the busbar."/>
-          </WrapPanel>
-          <TextBlock x:Name="tbCount" Foreground="#64748B" Margin="0,2,0,4"/>
-        </StackPanel>
-        <ListBox x:Name="lbRoutes" FontSize="12"/>
-      </DockPanel>
-      <Border Grid.Column="2" Background="White" BorderBrush="#CBD5E1"
-              BorderThickness="1">
-        <ScrollViewer HorizontalScrollBarVisibility="Auto"
-                      VerticalScrollBarVisibility="Auto">
-          <Image x:Name="imgSketch" Stretch="Uniform"
-                 StretchDirection="DownOnly"/>
-        </ScrollViewer>
-      </Border>
-    </Grid>
-    <DockPanel Grid.Row="2" Margin="0,10,0,0">
-      <Button x:Name="btnCancel" DockPanel.Dock="Right" Content="Cancel"
-              Padding="16,6" Margin="8,0,0,0"/>
-      <Button x:Name="btnProceed" DockPanel.Dock="Right"
-              Content="Proceed - write the Excel file" Padding="16,6"
-              FontWeight="Bold"/>
-      <TextBox x:Name="tbInfo" VerticalAlignment="Center" IsReadOnly="True"
-               BorderThickness="0" Background="Transparent"
-               Foreground="#475569" TextWrapping="Wrap" MaxHeight="90"
-               VerticalScrollBarVisibility="Auto"/>
-    </DockPanel>
-  </Grid>
-</Window>
-"""
-
-
-class SketchPreview(forms.WPFWindow):
-    """Every sketch, one at a time; Proceed or Cancel."""
-
-    def __init__(self, entries, note, proceed_text=None):
-        forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
-        self.entries = entries
-        self.proceed = False
-        if proceed_text:
-            self.btnProceed.Content = proceed_text
-            self.btnCancel.Content = u"Close"
-        self.visible = []           # entry indices shown in the list
-        self.current = None
-        self.info = u"{} sketch(es).{}".format(
-            len(entries), u"  " + note if note else u"")
-        self.tbInfo.Text = self.info
-        self.lbRoutes.SelectionChanged += self.on_pick
-        self.tbSearch.TextChanged += lambda sender, args: self.refresh()
-        for box in (self.cbOnlyCheck, self.cbOnlyBusbar, self.cbNoBusbar):
-            box.Click += lambda sender, args: self.refresh()
-        self.btnPrevious.Click += lambda sender, args: self.step(-1)
-        self.btnNext.Click += lambda sender, args: self.step(1)
-        self.btnProceed.Click += self.on_proceed
-        self.btnCancel.Click += self.on_cancel
-        self.refresh()
-        try:
-            self.tbSearch.Focus()
-        except Exception:
-            pass
-
-    def refresh(self):
-        """Fill the list with the routes that pass the search and ticks."""
-        indices = preview_filter(
-            self.entries, self.tbSearch.Text or u"",
-            self.cbOnlyCheck.IsChecked == True,
-            self.cbOnlyBusbar.IsChecked == True,
-            self.cbNoBusbar.IsChecked == True)
-        self.visible = indices
-        self.lbRoutes.Items.Clear()
-        selected = 0
-        for position, index in enumerate(indices):
-            title, subtitle = self.entries[index][0], self.entries[index][1]
-            item = ListBoxItem()
-            item.Content = title
-            colour = None
-            if u"CHECK" in (subtitle or u""):
-                colour = (220, 38, 38)
-            elif u"busbar" in (subtitle or u""):
-                colour = (13, 148, 136)
-            if colour is not None:
-                item.Foreground = SolidColorBrush(MediaColor.FromRgb(*colour))
-            self.lbRoutes.Items.Add(item)
-            if index == self.current:
-                selected = position
-        self.tbCount.Text = u"{} of {} shown".format(len(indices),
-                                                    len(self.entries))
-        if indices:
-            self.lbRoutes.SelectedIndex = selected
-        else:
-            self.imgSketch.Source = None
-            self.tbTitle.Text = u"No route matches"
-
-    def step(self, offset):
-        count = self.lbRoutes.Items.Count
-        if count:
-            self.lbRoutes.SelectedIndex = (self.lbRoutes.SelectedIndex
-                                           + offset) % count
-            try:
-                self.lbRoutes.ScrollIntoView(self.lbRoutes.SelectedItem)
-            except Exception:
-                pass
-
-    def on_pick(self, sender, args):
-        position = self.lbRoutes.SelectedIndex
-        if position < 0 or position >= len(self.visible):
-            return
-        index = self.visible[position]
-        self.current = index
-        self.tbTitle.Text = self.entries[index][0]
-        subtitle = self.entries[index][1]
-        self.tbInfo.Text = self.info + (u"\n" + subtitle if subtitle
-                                        else u"")
-        from System import Uri
-        from System.Windows.Media.Imaging import BitmapImage, BitmapCacheOption
-        bitmap = BitmapImage()
-        bitmap.BeginInit()
-        bitmap.CacheOption = BitmapCacheOption.OnLoad   # file can be removed
-        bitmap.UriSource = Uri(self.entries[index][2])
-        bitmap.EndInit()
-        self.imgSketch.Source = bitmap
-
-    def on_proceed(self, sender, args):
-        self.proceed = True
-        self.Close()
-
-    def on_cancel(self, sender, args):
-        self.proceed = False
-        self.Close()
-
-
-class SketchesCancelled(Exception):
-    pass
-
-
-class _NoPictures(Exception):
-    """Without images: no sketches drawn."""
-
-
-def preview_filter(entries, search, only_check, only_busbar, no_busbar):
-    """Indices of the entries (title, subtitle, ...) to list: every word of
-    the search in the title, and the ticked filters."""
-    words = [word.lower() for word in (search or u"").split()]
-    found = []
-    for index, entry in enumerate(entries):
-        title = (entry[0] or u"").lower()
-        subtitle = entry[1] or u""
-        if any(word not in title for word in words):
-            continue
-        if only_check and u"CHECK" not in subtitle:
-            continue
-        on_busbar = u"busbar" in subtitle and u"no busbar path" not in \
-            subtitle
-        if only_busbar and not on_busbar:
-            continue
-        if no_busbar and on_busbar:
-            continue
-        found.append(index)
-    return found
-
-
-def preview_sketches(entries, note=u"", proceed_text=None):
-    """True to go on and write the file."""
-    if not entries:
-        return True
-    window = SketchPreview(entries, note, proceed_text)
-    window.ShowDialog()
-    return window.proceed
-
-
-# ----- Route sketches: one picture per distance, for Excel ----------------------
-# Left: the route in plan (as drawn in the model: tray red, branch magenta,
-# risers marked with their rise). Right: the cable "unrolled" along its length
-# against the levels, every tray run, rise and branch with its length.
-SKETCH_W, SKETCH_H = 1000, 380
-SKETCH_RED = (220, 38, 38)
-SKETCH_MAGENTA = (192, 38, 211)
-SKETCH_BLUE = (37, 99, 235)
-SKETCH_ORANGE = (234, 88, 12)
-SKETCH_GREEN = (22, 163, 74)
-SKETCH_INK = (15, 23, 42)
-SKETCH_GREY = (100, 116, 139)
-SKETCH_LIGHT = (203, 213, 225)
-SKETCH_TEAL = (13, 148, 136)
-LEG_COLOURS = {"tray": SKETCH_RED, "branch": SKETCH_MAGENTA,
-               "rise": SKETCH_BLUE, "gap": SKETCH_ORANGE,
-               "busbar": SKETCH_TEAL, "tap": SKETCH_MAGENTA}
-
-
-class DotNetCanvas(object):
-    """A picture drawn with System.Drawing (in Revit). Its pens, brushes
-    and fonts are made once per colour / size and handed back (Dispose)
-    with the picture when it is saved or closed."""
-
-    def __init__(self, width, height):
-        try:
-            clr.AddReference("System.Drawing")
-        except Exception:
-            clr.AddReference("System.Drawing.Common")     # Revit on .NET 8
-        from System.Drawing import (Bitmap, Graphics, Color as DColor, Pen,
-                                    SolidBrush, Font, FontStyle, GraphicsUnit)
-        from System.Drawing.Drawing2D import SmoothingMode, DashStyle
-        from System.Drawing.Text import TextRenderingHint
-        from System import Single
-        self._types = (DColor, Pen, SolidBrush, Font, FontStyle, GraphicsUnit,
-                       DashStyle, Single)
-        self.bitmap = Bitmap(width, height)
-        self.graphics = Graphics.FromImage(self.bitmap)
-        self.graphics.SmoothingMode = SmoothingMode.AntiAlias
-        self.graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit
-        self.graphics.Clear(DColor.White)
-        self.fonts = {}
-        self.pens = {}
-        self.brushes = {}
-
-    def _colour(self, rgb):
-        return self._types[0].FromArgb(int(rgb[0]), int(rgb[1]), int(rgb[2]))
-
-    def _pen(self, rgb, width, dashed=False):
-        key = (tuple(int(value) for value in rgb[:3]), float(width),
-               bool(dashed))
-        pen = self.pens.get(key)
-        if pen is None:
-            pen = self._types[1](self._colour(rgb), self._types[7](width))
-            if dashed:
-                pen.DashStyle = self._types[6].Dash
-            self.pens[key] = pen
-        return pen
-
-    def _brush(self, rgb):
-        key = tuple(int(value) for value in rgb[:3])
-        brush = self.brushes.get(key)
-        if brush is None:
-            brush = self._types[2](self._colour(rgb))
-            self.brushes[key] = brush
-        return brush
-
-    def _font(self, size, bold):
-        key = (size, bold)
-        if key not in self.fonts:
-            style = self._types[4].Bold if bold else self._types[4].Regular
-            self.fonts[key] = self._types[3](
-                "Segoe UI", self._types[7](size), style,
-                self._types[5].Pixel)
-        return self.fonts[key]
-
-    def line(self, x1, y1, x2, y2, rgb, width=2.0, dashed=False):
-        single = self._types[7]
-        self.graphics.DrawLine(self._pen(rgb, width, dashed), single(x1),
-                               single(y1), single(x2), single(y2))
-
-    def rect(self, x, y, w, h, fill=None, outline=None, width=1.0):
-        single = self._types[7]
-        if fill is not None:
-            self.graphics.FillRectangle(self._brush(fill), single(x),
-                                        single(y), single(w), single(h))
-        if outline is not None:
-            self.graphics.DrawRectangle(self._pen(outline, width), single(x),
-                                        single(y), single(w), single(h))
-
-    def circle(self, cx, cy, radius, fill=None, outline=None, width=1.5):
-        single = self._types[7]
-        box = (single(cx - radius), single(cy - radius), single(2 * radius),
-               single(2 * radius))
-        if fill is not None:
-            self.graphics.FillEllipse(self._brush(fill), *box)
-        if outline is not None:
-            self.graphics.DrawEllipse(self._pen(outline, width), *box)
-
-    def text_width(self, text, size=12, bold=False):
-        return float(self.graphics.MeasureString(
-            text, self._font(size, bold)).Width)
-
-    def text(self, x, y, text, size=12, rgb=SKETCH_INK, bold=False,
-             anchor="left"):
-        width = self.text_width(text, size, bold)
-        if anchor == "center":
-            x -= width / 2.0
-        elif anchor == "right":
-            x -= width
-        single = self._types[7]
-        self.graphics.DrawString(text, self._font(size, bold),
-                                 self._brush(rgb), single(x), single(y))
-        return width
-
-    def image(self, path, x, y, w, h):
-        """A picture file fitted (aspect kept) and centred in the box."""
-        from System.Drawing import Image as DrawingImage
-        picture = DrawingImage.FromFile(path)
-        try:
-            scale = min(w / float(picture.Width), h / float(picture.Height))
-            pw, ph = picture.Width * scale, picture.Height * scale
-            single = self._types[7]
-            self.graphics.DrawImage(picture, single(x + (w - pw) / 2.0),
-                                    single(y + (h - ph) / 2.0), single(pw),
-                                    single(ph))
-        finally:
-            picture.Dispose()
-
-    def save(self, path):
-        from System.Drawing.Imaging import ImageFormat
-        try:
-            self.graphics.Flush()
-            self.bitmap.Save(path, ImageFormat.Png)
-        finally:
-            self.close()
-
-    def close(self):
-        """Hand back the pens, brushes, fonts and the picture itself."""
-        for made in (self.pens, self.brushes, self.fonts):
-            for item in made.values():
-                try:
-                    item.Dispose()
-                except Exception:
-                    pass
-            made.clear()
-        for name in ("graphics", "bitmap"):
-            item = getattr(self, name, None)
-            setattr(self, name, None)
-            if item is not None:
-                try:
-                    item.Dispose()
-                except Exception:
-                    pass
-
-
-SKETCH_CANVAS = DotNetCanvas        # tests swap in another canvas
-
-# The picture options chosen in the first window (set_picture_options).
-PICTURES = {"sketches": True, "plan_images": True}
-
-
-def set_picture_options(values):
-    """With images (a sketch of each route), and with the Revit plan views
-    in them, as ticked in the first window."""
-    PICTURES["sketches"] = bool(values.get("sketches", True))
-    PICTURES["plan_images"] = (PICTURES["sketches"]
-                               and bool(values.get("plan_images", False)))
-
-
-def _export_plan_images(routes, bands, folder):
-    bar = open_progress(u"Plan images for the route sketches  ({value} of "
-                        u"{max_value} views)")
-
-    def progress(done, total):
-        if bar is None:
-            return True
-        try:
-            bar.update_progress(done, total)
-            return not bar.cancelled
-        except Exception:
-            return True
-
-    try:
-        return export_plan_images(routes, bands, folder, progress)
-    finally:
-        close_progress(bar)
-
-
-EXPORT_PLAN_IMAGES = _export_plan_images    # tests swap this too
-
-
-def _nice_length(metres_per_pixel, target_pixels=110.0):
-    for step in (0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000):
-        if step / metres_per_pixel >= target_pixels * 0.6:
-            return step
-    return 1000
-
-
-def _sketch_plan(canvas, route, left, top, width, height):
-    canvas.rect(left, top, width, height, None, SKETCH_LIGHT)
-    canvas.text(left + 8, top + 6, u"PLAN  (route as drawn)", 12,
-                SKETCH_GREY, True)
-    pieces = [(group, points) for group, points in route.get("pieces", [])
-              if points]
-    plan_points = [point for _, points in pieces for point in points]
-    if not plan_points:
-        canvas.text(left + width / 2.0, top + height / 2.0,
-                    u"no route geometry", 12, SKETCH_GREY, False, "center")
-        return
-    margin = 46.0
-    low_x = min(point[0] for point in plan_points)
-    high_x = max(point[0] for point in plan_points)
-    low_y = min(point[1] for point in plan_points)
-    high_y = max(point[1] for point in plan_points)
-    span = max(high_x - low_x, high_y - low_y, feet(2000.0))
-    scale = min((width - 2 * margin) / max(high_x - low_x, span * 0.05),
-                (height - 2 * margin - 18) / max(high_y - low_y, span * 0.05))
-    centre_x = (low_x + high_x) / 2.0
-    centre_y = (low_y + high_y) / 2.0
-    mid_x = left + width / 2.0
-    mid_y = top + 18 + (height - 18) / 2.0
-
-    def at(point):
-        return (mid_x + (point[0] - centre_x) * scale,
-                mid_y - (point[1] - centre_y) * scale)
-
-    risers = []
-    for group, points in pieces:
-        if group == "riser":
-            rise = points[-1][2] - points[0][2]
-            if abs(metres(rise)) >= 0.05:
-                risers.append((at(points[0]), rise, points[-1][2]))
-            continue
-        colour = {"tray": SKETCH_RED, "busbar": SKETCH_TEAL}.get(
-            group, SKETCH_MAGENTA)
-        mapped = [at(point) for point in points]
-        for (x1, y1), (x2, y2) in zip(mapped, mapped[1:]):
-            if abs(x1 - x2) + abs(y1 - y2) > 0.2:
-                canvas.line(x1, y1, x2, y2, colour,
-                            3.2 if group in ("tray", "busbar") else 2.4)
-    marks = route.get("level_marks", [])
-    for (x, y), rise, top_z in risers:
-        canvas.circle(x, y, 7, (255, 255, 255), SKETCH_BLUE, 2.4)
-        target = _level_at(marks, top_z)
-        canvas.text(x + 6, y - 26, u"{} {}".format(
-            u"\u2191" if rise > 0 else u"\u2193",
-            target or u"{:.1f} m".format(metres(abs(rise)))), 12,
-            SKETCH_BLUE, True)
-    for point, colour, name in (
-            (pieces[0][1][0], SKETCH_GREEN, route.get("source_name", u"")),
-            (pieces[-1][1][-1], SKETCH_ORANGE,
-             route.get("destination_name", u""))):
-        x, y = at(point)
-        canvas.rect(x - 6, y - 6, 12, 12, colour, SKETCH_INK, 1.0)
-        anchor = "left" if x < mid_x else "right"
-        canvas.text(x + (2 if anchor == "left" else -2), y + 10, name, 12,
-                    SKETCH_INK, True, anchor)
-    # scale bar
-    metres_per_pixel = metres(1.0 / scale)
-    step = _nice_length(metres_per_pixel)
-    bar = step / metres_per_pixel
-    bx, by = left + 12, top + height - 14
-    canvas.line(bx, by, bx + bar, by, SKETCH_INK, 2.0)
-    canvas.line(bx, by - 5, bx, by + 1, SKETCH_INK, 2.0)
-    canvas.line(bx + bar, by - 5, bx + bar, by + 1, SKETCH_INK, 2.0)
-    canvas.text(bx + bar + 6, by - 9, u"{:g} m".format(step), 11, SKETCH_INK)
-
-
-def _level_at(marks, z):
-    """Name of the level whose floor is at or just below this height."""
-    found = None
-    for height, name in marks:
-        if height <= z + feet(50.0):
-            found = name
-    return found
-
-
-def _profile_segments(legs):
-    """[(kind, s0, z0, s1, z1, length)] with s along the cable (feet)."""
-    known = [leg for leg in legs if leg[0] in ("tray", "rise")]
-    level = known[0][2] if known else 0.0
-    along = 0.0
-    segments = []
-    for kind, length, z_from, z_to in legs:
-        if length <= EPSILON:
-            continue
-        if kind == "rise":
-            segments.append(["rise", along, z_from, along, z_to, length])
-            level = z_to
-            continue
-        if kind in ("tray", "busbar"):
-            level = z_from
-        if (segments and segments[-1][0] == kind and kind != "rise"
-                and abs(segments[-1][2] - level) < 1e-6):
-            segments[-1][3] += length
-            segments[-1][5] += length
-        else:
-            segments.append([kind, along, level, along + length, level,
-                             length])
-        along += length
-    return segments, along
-
-
-def _sketch_profile(canvas, route, left, top, width, height):
-    canvas.rect(left, top, width, height, None, SKETCH_LIGHT)
-    canvas.text(left + 8, top + 6, u"PROFILE  (cable unrolled along its length)",
-                12, SKETCH_GREY, True)
-    segments, along = _profile_segments(route.get("leg_list", []))
-    if not segments:
-        canvas.text(left + width / 2.0, top + height / 2.0,
-                    u"no route legs", 12, SKETCH_GREY, False, "center")
-        return
-    marks = route.get("level_marks", [])
-    heights = [segment[2] for segment in segments] + \
-        [segment[4] for segment in segments]
-    low = min(heights + [mark[0] for mark in marks])
-    high = max(heights + [mark[0] for mark in marks])
-    if high - low < feet(3000.0):
-        middle = (high + low) / 2.0
-        low, high = middle - feet(1500.0), middle + feet(1500.0)
-    plot_left, plot_right = left + 70.0, left + width - 70.0
-    plot_top, plot_bottom = top + 40.0, top + height - 34.0
-    along = max(along, feet(100.0))
-
-    def x_of(s):
-        return plot_left + (plot_right - plot_left) * s / along
-
-    def y_of(z):
-        return plot_bottom - (plot_bottom - plot_top) * (z - low) / (high - low)
-
-    # each level as a band from its floor to the next floor, named inside
-    for index, (z, name) in enumerate(marks):
-        upper = marks[index + 1][0] if index + 1 < len(marks) else high
-        y_floor = min(y_of(max(z, low)), plot_bottom + 14)
-        y_top = max(y_of(min(upper, high)), plot_top - 14)
-        if y_floor - y_top < 4:
-            continue
-        canvas.rect(left + 1, y_top, width - 2, y_floor - y_top,
-                    (248, 250, 252) if index % 2 else (239, 244, 250), None)
-        if low <= z <= high:
-            canvas.line(left + 1, y_floor, left + width - 1, y_floor,
-                        SKETCH_LIGHT, 1.0, True)
-        # named at the top of its band: where its ceiling trays run
-        canvas.text(left + 8, y_top + 2 if y_floor - y_top >= 15
-                    else y_floor - 13, name, 11, SKETCH_GREY, True)
-    for kind, s0, z0, s1, z1, length in segments:
-        colour = LEG_COLOURS.get(kind, SKETCH_INK)
-        x0, y0, x1, y1 = x_of(s0), y_of(z0), x_of(s1), y_of(z1)
-        canvas.line(x0, y0, x1, y1, colour, 3.2, kind == "gap")
-        label = u"{:.1f} m".format(metres(length))
-        if kind == "rise":
-            canvas.text(x0 + 7, (y0 + y1) / 2.0 - 8, u"{} {}".format(
-                u"\u2191" if z1 > z0 else u"\u2193", label), 12, colour, True)
-        elif x1 - x0 >= canvas.text_width(label, 11) + 6:
-            canvas.text((x0 + x1) / 2.0, y0 - 18, label, 11, colour, True,
-                        "center")
-    first, last = segments[0], segments[-1]
-    canvas.circle(x_of(first[1]), y_of(first[2]), 6, SKETCH_GREEN, SKETCH_INK,
-                  1.0)
-    canvas.circle(x_of(last[3]), y_of(last[4]), 6, SKETCH_ORANGE, SKETCH_INK,
-                  1.0)
-    canvas.text(plot_left, plot_bottom + 12, u"0 m", 10, SKETCH_GREY)
-    canvas.text(plot_right, plot_bottom + 12, u"{:.1f} m along".format(
-        metres(along)), 10, SKETCH_GREY, False, "right")
-
-
-PLAN_SKETCH_W, PLAN_SKETCH_H = 1300, 840
-
-
-def sketch_size(route):
-    if route.get("plan_images"):
-        return PLAN_SKETCH_W, PLAN_SKETCH_H
-    return SKETCH_W, SKETCH_H
-
-
-def _sketch_revit_plans(canvas, route, left, top, width, height):
-    """The plan images exported from Revit, one tile per level."""
-    images = route["plan_images"]
-    gap = 10.0
-    tile = (width - gap * (len(images) - 1)) / len(images)
-    for number, (level_name, path) in enumerate(images):
-        x = left + number * (tile + gap)
-        canvas.rect(x, top, tile, height, None, SKETCH_LIGHT)
-        canvas.text(x + 8, top + 6, u"PLAN - {}".format(level_name), 12,
-                    SKETCH_GREY, True)
-        try:
-            canvas.image(path, x + 4, top + 26, tile - 8, height - 30)
-        except Exception:
-            canvas.text(x + tile / 2.0, top + height / 2.0,
-                        u"image could not be read", 12, SKETCH_GREY, False,
-                        "center")
-
-
-def draw_route_sketch(canvas, route):
-    width, height = sketch_size(route)
-    if route.get("plan_images"):
-        _draw_sketch_frame(canvas, route, width, height)
-        _sketch_revit_plans(canvas, route, 10, 44, width - 20, 470)
-        _sketch_profile(canvas, route, 10, 524, width - 20, height - 564)
-        return
-    _draw_sketch_frame(canvas, route, width, height)
-    panel_top, panel_height = 44, SKETCH_H - 84
-    _sketch_plan(canvas, route, 10, panel_top, 470, panel_height)
-    _sketch_profile(canvas, route, 490, panel_top, SKETCH_W - 500,
-                    panel_height)
-
-
-def _draw_sketch_frame(canvas, route, width, height):
-    canvas.rect(0, 0, width, height, (255, 255, 255), None)
-    title = u"{}  \u2192  {}".format(
-        route.get("source_name", u""), route.get("destination_name", u""))
-    canvas.text(14, 10, title, 17, SKETCH_INK, True)
-    via = route.get("via")
-    run = u"busbar" if via == "busbar" else u"tray"
-    if via == "busbar + tray":
-        busbar_run = route.get("busbar_run", 0.0)
-        parts = [u"busbar {:.2f}".format(metres(busbar_run)),
-                 u"tray {:.2f}".format(metres(max(
-                     route.get("tray", 0.0) - busbar_run, 0.0)))]
-    else:
-        parts = [u"{} {:.2f}".format(run, metres(route.get("tray", 0.0)))]
-    if route.get("riser", 0.0) > EPSILON:
-        parts.append(u"level difference {:.2f}".format(
-            metres(route["riser"])))
-    parts.append(u"branch {:.2f}".format(metres(route.get("branch", 0.0))))
-    if route.get("drops", 0.0) > EPSILON:
-        parts.append(u"drops {:.2f}".format(metres(route["drops"])))
-    header = u"{} {:.2f} m  =  {}".format(
-        u"Feeder" if via else u"Cable",
-        metres(route.get("total", 0.0)), u" + ".join(parts))
-    if (canvas.text_width(title, 17, True)
-            + canvas.text_width(header, 14, True) + 50 <= width):
-        canvas.text(width - 14, 12, header, 14, SKETCH_BLUE, True, "right")
-    else:   # long names: the lengths go under the title, smaller
-        canvas.text(width - 14, 27, header, 12, SKETCH_BLUE, True, "right")
-    x = 14.0
-    y = height - 28
-    legend = [(SKETCH_RED, u"Along the tray", False),
-              (SKETCH_MAGENTA, u"Branch", False),
-              (SKETCH_BLUE, u"Level change (riser)", False),
-              (SKETCH_ORANGE, u"Gap - check", True)]
-    if via == "busbar":
-        legend[0] = (SKETCH_TEAL, u"Along the busbar", False)
-        legend[2] = (SKETCH_BLUE, u"Busbar riser", False)
-    elif via:
-        legend.insert(0, (SKETCH_TEAL, u"Busbar", False))
-    for colour, name, dashed in legend:
-        canvas.line(x, y + 8, x + 26, y + 8, colour, 3.2, dashed)
-        x += 32 + canvas.text(x + 32, y, name, 12, SKETCH_INK) + 22
-    canvas.rect(x, y + 2, 12, 12, SKETCH_GREEN, SKETCH_INK)
-    x += 18 + canvas.text(x + 18, y, u"Start (source)", 12, SKETCH_INK) + 22
-    canvas.rect(x, y + 2, 12, 12, SKETCH_ORANGE, SKETCH_INK)
-    x += 18 + canvas.text(x + 18, y, u"End (destination)", 12, SKETCH_INK)
-    if route.get("plan_images"):
-        canvas.text(x + 22, y, u"Grey: architecture and other services",
-                    12, SKETCH_GREY)
-    note = route.get("note") or u""
-    if u"CHECK" in note:
-        canvas.text(width - 14, y, u"CHECK - see the note", 12, SKETCH_RED,
-                    True, "right")
-
-
-def render_sketches(routes, folder, bands=None):
-    """{index: (png path, width, height)} for the routes that could be
-    drawn, and the first problem met (or None)."""
-    found = {}
-    problem = None
-    plan_folder = os.path.join(folder, "plans")
-    plan_images = {}
-    if PICTURES["plan_images"]:
-        try:
-            os.makedirs(plan_folder)
-            plan_images, problem = EXPORT_PLAN_IMAGES(routes, bands,
-                                                      plan_folder)
-        except Exception as error:
-            plan_images, problem = {}, u"plan images: {}".format(error)
-    for index, route in enumerate(routes):
-        if route is None:
-            continue
-        route["plan_images"] = plan_images.get(index, [])
-        canvas = None
-        try:
-            width, height = sketch_size(route)
-            canvas = SKETCH_CANVAS(width, height)
-            draw_route_sketch(canvas, route)
-            path = os.path.join(folder, "sketch{}.png".format(index + 1))
-            canvas.save(path)
-            found[index] = (path, width, height)
-        except Exception as error:
-            if problem is None:
-                problem = u"{}".format(error)
-            if not found and index >= 2:
-                break           # drawing does not work here at all
-        finally:
-            close = getattr(canvas, "close", None)
-            if close is not None:
-                try:
-                    close()
-                except Exception:
-                    pass
-    collect_garbage()
-    return found, problem
-
-
-SKETCH_SHEET = u"Route sketches"
-def sketch_rows(height):
-    """Rows (about 17 px each) a sketch of this height takes, plus room."""
-    return int(math.ceil(height / 17.0)) + 4
-
-
-def sketch_sheet(entries):
-    """entries: [(title, subtitle, png, width, height)]. Returns the sheet
-    and the
-    cell each entry starts at (for 'view' links)."""
-    rows = []
-    bold = set()
-    images = []
-    starts = []
-    for title, subtitle, png, width, height in entries:
-        bold.add(len(rows))
-        starts.append(u"'{}'!B{}".format(SKETCH_SHEET, len(rows) + 2))
-        rows.append((u"", title))
-        rows.append((u"", subtitle))
-        images.append((png, len(rows) + 1, 1, width, height))
-        rows.extend([()] * sketch_rows(height))
-    sheet = (SKETCH_SHEET,
-             (u"", u"Route sketches - click 'view' in the table to jump to "
-                   u"a route. Plan on the left, the cable unrolled against "
-                   u"the levels on the right."),
-             rows, (2, 170), bold,
-             {"images": images, "filter": False})
-    return sheet, starts
-
-
-def add_sketches(sheets, table_index, routes, link_column, titles,
-                 bands=None, preview=True, drawn=None):
-    """Draw a sketch per route, add the sketch sheet, and turn the
-    link column of the table into 'view' links. drawn: (pictures, problem)
-    as render_sketches gave them already (not drawn again). Returns (temp
-    folder or None, problem)."""
-    if drawn is not None:
-        folder = None
-        pictures, problem = drawn
-    else:
-        folder = tempfile.mkdtemp(prefix="cable_sketches_")
-        pictures, problem = render_sketches(routes, folder, bands)
-    name, header, rows, widths, bold = sheets[table_index][:5]
-    extras = dict(sheets[table_index][5]) if len(sheets[table_index]) > 5 \
-        else {}
-    entries = []
-    order = []
-    for index in sorted(pictures):
-        route = routes[index]
-        path, width, height = pictures[index]
-        entries.append((titles[index], u"Cable {:.2f} m:  {}".format(
-            metres(route["total"]), route.get("legs") or u""),
-            path, width, height))
-        order.append(index)
-    if preview and entries and not preview_sketches(
-            [(title, u"{}\n{}".format(subtitle,
-                                      routes[index].get("note") or u""),
-              path) for (title, subtitle, path, _, _), index
-             in zip(entries, order)],
-            u"Some plan images could not be made: {}".format(problem)
-            if problem else u""):
-        if folder:
-            remove_folder(folder)
-        raise SketchesCancelled()
-    links = {}
-    new_rows = []
-    if entries:
-        sheet, starts = sketch_sheet(entries)
-        sheets.append(sheet)
-        for index, start in zip(order, starts):
-            links[(index, link_column)] = start
-    for index, row in enumerate(rows):
-        row = list(row)
-        while len(row) <= link_column:
-            row.append(u"")
-        row[link_column] = u"view" if (index, link_column) in links else u""
-        new_rows.append(tuple(row))
-    extras["links"] = links
-    sheets[table_index] = (name, header, new_rows, widths, bold, extras)
-    return folder, problem
-
-
-def remove_folder(folder):
-    try:
-        shutil.rmtree(folder)
-    except Exception:
-        pass
-
-
-def write_routes_xlsx(path, routes, bands=None, preview=True, drawn=None):
-    """The routes table with a sketch of every route (previewed first).
-    drawn: the sketches already drawn (render_sketches), not made again."""
-    widths = [22, 10, 26, 10, 12, 30, 24, 30, 9, 11, 13, 12, 11, 12, 50, 90,
-              8]
-    if not PICTURES["sketches"]:
-        # without images: the table alone, nothing drawn
-        write_xlsx(path, [(u"Cable routes", tuple(EXPORT_HEADER),
-                           export_rows(routes), widths[:-1], ())])
-        return None
-    header = tuple(EXPORT_HEADER) + (u"Sketch",)
-    rows = export_rows(routes)
-    sheets = [(u"Cable routes", header, rows, widths, ())]
-    titles = [route_title(route) for route in routes]
-    folder, problem = add_sketches(sheets, 0, routes, len(header) - 1, titles,
-                                   bands, preview, drawn)
-    try:
-        write_xlsx(path, sheets)
-    finally:
-        if folder:
-            remove_folder(folder)
-    return problem
 
 
 # ----- PDF without any library --------------------------------------------------
@@ -7813,48 +6268,20 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     busbar_line = busbar_summary(tree_result, values)
     if busbar_line:
         summary_lines.append(busbar_line)
-    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 50, 22, 90,
-              8)
+    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 50, 22, 90)
     bold = set(index for index, node in enumerate(nodes)
                if node.kind != "isolator")
-    if PICTURES["sketches"]:
-        sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
-    else:               # without images: no sketch column
-        sheets = [(u"Distribution tree", TREE_HEADER[:-1],
-                   [tuple(row)[:len(TREE_HEADER) - 1] for row in rows],
-                   widths[:-1], bold)]
+    sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
     if missing:
         sheets.append((u"Not measured",
                        (u"Board / isolator", u"Fed from", u"Reason"),
                        [(node.name, node.parent.name, node.problem)
                         for node in missing], (40, 30, 90), ()))
     errors = []
-    folder = None
-    try:
-        if not PICTURES["sketches"]:
-            raise _NoPictures()
-        folder, problem = add_sketches(
-            sheets, 0, [node.route for node in nodes], len(TREE_HEADER) - 1,
-            [u"{} \u2192 {}".format(node.parent.name, node.name)
-             if node.parent is not None else node.name for node in nodes],
-            bands)
-        if problem:
-            errors.append(u"Some route sketches could not be drawn: {}"
-                          .format(problem))
-    except _NoPictures:
-        pass                    # without images: the table alone
-    except SketchesCancelled:
-        forms.alert(u"Cancelled - no Excel or PDF file was written.",
-                    title=TITLE)
-        return
-    except Exception as error:
-        errors.append(u"Route sketches: {}".format(error))
     try:
         write_xlsx(path, sheets)
     except Exception as error:
         errors.append(u"Excel: {}".format(error))
-    if folder:
-        remove_folder(folder)
     try:
         write_tree_pdf(pdf_path, nodes, rows,
                        u"Distribution tree and cable lengths - {}".format(
@@ -7900,197 +6327,6 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         title=TITLE)
 
 
-def feeders_by_board(by_panel):
-    """board id -> (feeding board id, circuit), from the Revit circuits."""
-    fed = {}
-    for source_id, members in by_panel.items():
-        for number, member in members:
-            if destination_type(member) in ("panel", "isolator"):
-                fed.setdefault(element_id_value(member.Id),
-                               (source_id, number))
-    return fed
-
-
-def is_feeding_board(board, info):
-    """A main board (MDB) or a busbar board (BB-A1-02): checking it checks
-    every element on its circuits."""
-    return board is not None and (
-        MDB_PATTERN.search(get_name(board) or u"") is not None
-        or board_busbar(board, info) is not None)
-
-
-def quick_check_connections(chosen_ids, panels_by_id, by_panel, mdb_only,
-                            info=None):
-    """(source, element, circuit) for each board chosen: the feeder into
-    it. A main board (MDB, or a board fed by nothing) or a busbar board:
-    every element on its circuits, and through a busbar board on them,
-    every board along that busbar."""
-    fed = feeders_by_board(by_panel)
-    connections = []
-    seen = set()
-    for board_id in chosen_ids:
-        pairs = []
-        board = panels_by_id.get(board_id)
-        if (not is_feeding_board(board, info) and board_id in fed
-                and fed[board_id][0] in panels_by_id):
-            source_id, number = fed[board_id]
-            pairs.append((source_id, panels_by_id[board_id], number))
-        else:
-            # a main board / busbar: every element on its circuits, and on
-            # past each busbar board it feeds
-            pending = [board_id]
-            expanded = set()
-            while pending:
-                source_id = pending.pop(0)
-                if source_id in expanded:
-                    continue
-                expanded.add(source_id)
-                for number, member in by_panel.get(source_id, []):
-                    pairs.append((source_id, member, number))
-                    member_id = element_id_value(member.Id)
-                    if (member_id in panels_by_id
-                            and board_busbar(member, info) is not None):
-                        pending.append(member_id)
-        for source_id, target, number in pairs:
-            source = panels_by_id.get(source_id)
-            if source is None:
-                continue
-            target_id = element_id_value(target.Id)
-            if mdb_only and not is_feeding_board(source, info):
-                continue
-            if (source_id, target_id) in seen:
-                continue
-            seen.add((source_id, target_id))
-            connections.append((source, target, number))
-    return connections
-
-
-def _ask_quick_path():
-    try:
-        path = forms.save_file(
-            file_ext="xlsx", default_name=u"{} - quick check.xlsx".format(
-                (doc.Title or u"Model").replace(u":", u"-")))
-    except Exception:
-        path = None
-    if path and not path.lower().endswith(".xlsx"):
-        path += ".xlsx"
-    return path
-
-
-def run_quick_check(values, panels, detail_lines):
-    """One board (or a few): its feeder measured and shown at once."""
-    by_panel = collect_circuits()
-    reset_busbar_caches()
-    info = busbar_info(values) if values.get("busbar") else None
-    panels_by_id = dict((element_id_value(panel.Id), panel)
-                        for panel in panels)
-    fed = feeders_by_board(by_panel)
-    chosen_ids = values.get("tree_boards")
-    if not chosen_ids:
-        labels = {}
-        for panel in panels:
-            key = element_id_value(panel.Id)
-            source = panels_by_id.get(fed.get(key, (None,))[0])
-            feeding = is_feeding_board(panel, info)
-            if values.get("tree_mdb_only"):
-                if not (feeding or is_feeding_board(source, info)):
-                    continue
-            if board_busbar(panel, info) is not None:
-                what = u"busbar - checks every board along it"
-            elif source is not None:
-                what = u"fed from " + get_name(source)
-            else:
-                what = u"main board - checks every board it feeds"
-            label = u"{}   |   {}   |   {}".format(
-                get_name(panel), get_level_name(panel) or u"-", what)
-            if label in labels:
-                label += u"   |   ID {}".format(key)
-            labels[label] = key
-        chosen = forms.SelectFromList.show(
-            sorted(labels, key=lambda text: text.lower()),
-            title="Quick check: the board(s) to check",
-            button_name="Check", multiselect=True)
-        if not chosen:
-            return
-        chosen_ids = [labels[label] for label in chosen]
-    connections = quick_check_connections(
-        chosen_ids, panels_by_id, by_panel, values.get("tree_mdb_only"),
-        info)
-    if not connections:
-        forms.alert(u"No feeder found for the board(s) chosen{}.".format(
-            u" from an MDB or a busbar" if values.get("tree_mdb_only")
-            else u""), title=TITLE)
-        return
-    bands = LevelBands(detail_line_heights(detail_lines))
-    result = measure_all(values, detail_lines, bands, connections, info)[1]
-    routes = result["routes"]
-    lines = [busbar_summary(result, values)] if values.get("busbar") else []
-    for line in lines:
-        output.print_md(line)
-    for route in routes:
-        output.print_md(u"**{}**  {:.2f} m  -  {}  \n{}".format(
-            route_title(route), metres(route["total"]),
-            route.get("legs") or u"", route.get("note") or u""))
-    for element, reason in result["unreachable"]:
-        lines.append(u"NOT measured: {} - {}".format(get_name(element),
-                                                     reason))
-    if not routes:
-        forms.alert(u"No route could be measured.\n\n" + u"\n".join(lines),
-                    title=TITLE)
-        return
-    if not PICTURES["sketches"]:
-        # without images: the lengths at once, a file only if asked
-        text = u"\n\n".join(
-            u"{}   {:.2f} m\n{}\n{}".format(
-                route_title(route), metres(route["total"]),
-                route.get("legs") or u"", route.get("note") or u"")
-            for route in routes[:12])
-        if len(routes) > 12:
-            text += u"\n\n... and {} more (all in the output window)".format(
-                len(routes) - 12)
-        if forms.alert(text, title=TITLE, options=[u"Save to Excel...",
-                                                   u"Close"]) \
-                != u"Save to Excel...":
-            return
-        path = _ask_quick_path()
-        if not path:
-            return
-        write_routes_xlsx(path, routes, bands, preview=False)
-        forms.alert(u"Saved: {}".format(path), title=TITLE)
-        return
-    folder = tempfile.mkdtemp(prefix="cable_quick_")
-    try:
-        pictures, problem = render_sketches(routes, folder, bands)
-        entries = [(u"{}   {:.2f} m".format(route_title(routes[index]),
-                                            metres(routes[index]["total"])),
-                    u"{}\n{}".format(routes[index].get("legs") or u"",
-                                     routes[index].get("note") or u""),
-                    pictures[index][0]) for index in sorted(pictures)]
-        note = u"  ".join(line for line in lines if line)
-        if problem:
-            note += u"  (Some plan images could not be made: {})".format(
-                problem)
-        if not entries:
-            forms.alert(u"\n".join(
-                u"{}: {:.2f} m - {}".format(route_title(route),
-                                           metres(route["total"]),
-                                           route.get("legs") or u"")
-                for route in routes) + u"\n\n" + note, title=TITLE)
-            return
-        if not preview_sketches(entries, note, u"Save to Excel..."):
-            return
-        path = _ask_quick_path()
-        if not path:
-            return
-        # the sketches just previewed go in the file: no second round of
-        # temporary plan views
-        write_routes_xlsx(path, routes, bands, preview=False,
-                          drawn=(pictures, problem))
-    finally:
-        remove_folder(folder)
-    forms.alert(u"Saved: {}".format(path), title=TITLE)
-
-
 def main():
     can_draw = True     # lines go in each level's plan view
 
@@ -8121,13 +6357,9 @@ def main():
         u"{}={}".format(key, _describe(values[key]))
         for key in sorted(values))))
     save_settings(user_config, values_to_settings(values))
-    set_picture_options(values)
 
     if values.get("tree"):
         run_distribution_tree(values, panels, isolators_by_id, detail_lines)
-        return
-    if values.get("quick"):
-        run_quick_check(values, panels, detail_lines)
         return
 
     if values["pick"]:
