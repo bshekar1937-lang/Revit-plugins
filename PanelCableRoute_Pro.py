@@ -5513,6 +5513,12 @@ class TreeNode(object):
 
     @property
     def name(self):
+        # fixtures / isolators: their Comments are easier to recognise
+        # than a generated name (ME-ME-FCU ID : 2986670)
+        if self.kind in ("isolator", "load"):
+            comments = get_comments(self.element)
+            if comments:
+                return comments
         return get_name(self.element)
 
     def ancestors(self):
