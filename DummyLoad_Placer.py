@@ -41,8 +41,9 @@ __doc__ = (
 #      ("one load per DB" when a room has several; or <No circuit> / a
 #      fixed panel.) The preview shows how each DB was matched.
 #   6. REPLACE BULK / SPARE LOADS - spare circuits whose Load Name
-#      contains one of the names (default "Bulk Load, Spare"; only spares
-#      that carry a load unless unticked) and families with that name are
+#      contains one of the names (default "Bulk Load, Spare" - also empty
+#      spares unless "Keep empty spare ways" is ticked) and families with
+#      that name are
 #      removed
 #      from a DB only once its dummy load is CONNECTED (a full DB gets its
 #      bulk load removed first and the connection retried - kept only if
@@ -167,7 +168,7 @@ DEFAULT_SETTINGS = {
     "one_per_panel": "1",
     "remove_bulk": "1",
     "remove_names": "Bulk Load, Spare",
-    "loaded_spares_only": "1",
+    "keep_empty_spares": "0",
     "skip_existing": "1",
     "db_prefix": "DB-",
     "offset_mm": "0",
@@ -1421,7 +1422,7 @@ def bulk_plan(targets, values):
         if key not in plan:
             plan[key] = (target.panel, bulk_loads_on(
                 target.panel, values["bulk_keyword"], exclude,
-                values.get("loaded_spares_only", True)))
+                values.get("loaded_spares_only", False)))
     return plan
 
 
@@ -1986,9 +1987,9 @@ __HEADER__
               <TextBlock Style="{StaticResource Label}" Text="Remove loads whose name contains (comma separated)"/>
               <TextBox x:Name="tbBulkKeyword"/>
               <CheckBox x:Name="chkLoadedSpares"
-                        Content="Only spares that carry a load (VA &gt; 0) - empty spare ways are kept"/>
+                        Content="Keep empty spare ways (remove only spares that carry a load)"/>
               <TextBlock Style="{StaticResource Hint}"
-                         Text="e.g. 'Bulk Load, Spare': spare circuits with that Load Name, and families with that name, are removed from a DB once its dummy load is connected. You confirm first."/>
+                         Text="e.g. 'Bulk Load, Spare': every spare circuit with that Load Name (also empty ones, unless ticked above) and families with that name are removed from a DB once its dummy load is connected. You confirm first."/>
             </StackPanel>
           </Border>
         </StackPanel>
@@ -2324,7 +2325,7 @@ class DummyLoadForm(forms.WPFWindow):
         self.chkOnePerPanel.IsChecked = settings["one_per_panel"] == "1"
         self.chkRemoveBulk.IsChecked = settings["remove_bulk"] == "1"
         self.tbBulkKeyword.Text = settings["remove_names"]
-        self.chkLoadedSpares.IsChecked = settings["loaded_spares_only"] == "1"
+        self.chkLoadedSpares.IsChecked = settings["keep_empty_spares"] == "1"
         self.chkSkipExisting.IsChecked = settings["skip_existing"] == "1"
         self.tbDbPrefix.Text = settings["db_prefix"]
         self.tbOffset.Text = settings["offset_mm"]
@@ -2698,7 +2699,7 @@ class DummyLoadForm(forms.WPFWindow):
             "one_per_panel": "1" if self.chkOnePerPanel.IsChecked else "0",
             "remove_bulk": "1" if self.chkRemoveBulk.IsChecked else "0",
             "remove_names": self.tbBulkKeyword.Text,
-            "loaded_spares_only": "1" if self.chkLoadedSpares.IsChecked
+            "keep_empty_spares": "1" if self.chkLoadedSpares.IsChecked
             else "0",
             "skip_existing": "1" if self.chkSkipExisting.IsChecked else "0",
             "db_prefix": self.tbDbPrefix.Text,
