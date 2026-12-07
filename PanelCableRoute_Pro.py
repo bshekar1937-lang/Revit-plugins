@@ -5958,6 +5958,10 @@ def _text_size_mm(note_type):
     return 2.5
 
 
+MAX_OUTPUT_ROWS = 300       # rows of the tree printed in the output window
+SLD_BATCH = 1500            # diagram items drawn per transaction
+
+
 def draw_sld_view(nodes, title):
     """A drafting view at 1:1 holding the diagram as detail lines and text
     notes (scaled so the model's default text fits the rows). Returns the
@@ -5984,7 +5988,12 @@ def draw_sld_view(nodes, title):
     if drafting_type is None:
         raise ValueError("the model has no drafting view type")
 
-    transaction = Transaction(doc, "Draw distribution single-line diagram")
+    items = sld_layout(nodes, title)
+    log_step(u"single-line diagram: {} item(s) for {} board(s) / "
+             u"isolator(s)".format(len(items), len(nodes)))
+    group = DB.TransactionGroup(doc, "Draw distribution single-line diagram")
+    group.Start()
+    transaction = Transaction(doc, "Single-line diagram view")
     transaction.Start()
     try:
         view = DB.ViewDrafting.Create(doc, drafting_type.Id)
@@ -6028,7 +6037,15 @@ def draw_sld_view(nodes, title):
                 return
             curve(Line.CreateBound(xyz(x1, y1), xyz(x2, y2)), colour)
 
-        for item in sld_layout(nodes, title):
+        for number, item in enumerate(items):
+            if number and number % SLD_BATCH == 0:
+                # a few thousand lines and texts per transaction, not all
+                # of them in one
+                transaction.Commit()
+                log_step(u"  diagram: {} of {} drawn".format(number,
+                                                              len(items)))
+                transaction = Transaction(doc, "Single-line diagram")
+                transaction.Start()
             kind = item[0]
             if kind == "line":
                 _, x1, y1, x2, y2, colour, _ = item
@@ -6060,9 +6077,14 @@ def draw_sld_view(nodes, title):
                     except Exception:
                         pass
         transaction.Commit()
+        group.Assimilate()          # one Undo removes the whole diagram
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
+        try:
+            group.RollBack()
+        except Exception:
+            pass
         raise
     return view
 
@@ -6170,6 +6192,8 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
                     "circuits.", title=TITLE)
         return
     nodes = build_tree(roots, by_panel, isolators_by_id)
+    log_step(u"tree: {} board(s) / isolator(s) / load(s) under {} main "
+             u"board(s)".format(len(nodes), len(roots)))
     for node in nodes:
         node.busbar = (node.kind in ("main", "panel")
                        and board_busbar(node.element, info) is not None)
@@ -6295,7 +6319,15 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     output.print_md(u"| Board / isolator | Fed from | Type | Circuit | "
                     u"Cable (m) | Route (level by level) | Note |")
     output.print_md(u"|---|---|---|---|---:|---|---|")
-    for node, row in zip(nodes, rows):
+    log_step(u"tree: report in the output window ({} rows)".format(
+        len(nodes)))
+    for number, (node, row) in enumerate(zip(nodes, rows)):
+        if number >= MAX_OUTPUT_ROWS:
+            # a very long table makes the output window heavy: the rest
+            # is in the Excel file
+            output.print_md(u"... and {} more rows - all of them are in the "
+                            u"Excel file.".format(len(nodes) - number))
+            break
         try:
             link = output.linkify(node.element.Id, title=node.name)
         except Exception:
@@ -6315,10 +6347,14 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     if not any(error.startswith(u"PDF") for error in errors):
         open_file(pdf_path)
     if view is not None:
+        # opened once this command has finished (safer than switching the
+        # active view while it runs)
+        log_step(u"tree: open the drafting view")
         try:
-            uidoc.ActiveView = view
+            uidoc.RequestViewChange(view)
         except Exception:
             pass
+    log_step(u"tree: finished")
     forms.alert(u"Distribution tree written:\n\n{}\n{}{}{}".format(
         path, pdf_path,
         u"\n\nSingle-line diagram drawn in the drafting view '{}'.".format(
@@ -6418,7 +6454,11 @@ def main():
                     "Circuit | Tray (m) | Riser (m) | Branch (m) | Drops (m) "
                     "| **Total (m)** | Route (level by level) | Note |")
     output.print_md("|---|---|---|---|---|---:|---:|---:|---:|---:|---|---|")
-    for route in routes:
+    for number, route in enumerate(routes):
+        if number >= MAX_OUTPUT_ROWS:
+            output.print_md(u"... and {} more routes - export to Excel to see "
+                            u"them all.".format(len(routes) - number))
+            break
         try:
             source_link = output.linkify(route["source"].Id,
                                          title=route["source_name"])
