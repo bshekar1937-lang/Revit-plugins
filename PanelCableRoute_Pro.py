@@ -111,6 +111,9 @@ ROUTE_STYLE_NAME = "Auto Cable Route - Red"       # along the trays
 BRANCH_STYLE_NAME = "Auto Cable Branch"           # tray to equipment
 TOOL_STYLE_NAMES = (ROUTE_STYLE_NAME, BRANCH_STYLE_NAME)
 ANY_STYLE = "<Any line style>"
+# A tray up to this height above the equipment connector, though past the
+# next level's height, feeds it from the top (its own ceiling).
+TOP_ENTRY_MM = 4000.0
 BACKUP_WEIGHT = 1.0e5       # feet: a backup branch is used only if nothing else
 SHAFT_WEIGHT = 2.0          # a rise through a named shaft / opening costs more
 SHAFT_PENALTY = 32.8        # feet (10 m): than one up a modelled riser tray
@@ -683,6 +686,15 @@ class RouteNetwork(object):
                 options.append((plan + abs(tray_point[2] - point[2]), plan,
                                 tray_index, t, tray_point))
             if options:
+                # A tray just above the equipment (the ceiling of its own
+                # level, even if past the next level's height) feeds it
+                # from the top, ahead of a tray on the level below: every
+                # board on a level is then entered the same way.
+                above = [option for option in options
+                         if 0.0 < option[4][2] - point[2]
+                         <= feet(TOP_ENTRY_MM)]
+                if above:
+                    options = above
                 options.sort(key=lambda item: item[0])
                 return options
         return []
@@ -1623,8 +1635,18 @@ def curve_pieces(curve):
             for index in range(len(points) - 1)]
 
 
+_MATCHERS = {}
+
+
 def busbar_matcher(words_text):
-    """A test 'is this name a busbar' from the comma-separated words."""
+    """A test 'is this name a busbar' from the comma-separated words (one
+    test per word list, so results can be cached against it)."""
+    if words_text not in _MATCHERS:
+        _MATCHERS[words_text] = _make_busbar_matcher(words_text)
+    return _MATCHERS[words_text]
+
+
+def _make_busbar_matcher(words_text):
     patterns = []
     for word in re.split(r"[,;]", words_text or ""):
         word = word.strip().lower()
@@ -1656,8 +1678,90 @@ def element_type_names(element):
     return names
 
 
+# Parameters a busbar is usually marked with (a tag reading 'BUD 200x225'
+# shows one of them): service type, comments, mark, description.
+BUSBAR_PARAMETERS = ("RBS_CTC_SERVICE_TYPE", "ALL_MODEL_INSTANCE_COMMENTS",
+                     "ALL_MODEL_MARK", "ALL_MODEL_TYPE_COMMENTS",
+                     "ALL_MODEL_DESCRIPTION", "ALL_MODEL_TYPE_MARK",
+                     "WINDOW_TYPE_ID")
+_BUSBAR_CACHE = {}
+_TEXT_CACHE = {}
+
+
+def string_parameter_values(element):
+    """Every text parameter value of an element."""
+    values = []
+    try:
+        parameters = list(element.Parameters)
+    except Exception:
+        return values
+    for parameter in parameters:
+        try:
+            if str(parameter.StorageType) != "String":
+                continue
+            value = parameter.AsString()
+        except Exception:
+            continue
+        if value:
+            values.append(value)
+    return values
+
+
+def busbar_texts(element):
+    """Names and text parameters of an element and its type: where a busbar
+    is told apart from a cable tray."""
+    texts = list(element_type_names(element))
+    for name in BUSBAR_PARAMETERS:
+        builtin = getattr(BuiltInParameter, name, None)
+        if builtin is None:
+            continue
+        value = _parameter_text(_builtin_parameter(element, builtin))
+        if value:
+            texts.append(value)
+    texts.append(_parameter_text(_named_parameter(element, "Service Type")))
+    texts.extend(string_parameter_values(element))
+    symbol = get_symbol(element)
+    if symbol is not None:
+        try:
+            key = element_id_value(symbol.Id)
+        except Exception:
+            key = id(symbol)
+        if key not in _TEXT_CACHE:
+            _TEXT_CACHE[key] = string_parameter_values(symbol)
+        texts.extend(_TEXT_CACHE[key])
+    return [text for text in texts if text]
+
+
 def is_busbar(element, matcher):
-    return any(matcher(name) for name in element_type_names(element))
+    """A busbar (bus duct) run or fitting: its family / type name, service
+    type, comments, mark or another text parameter has a busbar word. A
+    fitting is also busbar when it joins a busbar run."""
+    try:
+        key = (id(matcher), element_id_value(element.Id))
+    except Exception:
+        key = None
+    if key is not None and key in _BUSBAR_CACHE:
+        return _BUSBAR_CACHE[key]
+    if key is not None:
+        _BUSBAR_CACHE[key] = False      # no loops through fittings
+    found = any(matcher(text) for text in busbar_texts(element))
+    if not found and not is_category(element, BuiltInCategory.OST_CableTray):
+        for connector in get_connectors(element):
+            try:
+                owners = [ref.Owner for ref in connector.AllRefs]
+            except Exception:
+                continue
+            for owner in owners:
+                if (owner is not None
+                        and is_category(owner, BuiltInCategory.OST_CableTray)
+                        and is_busbar(owner, matcher)):
+                    found = True
+                    break
+            if found:
+                break
+    if key is not None:
+        _BUSBAR_CACHE[key] = found
+    return found
 
 
 def busbar_settings(values):
@@ -2259,6 +2363,8 @@ def measure_all(values, detail_lines, bands, connections):
     """Feeders from the MDB to boards run on the busbar (bus duct) where one
     joins the two; every other cable, and a feeder no busbar reaches, runs
     on the cable trays. Returns (cable tray network, result)."""
+    _BUSBAR_CACHE.clear()
+    _TEXT_CACHE.clear()
     network = build_network(values, detail_lines, bands)
     use_busbar = busbar_settings(values)[0]
     feeders = [item for item in connections
@@ -2553,9 +2659,20 @@ def report_lines(result, values, network):
             "all styles" if values["detail_style"] == ANY_STYLE
             else values["detail_style"]),
     ]
-    if result.get("busbar_feeders"):
-        busbar_network = result.get("busbar_network")
-        lines.append(
+    busbar_line = busbar_summary(result, values)
+    if busbar_line:
+        lines.append(busbar_line)
+    return _finish_report_lines(lines, result, network, routes)
+
+
+def busbar_summary(result, values):
+    """One line on the busbar: found or not, feeders on it."""
+    if not values.get("busbar"):
+        return u""
+    if not result.get("busbar_feeders"):
+        return u"Busbar: no MDB to board feeders to measure."
+    busbar_network = result.get("busbar_network")
+    return (
             u"Busbar: {} busbar run(s), {} busbar riser(s); {} of {} MDB "
             u"feeder(s) on the busbar ({} of them on to the board along the "
             u"cable trays from a tap-off); the rest along the cable trays "
@@ -2565,9 +2682,13 @@ def report_lines(result, values, network):
                 result.get("busbar_routes", 0), result["busbar_feeders"],
                 result.get("busbar_partly", 0))
             if getattr(busbar_network, "tray_count", 0) else
-            u"Busbar: no busbar found (cable tray types named {}) - MDB "
-            u"feeders measured along the cable trays.".format(
+            u"Busbar: NO BUSBAR FOUND - no cable tray whose name, service "
+            u"type, comments or other text has: {}. MDB feeders measured "
+            u"along the cable trays.".format(
                 values.get("busbar_words", DEFAULT_BUSBAR_WORDS)))
+
+
+def _finish_report_lines(lines, result, network, routes):
     if network.component_count > 1:
         lines.append(
             "Note: the trays + detail lines form {} separate groups. Routes "
@@ -6372,7 +6493,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
                         u"on the level(s) chosen: {}.".format(
                             u", ".join(level_names)), title=TITLE)
             return
-    measure_tree(nodes, values, detail_lines, bands)
+    tree_result = measure_tree(nodes, values, detail_lines, bands)[1]
 
     path = None
     try:
@@ -6415,6 +6536,9 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         u"or isolator it feeds. No allowance added.".format(
             u" + vertical drops" if values.get("add_drops") else u""),
     ]
+    busbar_line = busbar_summary(tree_result, values)
+    if busbar_line:
+        summary_lines.append(busbar_line)
     widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 50, 22, 90,
               8)
     bold = set(index for index, node in enumerate(nodes)
