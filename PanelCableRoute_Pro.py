@@ -3022,11 +3022,18 @@ SETUP_XAML = """
                 <CheckBox x:Name="cbTreeDownstream" Margin="0,6,0,0"
                           IsChecked="True"
                           Content="Also what the chosen boards feed (their DBs and isolators)"/>
+                <CheckBox x:Name="cbTreeMdbOnly" Margin="0,6,0,0"
+                          Content="MDB feeders only (MDB to board, along the busbar)"
+                          ToolTip="Only the feeders straight from the MDB to the boards it feeds: a quick check of the busbar routes."/>
                 <CheckBox x:Name="cbTreeView" Margin="0,8,0,0"
                           Content="Also draw the single-line diagram in a Revit drafting view"/>
-                <Button x:Name="btnTree" Content="Distribution tree from MDB..."
-                        HorizontalAlignment="Left" Margin="0,8,0,0"
-                        Style="{StaticResource SecondaryButton}"/>
+                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                  <Button x:Name="btnTree" Content="Distribution tree from MDB..."
+                          Style="{StaticResource SecondaryButton}"/>
+                  <Button x:Name="btnQuick" Content="Quick check..."
+                          Margin="8,0,0,0" Style="{StaticResource SecondaryButton}"
+                          ToolTip="Pick a board (or the MDB, for every board it feeds): its feeder is measured and shown at once - no file is written unless you ask."/>
+                </StackPanel>
               </StackPanel>
             </Border>
           </StackPanel>
@@ -3170,6 +3177,7 @@ class SetupWindow(forms.WPFWindow):
         self.update_tree_boards_text()
         self.btnPick.Click += self.on_pick
         self.btnTree.Click += self.on_tree
+        self.btnQuick.Click += self.on_quick
         self.btnRun.Click += self.on_run
         self.btnCancel.Click += self.on_cancel
         self.update_scope_text()
@@ -3283,6 +3291,7 @@ class SetupWindow(forms.WPFWindow):
             "tree_levels": self.tree_level_ids,
             "tree_boards": self.tree_board_ids,
             "tree_downstream": self.cbTreeDownstream.IsChecked == True,
+            "tree_mdb_only": self.cbTreeMdbOnly.IsChecked == True,
             "tolerance": self.read_number(self.tbTolerance.Text,
                                           "Connection tolerance", 1.0),
             "bridge_gap": self.read_number(self.tbBridge.Text,
@@ -3319,6 +3328,15 @@ class SetupWindow(forms.WPFWindow):
     def on_tree(self, sender, args):
         try:
             self.values = self.collect(False, True)
+            self.Close()
+        except ValueError as error:
+            forms.alert(str(error), title=TITLE, warn_icon=True)
+
+    def on_quick(self, sender, args):
+        try:
+            self.values = self.collect(False, True)
+            self.values["tree"] = False
+            self.values["quick"] = True
             self.Close()
         except ValueError as error:
             forms.alert(str(error), title=TITLE, warn_icon=True)
@@ -4373,6 +4391,20 @@ def node_level_id(node, bands):
     return bands.band_of_height(point[2]) if point is not None else level_id
 
 
+def filter_tree_mdb_feeders(nodes):
+    """Only the main boards and the boards they feed directly."""
+    kept = [node for node in nodes
+            if node.parent is None
+            or (node.depth == 1 and node.kind == "panel")]
+    kept_set = set(kept)
+    for node in kept:
+        node.children = [child for child in node.children
+                         if child in kept_set]
+        for index, child in enumerate(node.children):
+            child.last = index == len(node.children) - 1
+    return kept
+
+
 def filter_tree_boards(nodes, board_ids, downstream=True):
     """Only the chosen boards, with the boards feeding each (the route from
     the MDB) and, with downstream, everything they feed. The tree is
@@ -5153,10 +5185,13 @@ PREVIEW_XAML = u"""
 class SketchPreview(forms.WPFWindow):
     """Every sketch, one at a time; Proceed or Cancel."""
 
-    def __init__(self, entries, note):
+    def __init__(self, entries, note, proceed_text=None):
         forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
         self.entries = entries
         self.proceed = False
+        if proceed_text:
+            self.btnProceed.Content = proceed_text
+            self.btnCancel.Content = u"Close"
         for title, _, _ in entries:
             item = ComboBoxItem()
             item.Content = title
@@ -5202,11 +5237,11 @@ class SketchesCancelled(Exception):
     pass
 
 
-def preview_sketches(entries, note=u""):
+def preview_sketches(entries, note=u"", proceed_text=None):
     """True to go on and write the file."""
     if not entries:
         return True
-    window = SketchPreview(entries, note)
+    window = SketchPreview(entries, note, proceed_text)
     window.ShowDialog()
     return window.proceed
 
@@ -5725,7 +5760,7 @@ def remove_folder(folder):
         pass
 
 
-def write_routes_xlsx(path, routes, bands=None):
+def write_routes_xlsx(path, routes, bands=None, preview=True):
     """The routes table with a sketch of every route (previewed first)."""
     header = tuple(EXPORT_HEADER) + (u"Sketch",)
     rows = export_rows(routes)
@@ -5734,7 +5769,7 @@ def write_routes_xlsx(path, routes, bands=None):
     sheets = [(u"Cable routes", header, rows, widths, ())]
     titles = [route_title(route) for route in routes]
     folder, problem = add_sketches(sheets, 0, routes, len(header) - 1, titles,
-                                   bands)
+                                   bands, preview)
     try:
         write_xlsx(path, sheets)
     finally:
@@ -6462,6 +6497,13 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         return
     bands = LevelBands(detail_line_heights(detail_lines))
     level_suffix = u""
+    if values.get("tree_mdb_only"):
+        nodes = filter_tree_mdb_feeders(nodes)
+        level_suffix = u" - MDB feeders"
+        if len(nodes) <= len(roots):
+            forms.alert(u"The main board(s) feed no boards directly.",
+                        title=TITLE)
+            return
     board_ids = values.get("tree_boards")
     if board_ids:
         nodes = filter_tree_boards(nodes, board_ids,
@@ -6473,7 +6515,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         roots = [node.element for node in nodes if node.parent is None]
         chosen = [node.name for node in nodes
                   if element_id_value(node.element.Id) in board_ids]
-        level_suffix = u" - " + u", ".join(chosen[:4]) + (
+        level_suffix += u" - " + u", ".join(chosen[:4]) + (
             u" +{}".format(len(chosen) - 4) if len(chosen) > 4 else u"")
         if len(nodes) <= len(roots):
             forms.alert(u"Only main board(s) chosen, with nothing it feeds: "
@@ -6617,6 +6659,135 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         title=TITLE)
 
 
+def feeders_by_board(by_panel):
+    """board id -> (feeding board id, circuit), from the Revit circuits."""
+    fed = {}
+    for source_id, members in by_panel.items():
+        for number, member in members:
+            if is_category(member, BuiltInCategory.OST_ElectricalEquipment) \
+                    or is_isolator(member):
+                fed.setdefault(element_id_value(member.Id),
+                               (source_id, number))
+    return fed
+
+
+def quick_check_connections(chosen_ids, panels_by_id, by_panel, mdb_only):
+    """(source, board, circuit) for each board chosen: the feeder into it.
+    A chosen board fed by nothing (an MDB): the feeders out of it."""
+    fed = feeders_by_board(by_panel)
+    connections = []
+    seen = set()
+    for board_id in chosen_ids:
+        pairs = []
+        if board_id in fed and fed[board_id][0] in panels_by_id:
+            source_id, number = fed[board_id]
+            pairs.append((source_id, board_id, number))
+        else:
+            for number, member in by_panel.get(board_id, []):
+                member_id = element_id_value(member.Id)
+                if member_id in panels_by_id:
+                    pairs.append((board_id, member_id, number))
+        for source_id, target_id, number in pairs:
+            source = panels_by_id[source_id]
+            target = panels_by_id[target_id]
+            if mdb_only and not is_board_feeder(source, target):
+                continue
+            if (source_id, target_id) in seen:
+                continue
+            seen.add((source_id, target_id))
+            connections.append((source, target, number))
+    return connections
+
+
+def run_quick_check(values, panels, detail_lines):
+    """One board (or a few): its feeder measured and shown at once."""
+    by_panel = collect_circuits()
+    panels_by_id = dict((element_id_value(panel.Id), panel)
+                        for panel in panels)
+    fed = feeders_by_board(by_panel)
+    chosen_ids = values.get("tree_boards")
+    if not chosen_ids:
+        labels = {}
+        for panel in panels:
+            key = element_id_value(panel.Id)
+            source = panels_by_id.get(fed.get(key, (None,))[0])
+            if values.get("tree_mdb_only"):
+                is_main = MDB_PATTERN.search(get_name(panel) or u"")
+                if not ((source is not None
+                         and is_board_feeder(source, panel)) or is_main):
+                    continue
+            label = u"{}   |   {}   |   {}".format(
+                get_name(panel), get_level_name(panel) or u"-",
+                u"fed from " + get_name(source) if source is not None
+                else u"main board - checks every board it feeds")
+            if label in labels:
+                label += u"   |   ID {}".format(key)
+            labels[label] = key
+        chosen = forms.SelectFromList.show(
+            sorted(labels, key=lambda text: text.lower()),
+            title="Quick check: the board(s) to check",
+            button_name="Check", multiselect=True)
+        if not chosen:
+            return
+        chosen_ids = [labels[label] for label in chosen]
+    connections = quick_check_connections(
+        chosen_ids, panels_by_id, by_panel, values.get("tree_mdb_only"))
+    if not connections:
+        forms.alert(u"No feeder found for the board(s) chosen{}.".format(
+            u" from an MDB" if values.get("tree_mdb_only") else u""),
+            title=TITLE)
+        return
+    bands = LevelBands(detail_line_heights(detail_lines))
+    result = measure_all(values, detail_lines, bands, connections)[1]
+    routes = result["routes"]
+    lines = [busbar_summary(result, values)] if values.get("busbar") else []
+    for route in routes:
+        output.print_md(u"**{}**  {:.2f} m  -  {}  \n{}".format(
+            route_title(route), metres(route["total"]),
+            route.get("legs") or u"", route.get("note") or u""))
+    for element, reason in result["unreachable"]:
+        lines.append(u"NOT measured: {} - {}".format(get_name(element),
+                                                     reason))
+    if not routes:
+        forms.alert(u"No route could be measured.\n\n" + u"\n".join(lines),
+                    title=TITLE)
+        return
+    folder = tempfile.mkdtemp(prefix="cable_quick_")
+    try:
+        pictures, problem = render_sketches(routes, folder, bands)
+        entries = [(u"{}   {:.2f} m".format(route_title(routes[index]),
+                                            metres(routes[index]["total"])),
+                    u"", pictures[index][0]) for index in sorted(pictures)]
+        note = u"  ".join(line for line in lines if line)
+        if problem:
+            note += u"  (Some plan images could not be made: {})".format(
+                problem)
+        if not entries:
+            forms.alert(u"\n".join(
+                u"{}: {:.2f} m - {}".format(route_title(route),
+                                           metres(route["total"]),
+                                           route.get("legs") or u"")
+                for route in routes) + u"\n\n" + note, title=TITLE)
+            return
+        save = preview_sketches(entries, note, u"Save to Excel...")
+    finally:
+        remove_folder(folder)
+    if not save:
+        return
+    try:
+        path = forms.save_file(file_ext="xlsx", default_name=u"{} - quick "
+                               u"check.xlsx".format((doc.Title or u"Model")
+                                                    .replace(u":", u"-")))
+    except Exception:
+        path = None
+    if not path:
+        return
+    if not path.lower().endswith(".xlsx"):
+        path += ".xlsx"
+    write_routes_xlsx(path, routes, bands, preview=False)
+    forms.alert(u"Saved: {}".format(path), title=TITLE)
+
+
 def main():
     can_draw = True     # lines go in each level's plan view
 
@@ -6646,6 +6817,9 @@ def main():
 
     if values.get("tree"):
         run_distribution_tree(values, panels, isolators_by_id, detail_lines)
+        return
+    if values.get("quick"):
+        run_quick_check(values, panels, detail_lines)
         return
 
     if values["pick"]:
