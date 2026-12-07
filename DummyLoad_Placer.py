@@ -40,14 +40,19 @@ __doc__ = (
 #        4. else the wall-mounted DB 300 / 600 mm from the room.
 #      ("one load per DB" when a room has several; or <No circuit> / a
 #      fixed panel.) The preview shows how each DB was matched.
-#   6. REPLACE BULK LOADS - spare circuits whose Load Name contains the
-#      keyword (default "Bulk Load") and bulk-load families are removed
+#   6. REPLACE BULK / SPARE LOADS - spare circuits whose Load Name
+#      contains one of the names (default "Bulk Load, Spare"; only spares
+#      that carry a load unless unticked) and families with that name are
+#      removed
 #      from a DB only once its dummy load is CONNECTED (a full DB gets its
 #      bulk load removed first and the connection retried - kept only if
 #      it works). A DB whose dummy cannot connect keeps its bulk load.
 #      Phase: the DB's distribution system decides (1-phase / 3-phase);
 #      if Revit still refuses, the load is swapped 1PH <-> 3PH and retried.
 #      The log lists the bulk-load result per DB.
+#      SAFE TO RUN AGAIN - a room whose DB already has a dummy load is
+#      skipped (no second dummy), but its bulk / spare loads are still
+#      removed - so a second run just cleans up.
 #   7. PREVIEW - live 3D view cut to the ticked levels (DBs blue, bulk loads
 #      red), summary tiles and tables. After placing, a result window shows
 #      the new loads (green = connected, orange = not): KEEP or UNDO ALL.
@@ -161,7 +166,9 @@ DEFAULT_SETTINGS = {
     "circuit": SAME_ROOM,
     "one_per_panel": "1",
     "remove_bulk": "1",
-    "bulk_keyword": "Bulk Load",
+    "remove_names": "Bulk Load, Spare",
+    "loaded_spares_only": "1",
+    "skip_existing": "1",
     "db_prefix": "DB-",
     "offset_mm": "0",
     "load_param": "Apparent Load",
@@ -1100,21 +1107,36 @@ def is_spare(system):
         return False
 
 
-def bulk_loads_on(panel, keyword, exclude_type_ids):
+def spare_load(system):
+    """Apparent load on a spare circuit (any unit - only > 0 matters)."""
+    try:
+        return system.ApparentLoad
+    except Exception:
+        pass
+    parameter = system.get_Parameter(DB.BuiltInParameter.RBS_ELEC_APPARENT_LOAD)
+    try:
+        return parameter.AsDouble() if parameter is not None else 0.0
+    except Exception:
+        return 0.0
+
+
+def bulk_loads_on(panel, keyword, exclude_type_ids, loaded_only=True):
     """Bulk loads on the panel, two kinds:
       - SPARE circuits whose Load Name contains the keyword (a bulk load
         entered in the panel schedule, e.g. 'Bulk load' 2880 VA), and
       - load families circuited from the panel whose family / type name
         (or the circuit's Load Name) contains the keyword.
     Never returns the dummy load type being placed."""
-    key = normalise(keyword)
-    if not key:
+    keys = [normalise(k) for k in re.split(r"[,;]", keyword or u"")
+            if k.strip()]
+    if not keys:
         return []
     found = []
     for system in panel_circuits(panel):
-        name_hit = key in normalise(circuit_load_name(system))
+        load_name = normalise(circuit_load_name(system))
+        name_hit = any(k in load_name for k in keys)
         if is_spare(system):
-            if name_hit:
+            if name_hit and (not loaded_only or spare_load(system) > 0):
                 found.append(system)
             continue
         try:
@@ -1126,7 +1148,8 @@ def bulk_loads_on(panel, keyword, exclude_type_ids):
                 continue
             if element_id_value(element.GetTypeId()) in exclude_type_ids:
                 continue
-            if name_hit or key in normalise(family_and_type(element)):
+            if name_hit or any(k in normalise(family_and_type(element))
+                               for k in keys):
                 found.append(element)
     return found
 
@@ -1251,6 +1274,7 @@ class Target(object):
         self.circuit_error = ""
         self.place_error = ""
         self.phase = u""
+        self.existing = None        # dummy already on this DB (skipped)
         self.load = None
 
     @property
@@ -1331,8 +1355,36 @@ def expand_targets(base_targets, values):
                 level = panel_level     # keep the load on the DB's level
             copy = Target(point, level, target.area, target.short)
             copy.panel = panel
+            if values.get("skip_existing", True):
+                copy.existing = existing_dummy_on(panel, values)
             result.append(copy)
     return result
+
+
+_existing_cache = {}
+
+
+def existing_dummy_on(panel, values):
+    """A dummy load (one of the chosen dummy types) already circuited to
+    this DB - e.g. from an earlier run."""
+    key = element_id_value(panel.Id)
+    if key in _existing_cache:
+        return _existing_cache[key]
+    ids = set(element_id_value(s.Id) for s in
+              (values["symbol"], values.get("symbol3")) if s is not None)
+    found = None
+    for system in panel_circuits(panel):
+        try:
+            for element in system.Elements:
+                if element_id_value(element.GetTypeId()) in ids:
+                    found = element
+                    break
+        except Exception:
+            continue
+        if found is not None:
+            break
+    _existing_cache[key] = found
+    return found
 
 
 def bulk_plan(targets, values):
@@ -1348,7 +1400,8 @@ def bulk_plan(targets, values):
         key = element_id_value(target.panel.Id)
         if key not in plan:
             plan[key] = (target.panel, bulk_loads_on(
-                target.panel, values["bulk_keyword"], exclude))
+                target.panel, values["bulk_keyword"], exclude,
+                values.get("loaded_spares_only", True)))
     return plan
 
 
@@ -1906,12 +1959,16 @@ __HEADER__
                          Text="Comma separated, e.g. 'DB-'. SMDB / PDB / EDB boards are then never used. Empty = every DB."/>
               <CheckBox x:Name="chkOnePerPanel"
                         Content="One dummy load per DB when a room has several DBs"/>
+              <CheckBox x:Name="chkSkipExisting"
+                        Content="Skip rooms whose DB already has a dummy load (safe to run again)"/>
               <CheckBox x:Name="chkRemoveBulk"
-                        Content="Remove existing bulk loads on those DBs"/>
-              <TextBlock Style="{StaticResource Label}" Text="Bulk load name contains"/>
+                        Content="Remove bulk / spare loads on those DBs"/>
+              <TextBlock Style="{StaticResource Label}" Text="Remove loads whose name contains (comma separated)"/>
               <TextBox x:Name="tbBulkKeyword"/>
+              <CheckBox x:Name="chkLoadedSpares"
+                        Content="Only spares that carry a load (VA &gt; 0) - empty spare ways are kept"/>
               <TextBlock Style="{StaticResource Hint}"
-                         Text="Removes spare circuits whose Load Name contains this text (e.g. 'Bulk load' in the panel schedule) and bulk-load families circuited to the DB. You confirm first."/>
+                         Text="e.g. 'Bulk Load, Spare': spare circuits with that Load Name, and families with that name, are removed from a DB once its dummy load is connected. You confirm first."/>
             </StackPanel>
           </Border>
         </StackPanel>
@@ -2142,7 +2199,9 @@ def plan_rows(targets, plan, room_type_param, values):
                       target.room_type(room_type_param),
                       target.short or "-", format_load(target.load),
                       phase_label(target, values),
-                      panel_label(target.panel) + matched_by(target.panel),
+                      panel_label(target.panel) + matched_by(target.panel) +
+                      (u"  - already has a dummy load, skipped"
+                       if target.existing is not None else u""),
                       bulk_text), accent, False))
     return rows
 
@@ -2218,7 +2277,9 @@ class DummyLoadForm(forms.WPFWindow):
         self.tbRoomTypeParam.Text = settings["room_type_param"]
         self.chkOnePerPanel.IsChecked = settings["one_per_panel"] == "1"
         self.chkRemoveBulk.IsChecked = settings["remove_bulk"] == "1"
-        self.tbBulkKeyword.Text = settings["bulk_keyword"]
+        self.tbBulkKeyword.Text = settings["remove_names"]
+        self.chkLoadedSpares.IsChecked = settings["loaded_spares_only"] == "1"
+        self.chkSkipExisting.IsChecked = settings["skip_existing"] == "1"
         self.tbDbPrefix.Text = settings["db_prefix"]
         self.tbOffset.Text = settings["offset_mm"]
         self.tbLoadParam.Text = settings["load_param"]
@@ -2319,6 +2380,8 @@ class DummyLoadForm(forms.WPFWindow):
         self.chkRemoveBulk.IsEnabled = \
             self.cbCircuit.SelectedItem != NO_PANEL
         self.tbBulkKeyword.IsEnabled = self.chkRemoveBulk.IsEnabled
+        self.chkLoadedSpares.IsEnabled = self.chkRemoveBulk.IsEnabled
+        self.chkSkipExisting.IsEnabled = same_room
 
     def cancel_clicked(self, sender, args):
         self.Close()
@@ -2449,8 +2512,12 @@ class DummyLoadForm(forms.WPFWindow):
         bulk = bulk_elements(plan)
         if area_mode:
             rooms = len(set(t.area.key for t in targets))
+            new = [t for t in targets if t.existing is None]
             text = "{} room(s) found, {} dummy load(s) to place".format(
-                rooms, len(targets))
+                rooms, len(new))
+            if len(new) < len(targets):
+                text += " ({} DB(s) already have one - skipped)".format(
+                    len(targets) - len(new))
             if values["circuit"] == SAME_ROOM:
                 no_db = len([t for t in targets if t.panel is None])
                 text += ", {} DB(s) to connect".format(len(plan))
@@ -2543,6 +2610,8 @@ class DummyLoadForm(forms.WPFWindow):
             "one_per_panel": bool(self.chkOnePerPanel.IsChecked),
             "remove_bulk": remove_bulk,
             "bulk_keyword": bulk_keyword,
+            "loaded_spares_only": bool(self.chkLoadedSpares.IsChecked),
+            "skip_existing": bool(self.chkSkipExisting.IsChecked),
             "db_prefixes": [normalise(t) for t in
                             self.tbDbPrefix.Text.split(",") if t.strip()],
             "offset_mm": parse_float(self.tbOffset.Text, "Offset",
@@ -2582,7 +2651,10 @@ class DummyLoadForm(forms.WPFWindow):
             "circuit": self.cbCircuit.SelectedItem or SAME_ROOM,
             "one_per_panel": "1" if self.chkOnePerPanel.IsChecked else "0",
             "remove_bulk": "1" if self.chkRemoveBulk.IsChecked else "0",
-            "bulk_keyword": self.tbBulkKeyword.Text,
+            "remove_names": self.tbBulkKeyword.Text,
+            "loaded_spares_only": "1" if self.chkLoadedSpares.IsChecked
+            else "0",
+            "skip_existing": "1" if self.chkSkipExisting.IsChecked else "0",
             "db_prefix": self.tbDbPrefix.Text,
             "offset_mm": self.tbOffset.Text,
             "load_param": self.tbLoadParam.Text,
@@ -2908,6 +2980,8 @@ def place_loads(targets, values, plan):
         doc.Regenerate()
         number = values["mark_start"]
         for target in targets:
+            if target.existing is not None:
+                continue                # DB already has a dummy load
             location = DB.XYZ(target.point.X, target.point.Y,
                               level_z(target.level))
             instance, error = create_instance(
@@ -2965,8 +3039,10 @@ def place_loads(targets, values, plan):
     # ---- 2. connect, then replace the bulk loads ---------------------------
     to_circuit = [t for t in targets
                   if t.instance is not None and t.panel is not None]
+    done_before = [t for t in targets
+                   if t.existing is not None and t.panel is not None]
     panels = dict((element_id_value(t.panel.Id), t.panel)
-                  for t in to_circuit)
+                  for t in to_circuit + done_before)
     editable, blocked = borrow(list(panels.values()))
     if blocked:
         report["blocked"].extend(blocked)
@@ -2986,7 +3062,7 @@ def place_loads(targets, values, plan):
                 report["blocked"].extend(item_blocked)
             if items:
                 bulk_by_db[key] = items
-    if not to_circuit:
+    if not to_circuit and not bulk_by_db:
         return report
 
     transaction, swallower = safe_transaction("Connect dummy loads")
@@ -3021,6 +3097,7 @@ def place_loads(targets, values, plan):
         # c) replace the bulk loads on every DB whose dummy is connected
         connected = set(element_id_value(t.panel.Id)
                         for t in to_circuit if t.circuited)
+        connected |= set(element_id_value(t.panel.Id) for t in done_before)
         for key, items in list(bulk_by_db.items()):
             panel = panels[key]
             if key not in connected:
@@ -3076,6 +3153,10 @@ def write_log(targets, values, report):
                          if target.circuited else
                          u"NOT connected: " + (target.circuit_error or
                                                target.reason or u"-"))
+            elif target.existing is not None:
+                load_id = output.linkify(target.existing.Id)
+                state = u"skipped - " + panel_label(target.panel) + \
+                    u" already has this dummy load"
             else:
                 load_id = u"-"
                 state = u"NOT placed: " + (target.place_error or u"-")
@@ -3270,6 +3351,10 @@ class ResultWindow(forms.WPFWindow):
 def build_summary(targets, values, report):
     placed = [t for t in targets if t.instance is not None]
     lines = ["Placed {} dummy load(s).".format(len(placed))]
+    skipped = len([t for t in targets if t.existing is not None])
+    if skipped:
+        lines.append("{} room(s) skipped - their DB already has a dummy "
+                     "load.".format(skipped))
     three = len([t for t in placed if t.phase.startswith(u"3PH")])
     if values.get("symbol3") is not None:
         lines.append("{} x 3-phase, {} x single-phase.".format(
@@ -3370,7 +3455,8 @@ def main():
         forms.alert(message, title=TITLE)
         return
     if len(targets) > MAX_WITHOUT_ASKING and not forms.alert(
-            "{} dummy loads will be placed. Continue?".format(len(targets)),
+            "{} dummy loads will be placed. Continue?".format(
+                len([t for t in targets if t.existing is None])),
             title=TITLE, yes=True, no=True):
         return
 
@@ -3407,7 +3493,17 @@ def main():
     write_log(targets, values, report)
     summary = build_summary(targets, values, report)
     if not placed:
+        if report["removed"]:
+            group.Assimilate()          # clean-up run: spares removed
+            forms.alert(u"No new dummy load was needed (the DBs already "
+                        u"have one).\n\n" + summary, title=TITLE)
+            return
         group.RollBack()
+        if all(t.existing is not None for t in targets):
+            forms.alert(u"Every room's DB already has a dummy load and no "
+                        u"bulk / spare load is left to remove.\n\n" +
+                        summary, title=TITLE)
+            return
         forms.alert(u"No dummy load could be placed.\n\n" + summary +
                     u"\n\nSee the pyRevit output window for each room.",
                     title=TITLE, warn_icon=True)
