@@ -111,7 +111,7 @@ BACKUP_WEIGHT = 1.0e5       # feet: a backup branch is used only if nothing else
 
 # A level's band runs from a little below it up to the next level: trays and
 # detail lines in that band serve equipment on that level.
-LEVEL_BELOW_MM = 500.0
+LEVEL_BELOW_MM = 100.0      # a level serves trays from just under its floor: lower ones belong to the level below
 TOP_LEVEL_HEIGHT_MM = 10000.0
 
 TRAY_SPACE = "T"            # trays and fittings live in 3D
@@ -560,7 +560,7 @@ class RouteNetwork(object):
         options.sort(key=lambda item: item[0])
         for _, plan, tray_index, t, tray_point in options[:6]:
             self._drop_to_tray(node, point, tray_index, t, tray_point, plan,
-                               attach)
+                               attach, band)
         return node, ("detail" if found_detail else attach)
 
     def _tray_options(self, point, band, allow_vertical):
@@ -589,7 +589,7 @@ class RouteNetwork(object):
         return []
 
     # ----- shafts: where the trays go from one level to the next ---------------
-    def add_shaft(self, shaft_id, box, bands, reach_mm):
+    def add_shaft(self, shaft_id, box, bands, reach_mm, z_range=None):
         """Join the trays of every level at a shaft.
 
         On each level the tray point nearest the shaft (within its footprint
@@ -601,6 +601,9 @@ class RouteNetwork(object):
         radius = plan_distance(box[0], box[1]) / 2.0 + reach
         stops = []
         for band in sorted(bands, key=lambda item: item[0]):
+            if z_range is not None and (band[1] < z_range[0]
+                                        or band[0] > z_range[1]):
+                continue        # a riser tray only serves the levels it spans
             best = None
             for tray_index in self.segments_near(centre, radius, "tray"):
                 tray = self.segments[tray_index]
@@ -633,7 +636,7 @@ class RouteNetwork(object):
         return joined
 
     def _drop_to_tray(self, node, point, tray_index, t, tray_point, plan,
-                      attach):
+                      attach, band=None):
         tray_node = self.station(tray_index, t)
         tray_point = self.points[tray_node]
         plan, corner = branch_length(self.segments[tray_index], tray_point,
@@ -643,6 +646,8 @@ class RouteNetwork(object):
                       [point, (point[0], point[1], tray_point[2]), corner,
                        tray_point],
                       attach=attach, plan=plan, vertical=vertical,
+                      cross_level=(band is not None
+                                   and not in_band(tray_point[2], band)),
                       weight=plan * BRANCH_WEIGHT + vertical
                       + (BACKUP_WEIGHT if attach == "backup" else 0.0))
 
@@ -800,7 +805,12 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
             detail += edge["length"]
         elif kind == "drop":
             branch += edge.get("plan", 0.0)
-            drops += edge.get("vertical", 0.0)
+            if edge.get("cross_level"):
+                # a tray on another level: going up / down to it is a level
+                # difference, always counted
+                riser += edge.get("vertical", 0.0)
+            else:
+                drops += edge.get("vertical", 0.0)
 
     # A detail line is drawn on the floor plan: the cable still has to come
     # down from (or go up to) the tray it left. Count that vertical run.
@@ -921,19 +931,20 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
             point_a = network.points[node_a]
             vertical = abs(point_a[2] - point_b[2])
             if best is not None and (
-                    cost_a + cost_b + vertical
-                    + plan_distance(point_a, point_b) * BRANCH_WEIGHT
-                    >= best[0]):
+                    cost_a + cost_b + (vertical
+                                       + plan_distance(point_a, point_b))
+                    * BRANCH_WEIGHT >= best[0]):
                 continue        # cannot win even in a straight line
             along, across, _ = square_crossing(point_a, point_b, node_a)
-            # weighted like a branch, so the trays are used as far as they go
-            total = cost_a + cost_b + (along + across) * BRANCH_WEIGHT \
-                + vertical
+            # weighted like a branch, so the trays and real shafts are used
+            # as far as they go
+            total = cost_a + cost_b + (along + across + vertical) \
+                * BRANCH_WEIGHT
             if best is None or total < best[0]:
-                best = (total, node_a, node_b, along + across + vertical)
+                best = (total, node_a, node_b, along + across, vertical)
     if best is None:
         return None
-    _, node_a, node_b, jump = best
+    _, node_a, node_b, jump, jump_vertical = best
     first = (measure(network, source_reach, source_node, node_a, add_drops)
              if node_a != source_node else None) or \
         _empty_measurement(network.points[source_node])
@@ -946,10 +957,12 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
     result = {}
     for key in ("tray", "riser", "branch", "drops", "detail", "gap"):
         result[key] = first[key] + second[key]
-    result["jump"] = jump
+    result["jump"] = jump                       # across, in plan
+    result["jump_vertical"] = jump_vertical     # up / down with no shaft
     result["gap"] += jump
     result["tray"] += jump              # counted with the run, like a gap
-    result["total"] = first["total"] + second["total"] + jump
+    result["riser"] += jump_vertical    # a level difference, always counted
+    result["total"] = first["total"] + second["total"] + jump + jump_vertical
     result["points"] = (list(first["points"]) + [corner, above_b] +
                         list(reversed(second["points"])))
     result["pieces"] = (list(first["pieces"]) +
@@ -1407,7 +1420,43 @@ def build_network(values, detail_lines, bands):
     level_bands = list(bands.band.values())
     for shaft_id, box in collect_shafts():
         network.add_shaft(shaft_id, box, level_bands, values["shaft_reach"])
+    # Vertical cable trays (riser trays in a shaft) join every level they
+    # pass: the horizontal tray on each level comes off the riser near it,
+    # even where the two were not modelled touching.
+    for key, stack in vertical_tray_stacks(network).items():
+        half = max(stack["half"], feet(150.0))
+        box = ((stack["x"] - half, stack["y"] - half),
+               (stack["x"] + half, stack["y"] + half))
+        network.add_shaft(("riser tray", key), box, level_bands,
+                          values["shaft_reach"],
+                          (stack["low"] - feet(1500.0),
+                           stack["high"] + feet(1500.0)))
     return network
+
+
+def vertical_tray_stacks(network):
+    """Vertical tray segments grouped by plan position (300 mm grid):
+    {key: {"x", "y", "low", "high", "half"}}."""
+    stacks = {}
+    size = feet(300.0)
+    for segment in network.segments:
+        if segment["kind"] != "tray":
+            continue
+        a, b = segment["a"], segment["b"]
+        if plan_distance(a, b) > feet(50.0) or abs(a[2] - b[2]) < feet(500.0):
+            continue
+        x, y = (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0
+        key = (int(round(x / size)), int(round(y / size)))
+        stack = stacks.get(key)
+        low, high = min(a[2], b[2]), max(a[2], b[2])
+        if stack is None:
+            stacks[key] = {"x": x, "y": y, "low": low, "high": high,
+                           "half": segment.get("half_width", 0.0)}
+        else:
+            stack["low"] = min(stack["low"], low)
+            stack["high"] = max(stack["high"], high)
+            stack["half"] = max(stack["half"], segment.get("half_width", 0.0))
+    return stacks
 
 
 def collect_shafts():
@@ -1600,10 +1649,16 @@ def make_route(source, destination, circuit, measurement, joins):
         notes.append("CHECK - the detail line drawn to it reaches no tray: "
                      "measured as a branch from the nearest tray instead")
     jump = measurement.get("jump", 0.0)
+    jump_vertical = measurement.get("jump_vertical", 0.0)
     if jump > EPSILON:
-        notes.append("CHECK - trays not connected: includes {:.2f} m straight "
-                     "across the gap (close it with a detail line or tray, "
-                     "or add the shaft)".format(metres(jump)))
+        notes.append("CHECK - trays not connected: includes {:.2f} m across "
+                     "the gap (close it with a detail line or tray)".format(
+                         metres(jump)))
+    if jump_vertical > EPSILON:
+        notes.append("CHECK - no shaft or riser tray found between these "
+                     "levels: {:.2f} m level difference taken straight up / "
+                     "down (add a shaft opening, or connect the riser tray)"
+                     .format(metres(jump_vertical)))
     if measurement["gap"] - jump > EPSILON:
         notes.append("includes {:.2f} m tray gap".format(
             metres(measurement["gap"] - jump)))
