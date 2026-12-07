@@ -198,6 +198,8 @@ DEFAULT_SETTINGS = {
     "add_drops": "0",           # vertical tray-to-equipment drops, same level
     "branch_only": "0",         # draw only the branch lines, not the tray run
     "tree_view": "1",           # distribution tree: also a drafting view
+    "sketches": "1",            # route pictures in the preview and Excel
+    "plan_images": "0",         # ... with Revit plan views (temporary views)
     "busbar": "1",              # MDB / busbar -> board feeders on the busbar
     "busbar_words": DEFAULT_BUSBAR_WORDS,
     "busbar_boards": DEFAULT_BUSBAR_BOARDS,
@@ -3823,6 +3825,13 @@ SETUP_XAML = """
                           ToolTip="Only what is on the MDB's own circuits: SMDBs / DBs (along the busbar), isolators, chillers, pumps and any other load - and the boards on a busbar board (BB-A1-02) it feeds. Nothing further down."/>
                 <CheckBox x:Name="cbTreeView" Margin="0,8,0,0"
                           Content="Also draw the single-line diagram in a Revit drafting view"/>
+                <CheckBox x:Name="cbSketches" Margin="0,10,0,0"
+                          Content="With images: a picture of each route (preview and Excel)"
+                          ToolTip="Ticked: a sketch of every route is shown before saving and added to the Excel file. Not ticked: no images at all - only the lengths and the route level by level (fastest, nothing is drawn)."/>
+                <CheckBox x:Name="cbPlanImages" Margin="20,4,0,0"
+                          IsEnabled="{Binding IsChecked, ElementName=cbSketches}"
+                          Content="Also the Revit plan view in each picture (slow - can close Revit on big models)"
+                          ToolTip="Ticked: for every route and level, a temporary copy of the plan view is made (architecture greyed out) and saved as an image - 8 views at a time, then removed again. Heavy on large models with linked architecture. Not ticked: the picture is drawn by the tool only (plan of the route + its length level by level), no Revit views are made."/>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                   <Button x:Name="btnTree" Content="Distribution tree from MDB..."
                           Style="{StaticResource SecondaryButton}"/>
@@ -3956,6 +3965,8 @@ class SetupWindow(forms.WPFWindow):
         self.cbDrops.IsChecked = settings["add_drops"] == "1"
         self.cbBranchOnly.IsChecked = settings["branch_only"] == "1"
         self.cbTreeView.IsChecked = settings["tree_view"] == "1"
+        self.cbSketches.IsChecked = settings["sketches"] == "1"
+        self.cbPlanImages.IsChecked = settings["plan_images"] == "1"
         self.cbBusbar.IsChecked = settings["busbar"] == "1"
         self.tbBusbarWords.Text = settings["busbar_words"]
         self.tbBusbarBoards.Text = settings["busbar_boards"]
@@ -4087,6 +4098,9 @@ class SetupWindow(forms.WPFWindow):
             "add_drops": self.cbDrops.IsChecked == True,
             "branch_only": self.cbBranchOnly.IsChecked == True,
             "tree_view": self.cbTreeView.IsChecked == True,
+            "sketches": self.cbSketches.IsChecked == True,
+            "plan_images": (self.cbSketches.IsChecked == True
+                            and self.cbPlanImages.IsChecked == True),
             "busbar": self.cbBusbar.IsChecked == True,
             "busbar_words": (self.tbBusbarWords.Text or u"").strip()
             or DEFAULT_BUSBAR_WORDS,
@@ -4156,6 +4170,8 @@ def values_to_settings(values):
                 "dest_other", "draw_lines", "add_drops", "branch_only",
                 "tree_view", "busbar"):
         settings[key] = "1" if values[key] else "0"
+    for key, default in (("sketches", True), ("plan_images", False)):
+        settings[key] = "1" if values.get(key, default) else "0"
     settings["busbar_words"] = values["busbar_words"]
     settings["busbar_boards"] = values.get("busbar_boards", u"")
     for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
@@ -4895,9 +4911,11 @@ class ResultWindow(forms.WPFWindow):
                                         self.result.get("bands"))
             self.exported.append(path)
             open_file(path)
-            self.update_banner(u"Saved {} with a sketch of every route{}."
-                               .format(path, u" (some sketches failed: {})"
-                                       .format(problem) if problem else u""))
+            self.update_banner(u"Saved {}{}{}.".format(
+                path, u" with a sketch of every route"
+                if PICTURES["sketches"] else u" (without images)",
+                u" (some sketches failed: {})".format(problem)
+                if problem else u""))
             return
         except SketchesCancelled:
             self.update_banner(u"Cancelled - no Excel file was written.")
@@ -6197,6 +6215,10 @@ class SketchesCancelled(Exception):
     pass
 
 
+class _NoPictures(Exception):
+    """Without images: no sketches drawn."""
+
+
 def preview_filter(entries, search, only_check, only_busbar, no_busbar):
     """Indices of the entries (title, subtitle, ...) to list: every word of
     the search in the title, and the ticked filters."""
@@ -6385,6 +6407,17 @@ class DotNetCanvas(object):
 
 
 SKETCH_CANVAS = DotNetCanvas        # tests swap in another canvas
+
+# The picture options chosen in the first window (set_picture_options).
+PICTURES = {"sketches": True, "plan_images": True}
+
+
+def set_picture_options(values):
+    """With images (a sketch of each route), and with the Revit plan views
+    in them, as ticked in the first window."""
+    PICTURES["sketches"] = bool(values.get("sketches", True))
+    PICTURES["plan_images"] = (PICTURES["sketches"]
+                               and bool(values.get("plan_images", False)))
 
 
 def _export_plan_images(routes, bands, folder):
@@ -6686,11 +6719,14 @@ def render_sketches(routes, folder, bands=None):
     found = {}
     problem = None
     plan_folder = os.path.join(folder, "plans")
-    try:
-        os.makedirs(plan_folder)
-        plan_images, problem = EXPORT_PLAN_IMAGES(routes, bands, plan_folder)
-    except Exception as error:
-        plan_images, problem = {}, u"plan images: {}".format(error)
+    plan_images = {}
+    if PICTURES["plan_images"]:
+        try:
+            os.makedirs(plan_folder)
+            plan_images, problem = EXPORT_PLAN_IMAGES(routes, bands,
+                                                      plan_folder)
+        except Exception as error:
+            plan_images, problem = {}, u"plan images: {}".format(error)
     for index, route in enumerate(routes):
         if route is None:
             continue
@@ -6811,10 +6847,15 @@ def remove_folder(folder):
 def write_routes_xlsx(path, routes, bands=None, preview=True, drawn=None):
     """The routes table with a sketch of every route (previewed first).
     drawn: the sketches already drawn (render_sketches), not made again."""
-    header = tuple(EXPORT_HEADER) + (u"Sketch",)
-    rows = export_rows(routes)
     widths = [22, 10, 26, 10, 12, 30, 24, 30, 9, 11, 13, 12, 11, 12, 50, 90,
               8]
+    if not PICTURES["sketches"]:
+        # without images: the table alone, nothing drawn
+        write_xlsx(path, [(u"Cable routes", tuple(EXPORT_HEADER),
+                           export_rows(routes), widths[:-1], ())])
+        return None
+    header = tuple(EXPORT_HEADER) + (u"Sketch",)
+    rows = export_rows(routes)
     sheets = [(u"Cable routes", header, rows, widths, ())]
     titles = [route_title(route) for route in routes]
     folder, problem = add_sketches(sheets, 0, routes, len(header) - 1, titles,
@@ -7643,7 +7684,12 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
               8)
     bold = set(index for index, node in enumerate(nodes)
                if node.kind != "isolator")
-    sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
+    if PICTURES["sketches"]:
+        sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
+    else:               # without images: no sketch column
+        sheets = [(u"Distribution tree", TREE_HEADER[:-1],
+                   [tuple(row)[:len(TREE_HEADER) - 1] for row in rows],
+                   widths[:-1], bold)]
     if missing:
         sheets.append((u"Not measured",
                        (u"Board / isolator", u"Fed from", u"Reason"),
@@ -7652,6 +7698,8 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     errors = []
     folder = None
     try:
+        if not PICTURES["sketches"]:
+            raise _NoPictures()
         folder, problem = add_sketches(
             sheets, 0, [node.route for node in nodes], len(TREE_HEADER) - 1,
             [u"{} \u2192 {}".format(node.parent.name, node.name)
@@ -7660,6 +7708,8 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         if problem:
             errors.append(u"Some route sketches could not be drawn: {}"
                           .format(problem))
+    except _NoPictures:
+        pass                    # without images: the table alone
     except SketchesCancelled:
         forms.alert(u"Cancelled - no Excel or PDF file was written.",
                     title=TITLE)
@@ -7782,6 +7832,18 @@ def quick_check_connections(chosen_ids, panels_by_id, by_panel, mdb_only,
     return connections
 
 
+def _ask_quick_path():
+    try:
+        path = forms.save_file(
+            file_ext="xlsx", default_name=u"{} - quick check.xlsx".format(
+                (doc.Title or u"Model").replace(u":", u"-")))
+    except Exception:
+        path = None
+    if path and not path.lower().endswith(".xlsx"):
+        path += ".xlsx"
+    return path
+
+
 def run_quick_check(values, panels, detail_lines):
     """One board (or a few): its feeder measured and shown at once."""
     by_panel = collect_circuits()
@@ -7843,6 +7905,26 @@ def run_quick_check(values, panels, detail_lines):
         forms.alert(u"No route could be measured.\n\n" + u"\n".join(lines),
                     title=TITLE)
         return
+    if not PICTURES["sketches"]:
+        # without images: the lengths at once, a file only if asked
+        text = u"\n\n".join(
+            u"{}   {:.2f} m\n{}\n{}".format(
+                route_title(route), metres(route["total"]),
+                route.get("legs") or u"", route.get("note") or u"")
+            for route in routes[:12])
+        if len(routes) > 12:
+            text += u"\n\n... and {} more (all in the output window)".format(
+                len(routes) - 12)
+        if forms.alert(text, title=TITLE, options=[u"Save to Excel...",
+                                                   u"Close"]) \
+                != u"Save to Excel...":
+            return
+        path = _ask_quick_path()
+        if not path:
+            return
+        write_routes_xlsx(path, routes, bands, preview=False)
+        forms.alert(u"Saved: {}".format(path), title=TITLE)
+        return
     folder = tempfile.mkdtemp(prefix="cable_quick_")
     try:
         pictures, problem = render_sketches(routes, folder, bands)
@@ -7864,16 +7946,9 @@ def run_quick_check(values, panels, detail_lines):
             return
         if not preview_sketches(entries, note, u"Save to Excel..."):
             return
-        try:
-            path = forms.save_file(
-                file_ext="xlsx", default_name=u"{} - quick check.xlsx".format(
-                    (doc.Title or u"Model").replace(u":", u"-")))
-        except Exception:
-            path = None
+        path = _ask_quick_path()
         if not path:
             return
-        if not path.lower().endswith(".xlsx"):
-            path += ".xlsx"
         # the sketches just previewed go in the file: no second round of
         # temporary plan views
         write_routes_xlsx(path, routes, bands, preview=False,
@@ -7909,6 +7984,7 @@ def main():
     if values is None:
         return
     save_settings(user_config, values_to_settings(values))
+    set_picture_options(values)
 
     if values.get("tree"):
         run_distribution_tree(values, panels, isolators_by_id, detail_lines)
