@@ -1154,10 +1154,30 @@ def bulk_loads_on(panel, keyword, exclude_type_ids, loaded_only=True):
     return found
 
 
-def bulk_label(item):
+def spare_va(system):
+    try:
+        return DB.UnitUtils.ConvertFromInternalUnits(
+            spare_load(system), DB.UnitTypeId.VoltAmperes)
+    except Exception:
+        return None
+
+
+def bulk_name(item):
+    """Short name used for grouping: the spare's Load Name, or the
+    family / type name of a load family."""
     if isinstance(item, ElectricalSystem):
-        return u"spare circuit '{}'".format(circuit_load_name(item))
+        return circuit_load_name(item) or u"(no name)"
     return family_and_type(item)
+
+
+def bulk_label(item):
+    """'spare 'Bulk load' 2,880 VA' / 'family: Family : Type'."""
+    if isinstance(item, ElectricalSystem):
+        va = spare_va(item)
+        return u"spare '{}'{}".format(
+            circuit_load_name(item),
+            u" {:,.0f} VA".format(va) if va else u"")
+    return u"family " + family_and_type(item)
 
 
 def schedule_views_of(panel):
@@ -2102,7 +2122,7 @@ FORM_XAML = build_xaml(
     ((COLOR_PANEL, "DB"), (COLOR_BULK, "Bulk load to remove")))
 
 
-PLAN_WIDTHS = (0.7, 1.6, 0.9, 0.7, 0.6, 0.5, 1.0, 1.3)
+PLAN_WIDTHS = (0.6, 1.5, 0.8, 0.6, 0.5, 0.5, 1.0, 1.9)
 PLAN_HEADER = ("Level", "Room", "Room type", "Short", "Load", "Phase", "DB",
                "Bulk loads to remove")
 TYPE_WIDTHS = (0.9, 1.1, 0.5, 0.9, 0.9)
@@ -2165,12 +2185,38 @@ def matched_by(panel):
 
 
 def describe_bulk(items):
+    """Every item to remove, e.g. "spare 'Bulk load' 2,880 VA + spare
+    'Spare' 1,500 VA" - so it is clear why a DB has more than one."""
     if not items:
         return u"none"
-    names = sorted(set(bulk_label(i) for i in items))
-    if len(names) == 1:
-        return u"{} x {}".format(len(items), names[0])
-    return u"{} loads ({} types)".format(len(items), len(names))
+    return u" + ".join(bulk_label(i) for i in items)
+
+
+def bulk_breakdown(plan):
+    """'51 loads on 47 DBs: 45 x 'Bulk load', 6 x 'Spare' - DBs with more
+    than one: DB-.. (2), ...'"""
+    items = []
+    multi = []
+    for panel, found in plan.values():
+        items.extend(found)
+        if len(found) > 1:
+            multi.append(u"{} ({})".format(panel_label(panel), len(found)))
+    if not items:
+        return u"no bulk / spare load to remove"
+    counts = {}
+    for item in items:
+        name = bulk_name(item)
+        counts[name] = counts.get(name, 0) + 1
+    dbs = len([1 for _, found in plan.values() if found])
+    text = u"{} load(s) to remove on {} DB(s): {}".format(
+        len(items), dbs, u", ".join(
+            u"{} x '{}'".format(n, name) for name, n in
+            sorted(counts.items(), key=lambda kv: -kv[1])))
+    if multi:
+        text += u" - DBs with more than one: " + u", ".join(sorted(multi)[:8])
+        if len(multi) > 8:
+            text += u" (+{} more)".format(len(multi) - 8)
+    return text
 
 
 def plan_rows(targets, plan, room_type_param, values):
@@ -2523,9 +2569,9 @@ class DummyLoadForm(forms.WPFWindow):
                 text += ", {} DB(s) to connect".format(len(plan))
                 if no_db:
                     text += ", {} room(s) without a DB".format(no_db)
-            if values["remove_bulk"]:
-                text += ", {} bulk load(s) to remove".format(len(bulk))
             text += "."
+            if values["remove_bulk"]:
+                text += u"\n" + bulk_breakdown(plan) + u"."
             if not targets:
                 text = u"Nothing qualifies. " + area_diagnostics(
                     area_category(values["mode"]), levels,
@@ -3463,7 +3509,8 @@ def main():
     plan = bulk_plan(targets, values)
     bulk = bulk_elements(plan)
     if bulk:
-        lines = ["{} bulk load(s) will be REPLACED on {} DB(s) - each is "
+        lines = [bulk_breakdown(plan) + u".", u"",
+                 "{} bulk load(s) will be REPLACED on {} DB(s) - each is "
                  "removed only when the dummy load connects to that DB:".format(
             len(bulk), len([1 for _, items in plan.values() if items]))]
         for panel, items in plan.values():
