@@ -201,7 +201,7 @@ def logged(name, function):
 LOGGED_STEPS = (
     "collect_panels", "collect_isolators", "collect_detail_lines",
     "collect_circuits", "plan_connections", "pick_connections",
-    "find_main_boards", "build_tree",
+    "quick_check_connections", "find_main_boards", "build_tree",
     "busbar_info", "busbar_lengths", "build_network", "build_busbar_network",
     "measure_all", "measure_tree", "measure_connections", "busbar_diagnosis",
     "write_xlsx", "write_routes_xlsx", "write_tree_pdf", "draw_sld_view",
@@ -3835,6 +3835,9 @@ SETUP_XAML = """
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                   <Button x:Name="btnTree" Content="Distribution tree from MDB..."
                           Style="{StaticResource SecondaryButton}"/>
+                  <Button x:Name="btnQuick" Content="Quick check..."
+                          Margin="8,0,0,0" Style="{StaticResource SecondaryButton}"
+                          ToolTip="Pick a board (or the MDB / a busbar board, for every board it feeds): its feeder lengths are measured and shown at once - no file is written unless you ask."/>
                 </StackPanel>
               </StackPanel>
             </Border>
@@ -3986,6 +3989,7 @@ class SetupWindow(forms.WPFWindow):
         self.update_tree_boards_text()
         self.btnPick.Click += self.on_pick
         self.btnTree.Click += self.on_tree
+        self.btnQuick.Click += self.on_quick
         self.btnRun.Click += self.on_run
         self.btnCancel.Click += self.on_cancel
         self.update_scope_text()
@@ -4137,6 +4141,15 @@ class SetupWindow(forms.WPFWindow):
     def on_tree(self, sender, args):
         try:
             self.values = self.collect(False, True)
+            self.Close()
+        except ValueError as error:
+            forms.alert(str(error), title=TITLE, warn_icon=True)
+
+    def on_quick(self, sender, args):
+        try:
+            self.values = self.collect(False, True)
+            self.values["tree"] = False
+            self.values["quick"] = True
             self.Close()
         except ValueError as error:
             forms.alert(str(error), title=TITLE, warn_icon=True)
@@ -6363,6 +6376,167 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         title=TITLE)
 
 
+def feeders_by_board(by_panel):
+    """board id -> (feeding board id, circuit), from the Revit circuits."""
+    fed = {}
+    for source_id, members in by_panel.items():
+        for number, member in members:
+            if destination_type(member) in ("panel", "isolator"):
+                fed.setdefault(element_id_value(member.Id),
+                               (source_id, number))
+    return fed
+
+
+def is_feeding_board(board, info):
+    """A main board (MDB) or a busbar board (BB-A1-02): checking it checks
+    every element on its circuits."""
+    return board is not None and (
+        MDB_PATTERN.search(get_name(board) or u"") is not None
+        or board_busbar(board, info) is not None)
+
+
+def quick_check_connections(chosen_ids, panels_by_id, by_panel, mdb_only,
+                            info=None):
+    """(source, element, circuit) for each board chosen: the feeder into
+    it. A main board (MDB, or a board fed by nothing) or a busbar board:
+    every element on its circuits, and through a busbar board on them,
+    every board along that busbar."""
+    fed = feeders_by_board(by_panel)
+    connections = []
+    seen = set()
+    for board_id in chosen_ids:
+        pairs = []
+        board = panels_by_id.get(board_id)
+        if (not is_feeding_board(board, info) and board_id in fed
+                and fed[board_id][0] in panels_by_id):
+            source_id, number = fed[board_id]
+            pairs.append((source_id, panels_by_id[board_id], number))
+        else:
+            # a main board / busbar: every element on its circuits, and on
+            # past each busbar board it feeds
+            pending = [board_id]
+            expanded = set()
+            while pending:
+                source_id = pending.pop(0)
+                if source_id in expanded:
+                    continue
+                expanded.add(source_id)
+                for number, member in by_panel.get(source_id, []):
+                    pairs.append((source_id, member, number))
+                    member_id = element_id_value(member.Id)
+                    if (member_id in panels_by_id
+                            and board_busbar(member, info) is not None):
+                        pending.append(member_id)
+        for source_id, target, number in pairs:
+            source = panels_by_id.get(source_id)
+            if source is None:
+                continue
+            target_id = element_id_value(target.Id)
+            if mdb_only and not is_feeding_board(source, info):
+                continue
+            if (source_id, target_id) in seen:
+                continue
+            seen.add((source_id, target_id))
+            connections.append((source, target, number))
+    return connections
+
+
+def _ask_quick_path():
+    try:
+        path = forms.save_file(
+            file_ext="xlsx", default_name=u"{} - quick check.xlsx".format(
+                (doc.Title or u"Model").replace(u":", u"-")))
+    except Exception:
+        path = None
+    if path and not path.lower().endswith(".xlsx"):
+        path += ".xlsx"
+    return path
+
+
+def run_quick_check(values, panels, detail_lines):
+    """One board (or a few): its feeder measured and shown at once."""
+    by_panel = collect_circuits()
+    reset_busbar_caches()
+    info = busbar_info(values) if values.get("busbar") else None
+    panels_by_id = dict((element_id_value(panel.Id), panel)
+                        for panel in panels)
+    fed = feeders_by_board(by_panel)
+    chosen_ids = values.get("tree_boards")
+    if not chosen_ids:
+        labels = {}
+        for panel in panels:
+            key = element_id_value(panel.Id)
+            source = panels_by_id.get(fed.get(key, (None,))[0])
+            feeding = is_feeding_board(panel, info)
+            if values.get("tree_mdb_only"):
+                if not (feeding or is_feeding_board(source, info)):
+                    continue
+            if board_busbar(panel, info) is not None:
+                what = u"busbar - checks every board along it"
+            elif source is not None:
+                what = u"fed from " + get_name(source)
+            else:
+                what = u"main board - checks every board it feeds"
+            label = u"{}   |   {}   |   {}".format(
+                get_name(panel), get_level_name(panel) or u"-", what)
+            if label in labels:
+                label += u"   |   ID {}".format(key)
+            labels[label] = key
+        chosen = forms.SelectFromList.show(
+            sorted(labels, key=lambda text: text.lower()),
+            title="Quick check: the board(s) to check",
+            button_name="Check", multiselect=True)
+        if not chosen:
+            return
+        chosen_ids = [labels[label] for label in chosen]
+    connections = quick_check_connections(
+        chosen_ids, panels_by_id, by_panel, values.get("tree_mdb_only"),
+        info)
+    if not connections:
+        forms.alert(u"No feeder found for the board(s) chosen{}.".format(
+            u" from an MDB or a busbar" if values.get("tree_mdb_only")
+            else u""), title=TITLE)
+        return
+    bands = LevelBands(detail_line_heights(detail_lines))
+    result = measure_all(values, detail_lines, bands, connections, info)[1]
+    routes = result["routes"]
+    lines = [busbar_summary(result, values)] if values.get("busbar") else []
+    for line in lines:
+        output.print_md(line)
+    for route in routes:
+        output.print_md(u"**{}**  {:.2f} m  -  {}  \n{}".format(
+            route_title(route), metres(route["total"]),
+            route.get("legs") or u"", route.get("note") or u""))
+    for element, reason in result["unreachable"]:
+        lines.append(u"NOT measured: {} - {}".format(get_name(element),
+                                                     reason))
+    if not routes:
+        forms.alert(u"No route could be measured.\n\n" + u"\n".join(lines),
+                    title=TITLE)
+        return
+    # the lengths at once; a file only if asked
+    text = u"\n\n".join(
+        u"{}   {:.2f} m\n{}\n{}".format(
+            route_title(route), metres(route["total"]),
+            route.get("legs") or u"", route.get("note") or u"")
+        for route in routes[:12])
+    if len(routes) > 12:
+        text += u"\n\n... and {} more (all in the output window)".format(
+            len(routes) - 12)
+    if lines:
+        text += u"\n\n" + u"\n".join(lines)
+    log_step(u"quick check: {} route(s) shown".format(len(routes)))
+    if forms.alert(text, title=TITLE + u" - quick check",
+                   options=[u"Save to Excel...", u"Close"]) \
+            != u"Save to Excel...":
+        return
+    path = _ask_quick_path()
+    if not path:
+        return
+    write_routes_xlsx(path, routes, bands)
+    forms.alert(u"Saved: {}".format(path), title=TITLE)
+
+
 def main():
     can_draw = True     # lines go in each level's plan view
 
@@ -6396,6 +6570,9 @@ def main():
 
     if values.get("tree"):
         run_distribution_tree(values, panels, isolators_by_id, detail_lines)
+        return
+    if values.get("quick"):
+        run_quick_check(values, panels, detail_lines)
         return
 
     if values["pick"]:
