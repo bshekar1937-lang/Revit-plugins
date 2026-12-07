@@ -143,7 +143,10 @@ NOT_CABLE_SHAFT_WORDS = ("hvac", "lift", "duct", "plumb", "drain", "garbage",
 
 # Cable tray types / fittings with these words in the family or type name are
 # busbar (bus duct) runs, not cable trays. Short words match whole words only.
-DEFAULT_BUSBAR_WORDS = "BUD, busbar, bus bar, bus duct, busduct, busway, BBT"
+DEFAULT_BUSBAR_WORDS = ("BB, BUD, busbar, bus bar, bus duct, busduct, busway, "
+                        "BBT")
+# word lists saved by earlier versions: brought up to date when loaded
+OLD_BUSBAR_WORDS = ("BUD, busbar, bus bar, bus duct, busduct, busway, BBT",)
 # A board is fed off the busbar (tap-off box) only if it is this close to it;
 # further away, no busbar joins it and the feeder runs on the cable trays.
 BUSBAR_TAP_MM = 5000.0
@@ -187,6 +190,8 @@ def load_settings():
             stored = None
         if stored is not None and str(stored).strip() != "":
             settings[key] = str(stored)
+    if settings["busbar_words"].strip() in OLD_BUSBAR_WORDS:
+        settings["busbar_words"] = DEFAULT_BUSBAR_WORDS
     return settings, config
 
 
