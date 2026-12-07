@@ -2735,6 +2735,36 @@ def route_title(route):
                                 route["destination_name"])
 
 
+def open_progress(title):
+    """A pyRevit progress bar with a Cancel button (None if there is
+    none). Updating it also keeps Revit answering Windows while a long
+    step runs."""
+    try:
+        bar = forms.ProgressBar(title=title, cancellable=True)
+        bar.__enter__()
+        return bar
+    except Exception:
+        return None
+
+
+def close_progress(bar):
+    if bar is not None:
+        try:
+            bar.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+def collect_garbage():
+    """Let go of what a finished step held (a whole route network, a batch
+    of plan images) before the next one starts."""
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+
+
 def measure_connections(network, values, bands, connections, busbar=False,
                         busbar_sources=None):
     """Attach every element, then one shortest-path pass per source.
@@ -2815,16 +2845,10 @@ def measure_connections(network, values, bands, connections, busbar=False,
 
     routes = []
     cancelled = False
-    progress = None
-    try:
-        progress = forms.ProgressBar(
-            title=(u"Measuring busbar routes  ({value} of {max_value} boards)"
-                   if busbar else
-                   u"Measuring cable routes  ({value} of {max_value} panels)"),
-            cancellable=True)
-        progress.__enter__()
-    except Exception:
-        progress = None
+    progress = open_progress(
+        u"Measuring busbar routes  ({value} of {max_value} boards)"
+        if busbar else
+        u"Measuring cable routes  ({value} of {max_value} panels)")
     try:
         total = max(len(by_source), 1)
         for index, (source_key, items) in enumerate(sorted(by_source.items())):
@@ -2891,11 +2915,7 @@ def measure_connections(network, values, bands, connections, busbar=False,
                 routes.append(route)
             reach = None
     finally:
-        if progress is not None:
-            try:
-                progress.__exit__(None, None, None)
-            except Exception:
-                pass
+        close_progress(progress)
     routes.sort(key=lambda item: (item["source_name"].lower(),
                                   item["destination_name"].lower()))
     return {"routes": routes, "unreachable": unreachable, "bands": bands,
@@ -3129,6 +3149,10 @@ def measure_all(values, detail_lines, bands, connections, info=None):
                 feeder_network, values, bands, subset,
                 busbar_sources=set(element_id_value(item[0].Id)
                                    for item in subset))
+            # a whole cable tray network for each busbar: let it go before
+            # the next one is built
+            feeder_network = None
+            collect_garbage()
             if found["cancelled"]:
                 cancelled = True
                 break
@@ -5654,9 +5678,14 @@ def write_xlsx(path, sheets):
 # cable trays is set to halftone (links and CAD imports too), annotation is
 # hidden, the route is drawn in its red / magenta styles, the source and
 # destination are filled green / orange and labelled, and the view is
-# exported as a PNG. The temporary views are deleted again afterwards.
+# exported as a PNG. The temporary views are then rolled back: the model is
+# left exactly as it was, with nothing added to the undo list.
 PLAN_IMAGE_PIXELS = 1400
 PLAN_IMAGE_LEVELS = 3           # at most this many levels pictured per route
+# Temporary plan views are made, exported and dropped this many at a time:
+# hundreds of views (with the linked architecture) held at once and
+# exported in one go can run Revit out of memory and close it.
+PLAN_IMAGE_BATCH = 8
 KEEP_CATEGORIES = (
     BuiltInCategory.OST_ElectricalEquipment, BuiltInCategory.OST_CableTray,
     BuiltInCategory.OST_CableTrayFitting, BuiltInCategory.OST_Lines,
@@ -5866,8 +5895,16 @@ def _make_sketch_view(base, name, route, pieces, styles, solid, note_type,
 
 
 def export_plan_images(routes, bands, folder, progress=None):
-    """{route index: [(level name, png path)]}: the plan images of every
-    route, made in temporary views that are deleted again."""
+    """({route index: [(level name, png path)]}, first problem or None):
+    the plan images of every route, made in temporary views.
+
+    The views are made PLAN_IMAGE_BATCH at a time, each batch in a
+    transaction group that is rolled back as soon as its images are saved:
+    the model is never changed, nothing goes in the undo list, and Revit
+    lets go of one batch before the next is made (hundreds of views held
+    and exported at once can run it out of memory).
+    progress(done, total): called before each batch; False stops there,
+    and the routes left get no plan image."""
     if bands is None:
         return {}, None
     plans = PlanViews()
@@ -5883,7 +5920,32 @@ def export_plan_images(routes, bands, folder, progress=None):
     if not jobs:
         return {}, u"no plan views for the route levels"
     stamp = u"{:06d}".format(int(time.time()) % 1000000)
+    found = {}
+    problem = None
+    for first in range(0, len(jobs), PLAN_IMAGE_BATCH):
+        if progress is not None and progress(first, len(jobs)) is False:
+            problem = problem or (u"stopped after {} of {} plan images - "
+                                  u"the other sketches have none".format(
+                                      first, len(jobs)))
+            break
+        images, trouble = _plan_image_batch(
+            jobs[first:first + PLAN_IMAGE_BATCH], first, routes, stamp,
+            folder)
+        for index, picture in images:
+            found.setdefault(index, []).append(picture)
+        if problem is None:
+            problem = trouble
+        if (first // PLAN_IMAGE_BATCH) % 10 == 9:
+            collect_garbage()
+    return found, problem
+
+
+def _plan_image_batch(batch, first_number, routes, stamp, folder):
+    """One batch of plan images: the views made in a transaction group,
+    exported, and the group rolled back. ([(route index, (level name, png
+    path))], first problem or None)."""
     made = []               # (route index, level name, view name, view id)
+    images = []
     problem = None
     group = DB.TransactionGroup(doc, "Route sketches")
     group.Start()
@@ -5902,7 +5964,8 @@ def export_plan_images(routes, bands, folder, progress=None):
             }
             solid = _solid_fill_id()
             note_type = _text_note_type()
-            for number, (index, level_id, pieces, base) in enumerate(jobs):
+            for number, (index, level_id, pieces, base) in enumerate(
+                    batch, first_number):
                 name = u"Cable route sketch {} {:04d}".format(stamp, number)
                 try:
                     sketch_view = _make_sketch_view(
@@ -5918,49 +5981,46 @@ def export_plan_images(routes, bands, folder, progress=None):
             if transaction.GetStatus() == DB.TransactionStatus.Started:
                 transaction.RollBack()
             raise
-        if progress is not None:
-            progress(u"Exporting {} plan image(s)...".format(len(made)))
-        found = {}
         if made:
-            from System.Collections.Generic import List
             options = DB.ImageExportOptions()
             options.ExportRange = DB.ExportRange.SetOfViews
             options.SetViewsAndSheets(List[ElementId]([item[3]
                                                       for item in made]))
-            options.FilePath = os.path.join(folder, "plan")
+            # a name of its own for each batch (a batch of one view may be
+            # saved under this name alone)
+            options.FilePath = os.path.join(folder, "plan{:04d}".format(
+                first_number))
             options.HLRandWFViewsFileType = DB.ImageFileType.PNG
             options.ShadowViewsFileType = DB.ImageFileType.PNG
             options.ImageResolution = DB.ImageResolution.DPI_150
             options.ZoomType = DB.ZoomFitType.FitToPage
             options.FitDirection = DB.FitDirectionType.Horizontal
             options.PixelSize = PLAN_IMAGE_PIXELS
+            before = set(os.listdir(folder))
             doc.ExportImage(options)
-            files = os.listdir(folder)
+            files = [file_name for file_name in os.listdir(folder)
+                     if file_name not in before
+                     and file_name.lower().endswith(".png")]
             for index, level_name, view_name, _ in made:
                 token = view_name.replace(u" ", u"")
-                for file_name in files:
-                    if (file_name.lower().endswith(".png")
-                            and token in file_name.replace(u" ", u"")
-                            .replace(u"-", u"")):
-                        found.setdefault(index, []).append(
-                            (level_name, os.path.join(folder, file_name)))
-                        break
-        cleanup = Transaction(doc, "Remove route sketch views")
-        cleanup.Start()
-        for item in made:
-            try:
-                doc.Delete(item[3])
-            except Exception:
-                pass
-        cleanup.Commit()
-        group.Assimilate()
-        return found, problem
+                matched = [file_name for file_name in files
+                           if token in file_name.replace(u" ", u"")
+                           .replace(u"-", u"")]
+                if not matched and len(made) == 1 and len(files) == 1:
+                    matched = files     # one view: Revit may not name it
+                if matched:
+                    images.append((index, (level_name, os.path.join(
+                        folder, matched[0]))))
     except Exception as error:
+        if problem is None:
+            problem = u"{}".format(error)
+    finally:
+        # the views were only needed for the pictures: drop them all
         try:
             group.RollBack()
         except Exception:
             pass
-        return {}, u"{}".format(error)
+    return images, problem
 
 
 # ----- Preview: look at the sketches before the Excel file is written ----------
@@ -6188,7 +6248,9 @@ LEG_COLOURS = {"tray": SKETCH_RED, "branch": SKETCH_MAGENTA,
 
 
 class DotNetCanvas(object):
-    """A picture drawn with System.Drawing (in Revit)."""
+    """A picture drawn with System.Drawing (in Revit). Its pens, brushes
+    and fonts are made once per colour / size and handed back (Dispose)
+    with the picture when it is saved or closed."""
 
     def __init__(self, width, height):
         try:
@@ -6208,15 +6270,30 @@ class DotNetCanvas(object):
         self.graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit
         self.graphics.Clear(DColor.White)
         self.fonts = {}
+        self.pens = {}
+        self.brushes = {}
 
     def _colour(self, rgb):
         return self._types[0].FromArgb(int(rgb[0]), int(rgb[1]), int(rgb[2]))
 
     def _pen(self, rgb, width, dashed=False):
-        pen = self._types[1](self._colour(rgb), self._types[7](width))
-        if dashed:
-            pen.DashStyle = self._types[6].Dash
+        key = (tuple(int(value) for value in rgb[:3]), float(width),
+               bool(dashed))
+        pen = self.pens.get(key)
+        if pen is None:
+            pen = self._types[1](self._colour(rgb), self._types[7](width))
+            if dashed:
+                pen.DashStyle = self._types[6].Dash
+            self.pens[key] = pen
         return pen
+
+    def _brush(self, rgb):
+        key = tuple(int(value) for value in rgb[:3])
+        brush = self.brushes.get(key)
+        if brush is None:
+            brush = self._types[2](self._colour(rgb))
+            self.brushes[key] = brush
+        return brush
 
     def _font(self, size, bold):
         key = (size, bold)
@@ -6235,9 +6312,8 @@ class DotNetCanvas(object):
     def rect(self, x, y, w, h, fill=None, outline=None, width=1.0):
         single = self._types[7]
         if fill is not None:
-            self.graphics.FillRectangle(self._types[2](self._colour(fill)),
-                                        single(x), single(y), single(w),
-                                        single(h))
+            self.graphics.FillRectangle(self._brush(fill), single(x),
+                                        single(y), single(w), single(h))
         if outline is not None:
             self.graphics.DrawRectangle(self._pen(outline, width), single(x),
                                         single(y), single(w), single(h))
@@ -6247,7 +6323,7 @@ class DotNetCanvas(object):
         box = (single(cx - radius), single(cy - radius), single(2 * radius),
                single(2 * radius))
         if fill is not None:
-            self.graphics.FillEllipse(self._types[2](self._colour(fill)), *box)
+            self.graphics.FillEllipse(self._brush(fill), *box)
         if outline is not None:
             self.graphics.DrawEllipse(self._pen(outline, width), *box)
 
@@ -6264,8 +6340,7 @@ class DotNetCanvas(object):
             x -= width
         single = self._types[7]
         self.graphics.DrawString(text, self._font(size, bold),
-                                 self._types[2](self._colour(rgb)),
-                                 single(x), single(y))
+                                 self._brush(rgb), single(x), single(y))
         return width
 
     def image(self, path, x, y, w, h):
@@ -6284,17 +6359,51 @@ class DotNetCanvas(object):
 
     def save(self, path):
         from System.Drawing.Imaging import ImageFormat
-        self.graphics.Flush()
-        self.bitmap.Save(path, ImageFormat.Png)
-        self.graphics.Dispose()
-        self.bitmap.Dispose()
+        try:
+            self.graphics.Flush()
+            self.bitmap.Save(path, ImageFormat.Png)
+        finally:
+            self.close()
+
+    def close(self):
+        """Hand back the pens, brushes, fonts and the picture itself."""
+        for made in (self.pens, self.brushes, self.fonts):
+            for item in made.values():
+                try:
+                    item.Dispose()
+                except Exception:
+                    pass
+            made.clear()
+        for name in ("graphics", "bitmap"):
+            item = getattr(self, name, None)
+            setattr(self, name, None)
+            if item is not None:
+                try:
+                    item.Dispose()
+                except Exception:
+                    pass
 
 
 SKETCH_CANVAS = DotNetCanvas        # tests swap in another canvas
 
 
 def _export_plan_images(routes, bands, folder):
-    return export_plan_images(routes, bands, folder)
+    bar = open_progress(u"Plan images for the route sketches  ({value} of "
+                        u"{max_value} views)")
+
+    def progress(done, total):
+        if bar is None:
+            return True
+        try:
+            bar.update_progress(done, total)
+            return not bar.cancelled
+        except Exception:
+            return True
+
+    try:
+        return export_plan_images(routes, bands, folder, progress)
+    finally:
+        close_progress(bar)
 
 
 EXPORT_PLAN_IMAGES = _export_plan_images    # tests swap this too
@@ -6586,6 +6695,7 @@ def render_sketches(routes, folder, bands=None):
         if route is None:
             continue
         route["plan_images"] = plan_images.get(index, [])
+        canvas = None
         try:
             width, height = sketch_size(route)
             canvas = SKETCH_CANVAS(width, height)
@@ -6598,6 +6708,14 @@ def render_sketches(routes, folder, bands=None):
                 problem = u"{}".format(error)
             if not found and index >= 2:
                 break           # drawing does not work here at all
+        finally:
+            close = getattr(canvas, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    pass
+    collect_garbage()
     return found, problem
 
 
@@ -6632,12 +6750,17 @@ def sketch_sheet(entries):
 
 
 def add_sketches(sheets, table_index, routes, link_column, titles,
-                 bands=None, preview=True):
+                 bands=None, preview=True, drawn=None):
     """Draw a sketch per route, add the sketch sheet, and turn the
-    link column of the table into 'view' links. Returns (temp folder,
-    problem)."""
-    folder = tempfile.mkdtemp(prefix="cable_sketches_")
-    pictures, problem = render_sketches(routes, folder, bands)
+    link column of the table into 'view' links. drawn: (pictures, problem)
+    as render_sketches gave them already (not drawn again). Returns (temp
+    folder or None, problem)."""
+    if drawn is not None:
+        folder = None
+        pictures, problem = drawn
+    else:
+        folder = tempfile.mkdtemp(prefix="cable_sketches_")
+        pictures, problem = render_sketches(routes, folder, bands)
     name, header, rows, widths, bold = sheets[table_index][:5]
     extras = dict(sheets[table_index][5]) if len(sheets[table_index]) > 5 \
         else {}
@@ -6657,7 +6780,8 @@ def add_sketches(sheets, table_index, routes, link_column, titles,
              in zip(entries, order)],
             u"Some plan images could not be made: {}".format(problem)
             if problem else u""):
-        remove_folder(folder)
+        if folder:
+            remove_folder(folder)
         raise SketchesCancelled()
     links = {}
     new_rows = []
@@ -6684,8 +6808,9 @@ def remove_folder(folder):
         pass
 
 
-def write_routes_xlsx(path, routes, bands=None, preview=True):
-    """The routes table with a sketch of every route (previewed first)."""
+def write_routes_xlsx(path, routes, bands=None, preview=True, drawn=None):
+    """The routes table with a sketch of every route (previewed first).
+    drawn: the sketches already drawn (render_sketches), not made again."""
     header = tuple(EXPORT_HEADER) + (u"Sketch",)
     rows = export_rows(routes)
     widths = [22, 10, 26, 10, 12, 30, 24, 30, 9, 11, 13, 12, 11, 12, 50, 90,
@@ -6693,11 +6818,12 @@ def write_routes_xlsx(path, routes, bands=None, preview=True):
     sheets = [(u"Cable routes", header, rows, widths, ())]
     titles = [route_title(route) for route in routes]
     folder, problem = add_sketches(sheets, 0, routes, len(header) - 1, titles,
-                                   bands, preview)
+                                   bands, preview, drawn)
     try:
         write_xlsx(path, sheets)
     finally:
-        remove_folder(folder)
+        if folder:
+            remove_folder(folder)
     return problem
 
 
@@ -7736,22 +7862,24 @@ def run_quick_check(values, panels, detail_lines):
                                            route.get("legs") or u"")
                 for route in routes) + u"\n\n" + note, title=TITLE)
             return
-        save = preview_sketches(entries, note, u"Save to Excel...")
+        if not preview_sketches(entries, note, u"Save to Excel..."):
+            return
+        try:
+            path = forms.save_file(
+                file_ext="xlsx", default_name=u"{} - quick check.xlsx".format(
+                    (doc.Title or u"Model").replace(u":", u"-")))
+        except Exception:
+            path = None
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        # the sketches just previewed go in the file: no second round of
+        # temporary plan views
+        write_routes_xlsx(path, routes, bands, preview=False,
+                          drawn=(pictures, problem))
     finally:
         remove_folder(folder)
-    if not save:
-        return
-    try:
-        path = forms.save_file(file_ext="xlsx", default_name=u"{} - quick "
-                               u"check.xlsx".format((doc.Title or u"Model")
-                                                    .replace(u":", u"-")))
-    except Exception:
-        path = None
-    if not path:
-        return
-    if not path.lower().endswith(".xlsx"):
-        path += ".xlsx"
-    write_routes_xlsx(path, routes, bands, preview=False)
     forms.alert(u"Saved: {}".format(path), title=TITLE)
 
 
