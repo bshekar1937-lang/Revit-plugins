@@ -102,6 +102,137 @@ view = doc.ActiveView
 output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
+
+
+# =============================================================================
+# Run log: every step is written (and flushed to disk) as it starts, so if
+# Revit closes, the next run can say at which step it happened.
+# =============================================================================
+RUN_LOG = os.path.join(tempfile.gettempdir(), "PanelCableRoute_Pro_log.txt")
+CRASH_LOG = os.path.join(tempfile.gettempdir(),
+                         "PanelCableRoute_Pro_last_crash.txt")
+_LOG = {"file": None, "start": None}
+
+
+def _memory_mb():
+    try:
+        from System.Diagnostics import Process
+        process = Process.GetCurrentProcess()
+        process.Refresh()
+        return int(process.PrivateMemorySize64 / 1048576)
+    except Exception:
+        return -1
+
+
+def log_step(text):
+    """One line in the run log: time, Revit's memory, the step."""
+    handle = _LOG["file"]
+    if handle is None:
+        return
+    try:
+        handle.write(u"{:7.1f} s  {:6d} MB  {}\n".format(
+            time.time() - _LOG["start"], _memory_mb(),
+            u"{}".format(text)).encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
+    except Exception:
+        pass
+
+
+def log_open():
+    """Start the run log. Returns the last lines of the previous run's log
+    if that run never finished (Revit closed during it), else None."""
+    unfinished = None
+    try:
+        if os.path.exists(RUN_LOG):
+            with open(RUN_LOG, "rb") as previous:
+                lines = [line.decode("utf-8", "replace").rstrip()
+                         for line in previous.readlines()]
+            if lines and lines[-1].strip() != u"END":
+                unfinished = lines
+                shutil.copyfile(RUN_LOG, CRASH_LOG)
+    except Exception:
+        unfinished = None
+    try:
+        _LOG["file"] = open(RUN_LOG, "wb")
+        _LOG["start"] = time.time()
+    except Exception:
+        _LOG["file"] = None
+    return unfinished
+
+
+def log_close():
+    handle = _LOG["file"]
+    if handle is None:
+        return
+    try:
+        handle.write(b"END\n")
+        handle.close()
+    except Exception:
+        pass
+    _LOG["file"] = None
+
+
+def _describe(value):
+    """Short words for a logged argument."""
+    try:
+        if isinstance(value, (list, tuple, set, dict)):
+            return u"{} item(s)".format(len(value))
+        if isinstance(value, (bool, int, float)) or value is None:
+            return u"{}".format(value)
+        if isinstance(value, (str, type(u""))):
+            return value[:60]
+        count = getattr(value, "tray_count", None)
+        if count is not None:
+            return u"network of {} tray(s)".format(count)
+    except Exception:
+        pass
+    return type(value).__name__
+
+
+def logged(name, function):
+    """function, writing its start and end to the run log."""
+    def wrapper(*args, **kwargs):
+        parts = [_describe(arg) for arg in args[:4]]
+        parts += [u"{}={}".format(key, _describe(value))
+                  for key, value in sorted(kwargs.items())]
+        log_step(u"{}({})".format(name, u", ".join(parts)))
+        result = function(*args, **kwargs)
+        log_step(u"  done {}".format(name))
+        return result
+    wrapper.__name__ = getattr(function, "__name__", name)
+    return wrapper
+
+
+LOGGED_STEPS = (
+    "collect_panels", "collect_isolators", "collect_detail_lines",
+    "collect_circuits", "plan_connections", "pick_connections",
+    "quick_check_connections", "find_main_boards", "build_tree",
+    "busbar_info", "busbar_lengths", "build_network", "build_busbar_network",
+    "measure_all", "measure_tree", "measure_connections", "busbar_diagnosis",
+    "render_sketches", "_plan_image_batch", "preview_sketches",
+    "write_xlsx", "write_routes_xlsx", "write_tree_pdf", "draw_sld_view",
+    "draw_routes", "report_lines",
+)
+
+
+def show_crash_report(lines):
+    """The previous run stopped half way: say where."""
+    tail = [line for line in lines if line.strip()][-14:]
+    text = (u"The last run did not finish - Revit closed during it.\n\n"
+            u"Last steps (time, Revit memory, step):\n{}\n\n"
+            u"The whole log is saved in:\n{}\n\nPlease send a screenshot "
+            u"of this message (or that file) so the cause can be fixed."
+            .format(u"\n".join(tail), CRASH_LOG))
+    try:
+        Clipboard.SetText(u"\n".join(lines))
+        text += u"\n\n(The log is also copied to the clipboard.)"
+    except Exception:
+        pass
+    try:
+        forms.alert(text, title=TITLE + u" - last run", warn_icon=True)
+    except Exception:
+        pass
 FT_TO_M = 0.3048
 MM_TO_FT = 1.0 / 304.8
 EPSILON = 1e-9
@@ -2864,6 +2995,8 @@ def measure_connections(network, values, bands, connections, busbar=False,
                     pass
             if source_key not in attached:
                 continue
+            log_step(u"    from {} ({} route(s))".format(
+                get_name(items[0][0]), len(items)))
             source_node, source_how = attached[source_key]
             reach = network.shortest_from(source_node)
             for source, destination, circuit in items:
@@ -7978,11 +8111,15 @@ def main():
                    len(panels), len(isolators_by_id), trays_found,
                    len(detail_lines)))
     stored_settings, user_config = load_settings()
+    log_step(summary)
     setup = SetupWindow(stored_settings, panels, styles, summary)
     setup.ShowDialog()
     values = setup.values
     if values is None:
         return
+    log_step(u"chosen: {}".format(u", ".join(
+        u"{}={}".format(key, _describe(values[key]))
+        for key in sorted(values))))
     save_settings(user_config, values_to_settings(values))
     set_picture_options(values)
 
@@ -8019,10 +8156,12 @@ def main():
             title=TITLE)
         return
 
+    log_step(u"results window ({} routes)".format(len(result["routes"])))
     window = ResultWindow(result, values, network,
                           can_draw and values["draw_lines"])
     window.tabRoutes.IsSelected = True
     window.ShowDialog()
+    log_step(u"results window closed: {}".format(window.choice))
 
     draw_summary = None
     if window.choice == "draw":
@@ -8036,6 +8175,7 @@ def main():
                         title=TITLE, warn_icon=True)
 
     # ---- report in the pyRevit output window ----
+    log_step(u"report in the output window")
     routes = result["routes"]
     output.print_md("# Panel cable routes")
     for line in report_lines(result, values, network):
@@ -8087,5 +8227,26 @@ def main():
                                   draw_summary["missing_levels"])))
 
 
+def run_logged():
+    unfinished = log_open()
+    if unfinished:
+        show_crash_report(unfinished)
+    for step_name in LOGGED_STEPS:
+        if step_name in globals():
+            globals()[step_name] = logged(step_name, globals()[step_name])
+    try:
+        log_step(u"start: {} - Revit {}".format(
+            doc.Title, doc.Application.VersionNumber))
+    except Exception:
+        log_step(u"start")
+    try:
+        main()
+    except Exception as error:
+        log_step(u"stopped with an error: {}".format(error))
+        raise
+    finally:
+        log_close()
+
+
 if __name__ == "__main__":
-    main()
+    run_logged()
