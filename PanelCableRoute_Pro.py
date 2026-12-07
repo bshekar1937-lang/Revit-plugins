@@ -4319,6 +4319,8 @@ RESULT_XAML = """
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
           <Button x:Name="btnCopy" Content="Copy table" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0"/>
           <Button x:Name="btnCsv" Content="Export CSV" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0"/>
+          <Button x:Name="btn3d" Content="3D view" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0"
+                  ToolTip="The ticked routes in 3D: each one grows from the source board to the destination along the trays and the busbar."/>
           <Button x:Name="btnExcel" Content="Open in Excel" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0"/>
           <Button x:Name="btnClose" Content="Close" IsCancel="True" Style="{StaticResource SecondaryButton}" Margin="0,0,10,0"/>
           <Button x:Name="btnDraw" Content="Draw detail lines" IsDefault="True" Style="{StaticResource PrimaryButton}"/>
@@ -4379,6 +4381,7 @@ class ResultWindow(forms.WPFWindow):
         self.btnCopy.Click += self.on_copy
         self.btnCsv.Click += self.on_csv
         self.btnExcel.Click += self.on_excel
+        self.btn3d.Click += self.on_3d
         self.btnDraw.Click += self.on_draw
         self.btnClose.Click += self.on_close
         self.btnDraw.IsEnabled = bool(self.routes) and can_draw
@@ -4707,6 +4710,19 @@ class ResultWindow(forms.WPFWindow):
         self.update_banner(u"Opened in Excel{}.".format(
             u", saved as {}".format(saved) if saved else u""))
 
+    def on_3d(self, sender, args):
+        routes = self.ticked_routes()
+        if not routes:
+            self.update_banner("Tick at least one route to see it in 3D.")
+            return
+        try:
+            show_routes_3d(routes, scene_segments(
+                self.network,
+                (self.result.get("busbar_networks") or {}).values()),
+                allow_save=False)
+        except Exception as error:
+            self.update_banner(u"3D view not available: {}".format(error))
+
     def on_draw(self, sender, args):
         if not self.ticked_routes():
             self.update_banner("Tick at least one route to draw.")
@@ -4717,6 +4733,561 @@ class ResultWindow(forms.WPFWindow):
     def on_close(self, sender, args):
         self.choice = "close"
         self.Close()
+
+
+# =============================================================================
+# 3D ROUTE VIEW: the route grows from the source to the destination along
+# the trays and the busbar, with the trays around it (nothing is drawn in
+# the model). Shown in its own window with software rendering, so the
+# graphics card Revit uses is left alone.
+# =============================================================================
+VIEW3D_COLOURS = {
+    "tray": (239, 68, 68), "busbar": (20, 184, 166), "riser": (59, 130, 246),
+    "branch": (217, 70, 239), "context": (100, 116, 139),
+    "context_busbar": (15, 118, 110), "source": (34, 197, 94),
+    "destination": (249, 115, 22), "marker": (250, 204, 21),
+    "level": (148, 163, 184),
+}
+VIEW3D_SECONDS = 5.0            # the route grows from source to destination
+VIEW3D_CONTEXT_MM = 6000.0      # trays this far around the route are shown
+VIEW3D_MAX_CONTEXT = 2500       # at most this many tray pieces around it
+VIEW3D_SIZE = 10.0              # the route's extent in scene units
+VIEW3D_VERTICAL = 2.5           # heights drawn this much taller (picture only)
+_BOX_TRIANGLES = ((0, 1, 2), (0, 2, 3), (4, 6, 5), (4, 7, 6), (0, 4, 5),
+                  (0, 5, 1), (1, 5, 6), (1, 6, 2), (2, 6, 7), (2, 7, 3),
+                  (3, 7, 4), (3, 4, 0))
+
+
+def scene_segments(network, busbar_networks=()):
+    """(a, b, is busbar) of every tray and busbar piece, for the view."""
+    found = []
+    seen = set()
+    for net in [network] + list(busbar_networks or ()):
+        if net is None:
+            continue
+        for segment in getattr(net, "segments", ()):
+            if segment.get("kind") != "tray":
+                continue
+            key = (segment["a"], segment["b"])
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append((segment["a"], segment["b"],
+                          bool(segment.get("busbar"))))
+    return found
+
+
+def to_scene(point, centre, scale):
+    """A model point (feet) in scene units, heights stretched."""
+    return ((point[0] - centre[0]) * scale, (point[1] - centre[1]) * scale,
+            (point[2] - centre[2]) * scale * VIEW3D_VERTICAL)
+
+
+def route_frame(route):
+    """(centre, scale): model feet to scene units for this route."""
+    points = list(route.get("points") or [])
+    for _, piece in route.get("pieces") or []:
+        points.extend(piece)
+    if not points:
+        return (0.0, 0.0, 0.0), 1.0
+    lows = [min(point[axis] for point in points) for axis in range(3)]
+    highs = [max(point[axis] for point in points) for axis in range(3)]
+    centre = tuple((lows[axis] + highs[axis]) / 2.0 for axis in range(3))
+    extent = max([highs[axis] - lows[axis] for axis in range(3)] + [1.0])
+    return centre, VIEW3D_SIZE / extent
+
+
+def route_runs(route, centre, scale):
+    """[(group, a, b, length so far, length)] in scene units, in order
+    from the source to the destination."""
+    runs = []
+    done = 0.0
+    for group, piece in route.get("pieces") or []:
+        scene = [to_scene(point, centre, scale) for point in piece]
+        for a, b in zip(scene, scene[1:]):
+            length = distance3(a, b)
+            if length < 1e-9:
+                continue
+            runs.append((group, a, b, done, length))
+            done += length
+    return runs
+
+
+def runs_up_to(runs, length):
+    """The runs as far as this length along the route, the last one cut
+    there; and the tip point."""
+    shown = []
+    tip = runs[0][1] if runs else None
+    for group, a, b, start, run_length in runs:
+        if start >= length:
+            break
+        part = min(1.0, (length - start) / run_length)
+        end = lerp(a, b, part)
+        shown.append((group, a, end))
+        tip = end
+    return shown, tip
+
+
+def context_near(segments, route, centre, scale):
+    """The tray / busbar pieces near the route, in scene units."""
+    points = list(route.get("points") or [])
+    if not points:
+        return []
+    margin = feet(VIEW3D_CONTEXT_MM)
+    low = [min(point[axis] for point in points) - margin for axis in range(3)]
+    high = [max(point[axis] for point in points) + margin
+            for axis in range(3)]
+    near = []
+    for a, b, busbar in segments:
+        if any(max(a[axis], b[axis]) < low[axis]
+               or min(a[axis], b[axis]) > high[axis] for axis in range(3)):
+            continue
+        near.append(((a, b, busbar), plan_distance(lerp(a, b, 0.5), centre)))
+    near.sort(key=lambda item: item[1])
+    return [(to_scene(a, centre, scale), to_scene(b, centre, scale), busbar)
+            for (a, b, busbar), _ in near[:VIEW3D_MAX_CONTEXT]]
+
+
+def _unit(vector):
+    length = math.sqrt(sum(value * value for value in vector))
+    if length < 1e-12:
+        return None
+    return tuple(value / length for value in vector)
+
+
+def _cross(first, second):
+    return (first[1] * second[2] - first[2] * second[1],
+            first[2] * second[0] - first[0] * second[2],
+            first[0] * second[1] - first[1] * second[0])
+
+
+def prism_corners(a, b, half):
+    """The 8 corners of a square bar from a to b, half its width wide."""
+    direction = _unit(tuple(b[axis] - a[axis] for axis in range(3)))
+    if direction is None:
+        return None
+    helper = (0.0, 0.0, 1.0) if abs(direction[2]) < 0.9 else (1.0, 0.0, 0.0)
+    u = _unit(_cross(direction, helper))
+    v = _cross(direction, u)
+    u = tuple(value * half for value in u)
+    v = tuple(value * half for value in v)
+    corners = []
+    for end in (a, b):
+        for su, sv in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+            corners.append(tuple(end[axis] + su * u[axis] + sv * v[axis]
+                                 for axis in range(3)))
+    return corners
+
+
+def _add_prism(mesh, a, b, half):
+    from System.Windows.Media.Media3D import Point3D
+    corners = prism_corners(a, b, half)
+    if corners is None:
+        return
+    base = mesh.Positions.Count
+    for corner in corners:
+        mesh.Positions.Add(Point3D(corner[0], corner[1], corner[2]))
+    for triangle in _BOX_TRIANGLES:
+        for index in triangle:
+            mesh.TriangleIndices.Add(base + index)
+
+
+def _add_cube(mesh, centre, half):
+    _add_prism(mesh, (centre[0], centre[1], centre[2] - half),
+               (centre[0], centre[1], centre[2] + half), half)
+
+
+ROUTE3D_XAML = u"""
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Cable routes in 3D" Width="1300" Height="840"
+        WindowStartupLocation="CenterScreen" Background="#0B1220">
+  <Grid Margin="12">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="330"/>
+      <ColumnDefinition Width="12"/>
+      <ColumnDefinition Width="*"/>
+    </Grid.ColumnDefinitions>
+    <DockPanel Grid.Column="0">
+      <TextBlock DockPanel.Dock="Top" Text="Routes" Foreground="#E2E8F0"
+                 FontSize="15" FontWeight="Bold" Margin="0,0,0,6"/>
+      <TextBox x:Name="tbSearch" DockPanel.Dock="Top" Margin="0,0,0,6"
+               Padding="4,3" ToolTip="Type part of a board name"/>
+      <TextBox x:Name="tbLegs" DockPanel.Dock="Bottom" Margin="0,8,0,0"
+               Background="#111A2E" Foreground="#CBD5E1" BorderThickness="0"
+               IsReadOnly="True" TextWrapping="Wrap" FontSize="12"
+               MaxHeight="260" VerticalScrollBarVisibility="Auto"/>
+      <ListBox x:Name="lbRoutes" Background="#111A2E" Foreground="#E2E8F0"
+               BorderBrush="#1E293B" FontSize="12"/>
+    </DockPanel>
+    <Grid Grid.Column="2">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <TextBlock x:Name="tbTitle" Foreground="White" FontSize="16"
+                 FontWeight="Bold" Margin="0,0,0,6"
+                 TextTrimming="CharacterEllipsis"/>
+      <Border x:Name="brdView" Grid.Row="1" Background="#0F172A"
+              CornerRadius="8" ClipToBounds="True">
+        <Grid>
+          <Viewport3D x:Name="vpView" ClipToBounds="True"/>
+          <TextBlock Margin="10" VerticalAlignment="Top"
+                     HorizontalAlignment="Left" FontSize="12"
+                     IsHitTestVisible="False">
+            <Run Foreground="#22C55E" Text="&#9632; source board   "/>
+            <Run Foreground="#F97316" Text="&#9632; destination   "/>
+            <Run Foreground="#EF4444" Text="&#9632; cable tray   "/>
+            <Run Foreground="#14B8A6" Text="&#9632; busbar   "/>
+            <Run Foreground="#3B82F6" Text="&#9632; rise   "/>
+            <Run Foreground="#D946EF" Text="&#9632; branch   "/>
+            <Run Foreground="#94A3B8" Text="&#9632; other trays"/>
+          </TextBlock>
+          <TextBlock x:Name="tbLevels" Foreground="#94A3B8" Margin="10,34,10,10"
+                     VerticalAlignment="Top" HorizontalAlignment="Left"
+                     FontSize="12" IsHitTestVisible="False"/>
+          <TextBlock Foreground="#64748B" Margin="10" FontSize="11"
+                     VerticalAlignment="Bottom" HorizontalAlignment="Left"
+                     IsHitTestVisible="False"
+                     Text="Drag: turn   Right-drag: move   Wheel: zoom"/>
+        </Grid>
+      </Border>
+      <DockPanel Grid.Row="2" Margin="0,8,0,0">
+        <StackPanel Orientation="Horizontal">
+          <Button x:Name="btnPlay" Content="Replay" Padding="14,5"
+                  Margin="0,0,6,0"/>
+          <Button x:Name="btnIso" Content="3D" Padding="12,5" Margin="0,0,6,0"/>
+          <Button x:Name="btnTop" Content="Plan" Padding="12,5"
+                  Margin="0,0,6,0"/>
+          <Button x:Name="btnSide" Content="Side" Padding="12,5"
+                  Margin="0,0,12,0"/>
+          <CheckBox x:Name="cbRotate" Content="Turn slowly" IsChecked="True"
+                    Foreground="#E2E8F0" VerticalAlignment="Center"/>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+          <Button x:Name="btnSave" Content="Save to Excel..." Padding="14,5"
+                  Margin="0,0,6,0"/>
+          <Button x:Name="btnClose3d" Content="Close" Padding="14,5"
+                  IsCancel="True"/>
+        </StackPanel>
+      </DockPanel>
+    </Grid>
+  </Grid>
+</Window>
+"""
+
+
+class Route3DWindow(forms.WPFWindow):
+    """The routes one at a time in 3D, growing from source to destination."""
+
+    def __init__(self, routes, segments, allow_save=True):
+        forms.WPFWindow.__init__(self, ROUTE3D_XAML, literal_string=True)
+        from System.Windows.Media.Media3D import PerspectiveCamera
+        from System.Windows.Threading import DispatcherTimer
+        from System import TimeSpan
+        self.routes = routes
+        self.segments = segments
+        self.choice = None
+        self.visible = []
+        self.azimuth, self.elevation = -55.0, 28.0
+        self.distance = 22.0
+        self.target = [0.0, 0.0, 0.0]
+        self.drag_mode = None
+        self.drag_origin = None
+        self.runs = []
+        self.total = 0.0
+        self.started = None
+        self.models = {}
+        self.marker = None
+        self.half = 0.06
+        self.camera = PerspectiveCamera()
+        self.camera.FieldOfView = 40.0
+        self.vpView.Camera = self.camera
+        if not allow_save:
+            from System.Windows import Visibility
+            self.btnSave.Visibility = Visibility.Collapsed
+        self.SourceInitialized += self.on_source_initialized
+        self.Closed += self.on_closed
+        self.lbRoutes.SelectionChanged += self.on_pick
+        self.tbSearch.TextChanged += self.on_search
+        self.btnPlay.Click += self.on_play
+        self.btnIso.Click += self.view_handler(-55.0, 28.0)
+        self.btnTop.Click += self.view_handler(-90.0, 89.0)
+        self.btnSide.Click += self.view_handler(-90.0, 2.0)
+        self.btnSave.Click += self.on_save
+        self.btnClose3d.Click += self.on_close
+        self.brdView.MouseLeftButtonDown += self.on_down
+        self.brdView.MouseRightButtonDown += self.on_down
+        self.brdView.MouseLeftButtonUp += self.on_up
+        self.brdView.MouseRightButtonUp += self.on_up
+        self.brdView.MouseMove += self.on_move
+        self.brdView.MouseWheel += self.on_wheel
+        self.timer = DispatcherTimer()
+        self.timer.Interval = TimeSpan.FromMilliseconds(40)
+        self.timer.Tick += self.on_tick
+        self.fill_list()
+        self.timer.Start()
+
+    # ----- window ---------------------------------------------------------
+    def on_source_initialized(self, sender, args):
+        """Software rendering: leaves Revit's graphics card alone."""
+        try:
+            from System.Windows.Interop import WindowInteropHelper, HwndSource
+            from System.Windows.Interop import RenderMode
+            source = HwndSource.FromHwnd(WindowInteropHelper(self).Handle)
+            source.CompositionTarget.RenderMode = RenderMode.SoftwareOnly
+        except Exception:
+            pass
+
+    def stop(self):
+        try:
+            self.timer.Stop()
+        except Exception:
+            pass
+
+    def on_closed(self, sender, args):
+        self.stop()
+
+    def on_save(self, sender, args):
+        self.choice = "save"
+        self.stop()
+        self.Close()
+
+    def on_close(self, sender, args):
+        self.stop()
+        self.Close()
+
+    # ----- list -----------------------------------------------------------
+    def fill_list(self):
+        words = [word.lower() for word in
+                 (self.tbSearch.Text or u"").split()]
+        self.visible = []
+        self.lbRoutes.Items.Clear()
+        for index, route in enumerate(self.routes):
+            title = u"{}   {:.2f} m".format(route_title(route),
+                                            metres(route["total"]))
+            if any(word not in title.lower() for word in words):
+                continue
+            self.visible.append(index)
+            self.lbRoutes.Items.Add(title)
+        if self.visible:
+            self.lbRoutes.SelectedIndex = 0
+
+    def on_search(self, sender, args):
+        try:
+            self.fill_list()
+        except Exception:
+            pass
+
+    def on_pick(self, sender, args):
+        try:
+            position = self.lbRoutes.SelectedIndex
+            if 0 <= position < len(self.visible):
+                self.show_route(self.routes[self.visible[position]])
+        except Exception as error:
+            self.tbTitle.Text = u"3D view not available: {}".format(error)
+
+    # ----- scene ----------------------------------------------------------
+    def _material(self, rgb, alpha=255):
+        from System.Windows.Media import Color as MColor, SolidColorBrush as MB
+        from System.Windows.Media.Media3D import DiffuseMaterial
+        return DiffuseMaterial(MB(MColor.FromArgb(alpha, rgb[0], rgb[1],
+                                                  rgb[2])))
+
+    def _model(self, mesh, rgb, alpha=255):
+        from System.Windows.Media.Media3D import GeometryModel3D
+        material = self._material(rgb, alpha)
+        model = GeometryModel3D(mesh, material)
+        model.BackMaterial = material
+        return model
+
+    def show_route(self, route):
+        from System.Windows.Media import Color as MColor
+        from System.Windows.Media.Media3D import (
+            AmbientLight, DirectionalLight, MeshGeometry3D, Model3DGroup,
+            ModelVisual3D, Vector3D)
+        self.tbTitle.Text = u"{}   {:.2f} m".format(route_title(route),
+                                                    metres(route["total"]))
+        self.tbLegs.Text = u"{}\n\n{}".format(
+            (route.get("legs") or u"").replace(u" > ", u"\n"),
+            route.get("note") or u"")
+        centre, scale = route_frame(route)
+        self.runs = route_runs(route, centre, scale)
+        self.total = sum(run[4] for run in self.runs)
+        self.half = 0.085
+        group = Model3DGroup()
+        group.Children.Add(AmbientLight(MColor.FromArgb(255, 120, 120, 128)))
+        group.Children.Add(DirectionalLight(
+            MColor.FromArgb(255, 230, 230, 235), Vector3D(-1.0, -1.4, -2.2)))
+        group.Children.Add(DirectionalLight(
+            MColor.FromArgb(255, 110, 110, 120), Vector3D(1.6, 1.0, 0.6)))
+        # the trays and busbar around the route
+        trays, busbars = MeshGeometry3D(), MeshGeometry3D()
+        for a, b, busbar in context_near(self.segments, route, centre,
+                                         scale):
+            _add_prism(busbars if busbar else trays, a, b, 0.02)
+        for mesh, key in ((trays, "context"), (busbars, "context_busbar")):
+            if mesh.Positions.Count:
+                group.Children.Add(self._model(mesh, VIEW3D_COLOURS[key]))
+        # the levels it passes: a faint floor and its name on the side
+        levels = MeshGeometry3D()
+        lines = []
+        for height, name in route.get("level_marks") or []:
+            z = (height - centre[2]) * scale * VIEW3D_VERTICAL
+            _add_prism(levels, (-6.0, 0.0, z), (6.0, 0.0, z), 0.004)
+            for x in (-6.0, 6.0):
+                _add_prism(levels, (x, -6.0, z), (x, 6.0, z), 0.004)
+            _add_prism(levels, (-6.0, -6.0, z), (6.0, -6.0, z), 0.004)
+            _add_prism(levels, (-6.0, 6.0, z), (6.0, 6.0, z), 0.004)
+            lines.append(u"{}   {:+.2f} m".format(name, metres(height)))
+        if levels.Positions.Count:
+            group.Children.Add(self._model(levels, VIEW3D_COLOURS["level"],
+                                           150))
+        self.tbLevels.Text = (u"Levels: " + u",   ".join(reversed(lines))
+                              if lines else u"")
+        # the two boards
+        ends = MeshGeometry3D(), MeshGeometry3D()
+        if self.runs:
+            _add_cube(ends[0], self.runs[0][1], 0.22)
+            _add_cube(ends[1], self.runs[-1][2], 0.22)
+        group.Children.Add(self._model(ends[0], VIEW3D_COLOURS["source"]))
+        group.Children.Add(self._model(ends[1],
+                                       VIEW3D_COLOURS["destination"]))
+        # the route itself, grown on every tick
+        self.models = {}
+        for key in ("tray", "busbar", "riser", "branch"):
+            self.models[key] = self._model(MeshGeometry3D(),
+                                           VIEW3D_COLOURS[key])
+            group.Children.Add(self.models[key])
+        self.marker = self._model(MeshGeometry3D(), VIEW3D_COLOURS["marker"])
+        group.Children.Add(self.marker)
+        visual = ModelVisual3D()
+        visual.Content = group
+        self.vpView.Children.Clear()
+        self.vpView.Children.Add(visual)
+        self.target = [0.0, 0.0, 0.0]
+        self.distance = 18.0
+        self.update_camera()
+        self.started = time.time()
+        self.grow(0.0)
+
+    def grow(self, fraction):
+        """Show the route as far as this fraction of its length."""
+        from System.Windows.Media.Media3D import MeshGeometry3D
+        shown, tip = runs_up_to(self.runs, self.total * fraction)
+        meshes = dict((key, MeshGeometry3D()) for key in self.models)
+        for group, a, b in shown:
+            _add_prism(meshes.get(group, meshes["branch"]), a, b, self.half)
+        for key, mesh in meshes.items():
+            self.models[key].Geometry = mesh
+        marker = MeshGeometry3D()
+        if tip is not None and fraction < 1.0:
+            _add_cube(marker, tip, 0.14)
+        self.marker.Geometry = marker
+
+    def on_tick(self, sender, args):
+        try:
+            if self.started is not None:
+                fraction = (time.time() - self.started) / VIEW3D_SECONDS
+                if fraction >= 1.0:
+                    self.grow(1.0)
+                    self.started = None
+                else:
+                    self.grow(fraction)
+            if self.cbRotate.IsChecked == True and self.drag_mode is None:
+                self.azimuth = (self.azimuth + 0.35) % 360.0
+                self.update_camera()
+        except Exception:
+            self.stop()
+
+    def on_play(self, sender, args):
+        self.started = time.time()
+
+    # ----- camera ---------------------------------------------------------
+    def update_camera(self):
+        from System.Windows.Media.Media3D import Point3D, Vector3D
+        azimuth = math.radians(self.azimuth)
+        elevation = math.radians(max(-89.0, min(89.5, self.elevation)))
+        offset = (self.distance * math.cos(elevation) * math.cos(azimuth),
+                  self.distance * math.cos(elevation) * math.sin(azimuth),
+                  self.distance * math.sin(elevation))
+        self.camera.Position = Point3D(self.target[0] + offset[0],
+                                       self.target[1] + offset[1],
+                                       self.target[2] + offset[2])
+        self.camera.LookDirection = Vector3D(-offset[0], -offset[1],
+                                             -offset[2])
+        up = (0.0, 1.0, 0.0) if self.elevation > 88.0 else (0.0, 0.0, 1.0)
+        self.camera.UpDirection = Vector3D(up[0], up[1], up[2])
+
+    def view_handler(self, azimuth, elevation):
+        def handler(sender, args):
+            self.azimuth, self.elevation = azimuth, elevation
+            self.cbRotate.IsChecked = elevation < 80.0 and \
+                self.cbRotate.IsChecked == True
+            self.update_camera()
+        return handler
+
+    def on_down(self, sender, args):
+        try:
+            self.drag_mode = ("pan" if args.ChangedButton.ToString()
+                              == "Right" else "orbit")
+            self.drag_origin = args.GetPosition(self.brdView)
+            self.brdView.CaptureMouse()
+        except Exception:
+            self.drag_mode = None
+
+    def on_up(self, sender, args):
+        self.drag_mode = None
+        try:
+            self.brdView.ReleaseMouseCapture()
+        except Exception:
+            pass
+
+    def on_move(self, sender, args):
+        try:
+            if self.drag_mode is None or self.drag_origin is None:
+                return
+            position = args.GetPosition(self.brdView)
+            dx = position.X - self.drag_origin.X
+            dy = position.Y - self.drag_origin.Y
+            self.drag_origin = position
+            if self.drag_mode == "orbit":
+                self.azimuth = (self.azimuth - dx * 0.4) % 360.0
+                self.elevation = max(-89.0, min(89.5,
+                                                self.elevation + dy * 0.4))
+            else:
+                azimuth = math.radians(self.azimuth)
+                step = self.distance * 0.0016
+                right = (-math.sin(azimuth), math.cos(azimuth), 0.0)
+                self.target[0] -= right[0] * dx * step
+                self.target[1] -= right[1] * dx * step
+                self.target[2] += dy * step
+            self.update_camera()
+        except Exception:
+            pass
+
+    def on_wheel(self, sender, args):
+        try:
+            factor = 0.88 if args.Delta > 0 else 1.0 / 0.88
+            self.distance = max(1.5, min(200.0, self.distance * factor))
+            self.update_camera()
+        except Exception:
+            pass
+
+
+def show_routes_3d(routes, segments, allow_save=True):
+    """The 3D window; True if Save to Excel was clicked in it."""
+    if not routes:
+        return False
+    log_step(u"3D view of {} route(s)".format(len(routes)))
+    window = Route3DWindow(routes, segments, allow_save)
+    try:
+        window.ShowDialog()
+    finally:
+        window.stop()
+    log_step(u"3D view closed")
+    return window.choice == "save"
 
 
 def System_Thickness(left, top, right, bottom):
@@ -6498,7 +7069,8 @@ def run_quick_check(values, panels, detail_lines):
             else u""), title=TITLE)
         return
     bands = LevelBands(detail_line_heights(detail_lines))
-    result = measure_all(values, detail_lines, bands, connections, info)[1]
+    network, result = measure_all(values, detail_lines, bands, connections,
+                                  info)
     routes = result["routes"]
     lines = [busbar_summary(result, values)] if values.get("busbar") else []
     for line in lines:
@@ -6526,9 +7098,15 @@ def run_quick_check(values, panels, detail_lines):
     if lines:
         text += u"\n\n" + u"\n".join(lines)
     log_step(u"quick check: {} route(s) shown".format(len(routes)))
-    if forms.alert(text, title=TITLE + u" - quick check",
-                   options=[u"Save to Excel...", u"Close"]) \
-            != u"Save to Excel...":
+    answer = forms.alert(text, title=TITLE + u" - quick check",
+                         options=[u"Show in 3D", u"Save to Excel...",
+                                  u"Close"])
+    if answer == u"Show in 3D":
+        segments = scene_segments(
+            network, (result.get("busbar_networks") or {}).values())
+        if not show_routes_3d(routes, segments):
+            return
+    elif answer != u"Save to Excel...":
         return
     path = _ask_quick_path()
     if not path:
