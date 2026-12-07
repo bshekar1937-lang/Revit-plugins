@@ -58,7 +58,10 @@ __doc__ = (
 
 import math
 import heapq
+import os
 import re
+import shutil
+import tempfile
 import zipfile
 
 from Autodesk.Revit import DB
@@ -1911,6 +1914,8 @@ def measure_connections(network, values, bands, connections):
                 route = make_route(source, destination, circuit,
                                    measurement, (source_how, destination_how))
                 route["legs"] = legs_text(measurement.get("legs", []), bands)
+                route["leg_list"] = measurement.get("legs", [])
+                route["level_marks"] = level_marks(bands, measurement)
                 routes.append(route)
             reach = None
     finally:
@@ -1938,6 +1943,38 @@ def level_name_of_height(bands, z):
         except Exception:
             _LEVEL_NAMES[level_id] = u"?"
     return _LEVEL_NAMES[level_id]
+
+
+def level_name_of_id(level_id):
+    if level_id not in _LEVEL_NAMES:
+        try:
+            _LEVEL_NAMES[level_id] = doc.GetElement(ElementId(level_id)).Name
+        except Exception:
+            _LEVEL_NAMES[level_id] = u"?"
+    return _LEVEL_NAMES[level_id]
+
+
+def level_marks(bands, measurement):
+    """(height, level name) of the levels a route passes, for its sketch."""
+    heights = [z for _, _, z_from, z_to in measurement.get("legs", [])
+               for z in (z_from, z_to) if z]
+    heights += [point[2] for _, points in measurement.get("pieces", [])
+                for point in points]
+    if not heights:
+        return []
+    low, high = min(heights), max(heights)
+    marks = []
+    for level_id, height in bands.height.items():
+        if low - feet(4500.0) <= height <= high + feet(500.0):
+            marks.append((height, level_name_of_id(level_id)))
+    marks.sort()
+    # several levels at almost the same height: keep the first name
+    kept = []
+    for height, name in marks:
+        if kept and height - kept[-1][0] < feet(1000.0):
+            continue
+        kept.append((height, name))
+    return kept
 
 
 def legs_text(legs, bands):
@@ -3367,6 +3404,31 @@ class ResultWindow(forms.WPFWindow):
             self.update_banner(u"Exported to {}".format(path))
 
     def on_excel(self, sender, args):
+        routes = self.ticked_routes()
+        if not routes:
+            self.update_banner("Tick at least one route to export.")
+            return
+        try:
+            path = forms.save_file(
+                file_ext="xlsx",
+                default_name=default_export_name()[:-4] + ".xlsx")
+        except Exception:
+            path = None
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        try:
+            problem = write_routes_xlsx(path, routes)
+            self.exported.append(path)
+            open_file(path)
+            self.update_banner(u"Saved {} with a sketch of every route{}."
+                               .format(path, u" (some sketches failed: {})"
+                                       .format(problem) if problem else u""))
+            return
+        except Exception as error:
+            self.update_banner(u"Could not write the Excel file ({}) - "
+                               u"falling back to CSV.".format(error))
         path = self.export_file()
         if not path:
             return
@@ -3746,7 +3808,7 @@ TREE_HEADER = (
     u"Model level", u"Comments", u"Family : type", u"Tray route (m)",
     u"Level difference / riser (m)", u"Branch (m)", u"Vertical drops (m)",
     u"Cable length (m)", u"Note",
-    u"Level change", u"Route (level by level)",
+    u"Level change", u"Route (level by level)", u"Sketch",
 )
 
 
@@ -3771,6 +3833,7 @@ def tree_rows(nodes):
             (route["note"] if route else node.problem) or u"",
             level_change(node) if hasattr(node, "level_name") else u"",
             route.get("legs", u"") if route else u"",
+            u"",                            # 'view' link to the sketch
         ))
     return rows
 
@@ -3791,10 +3854,13 @@ def _column_name(index):
     return name
 
 
-def _sheet_xml(header, rows, widths, bold_rows=()):
+def _sheet_xml(header, rows, widths, bold_rows=(), extras=None):
+    extras = extras or {}
+    links = extras.get("links", {})
     lines = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
              u'<worksheet xmlns="http://schemas.openxmlformats.org/'
-             u'spreadsheetml/2006/main">',
+             u'spreadsheetml/2006/main" xmlns:r="http://schemas.'
+             u'openxmlformats.org/officeDocument/2006/relationships">',
              u'<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" '
              u'topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
              u'</sheetView></sheetViews>', u'<cols>']
@@ -3812,6 +3878,8 @@ def _sheet_xml(header, rows, widths, bold_rows=()):
                 style = 3 if isinstance(value, float) else 4
             else:
                 style = 2 if isinstance(value, float) else 0
+            if row_index and (row_index - 1, column) in links:
+                style = 5                       # a link: blue, underlined
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 cells.append(u'<c r="{}" s="{}"><v>{}</v></c>'.format(
                     ref, style, value))
@@ -3824,23 +3892,63 @@ def _sheet_xml(header, rows, widths, bold_rows=()):
         lines.append(u'<row r="{}">{}</row>'.format(row_index + 1,
                                                      u"".join(cells)))
     lines.append(u'</sheetData>')
-    if rows:
+    if rows and extras.get("filter", True):
         lines.append(u'<autoFilter ref="A1:{}{}"/>'.format(
             _column_name(len(header) - 1), len(rows) + 1))
+    if links:
+        lines.append(u'<hyperlinks>')
+        for (row_index, column), location in sorted(links.items()):
+            lines.append(u'<hyperlink ref="{}{}" location="{}" display="view"/>'
+                         .format(_column_name(column), row_index + 2,
+                                 _xml(location)))
+        lines.append(u'</hyperlinks>')
+    if extras.get("images"):
+        lines.append(u'<drawing r:id="rId1"/>')
     lines.append(u'</worksheet>')
     return u"".join(lines)
 
 
+def _drawing_xml(images):
+    """images: [(png, row, column, width px, height px)], 0-based cells."""
+    parts = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             u'<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/'
+             u'drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.'
+             u'openxmlformats.org/drawingml/2006/main" xmlns:r="http://'
+             u'schemas.openxmlformats.org/officeDocument/2006/relationships">']
+    for number, (_, row, column, width, height) in enumerate(images, 1):
+        cx, cy = int(width * 9525), int(height * 9525)
+        parts.append(
+            u'<xdr:oneCellAnchor><xdr:from><xdr:col>{col}</xdr:col><xdr:colOff>'
+            u'0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff>'
+            u'</xdr:from><xdr:ext cx="{cx}" cy="{cy}"/><xdr:pic><xdr:nvPicPr>'
+            u'<xdr:cNvPr id="{id}" name="Route sketch {n}"/><xdr:cNvPicPr>'
+            u'<a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>'
+            u'<xdr:blipFill><a:blip r:embed="rId{n}"/><a:stretch><a:fillRect/>'
+            u'</a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/>'
+            u'<a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect">'
+            u'<a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/>'
+            u'</xdr:oneCellAnchor>'.format(col=column, row=row, cx=cx, cy=cy,
+                                           id=number + 1, n=number))
+    parts.append(u'</xdr:wsDr>')
+    return u"".join(parts)
+
+
 def write_xlsx(path, sheets):
-    """sheets: [(name, header, rows, widths, bold_rows)]."""
+    """sheets: [(name, header, rows, widths, bold_rows[, extras])];
+    extras: {"links": {(row, column): "'Sheet'!B5"},
+             "images": [(png, row, column, w, h)], "filter": bool}."""
+    sheets = [tuple(sheet) + (({},) if len(sheet) == 5 else ())
+              for sheet in sheets]
     styles = (
         u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         u'<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/'
         u'2006/main"><numFmts count="1"><numFmt numFmtId="164" '
         u'formatCode="0.00"/></numFmts>'
-        u'<fonts count="3"><font><sz val="10"/><name val="Calibri"/></font>'
+        u'<fonts count="4"><font><sz val="10"/><name val="Calibri"/></font>'
         u'<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/>'
-        u'</font><font><b/><sz val="10"/><name val="Calibri"/></font></fonts>'
+        u'</font><font><b/><sz val="10"/><name val="Calibri"/></font>'
+        u'<font><u/><sz val="10"/><color rgb="FF2563EB"/><name val="Calibri"/>'
+        u'</font></fonts>'
         u'<fills count="4"><fill><patternFill patternType="none"/></fill>'
         u'<fill><patternFill patternType="gray125"/></fill>'
         u'<fill><patternFill patternType="solid"><fgColor rgb="FF1E3A8A"/>'
@@ -3848,7 +3956,7 @@ def write_xlsx(path, sheets):
         u'<fgColor rgb="FFDBEAFE"/></patternFill></fill></fills>'
         u'<borders count="1"><border/></borders>'
         u'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" '
-        u'borderId="0"/></cellStyleXfs><cellXfs count="5">'
+        u'borderId="0"/></cellStyleXfs><cellXfs count="6">'
         u'<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
         u'<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" '
         u'applyFont="1" applyFill="1"/>'
@@ -3858,6 +3966,8 @@ def write_xlsx(path, sheets):
         u'applyNumberFormat="1" applyFont="1" applyFill="1"/>'
         u'<xf numFmtId="0" fontId="2" fillId="3" borderId="0" xfId="0" '
         u'applyFont="1" applyFill="1"/>'
+        u'<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" '
+        u'applyFont="1"/>'
         u'</cellXfs><cellStyles count="1"><cellStyle name="Normal" '
         u'xfId="0" builtinId="0"/></cellStyles></styleSheet>')
     content_types = [
@@ -3879,8 +3989,47 @@ def write_xlsx(path, sheets):
                  u'<Relationships xmlns="http://schemas.openxmlformats.org/'
                  u'package/2006/relationships">']
     defined = []
-    for index, (name, header, rows, widths, bold_rows) in enumerate(sheets):
+    media = []          # (archive name, png path)
+    drawing_parts = []  # (archive name, text)
+    if any(sheet[5].get("images") for sheet in sheets):
+        content_types.append(u'<Default Extension="png" ContentType='
+                             u'"image/png"/>')
+    for index, (name, header, rows, widths, bold_rows, extras) in \
+            enumerate(sheets):
         number = index + 1
+        images = extras.get("images") or []
+        if images:
+            drawing = len([part for part in drawing_parts
+                           if part[0].endswith(".rels")]) + 1
+            content_types.append(
+                u'<Override PartName="/xl/drawings/drawing{}.xml" ContentType='
+                u'"application/vnd.openxmlformats-officedocument.drawing+xml"'
+                u'/>'.format(drawing))
+            drawing_parts.append((
+                "xl/worksheets/_rels/sheet{}.xml.rels".format(number),
+                u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                u'<Relationships xmlns="http://schemas.openxmlformats.org/'
+                u'package/2006/relationships"><Relationship Id="rId1" Type='
+                u'"http://schemas.openxmlformats.org/officeDocument/2006/'
+                u'relationships/drawing" Target="../drawings/drawing{}.xml"/>'
+                u'</Relationships>'.format(drawing)))
+            drawing_parts.append(("xl/drawings/drawing{}.xml".format(drawing),
+                                  _drawing_xml(images)))
+            image_relations = []
+            for image_number, image in enumerate(images, 1):
+                media_name = "image{}.png".format(len(media) + 1)
+                media.append(("xl/media/" + media_name, image[0]))
+                image_relations.append(
+                    u'<Relationship Id="rId{}" Type="http://schemas.'
+                    u'openxmlformats.org/officeDocument/2006/relationships/'
+                    u'image" Target="../media/{}"/>'.format(image_number,
+                                                            media_name))
+            drawing_parts.append((
+                "xl/drawings/_rels/drawing{}.xml.rels".format(drawing),
+                u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                u'<Relationships xmlns="http://schemas.openxmlformats.org/'
+                u'package/2006/relationships">' + u"".join(image_relations)
+                + u'</Relationships>'))
         content_types.append(
             u'<Override PartName="/xl/worksheets/sheet{}.xml" ContentType='
             u'"application/vnd.openxmlformats-officedocument.spreadsheetml.'
@@ -3891,7 +4040,7 @@ def write_xlsx(path, sheets):
             u'<Relationship Id="rId{0}" Type="http://schemas.openxmlformats.'
             u'org/officeDocument/2006/relationships/worksheet" Target='
             u'"worksheets/sheet{0}.xml"/>'.format(number))
-        if rows:
+        if rows and extras.get("filter", True):
             defined.append(
                 u'<definedName name="_xlnm._FilterDatabase" localSheetId="{}" '
                 u'hidden="1">\'{}\'!$A$1:${}${}</definedName>'.format(
@@ -3924,15 +4073,447 @@ def write_xlsx(path, sheets):
                  ("xl/workbook.xml", u"".join(workbook)),
                  ("xl/_rels/workbook.xml.rels", u"".join(relations)),
                  ("xl/styles.xml", styles)]
-        for index, (name, header, rows, widths, bold_rows) in \
+        for index, (name, header, rows, widths, bold_rows, extras) in \
                 enumerate(sheets):
             parts.append(("xl/worksheets/sheet{}.xml".format(index + 1),
-                          _sheet_xml(header, rows, widths, bold_rows)))
+                          _sheet_xml(header, rows, widths, bold_rows,
+                                     extras)))
+        parts.extend(drawing_parts)
         for name, text in parts:
             archive.writestr(name, text.encode("utf-8"))
+        for name, png in media:
+            archive.write(png, name)
     finally:
         archive.close()
     return path
+
+
+# ----- Route sketches: one picture per distance, for Excel ----------------------
+# Left: the route in plan (as drawn in the model: tray red, branch magenta,
+# risers marked with their rise). Right: the cable "unrolled" along its length
+# against the levels, every tray run, rise and branch with its length.
+SKETCH_W, SKETCH_H = 1000, 380
+SKETCH_RED = (220, 38, 38)
+SKETCH_MAGENTA = (192, 38, 211)
+SKETCH_BLUE = (37, 99, 235)
+SKETCH_ORANGE = (234, 88, 12)
+SKETCH_GREEN = (22, 163, 74)
+SKETCH_INK = (15, 23, 42)
+SKETCH_GREY = (100, 116, 139)
+SKETCH_LIGHT = (203, 213, 225)
+LEG_COLOURS = {"tray": SKETCH_RED, "branch": SKETCH_MAGENTA,
+               "rise": SKETCH_BLUE, "gap": SKETCH_ORANGE}
+
+
+class DotNetCanvas(object):
+    """A picture drawn with System.Drawing (in Revit)."""
+
+    def __init__(self, width, height):
+        try:
+            clr.AddReference("System.Drawing")
+        except Exception:
+            clr.AddReference("System.Drawing.Common")     # Revit on .NET 8
+        from System.Drawing import (Bitmap, Graphics, Color as DColor, Pen,
+                                    SolidBrush, Font, FontStyle, GraphicsUnit)
+        from System.Drawing.Drawing2D import SmoothingMode, DashStyle
+        from System.Drawing.Text import TextRenderingHint
+        from System import Single
+        self._types = (DColor, Pen, SolidBrush, Font, FontStyle, GraphicsUnit,
+                       DashStyle, Single)
+        self.bitmap = Bitmap(width, height)
+        self.graphics = Graphics.FromImage(self.bitmap)
+        self.graphics.SmoothingMode = SmoothingMode.AntiAlias
+        self.graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit
+        self.graphics.Clear(DColor.White)
+        self.fonts = {}
+
+    def _colour(self, rgb):
+        return self._types[0].FromArgb(int(rgb[0]), int(rgb[1]), int(rgb[2]))
+
+    def _pen(self, rgb, width, dashed=False):
+        pen = self._types[1](self._colour(rgb), self._types[7](width))
+        if dashed:
+            pen.DashStyle = self._types[6].Dash
+        return pen
+
+    def _font(self, size, bold):
+        key = (size, bold)
+        if key not in self.fonts:
+            style = self._types[4].Bold if bold else self._types[4].Regular
+            self.fonts[key] = self._types[3](
+                "Segoe UI", self._types[7](size), style,
+                self._types[5].Pixel)
+        return self.fonts[key]
+
+    def line(self, x1, y1, x2, y2, rgb, width=2.0, dashed=False):
+        single = self._types[7]
+        self.graphics.DrawLine(self._pen(rgb, width, dashed), single(x1),
+                               single(y1), single(x2), single(y2))
+
+    def rect(self, x, y, w, h, fill=None, outline=None, width=1.0):
+        single = self._types[7]
+        if fill is not None:
+            self.graphics.FillRectangle(self._types[2](self._colour(fill)),
+                                        single(x), single(y), single(w),
+                                        single(h))
+        if outline is not None:
+            self.graphics.DrawRectangle(self._pen(outline, width), single(x),
+                                        single(y), single(w), single(h))
+
+    def circle(self, cx, cy, radius, fill=None, outline=None, width=1.5):
+        single = self._types[7]
+        box = (single(cx - radius), single(cy - radius), single(2 * radius),
+               single(2 * radius))
+        if fill is not None:
+            self.graphics.FillEllipse(self._types[2](self._colour(fill)), *box)
+        if outline is not None:
+            self.graphics.DrawEllipse(self._pen(outline, width), *box)
+
+    def text_width(self, text, size=12, bold=False):
+        return float(self.graphics.MeasureString(
+            text, self._font(size, bold)).Width)
+
+    def text(self, x, y, text, size=12, rgb=SKETCH_INK, bold=False,
+             anchor="left"):
+        width = self.text_width(text, size, bold)
+        if anchor == "center":
+            x -= width / 2.0
+        elif anchor == "right":
+            x -= width
+        single = self._types[7]
+        self.graphics.DrawString(text, self._font(size, bold),
+                                 self._types[2](self._colour(rgb)),
+                                 single(x), single(y))
+        return width
+
+    def save(self, path):
+        from System.Drawing.Imaging import ImageFormat
+        self.graphics.Flush()
+        self.bitmap.Save(path, ImageFormat.Png)
+        self.graphics.Dispose()
+        self.bitmap.Dispose()
+
+
+SKETCH_CANVAS = DotNetCanvas        # tests swap in another canvas
+
+
+def _nice_length(metres_per_pixel, target_pixels=110.0):
+    for step in (0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000):
+        if step / metres_per_pixel >= target_pixels * 0.6:
+            return step
+    return 1000
+
+
+def _sketch_plan(canvas, route, left, top, width, height):
+    canvas.rect(left, top, width, height, None, SKETCH_LIGHT)
+    canvas.text(left + 8, top + 6, u"PLAN  (route as drawn)", 12,
+                SKETCH_GREY, True)
+    pieces = [(group, points) for group, points in route.get("pieces", [])
+              if points]
+    plan_points = [point for _, points in pieces for point in points]
+    if not plan_points:
+        canvas.text(left + width / 2.0, top + height / 2.0,
+                    u"no route geometry", 12, SKETCH_GREY, False, "center")
+        return
+    margin = 46.0
+    low_x = min(point[0] for point in plan_points)
+    high_x = max(point[0] for point in plan_points)
+    low_y = min(point[1] for point in plan_points)
+    high_y = max(point[1] for point in plan_points)
+    span = max(high_x - low_x, high_y - low_y, feet(2000.0))
+    scale = min((width - 2 * margin) / max(high_x - low_x, span * 0.05),
+                (height - 2 * margin - 18) / max(high_y - low_y, span * 0.05))
+    centre_x = (low_x + high_x) / 2.0
+    centre_y = (low_y + high_y) / 2.0
+    mid_x = left + width / 2.0
+    mid_y = top + 18 + (height - 18) / 2.0
+
+    def at(point):
+        return (mid_x + (point[0] - centre_x) * scale,
+                mid_y - (point[1] - centre_y) * scale)
+
+    risers = []
+    for group, points in pieces:
+        if group == "riser":
+            rise = points[-1][2] - points[0][2]
+            if abs(metres(rise)) >= 0.05:
+                risers.append((at(points[0]), rise, points[-1][2]))
+            continue
+        colour = SKETCH_RED if group == "tray" else SKETCH_MAGENTA
+        mapped = [at(point) for point in points]
+        for (x1, y1), (x2, y2) in zip(mapped, mapped[1:]):
+            if abs(x1 - x2) + abs(y1 - y2) > 0.2:
+                canvas.line(x1, y1, x2, y2, colour,
+                            3.2 if group == "tray" else 2.4)
+    marks = route.get("level_marks", [])
+    for (x, y), rise, top_z in risers:
+        canvas.circle(x, y, 7, (255, 255, 255), SKETCH_BLUE, 2.4)
+        target = _level_at(marks, top_z)
+        canvas.text(x + 6, y - 26, u"{} {}".format(
+            u"\u2191" if rise > 0 else u"\u2193",
+            target or u"{:.1f} m".format(metres(abs(rise)))), 12,
+            SKETCH_BLUE, True)
+    for point, colour, name in (
+            (pieces[0][1][0], SKETCH_GREEN, route.get("source_name", u"")),
+            (pieces[-1][1][-1], SKETCH_ORANGE,
+             route.get("destination_name", u""))):
+        x, y = at(point)
+        canvas.rect(x - 6, y - 6, 12, 12, colour, SKETCH_INK, 1.0)
+        anchor = "left" if x < mid_x else "right"
+        canvas.text(x + (2 if anchor == "left" else -2), y + 10, name, 12,
+                    SKETCH_INK, True, anchor)
+    # scale bar
+    metres_per_pixel = metres(1.0 / scale)
+    step = _nice_length(metres_per_pixel)
+    bar = step / metres_per_pixel
+    bx, by = left + 12, top + height - 14
+    canvas.line(bx, by, bx + bar, by, SKETCH_INK, 2.0)
+    canvas.line(bx, by - 5, bx, by + 1, SKETCH_INK, 2.0)
+    canvas.line(bx + bar, by - 5, bx + bar, by + 1, SKETCH_INK, 2.0)
+    canvas.text(bx + bar + 6, by - 9, u"{:g} m".format(step), 11, SKETCH_INK)
+
+
+def _level_at(marks, z):
+    """Name of the level whose floor is at or just below this height."""
+    found = None
+    for height, name in marks:
+        if height <= z + feet(50.0):
+            found = name
+    return found
+
+
+def _profile_segments(legs):
+    """[(kind, s0, z0, s1, z1, length)] with s along the cable (feet)."""
+    known = [leg for leg in legs if leg[0] in ("tray", "rise")]
+    level = known[0][2] if known else 0.0
+    along = 0.0
+    segments = []
+    for kind, length, z_from, z_to in legs:
+        if length <= EPSILON:
+            continue
+        if kind == "rise":
+            segments.append(["rise", along, z_from, along, z_to, length])
+            level = z_to
+            continue
+        if kind == "tray":
+            level = z_from
+        if (segments and segments[-1][0] == kind and kind != "rise"
+                and abs(segments[-1][2] - level) < 1e-6):
+            segments[-1][3] += length
+            segments[-1][5] += length
+        else:
+            segments.append([kind, along, level, along + length, level,
+                             length])
+        along += length
+    return segments, along
+
+
+def _sketch_profile(canvas, route, left, top, width, height):
+    canvas.rect(left, top, width, height, None, SKETCH_LIGHT)
+    canvas.text(left + 8, top + 6, u"PROFILE  (cable unrolled along its length)",
+                12, SKETCH_GREY, True)
+    segments, along = _profile_segments(route.get("leg_list", []))
+    if not segments:
+        canvas.text(left + width / 2.0, top + height / 2.0,
+                    u"no route legs", 12, SKETCH_GREY, False, "center")
+        return
+    marks = route.get("level_marks", [])
+    heights = [segment[2] for segment in segments] + \
+        [segment[4] for segment in segments]
+    low = min(heights + [mark[0] for mark in marks])
+    high = max(heights + [mark[0] for mark in marks])
+    if high - low < feet(3000.0):
+        middle = (high + low) / 2.0
+        low, high = middle - feet(1500.0), middle + feet(1500.0)
+    plot_left, plot_right = left + 70.0, left + width - 70.0
+    plot_top, plot_bottom = top + 40.0, top + height - 34.0
+    along = max(along, feet(100.0))
+
+    def x_of(s):
+        return plot_left + (plot_right - plot_left) * s / along
+
+    def y_of(z):
+        return plot_bottom - (plot_bottom - plot_top) * (z - low) / (high - low)
+
+    # each level as a band from its floor to the next floor, named inside
+    for index, (z, name) in enumerate(marks):
+        upper = marks[index + 1][0] if index + 1 < len(marks) else high
+        y_floor = min(y_of(max(z, low)), plot_bottom + 14)
+        y_top = max(y_of(min(upper, high)), plot_top - 14)
+        if y_floor - y_top < 4:
+            continue
+        canvas.rect(left + 1, y_top, width - 2, y_floor - y_top,
+                    (248, 250, 252) if index % 2 else (239, 244, 250), None)
+        if low <= z <= high:
+            canvas.line(left + 1, y_floor, left + width - 1, y_floor,
+                        SKETCH_LIGHT, 1.0, True)
+        # named at the top of its band: where its ceiling trays run
+        canvas.text(left + 8, y_top + 2 if y_floor - y_top > 30
+                    else y_floor - 15, name, 11, SKETCH_GREY, True)
+    for kind, s0, z0, s1, z1, length in segments:
+        colour = LEG_COLOURS.get(kind, SKETCH_INK)
+        x0, y0, x1, y1 = x_of(s0), y_of(z0), x_of(s1), y_of(z1)
+        canvas.line(x0, y0, x1, y1, colour, 3.2, kind == "gap")
+        label = u"{:.1f} m".format(metres(length))
+        if kind == "rise":
+            canvas.text(x0 + 7, (y0 + y1) / 2.0 - 8, u"{} {}".format(
+                u"\u2191" if z1 > z0 else u"\u2193", label), 12, colour, True)
+        elif x1 - x0 >= canvas.text_width(label, 11) + 6:
+            canvas.text((x0 + x1) / 2.0, y0 - 18, label, 11, colour, True,
+                        "center")
+    first, last = segments[0], segments[-1]
+    canvas.circle(x_of(first[1]), y_of(first[2]), 6, SKETCH_GREEN, SKETCH_INK,
+                  1.0)
+    canvas.circle(x_of(last[3]), y_of(last[4]), 6, SKETCH_ORANGE, SKETCH_INK,
+                  1.0)
+    canvas.text(plot_left, plot_bottom + 12, u"0 m", 10, SKETCH_GREY)
+    canvas.text(plot_right, plot_bottom + 12, u"{:.1f} m along".format(
+        metres(along)), 10, SKETCH_GREY, False, "right")
+
+
+def draw_route_sketch(canvas, route):
+    canvas.rect(0, 0, SKETCH_W, SKETCH_H, (255, 255, 255), None)
+    canvas.text(14, 10, u"{}  \u2192  {}".format(
+        route.get("source_name", u""), route.get("destination_name", u"")),
+        17, SKETCH_INK, True)
+    parts = [u"tray {:.2f}".format(metres(route.get("tray", 0.0)))]
+    if route.get("riser", 0.0) > EPSILON:
+        parts.append(u"level difference {:.2f}".format(
+            metres(route["riser"])))
+    parts.append(u"branch {:.2f}".format(metres(route.get("branch", 0.0))))
+    if route.get("drops", 0.0) > EPSILON:
+        parts.append(u"drops {:.2f}".format(metres(route["drops"])))
+    canvas.text(SKETCH_W - 14, 12, u"Cable {:.2f} m  =  {}".format(
+        metres(route.get("total", 0.0)), u" + ".join(parts)), 14,
+        SKETCH_BLUE, True, "right")
+    panel_top, panel_height = 44, SKETCH_H - 84
+    _sketch_plan(canvas, route, 10, panel_top, 470, panel_height)
+    _sketch_profile(canvas, route, 490, panel_top, SKETCH_W - 500,
+                    panel_height)
+    x = 14.0
+    y = SKETCH_H - 28
+    for colour, name, dashed in ((SKETCH_RED, u"Along the tray", False),
+                                 (SKETCH_MAGENTA, u"Branch from the tray",
+                                  False),
+                                 (SKETCH_BLUE, u"Level change (riser)", False),
+                                 (SKETCH_ORANGE, u"Gap - check", True)):
+        canvas.line(x, y + 8, x + 26, y + 8, colour, 3.2, dashed)
+        x += 32 + canvas.text(x + 32, y, name, 12, SKETCH_INK) + 22
+    canvas.rect(x, y + 2, 12, 12, SKETCH_GREEN, SKETCH_INK)
+    x += 18 + canvas.text(x + 18, y, u"Start", 12, SKETCH_INK) + 22
+    canvas.rect(x, y + 2, 12, 12, SKETCH_ORANGE, SKETCH_INK)
+    canvas.text(x + 18, y, u"End", 12, SKETCH_INK)
+    note = route.get("note") or u""
+    if u"CHECK" in note:
+        canvas.text(SKETCH_W - 14, y, u"CHECK - see the note", 12, SKETCH_RED,
+                    True, "right")
+
+
+def render_sketches(routes, folder):
+    """{index: png path} for the routes that could be drawn, and the first
+    problem met (or None)."""
+    found = {}
+    problem = None
+    for index, route in enumerate(routes):
+        if route is None:
+            continue
+        try:
+            canvas = SKETCH_CANVAS(SKETCH_W, SKETCH_H)
+            draw_route_sketch(canvas, route)
+            path = os.path.join(folder, "sketch{}.png".format(index + 1))
+            canvas.save(path)
+            found[index] = path
+        except Exception as error:
+            if problem is None:
+                problem = u"{}".format(error)
+            if not found and index >= 2:
+                break           # drawing does not work here at all
+    return found, problem
+
+
+SKETCH_SHEET = u"Route sketches"
+SKETCH_ROWS = 25                # rows (about 17 px each) one sketch takes
+
+
+def sketch_sheet(entries):
+    """entries: [(title, subtitle, png path)]. Returns the sheet and the
+    cell each entry starts at (for 'view' links)."""
+    rows = []
+    bold = set()
+    images = []
+    starts = []
+    for title, subtitle, png in entries:
+        bold.add(len(rows))
+        starts.append(u"'{}'!B{}".format(SKETCH_SHEET, len(rows) + 2))
+        rows.append((u"", title))
+        rows.append((u"", subtitle))
+        images.append((png, len(rows) + 1, 1, SKETCH_W, SKETCH_H))
+        rows.extend([()] * SKETCH_ROWS)
+    sheet = (SKETCH_SHEET,
+             (u"", u"Route sketches - click 'view' in the table to jump to "
+                   u"a route. Plan on the left, the cable unrolled against "
+                   u"the levels on the right."),
+             rows, (2, 170), bold,
+             {"images": images, "filter": False})
+    return sheet, starts
+
+
+def add_sketches(sheets, table_index, routes, link_column, titles):
+    """Draw a sketch per route, add the sketch sheet, and turn the
+    link column of the table into 'view' links. Returns (temp folder,
+    problem)."""
+    folder = tempfile.mkdtemp(prefix="cable_sketches_")
+    pictures, problem = render_sketches(routes, folder)
+    name, header, rows, widths, bold = sheets[table_index][:5]
+    extras = dict(sheets[table_index][5]) if len(sheets[table_index]) > 5 \
+        else {}
+    entries = []
+    order = []
+    for index in sorted(pictures):
+        route = routes[index]
+        entries.append((titles[index], u"Cable {:.2f} m:  {}".format(
+            metres(route["total"]), route.get("legs") or u""),
+            pictures[index]))
+        order.append(index)
+    links = {}
+    new_rows = []
+    if entries:
+        sheet, starts = sketch_sheet(entries)
+        sheets.append(sheet)
+        for index, start in zip(order, starts):
+            links[(index, link_column)] = start
+    for index, row in enumerate(rows):
+        row = list(row)
+        while len(row) <= link_column:
+            row.append(u"")
+        row[link_column] = u"view" if (index, link_column) in links else u""
+        new_rows.append(tuple(row))
+    extras["links"] = links
+    sheets[table_index] = (name, header, new_rows, widths, bold, extras)
+    return folder, problem
+
+
+def remove_folder(folder):
+    try:
+        shutil.rmtree(folder)
+    except Exception:
+        pass
+
+
+def write_routes_xlsx(path, routes):
+    """The routes table with a sketch of every route."""
+    header = tuple(EXPORT_HEADER) + (u"Sketch",)
+    rows = export_rows(routes)
+    widths = [22, 10, 26, 10, 12, 30, 24, 30, 9, 11, 13, 12, 11, 12, 50, 90,
+              8]
+    sheets = [(u"Cable routes", header, rows, widths, ())]
+    titles = [route_title(route) for route in routes]
+    folder, problem = add_sketches(sheets, 0, routes, len(header) - 1, titles)
+    try:
+        write_xlsx(path, sheets)
+    finally:
+        remove_folder(folder)
+    return problem
 
 
 # ----- PDF without any library --------------------------------------------------
@@ -4695,7 +5276,8 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         u"or isolator it feeds. No allowance added.".format(
             u" + vertical drops" if values.get("add_drops") else u""),
     ]
-    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 50, 22, 90)
+    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 50, 22, 90,
+              8)
     bold = set(index for index, node in enumerate(nodes)
                if node.kind != "isolator")
     sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
@@ -4705,10 +5287,23 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
                        [(node.name, node.parent.name, node.problem)
                         for node in missing], (40, 30, 90), ()))
     errors = []
+    folder = None
+    try:
+        folder, problem = add_sketches(
+            sheets, 0, [node.route for node in nodes], len(TREE_HEADER) - 1,
+            [u"{} \u2192 {}".format(node.parent.name, node.name)
+             if node.parent is not None else node.name for node in nodes])
+        if problem:
+            errors.append(u"Some route sketches could not be drawn: {}"
+                          .format(problem))
+    except Exception as error:
+        errors.append(u"Route sketches: {}".format(error))
     try:
         write_xlsx(path, sheets)
     except Exception as error:
         errors.append(u"Excel: {}".format(error))
+    if folder:
+        remove_folder(folder)
     try:
         write_tree_pdf(pdf_path, nodes, rows,
                        u"Distribution tree and cable lengths - {}".format(
