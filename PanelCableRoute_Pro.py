@@ -86,7 +86,7 @@ from System.Windows import (
 )
 from System.Windows.Controls import (
     Border, Button, CheckBox, ColumnDefinition, ComboBoxItem, Grid,
-    Orientation, StackPanel, TextBlock
+    ListBoxItem, Orientation, StackPanel, TextBlock
 )
 from System.Windows.Media import Color as MediaColor, SolidColorBrush
 from System.Windows.Media.Media3D import (
@@ -5398,16 +5398,44 @@ PREVIEW_XAML = u"""
               Padding="12,4" Margin="0,0,8,0"/>
       <Button x:Name="btnNext" DockPanel.Dock="Right" Content="Next &gt;"
               Padding="12,4" Margin="8,0,0,0"/>
-      <ComboBox x:Name="cbRoute" FontSize="14"/>
+      <TextBlock x:Name="tbTitle" FontSize="15" FontWeight="Bold"
+                 VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
     </DockPanel>
-    <Border Grid.Row="1" Background="White" BorderBrush="#CBD5E1"
-            BorderThickness="1">
-      <ScrollViewer HorizontalScrollBarVisibility="Auto"
-                    VerticalScrollBarVisibility="Auto">
-        <Image x:Name="imgSketch" Stretch="Uniform"
-               StretchDirection="DownOnly"/>
-      </ScrollViewer>
-    </Border>
+    <Grid Grid.Row="1">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="330"/>
+        <ColumnDefinition Width="10"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <DockPanel Grid.Column="0">
+        <StackPanel DockPanel.Dock="Top">
+          <TextBlock Text="Find a panel (part of the name, e.g. L05 or SMDB)"
+                     Foreground="#475569" Margin="0,0,0,4"/>
+          <TextBox x:Name="tbSearch" FontSize="13" Padding="4,3"/>
+          <WrapPanel Margin="0,6,0,0">
+            <CheckBox x:Name="cbOnlyCheck" Content="Only CHECK"
+                      Margin="0,0,12,4"
+                      ToolTip="Only the routes with something to check (gap, no busbar, long branch...)."/>
+            <CheckBox x:Name="cbOnlyBusbar" Content="Only busbar"
+                      Margin="0,0,12,4"
+                      ToolTip="Only the routes along the busbar."/>
+            <CheckBox x:Name="cbNoBusbar" Content="Not on busbar"
+                      Margin="0,0,0,4"
+                      ToolTip="Only the routes that do not use the busbar."/>
+          </WrapPanel>
+          <TextBlock x:Name="tbCount" Foreground="#64748B" Margin="0,2,0,4"/>
+        </StackPanel>
+        <ListBox x:Name="lbRoutes" FontSize="12"/>
+      </DockPanel>
+      <Border Grid.Column="2" Background="White" BorderBrush="#CBD5E1"
+              BorderThickness="1">
+        <ScrollViewer HorizontalScrollBarVisibility="Auto"
+                      VerticalScrollBarVisibility="Auto">
+          <Image x:Name="imgSketch" Stretch="Uniform"
+                 StretchDirection="DownOnly"/>
+        </ScrollViewer>
+      </Border>
+    </Grid>
     <DockPanel Grid.Row="2" Margin="0,10,0,0">
       <Button x:Name="btnCancel" DockPanel.Dock="Right" Content="Cancel"
               Padding="16,6" Margin="8,0,0,0"/>
@@ -5434,30 +5462,74 @@ class SketchPreview(forms.WPFWindow):
         if proceed_text:
             self.btnProceed.Content = proceed_text
             self.btnCancel.Content = u"Close"
-        for title, _, _ in entries:
-            item = ComboBoxItem()
-            item.Content = title
-            self.cbRoute.Items.Add(item)
+        self.visible = []           # entry indices shown in the list
+        self.current = None
         self.info = u"{} sketch(es).{}".format(
             len(entries), u"  " + note if note else u"")
         self.tbInfo.Text = self.info
-        self.cbRoute.SelectionChanged += self.on_pick
+        self.lbRoutes.SelectionChanged += self.on_pick
+        self.tbSearch.TextChanged += lambda sender, args: self.refresh()
+        for box in (self.cbOnlyCheck, self.cbOnlyBusbar, self.cbNoBusbar):
+            box.Click += lambda sender, args: self.refresh()
         self.btnPrevious.Click += lambda sender, args: self.step(-1)
         self.btnNext.Click += lambda sender, args: self.step(1)
         self.btnProceed.Click += self.on_proceed
         self.btnCancel.Click += self.on_cancel
-        self.cbRoute.SelectedIndex = 0
+        self.refresh()
+        try:
+            self.tbSearch.Focus()
+        except Exception:
+            pass
+
+    def refresh(self):
+        """Fill the list with the routes that pass the search and ticks."""
+        indices = preview_filter(
+            self.entries, self.tbSearch.Text or u"",
+            self.cbOnlyCheck.IsChecked == True,
+            self.cbOnlyBusbar.IsChecked == True,
+            self.cbNoBusbar.IsChecked == True)
+        self.visible = indices
+        self.lbRoutes.Items.Clear()
+        selected = 0
+        for position, index in enumerate(indices):
+            title, subtitle = self.entries[index][0], self.entries[index][1]
+            item = ListBoxItem()
+            item.Content = title
+            colour = None
+            if u"CHECK" in (subtitle or u""):
+                colour = (220, 38, 38)
+            elif u"busbar" in (subtitle or u""):
+                colour = (13, 148, 136)
+            if colour is not None:
+                item.Foreground = SolidColorBrush(MediaColor.FromRgb(*colour))
+            self.lbRoutes.Items.Add(item)
+            if index == self.current:
+                selected = position
+        self.tbCount.Text = u"{} of {} shown".format(len(indices),
+                                                    len(self.entries))
+        if indices:
+            self.lbRoutes.SelectedIndex = selected
+        else:
+            self.imgSketch.Source = None
+            self.tbTitle.Text = u"No route matches"
 
     def step(self, offset):
-        count = self.cbRoute.Items.Count
+        count = self.lbRoutes.Items.Count
         if count:
-            self.cbRoute.SelectedIndex = (self.cbRoute.SelectedIndex
-                                          + offset) % count
+            self.lbRoutes.SelectedIndex = (self.lbRoutes.SelectedIndex
+                                           + offset) % count
+            try:
+                self.lbRoutes.ScrollIntoView(self.lbRoutes.SelectedItem)
+            except Exception:
+                pass
 
     def on_pick(self, sender, args):
-        index = self.cbRoute.SelectedIndex
-        if index < 0:
+        position = self.lbRoutes.SelectedIndex
+        if position < 0 or position >= len(self.visible):
             return
+        index = self.visible[position]
+        self.current = index
+        self.tbTitle.Text = self.entries[index][0]
         subtitle = self.entries[index][1]
         self.tbInfo.Text = self.info + (u"\n" + subtitle if subtitle
                                         else u"")
@@ -5481,6 +5553,28 @@ class SketchPreview(forms.WPFWindow):
 
 class SketchesCancelled(Exception):
     pass
+
+
+def preview_filter(entries, search, only_check, only_busbar, no_busbar):
+    """Indices of the entries (title, subtitle, ...) to list: every word of
+    the search in the title, and the ticked filters."""
+    words = [word.lower() for word in (search or u"").split()]
+    found = []
+    for index, entry in enumerate(entries):
+        title = (entry[0] or u"").lower()
+        subtitle = entry[1] or u""
+        if any(word not in title for word in words):
+            continue
+        if only_check and u"CHECK" not in subtitle:
+            continue
+        on_busbar = u"busbar" in subtitle and u"no busbar path" not in \
+            subtitle
+        if only_busbar and not on_busbar:
+            continue
+        if no_busbar and on_busbar:
+            continue
+        found.append(index)
+    return found
 
 
 def preview_sketches(entries, note=u"", proceed_text=None):
