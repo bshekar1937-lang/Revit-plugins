@@ -543,8 +543,12 @@ class RouteNetwork(object):
         options = self._tray_options(point, band, False)
         attach = "tray"
         if not options:
-            options = self._tray_options(point, None, False)
-            attach = "estimate"
+            # No tray on this level: the trays transfer on another level
+            # (usually the one below). Follow that tray to the point nearest
+            # the equipment, run under the slab to it, then rise / drop.
+            options = self._transfer_options(point, band)
+            attach = "transfer"
+        transfer = bool(options) and attach == "transfer"
         if not options:
             options = self._tray_options(point, None, True)
             attach = "estimate"
@@ -555,8 +559,14 @@ class RouteNetwork(object):
             attach = "estimate"
         if found_detail:
             attach = "backup"
-        reach = nearest + feet(BRANCH_SLACK_MM)
-        options = [option for option in options if option[1] <= reach]
+        if transfer:
+            # nearest by plan + vertical, so the nearest level wins
+            reach = min(option[0] for option in options) \
+                + feet(BRANCH_SLACK_MM)
+            options = [option for option in options if option[0] <= reach]
+        else:
+            reach = nearest + feet(BRANCH_SLACK_MM)
+            options = [option for option in options if option[1] <= reach]
         options.sort(key=lambda item: item[0])
         for _, plan, tray_index, t, tray_point in options[:6]:
             self._drop_to_tray(node, point, tray_index, t, tray_point, plan,
@@ -585,6 +595,32 @@ class RouteNetwork(object):
                 options.append((plan + abs(tray_point[2] - point[2]), plan,
                                 tray_index, t, tray_point))
             if options:
+                return options
+        return []
+
+    def _transfer_options(self, point, band):
+        """Trays on other levels near the equipment, any level, scored by
+        plan branch + vertical distance (the nearest level wins)."""
+        for radius_mm in (20000.0, 60000.0, None):
+            if radius_mm is None:
+                indices = [index for index, segment in enumerate(self.segments)
+                           if segment["kind"] == "tray"]
+            else:
+                indices = self.segments_near(point, feet(radius_mm), "tray")
+            options = []
+            for tray_index in indices:
+                tray = self.segments[tray_index]
+                if self.is_vertical(tray):
+                    continue
+                t = self.plan_parameter(tray, point, point[2])
+                tray_point = lerp(tray["a"], tray["b"], t)
+                if band is not None and in_band(tray_point[2], band):
+                    continue
+                plan = branch_length(tray, tray_point, point)[0]
+                options.append((plan + abs(tray_point[2] - point[2]), plan,
+                                tray_index, t, tray_point))
+            if options:
+                options.sort(key=lambda item: item[0])
                 return options
         return []
 
@@ -642,13 +678,14 @@ class RouteNetwork(object):
         plan, corner = branch_length(self.segments[tray_index], tray_point,
                                      point)
         vertical = abs(tray_point[2] - point[2])
+        cross_level = band is not None and not in_band(tray_point[2], band)
         self.add_edge(node, tray_node, plan + vertical, "drop", -1,
                       [point, (point[0], point[1], tray_point[2]), corner,
                        tray_point],
                       attach=attach, plan=plan, vertical=vertical,
-                      cross_level=(band is not None
-                                   and not in_band(tray_point[2], band)),
-                      weight=plan * BRANCH_WEIGHT + vertical
+                      cross_level=cross_level,
+                      weight=plan * BRANCH_WEIGHT
+                      + vertical * (BRANCH_WEIGHT if cross_level else 1.0)
                       + (BACKUP_WEIGHT if attach == "backup" else 0.0))
 
     def _space_band(self, space):
@@ -838,18 +875,41 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
                 points.append(point)
         group = ("branch" if edge["kind"] in ("drop", "detail", "link")
                  else "riser" if edge["kind"] == "riser" else "tray")
-        if pieces and pieces[-1][0] == group:
-            pieces[-1][1].extend(edge["points"][1:])
+        if edge.get("cross_level"):
+            # the run under the slab is drawn on the tray's level, the rise
+            # through the slab is vertical
+            parts = []
+            edge_points = edge["points"]
+            for a, b in zip(edge_points, edge_points[1:]):
+                part = ("riser" if plan_distance(a, b) < 1e-6
+                        and abs(a[2] - b[2]) > 1e-6 else "branch")
+                if parts and parts[-1][0] == part:
+                    parts[-1][1].append(b)
+                else:
+                    parts.append((part, [a, b]))
         else:
-            pieces.append((group, list(edge["points"])))
+            parts = [(group, list(edge["points"]))]
+        for part, part_points in parts:
+            if pieces and pieces[-1][0] == part:
+                pieces[-1][1].extend(part_points[1:])
+            else:
+                pieces.append((part, list(part_points)))
     estimated = any(edge.get("attach") == "estimate"
                     for edge in (first, last))
     backup = any(edge.get("attach") == "backup" for edge in (first, last))
+    transfers = []      # (end, equipment height above the tray it uses)
+    if first.get("cross_level"):
+        transfers.append(("source", first["points"][0][2]
+                          - first["points"][-1][2]))
+    if last.get("cross_level") and (last is not first or len(edges) > 1):
+        transfers.append(("destination", last["points"][-1][2]
+                          - last["points"][0][2]))
     return {
         "tray": tray, "riser": riser, "branch": branch, "drops": drops,
         "gap": gap, "detail": detail,
         "total": tray + riser + branch + drops, "points": points,
         "pieces": pieces, "estimated": estimated, "backup": backup,
+        "transfers": transfers,
     }
 
 
@@ -971,6 +1031,8 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
                          for group, points in reversed(second["pieces"])])
     result["estimated"] = first["estimated"] or second["estimated"]
     result["backup"] = first.get("backup") or second.get("backup")
+    result["transfers"] = list(first.get("transfers", [])) + [
+        ("destination", rise) for _, rise in second.get("transfers", [])]
     return result
 
 
@@ -1645,6 +1707,12 @@ def make_route(source, destination, circuit, measurement, joins):
             " and ".join(name for name, how in
                          (("source", joins[0]), ("destination", joins[1]))
                          if how == "estimate") or "an end"))
+    for end, rise in measurement.get("transfers", ()):
+        notes.append(u"{}: no tray on its level - follows the tray on the "
+                     u"level {} and {} {:.2f} m to it".format(
+                         end, u"below" if rise > 0 else u"above",
+                         u"rises" if rise > 0 else u"drops",
+                         metres(abs(rise))))
     if measurement.get("backup"):
         notes.append("CHECK - the detail line drawn to it reaches no tray: "
                      "measured as a branch from the nearest tray instead")
