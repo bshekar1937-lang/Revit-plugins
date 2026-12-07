@@ -109,7 +109,8 @@ EPSILON = 1e-9
 PLAN_VIEW_TYPES = ("FloorPlan", "CeilingPlan", "EngineeringPlan")
 ROUTE_STYLE_NAME = "Auto Cable Route - Red"       # along the trays
 BRANCH_STYLE_NAME = "Auto Cable Branch"           # tray to equipment
-TOOL_STYLE_NAMES = (ROUTE_STYLE_NAME, BRANCH_STYLE_NAME)
+BUSBAR_STYLE_NAME = "Auto Cable Busbar"           # along the busbar
+TOOL_STYLE_NAMES = (ROUTE_STYLE_NAME, BRANCH_STYLE_NAME, BUSBAR_STYLE_NAME)
 ANY_STYLE = "<Any line style>"
 # A tray up to this height above the equipment connector, though past the
 # next level's height, feeds it from the top (its own ceiling).
@@ -143,10 +144,11 @@ NOT_CABLE_SHAFT_WORDS = ("hvac", "lift", "duct", "plumb", "drain", "garbage",
 
 # Cable tray types / fittings with these words in the family or type name are
 # busbar (bus duct) runs, not cable trays. Short words match whole words only.
-DEFAULT_BUSBAR_WORDS = ("BB, BUD, busbar, bus bar, bus duct, busduct, busway, "
-                        "BBT")
+# (busbars here: cable trays with Service Type "BUD", e.g. BUD 200x225)
+DEFAULT_BUSBAR_WORDS = "BUD, busbar, bus bar, bus duct, busduct, busway, BBT"
 # word lists saved by earlier versions: brought up to date when loaded
-OLD_BUSBAR_WORDS = ("BUD, busbar, bus bar, bus duct, busduct, busway, BBT",)
+OLD_BUSBAR_WORDS = ("BB, BUD, busbar, bus bar, bus duct, busduct, busway, "
+                    "BBT",)
 # A board is fed off the busbar (tap-off box) only if it is this close to it;
 # further away, no busbar joins it and the feeder runs on the cable trays.
 BUSBAR_TAP_MM = 5000.0
@@ -3100,7 +3102,7 @@ SETUP_XAML = """
                        IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"/>
             <TextBox x:Name="tbBusbarWords" Margin="20,0,0,0"
                      IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"
-                     ToolTip="Cable tray types and fittings whose family or type name has one of these words are busbar, e.g. BUD-200x225. Words of 4 letters or less match whole words only."/>
+                     ToolTip="Cable trays whose Service Type (or type name, comments, mark) has one of these words are busbar, e.g. Service Type BUD. Fittings joined to them are busbar too. Words of 4 letters or less match whole words only."/>
             <CheckBox x:Name="cbDrops" Margin="0,12,0,0"
                       Content="Also add the vertical drop from tray to each panel / equipment"
                       ToolTip="Off: vertical length is added only for the level difference when the destination is on another level. On: the drop from tray height down to the panel / equipment connector is added at both ends too."/>
@@ -4222,6 +4224,7 @@ def draw_routes(routes, bands, branch_only):
         styles = {
             "tray": get_line_style(ROUTE_STYLE_NAME, (255, 0, 0), 6),
             "branch": get_line_style(BRANCH_STYLE_NAME, (255, 0, 255), 5),
+            "busbar": get_line_style(BUSBAR_STYLE_NAME, (13, 148, 136), 7),
         }
         plans = PlanViews()
         jobs = []           # (route, group, view, points)
@@ -4258,8 +4261,7 @@ def draw_routes(routes, bands, branch_only):
                     detail = doc.Create.NewDetailCurve(
                         target_view,
                         Line.CreateBound(cleaned[index], cleaned[index + 1]))
-                    detail.LineStyle = styles["tray" if group == "busbar"
-                                              else group]
+                    detail.LineStyle = styles[group]
                     summary["created"] += 1
                     if group == "branch":
                         summary["branches"] += 1
@@ -5029,8 +5031,8 @@ def _make_sketch_view(base, name, route, pieces, styles, solid, note_type,
             try:
                 detail = doc.Create.NewDetailCurve(
                     sketch_view, Line.CreateBound(first, second))
-                detail.LineStyle = styles["tray" if group in ("tray",
-                                                              "busbar")
+                detail.LineStyle = styles[group if group in ("tray",
+                                                             "busbar")
                                           else "branch"]
             except Exception:
                 continue
@@ -5080,6 +5082,8 @@ def export_plan_images(routes, bands, folder, progress=None):
                 "tray": get_line_style(ROUTE_STYLE_NAME, (255, 0, 0), 6),
                 "branch": get_line_style(BRANCH_STYLE_NAME, (255, 0, 255),
                                          5),
+                "busbar": get_line_style(BUSBAR_STYLE_NAME, (13, 148, 136),
+                                         7),
                 "riser": get_line_style(u"Auto Cable Riser", (37, 99, 235),
                                         5),
             }
