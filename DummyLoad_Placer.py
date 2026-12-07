@@ -38,10 +38,14 @@ __doc__ = (
 #        2. else the DB standing inside / on the outline of the room.
 #      ("one load per DB" when a room has several; or <No circuit> / a
 #      fixed panel.) The preview shows "(by Location)" / "(by position)".
-#   6. REMOVE BULK LOADS - on every DB that receives a dummy load, spare
-#      circuits whose Load Name contains the keyword (default "Bulk Load")
-#      are removed from the panel schedule, and bulk-load families
-#      circuited to it are deleted. You confirm the list first.
+#   6. REPLACE BULK LOADS - spare circuits whose Load Name contains the
+#      keyword (default "Bulk Load") and bulk-load families are removed
+#      from a DB only once its dummy load is CONNECTED (a full DB gets its
+#      bulk load removed first and the connection retried - kept only if
+#      it works). A DB whose dummy cannot connect keeps its bulk load.
+#      Phase: the DB's distribution system decides (1-phase / 3-phase);
+#      if Revit still refuses, the load is swapped 1PH <-> 3PH and retried.
+#      The log lists the bulk-load result per DB.
 #   7. PREVIEW - live 3D view cut to the ticked levels (DBs blue, bulk loads
 #      red), summary tiles and tables. After placing, a result window shows
 #      the new loads (green = connected, orange = not): KEEP or UNDO ALL.
@@ -264,7 +268,7 @@ def guess_three_phase(labels):
 
 
 PHASE_RULES = (
-    "By the DB: TPN board = 3-phase, SPN board = single-phase",
+    "By the DB: 3-phase board (TPN) = 3-phase, single-phase (SPN) = 1-phase",
     "By the room name (words below)",
 )
 PHASE_BY_DB, PHASE_BY_ROOM = range(2)
@@ -275,28 +279,30 @@ _db_phase_cache = {}
 
 def db_phase(panel):
     """3 or 1 for a DB, None if unknown:
-    1. TPN / SPN (or 3PH / 1PH...) in its family or type name;
-    2. else the phase of its distribution system."""
+    1. the phase of its DISTRIBUTION SYSTEM - this is what Revit checks
+       when it connects a circuit, so it wins over the name;
+    2. else TPN / SPN (or 3PH / 1PH...) in its family or type name."""
     if panel is None:
         return None
     key = element_id_value(panel.Id)
     if key in _db_phase_cache:
         return _db_phase_cache[key]
     phase = None
-    name = normalise(family_and_type(panel))
-    if DB_HINT_3.search(name):
-        phase = 3
-    elif DB_HINT_1.search(name):
-        phase = 1
-    else:
-        try:
-            parameter = panel.get_Parameter(
-                DB.BuiltInParameter.RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
-            system = doc.GetElement(parameter.AsElementId())
+    try:
+        parameter = panel.get_Parameter(
+            DB.BuiltInParameter.RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
+        system = doc.GetElement(parameter.AsElementId())
+        if system is not None:
             phase = 3 if system.ElectricalPhase == \
                 ElectricalPhase.ThreePhase else 1
-        except Exception:
-            phase = None
+    except Exception:
+        phase = None
+    if phase is None:
+        name = normalise(family_and_type(panel))
+        if DB_HINT_3.search(name):
+            phase = 3
+        elif DB_HINT_1.search(name):
+            phase = 1
     _db_phase_cache[key] = phase
     return phase
 
@@ -334,7 +340,7 @@ def phase_label(target, values):
     label = u"3PH" if three else u"1PH"
     if values.get("phase_rule", PHASE_BY_DB) == PHASE_BY_DB and \
             target.panel is not None and db_phase(target.panel) is not None:
-        return label + (u" (TPN)" if three else u" (SPN)")
+        return label + (u" (3-ph DB)" if three else u" (1-ph DB)")
     return label
 
 
@@ -821,14 +827,14 @@ def nearest_panel_text(area, panels):
     best = None
     for panel in panels:
         point = element_point(panel)
-        if point is None:
-            continue
+        if point is None or not same_floor(panel, area):
+            continue                    # only DBs of the room's own floor
         plan = DB.XYZ(point.X, point.Y, 0).DistanceTo(
             DB.XYZ(centre.X, centre.Y, 0))
         if best is None or plan < best[0]:
             best = (plan, panel, point.Z - floor)
     if best is None:
-        return u"no DB in this room"
+        return u"no DB on this floor (check 'DB name starts with')"
     to_m = 0.3048
     return u"no DB in this room (nearest {} {:.1f} m away, {:+.1f} m)".format(
         panel_label(best[1]), best[0] * to_m, best[2] * to_m)
@@ -2765,18 +2771,86 @@ def create_circuit(instance, panel):
     system = ElectricalSystem.Create(doc, ids, ElectricalSystemType.PowerCircuit)
     if system is None:
         raise Exception("the dummy family has no power connector")
-    system.SelectPanel(panel)
+    try:
+        system.SelectPanel(panel)
+    except Exception:
+        try:
+            doc.Delete(system.Id)      # never leave a circuit without DB
+        except Exception:
+            pass
+        raise
     return system
 
 
-def place_loads(targets, values, bulk):
+def other_symbol(instance, values):
+    """The other dummy type (1PH <-> 3PH), None if there is none."""
+    one, three = values["symbol"], values.get("symbol3")
+    if three is None:
+        return None
+    current = element_id_value(instance.GetTypeId())
+    if current == element_id_value(three.Id):
+        return one
+    if current == element_id_value(one.Id):
+        return three
+    return None
+
+
+def connect(target, values, offset):
+    """Circuit the dummy load to its DB. If Revit refuses (e.g. 'The panel
+    and circuit do not match' - 3-phase load on a 1-phase board), swap to
+    the other dummy type and try again; if that fails too, swap back."""
+    try:
+        create_circuit(target.instance, target.panel)
+        return True
+    except Exception as error:
+        first_error = str(error)
+    swap = other_symbol(target.instance, values)
+    if swap is None:
+        target.circuit_error = first_error
+        return False
+    original = target.instance.GetTypeId()
+    try:
+        target.instance.ChangeTypeId(swap.Id)
+        doc.Regenerate()
+        restore_instance(target, values, offset)
+        create_circuit(target.instance, target.panel)
+        target.phase = u"3PH" if values.get("symbol3") is not None and \
+            swap.Id == values["symbol3"].Id else u"1PH"
+        target.phase += u" (swapped)"
+        return True
+    except Exception:
+        try:
+            target.instance.ChangeTypeId(original)
+            doc.Regenerate()
+            restore_instance(target, values, offset)
+        except Exception:
+            pass
+        target.circuit_error = first_error
+        return False
+
+
+def restore_instance(target, values, offset):
+    """After a type change: height, load, mark and comments again."""
+    fix_elevation(target.instance, target.level, offset)
+    if values["load_param"] and target.load is not None:
+        set_load(target.instance, values["load_param"], target.load)
+    if target.mark:
+        set_text(target.instance, DB.BuiltInParameter.ALL_MODEL_MARK,
+                 target.mark)
+    if values["comments"]:
+        set_text(target.instance,
+                 DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS,
+                 format_comment(values["comments"], target))
+
+
+def place_loads(targets, values, plan):
     """Remove bulk loads and place the dummy loads (transaction 1), then
     circuit them (transaction 2) - a circuit problem can never undo the
     placement. Runs inside the caller's TransactionGroup."""
     offset = mm_to_internal(values["offset_mm"])
     report = {"failed": [], "offset": 0, "load": [], "warnings": 0,
               "removed": 0, "remove_error": "", "errors": [],
-              "blocked": []}
+              "blocked": [], "bulk_by_db": {}}
 
     # ---- 1. dummy loads in (nothing else, so nothing can undo it) ----------
     transaction, swallower = safe_transaction("Place dummy loads")
@@ -2842,38 +2916,12 @@ def place_loads(targets, values, bulk):
             target.place_error = "deleted by Revit while fixing an error"
             report["failed"].append(target.place_error)
 
-    # ---- 2. bulk loads out (own transaction) -------------------------------
-    if bulk:
-        bulk, blocked = borrow([b for b in bulk])
-        if blocked:
-            report["blocked"].extend(blocked)
-        if bulk:
-            transaction, swallower = safe_transaction("Remove bulk loads")
-            transaction.Start()
-            try:
-                report["removed"], problems = remove_bulk_loads(bulk)
-                if problems:
-                    report["remove_error"] = u"; ".join(problems[:3])
-                status = transaction.Commit()
-            except Exception as error:
-                if transaction.GetStatus() == DB.TransactionStatus.Started:
-                    transaction.RollBack()
-                report["remove_error"] = str(error)
-                status = None
-            report["warnings"] += swallower.count
-            report["errors"].extend(swallower.errors)
-            if status != DB.TransactionStatus.Committed:
-                report["removed"] = 0
-                report["remove_error"] = report["remove_error"] or \
-                    u"Revit rolled the removal back: " + u"; ".join(
-                        swallower.errors[:3])
-
-    # ---- 3. circuits ------------------------------------------------------
+    # ---- 2. connect, then replace the bulk loads ---------------------------
     to_circuit = [t for t in targets
                   if t.instance is not None and t.panel is not None]
     panels = dict((element_id_value(t.panel.Id), t.panel)
                   for t in to_circuit)
-    _, blocked = borrow(list(panels.values()))
+    editable, blocked = borrow(list(panels.values()))
     if blocked:
         report["blocked"].extend(blocked)
         reasons = dict((element_id_value(e.Id), why) for e, why in blocked)
@@ -2883,17 +2931,69 @@ def place_loads(targets, values, bulk):
                 target.circuit_error = u"DB is not editable: " + why
         to_circuit = [t for t in to_circuit
                       if element_id_value(t.panel.Id) not in reasons]
+    # bulk loads per DB (only DBs we may edit)
+    bulk_by_db = {}
+    for key, (panel, items) in (plan or {}).items():
+        if items and key in panels:
+            items, item_blocked = borrow(list(items))
+            if item_blocked:
+                report["blocked"].extend(item_blocked)
+            if items:
+                bulk_by_db[key] = items
     if not to_circuit:
         return report
-    transaction, swallower = safe_transaction("Circuit dummy loads")
+
+    transaction, swallower = safe_transaction("Connect dummy loads")
     transaction.Start()
     try:
+        # a) connect (with 1PH <-> 3PH retry)
         for target in to_circuit:
+            target.circuited = connect(target, values, offset)
+        # b) a DB that refused for another reason (e.g. no free way):
+        #    remove its bulk loads and retry - kept only if it then works.
+        for target in to_circuit:
+            key = element_id_value(target.panel.Id)
+            if target.circuited or key not in bulk_by_db:
+                continue
+            sub = DB.SubTransaction(doc)
+            sub.Start()
             try:
-                create_circuit(target.instance, target.panel)
-                target.circuited = True
+                removed, problems = remove_bulk_loads(bulk_by_db[key])
+                doc.Regenerate()
+                if connect(target, values, offset):
+                    sub.Commit()
+                    target.circuited = True
+                    report["bulk_by_db"][key] = (
+                        target.panel, u"removed {} (freed a way)".format(
+                            removed))
+                    del bulk_by_db[key]
+                else:
+                    sub.RollBack()
+            except Exception:
+                if sub.GetStatus() == DB.TransactionStatus.Started:
+                    sub.RollBack()
+        # c) replace the bulk loads on every DB whose dummy is connected
+        connected = set(element_id_value(t.panel.Id)
+                        for t in to_circuit if t.circuited)
+        for key, items in list(bulk_by_db.items()):
+            panel = panels[key]
+            if key not in connected:
+                report["bulk_by_db"][key] = (
+                    panel, u"KEPT - dummy load not connected")
+                continue
+            try:
+                removed, problems = remove_bulk_loads(items)
+                report["removed"] += removed
+                report["bulk_by_db"][key] = (
+                    panel, u"removed {}".format(removed) + (
+                        u" - " + u"; ".join(problems[:2])
+                        if problems else u""))
+                if problems:
+                    report["remove_error"] = u"; ".join(problems[:3])
             except Exception as error:
-                target.circuit_error = str(error)
+                report["bulk_by_db"][key] = (
+                    panel, u"NOT removed: {}".format(error))
+                report["remove_error"] = str(error)
         status = transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
@@ -2906,6 +3006,10 @@ def place_loads(targets, values, bulk):
             if target.circuited:
                 target.circuited = False
                 target.circuit_error = "circuit rolled back by Revit"
+        report["removed"] = 0
+        report["bulk_by_db"] = {}
+        report["remove_error"] = u"Revit rolled the connection back: " + \
+            u"; ".join(swallower.errors[:3])
     return report
 
 
@@ -2936,6 +3040,14 @@ def write_log(targets, values, report):
         output.print_table(table_data=rows, columns=[
             "Level", "Room", "Short", "Load", "Phase", "Dummy load",
             "Result"])
+        if report.get("bulk_by_db"):
+            output.print_md(u"### Bulk loads per DB")
+            output.print_table(
+                table_data=[[panel_label(panel), output.linkify(panel.Id),
+                             state] for panel, state in sorted(
+                    report["bulk_by_db"].values(),
+                    key=lambda item: panel_label(item[0]))],
+                columns=["DB", "Id", "Bulk load"])
         if report["errors"]:
             output.print_md(u"**Revit errors resolved:** " +
                             u"; ".join(sorted(set(report["errors"]))[:10]))
@@ -3127,6 +3239,15 @@ def build_summary(targets, values, report):
             sum(loaded) / 1000.0))
     if values["remove_bulk"]:
         lines.append("Bulk loads removed: {}.".format(report["removed"]))
+        kept = [1 for _, state in report.get("bulk_by_db", {}).values()
+                if state.startswith(u"KEPT")]
+        if kept:
+            lines.append("{} DB(s) kept their bulk load because the dummy "
+                         "load could not be connected.".format(len(kept)))
+    swapped = len([t for t in placed if u"swapped" in (t.phase or u"")])
+    if swapped:
+        lines.append("{} load(s) switched 1PH/3PH to match their DB.".format(
+            swapped))
     if report.get("blocked"):
         names = sorted(set(u"{} ({})".format(
             panel_label(e.BaseEquipment) if isinstance(e, ElectricalSystem)
@@ -3210,7 +3331,8 @@ def main():
     plan = bulk_plan(targets, values)
     bulk = bulk_elements(plan)
     if bulk:
-        lines = ["{} bulk load(s) will be REMOVED from {} DB(s):".format(
+        lines = ["{} bulk load(s) will be REPLACED on {} DB(s) - each is "
+                 "removed only when the dummy load connects to that DB:".format(
             len(bulk), len([1 for _, items in plan.values() if items]))]
         for panel, items in plan.values():
             if items:
@@ -3230,7 +3352,7 @@ def main():
     group = DB.TransactionGroup(doc, "Place dummy loads")
     group.Start()
     try:
-        report = place_loads(targets, values, bulk)
+        report = place_loads(targets, values, plan)
     except Exception:
         if group.GetStatus() == DB.TransactionStatus.Started:
             group.RollBack()
