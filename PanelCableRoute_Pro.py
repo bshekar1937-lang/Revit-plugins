@@ -138,6 +138,13 @@ SHAFT_WORDS = ("shaft", "riser")
 NOT_CABLE_SHAFT_WORDS = ("hvac", "lift", "duct", "plumb", "drain", "garbage",
                          "linen", "smoke", "exhaust", "kitchen")
 
+# Cable tray types / fittings with these words in the family or type name are
+# busbar (bus duct) runs, not cable trays. Short words match whole words only.
+DEFAULT_BUSBAR_WORDS = "BUD, busbar, bus bar, bus duct, busduct, busway, BBT"
+# A board is fed off the busbar (tap-off box) only if it is this close to it;
+# further away, no busbar joins it and the feeder runs on the cable trays.
+BUSBAR_TAP_MM = 5000.0
+
 DEFAULT_SETTINGS = {
     "dest_feeds": "1",          # panels / boards fed by the source panel
     "dest_equipment": "1",      # mechanical, specialty, generic equipment
@@ -153,6 +160,8 @@ DEFAULT_SETTINGS = {
     "add_drops": "0",           # vertical tray-to-equipment drops, same level
     "branch_only": "0",         # draw only the branch lines, not the tray run
     "tree_view": "1",           # distribution tree: also a drafting view
+    "busbar": "1",              # MDB -> board feeders follow the busbar
+    "busbar_words": DEFAULT_BUSBAR_WORDS,
 }
 
 
@@ -294,6 +303,9 @@ class RouteNetwork(object):
         self.gap_length = 0.0
         self.component_count = 0
         self.shaft_count = 0
+        # a busbar is tapped straight off its vertical riser; cable never
+        # branches off a vertical riser tray
+        self.branch_from_vertical = False
 
     # ----- nodes and edges ---------------------------------------------------
     def _bucket(self, point, space, offset=(0, 0, 0)):
@@ -546,7 +558,7 @@ class RouteNetwork(object):
         # Vertical riser trays are for going between levels, never for a
         # branch: they always reach the equipment's height, so they would
         # otherwise win every time and pull every route to the riser.
-        options = self._tray_options(point, band, False)
+        options = self._tray_options(point, band, self.branch_from_vertical)
         attach = "tray"
         if not options:
             # No tray on this level: the trays transfer on another level
@@ -1462,11 +1474,54 @@ def curve_pieces(curve):
             for index in range(len(points) - 1)]
 
 
-def build_network(values, detail_lines, bands):
-    network = RouteNetwork(values["tolerance"])
-    network.tray_elements = {}
+def busbar_matcher(words_text):
+    """A test 'is this name a busbar' from the comma-separated words."""
+    patterns = []
+    for word in re.split(r"[,;]", words_text or ""):
+        word = word.strip().lower()
+        if not word:
+            continue
+        text = r"[\s_\-]*".join(re.escape(part) for part in word.split())
+        if len(word) <= 4:
+            text = r"(?<![a-z])" + text + r"(?![a-z])"
+        patterns.append(text)
+    if not patterns:
+        return lambda name: False
+    pattern = re.compile(u"|".join(patterns), re.IGNORECASE)
+    return lambda name: bool(name) and pattern.search(name) is not None
 
+
+def element_type_names(element):
+    """Family name, type name and 'family : type' of an element's type."""
+    names = []
+    symbol = get_symbol(element)
+    for getter in (lambda: symbol.FamilyName, lambda: symbol.Name,
+                   lambda: symbol.Family.Name,
+                   lambda: family_type_name(element)):
+        try:
+            name = getter()
+        except Exception:
+            name = None
+        if name:
+            names.append(name)
+    return names
+
+
+def is_busbar(element, matcher):
+    return any(matcher(name) for name in element_type_names(element))
+
+
+def busbar_settings(values):
+    """(use the busbar for MDB feeders, name test)."""
+    return (bool(values.get("busbar", False)),
+            busbar_matcher(values.get("busbar_words", DEFAULT_BUSBAR_WORDS)))
+
+
+def add_trays_and_fittings(network, keep):
+    """Cable trays and their fittings for which keep(element) is True."""
     for tray in collect_trays():
+        if not keep(tray):
+            continue
         try:
             curve = tray.Location.Curve
             start = to_tuple(curve.GetEndPoint(0))
@@ -1479,6 +1534,8 @@ def build_network(values, detail_lines, bands):
         network.tray_elements[tray_id] = (tray, start, end)
 
     for fitting in collect_fittings():
+        if not keep(fitting):
+            continue
         points = []
         for connector in get_connectors(fitting):
             try:
@@ -1492,6 +1549,43 @@ def build_network(values, detail_lines, bands):
         except Exception:
             corner = None
         network.add_fitting(element_id_value(fitting.Id), points, corner)
+
+
+def build_busbar_network(values, bands):
+    """Only the busbar (bus duct) runs: the horizontal busbars, their
+    fittings and the vertical busbar risers. Boards are tapped straight off
+    the busbar, the riser included."""
+    use_busbar, matcher = busbar_settings(values)
+    network = RouteNetwork(values["tolerance"])
+    network.tray_elements = {}
+    network.branch_from_vertical = True
+    network.is_busbar = True
+    add_trays_and_fittings(network, lambda element: is_busbar(element,
+                                                              matcher))
+    level_bands = list(bands.band.values())
+    stacks = vertical_tray_stacks(network)
+    network.riser_tray_count = len(stacks)
+    for key, stack in stacks.items():
+        half = max(stack["half"], feet(150.0))
+        box = ((stack["x"] - half, stack["y"] - half),
+               (stack["x"] + half, stack["y"] + half))
+        network.add_shaft(("busbar riser", key), box, level_bands,
+                          values["shaft_reach"],
+                          (stack["low"] - feet(1500.0),
+                           stack["high"] + feet(1500.0)), modelled=True)
+    return network
+
+
+def build_network(values, detail_lines, bands):
+    network = RouteNetwork(values["tolerance"])
+    network.tray_elements = {}
+    use_busbar, matcher = busbar_settings(values)
+    if use_busbar:
+        # cables never run inside a busbar
+        add_trays_and_fittings(network,
+                               lambda element: not is_busbar(element, matcher))
+    else:
+        add_trays_and_fittings(network, lambda element: True)
 
     style = values["detail_style"]
     for item in detail_lines:
@@ -1822,8 +1916,11 @@ def route_title(route):
                                 route["destination_name"])
 
 
-def measure_connections(network, values, bands, connections):
-    """Attach every element, then one shortest-path pass per source."""
+def measure_connections(network, values, bands, connections, busbar=False):
+    """Attach every element, then one shortest-path pass per source.
+
+    busbar: the network is the busbar only; a route counts only if it runs
+    on the busbar from board to board (no gap crossing, no estimate)."""
     attached = {}
     elements = {}
 
@@ -1851,7 +1948,8 @@ def measure_connections(network, values, bands, connections):
         space = ("D", level_id) if level_id is not None else None
         node, how = network.attach_equipment(
             point, plan_box(element), band, space,
-            values["branch_max"], values["detail_reach"])
+            min(values["branch_max"], BUSBAR_TAP_MM) if busbar
+            else values["branch_max"], values["detail_reach"])
         if how is None:
             unreachable.append((element, "no cable tray in the model"))
             continue
@@ -1870,7 +1968,9 @@ def measure_connections(network, values, bands, connections):
     progress = None
     try:
         progress = forms.ProgressBar(
-            title="Measuring cable routes  ({value} of {max_value} panels)",
+            title=(u"Measuring busbar routes  ({value} of {max_value} boards)"
+                   if busbar else
+                   u"Measuring cable routes  ({value} of {max_value} panels)"),
             cancellable=True)
         progress.__enter__()
     except Exception:
@@ -1898,6 +1998,12 @@ def measure_connections(network, values, bands, connections):
                 measurement = measure(network, reach, source_node,
                                       destination_node,
                                       values.get("add_drops", False))
+                if busbar:
+                    if (measurement is None or measurement["estimated"]
+                            or measurement.get("backup")):
+                        unreachable.append((destination,
+                                            u"no busbar path"))
+                        continue
                 if measurement is None:
                     measurement = measure_across_gap(
                         network, reach, source_node, destination_node,
@@ -1914,7 +2020,10 @@ def measure_connections(network, values, bands, connections):
                     continue
                 route = make_route(source, destination, circuit,
                                    measurement, (source_how, destination_how))
-                route["legs"] = legs_text(measurement.get("legs", []), bands)
+                if busbar:
+                    mark_busbar_route(route)
+                route["legs"] = legs_text(measurement.get("legs", []), bands,
+                                          u"busbar" if busbar else u"tray")
                 route["leg_list"] = measurement.get("legs", [])
                 route["level_marks"] = level_marks(bands, measurement)
                 routes.append(route)
@@ -1929,6 +2038,78 @@ def measure_connections(network, values, bands, connections):
                                   item["destination_name"].lower()))
     return {"routes": routes, "unreachable": unreachable, "bands": bands,
             "cancelled": cancelled}
+
+
+def mark_busbar_route(route):
+    route["via"] = "busbar"
+    notes = [note for note in route["note"].split("; ")
+             if note and note != "through shaft"]
+    first = u"along the busbar (bus duct)"
+    if route["riser"] > EPSILON:
+        first += u", up the busbar riser"
+    route["note"] = u"; ".join([first] + notes)
+
+
+def is_board_feeder(source, destination):
+    """A feeder from a main board (MDB) to another board: on the busbar."""
+    try:
+        return (MDB_PATTERN.search(get_name(source) or u"") is not None
+                and destination_type(destination) == "panel")
+    except Exception:
+        return False
+
+
+def measure_all(values, detail_lines, bands, connections):
+    """Feeders from the MDB to boards run on the busbar (bus duct) where one
+    joins the two; every other cable, and a feeder no busbar reaches, runs
+    on the cable trays. Returns (cable tray network, result)."""
+    network = build_network(values, detail_lines, bands)
+    use_busbar = busbar_settings(values)[0]
+    feeders = [item for item in connections
+               if use_busbar and is_board_feeder(item[0], item[1])]
+    others = [item for item in connections
+              if not (use_busbar and is_board_feeder(item[0], item[1]))]
+
+    def key(source, destination, circuit):
+        return (element_id_value(source.Id),
+                element_id_value(destination.Id), circuit)
+
+    busbar_routes = []
+    busbar_network = None
+    missed = feeders
+    cancelled = False
+    if feeders:
+        busbar_network = build_busbar_network(values, bands)
+        if busbar_network.tray_count:
+            busbar_result = measure_connections(busbar_network, values, bands,
+                                                feeders, busbar=True)
+            cancelled = busbar_result["cancelled"]
+            busbar_routes = busbar_result["routes"]
+            done = set(key(route["source"], route["destination"],
+                           route["circuit"]) for route in busbar_routes)
+            missed = [item for item in feeders if key(*item) not in done]
+    if cancelled:
+        result = {"routes": busbar_routes, "unreachable": [], "bands": bands,
+                  "cancelled": True}
+    else:
+        result = measure_connections(network, values, bands, others + missed)
+        if busbar_network is not None and busbar_network.tray_count:
+            missed_keys = set(key(*item) for item in missed)
+            for route in result["routes"]:
+                if key(route["source"], route["destination"],
+                       route["circuit"]) in missed_keys:
+                    route["note"] = u"; ".join(
+                        note for note in (
+                            u"CHECK - no busbar joins these boards: measured "
+                            u"along the cable trays", route["note"]) if note)
+        result["routes"] = sorted(
+            busbar_routes + result["routes"],
+            key=lambda item: (item["source_name"].lower(),
+                              item["destination_name"].lower()))
+    result["busbar_network"] = busbar_network
+    result["busbar_routes"] = len(busbar_routes)
+    result["busbar_feeders"] = len(feeders)
+    return network, result
 
 
 _LEVEL_NAMES = {}
@@ -1978,7 +2159,7 @@ def level_marks(bands, measurement):
     return kept
 
 
-def legs_text(legs, bands):
+def legs_text(legs, bands, run_word=u"tray"):
     """'B02: tray 35.2 m > up 9.5 m to MEZZ > MEZZ: tray 62.0 m > ...'."""
     merged = []         # [kind, length, z from, z to, level]
     for kind, length, z_from, z_to in legs:
@@ -1998,7 +2179,8 @@ def legs_text(legs, bands):
         if metres(length) < 0.05:
             continue
         if kind == "tray":
-            parts.append(u"{}: tray {:.1f} m".format(level, metres(length)))
+            parts.append(u"{}: {} {:.1f} m".format(level, run_word,
+                                                   metres(length)))
         elif kind == "rise":
             parts.append(u"{} {:.1f} m to {}".format(
                 u"up" if z_to > z_from else u"down", metres(length),
@@ -2151,6 +2333,19 @@ def report_lines(result, values, network):
             "all styles" if values["detail_style"] == ANY_STYLE
             else values["detail_style"]),
     ]
+    if result.get("busbar_feeders"):
+        busbar_network = result.get("busbar_network")
+        lines.append(
+            u"Busbar: {} busbar run(s), {} busbar riser(s); {} of {} MDB "
+            u"feeder(s) measured along the busbar, the rest along the cable "
+            u"trays (flagged CHECK).".format(
+                getattr(busbar_network, "tray_count", 0),
+                getattr(busbar_network, "riser_tray_count", 0),
+                result.get("busbar_routes", 0), result["busbar_feeders"])
+            if getattr(busbar_network, "tray_count", 0) else
+            u"Busbar: no busbar found (cable tray types named {}) - MDB "
+            u"feeders measured along the cable trays.".format(
+                values.get("busbar_words", DEFAULT_BUSBAR_WORDS)))
     if network.component_count > 1:
         lines.append(
             "Note: the trays + detail lines form {} separate groups. Routes "
@@ -2511,6 +2706,15 @@ SETUP_XAML = """
                       ToolTip="Pick the line style you draw cable routes with, so other detail lines are ignored."/>
             <TextBlock Style="{StaticResource Hint}"
                        Text="Without detail lines the cable branches straight off the nearest tray to each item. To force a different path, draw a detail line in plan: start it ON the tray, end it AT the equipment. The red lines this tool draws are never used."/>
+            <CheckBox x:Name="cbBusbar" Margin="0,12,0,0"
+                      Content="Feeders from the MDB to boards follow the busbar (bus duct)"
+                      ToolTip="MDB to SMDB / DB feeders are measured along the busbar runs and busbar risers only. Where no busbar joins the two boards, the cable trays are used and the row is flagged CHECK. Other cables never run in a busbar."/>
+            <TextBlock Text="Busbar family / type names contain (comma separated)"
+                       Style="{StaticResource Label}" Margin="20,6,0,5"
+                       IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"/>
+            <TextBox x:Name="tbBusbarWords" Margin="20,0,0,0"
+                     IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"
+                     ToolTip="Cable tray types and fittings whose family or type name has one of these words are busbar, e.g. BUD-200x225. Words of 4 letters or less match whole words only."/>
             <CheckBox x:Name="cbDrops" Margin="0,12,0,0"
                       Content="Also add the vertical drop from tray to each panel / equipment"
                       ToolTip="Off: vertical length is added only for the level difference when the destination is on another level. On: the drop from tray height down to the panel / equipment connector is added at both ends too."/>
@@ -2567,6 +2771,8 @@ class SetupWindow(forms.WPFWindow):
         self.cbDrops.IsChecked = settings["add_drops"] == "1"
         self.cbBranchOnly.IsChecked = settings["branch_only"] == "1"
         self.cbTreeView.IsChecked = settings["tree_view"] == "1"
+        self.cbBusbar.IsChecked = settings["busbar"] == "1"
+        self.tbBusbarWords.Text = settings["busbar_words"]
         self.tbTolerance.Text = settings["tolerance"]
         self.tbBridge.Text = settings["bridge_gap"]
         self.tbBranchMax.Text = settings["branch_max"]
@@ -2635,6 +2841,9 @@ class SetupWindow(forms.WPFWindow):
             "add_drops": self.cbDrops.IsChecked == True,
             "branch_only": self.cbBranchOnly.IsChecked == True,
             "tree_view": self.cbTreeView.IsChecked == True,
+            "busbar": self.cbBusbar.IsChecked == True,
+            "busbar_words": (self.tbBusbarWords.Text or u"").strip()
+            or DEFAULT_BUSBAR_WORDS,
             "panel_ids": self.panel_ids,
             "tolerance": self.read_number(self.tbTolerance.Text,
                                           "Connection tolerance", 1.0),
@@ -2685,8 +2894,9 @@ def values_to_settings(values):
     settings = {}
     for key in ("dest_feeds", "dest_equipment", "dest_isolators",
                 "dest_other", "draw_lines", "add_drops", "branch_only",
-                "tree_view"):
+                "tree_view", "busbar"):
         settings[key] = "1" if values[key] else "0"
+    settings["busbar_words"] = values["busbar_words"]
     for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
                 "detail_reach"):
         settings[key] = "{:g}".format(values[key])
@@ -3771,10 +3981,10 @@ def build_tree(roots, by_panel, isolators_by_id):
     return ordered
 
 
-def measure_tree(nodes, network, values, bands):
+def measure_tree(nodes, values, detail_lines, bands):
     connections = [(node.parent.element, node.element, node.circuit)
                    for node in nodes if node.parent is not None]
-    result = measure_connections(network, values, bands, connections)
+    network, result = measure_all(values, detail_lines, bands, connections)
     by_pair = {}
     for route in result["routes"]:
         by_pair[(element_id_value(route["source"].Id),
@@ -3793,7 +4003,7 @@ def measure_tree(nodes, network, values, bands):
                 element_id_value(node.element.Id),
                 problems.get(element_id_value(node.parent.element.Id),
                              "not measured"))
-    return result
+    return network, result
 
 
 KIND_LABELS = {"main": u"Main board", "panel": u"Board / DB",
@@ -4857,22 +5067,26 @@ def _draw_sketch_frame(canvas, route, width, height):
     canvas.text(14, 10, u"{}  \u2192  {}".format(
         route.get("source_name", u""), route.get("destination_name", u"")),
         17, SKETCH_INK, True)
-    parts = [u"tray {:.2f}".format(metres(route.get("tray", 0.0)))]
+    run = u"busbar" if route.get("via") == "busbar" else u"tray"
+    parts = [u"{} {:.2f}".format(run, metres(route.get("tray", 0.0)))]
     if route.get("riser", 0.0) > EPSILON:
         parts.append(u"level difference {:.2f}".format(
             metres(route["riser"])))
     parts.append(u"branch {:.2f}".format(metres(route.get("branch", 0.0))))
     if route.get("drops", 0.0) > EPSILON:
         parts.append(u"drops {:.2f}".format(metres(route["drops"])))
-    canvas.text(width - 14, 12, u"Cable {:.2f} m  =  {}".format(
+    canvas.text(width - 14, 12, u"{} {:.2f} m  =  {}".format(
+        u"Feeder" if run == u"busbar" else u"Cable",
         metres(route.get("total", 0.0)), u" + ".join(parts)), 14,
         SKETCH_BLUE, True, "right")
     x = 14.0
     y = height - 28
-    for colour, name, dashed in ((SKETCH_RED, u"Along the tray", False),
-                                 (SKETCH_MAGENTA, u"Branch from the tray",
+    for colour, name, dashed in ((SKETCH_RED, u"Along the " + run, False),
+                                 (SKETCH_MAGENTA, u"Branch from the " + run,
                                   False),
-                                 (SKETCH_BLUE, u"Level change (riser)", False),
+                                 (SKETCH_BLUE, u"Level change ({})".format(
+                                     u"busbar riser" if run == u"busbar"
+                                     else u"riser"), False),
                                  (SKETCH_ORANGE, u"Gap - check", True)):
         canvas.line(x, y + 8, x + 26, y + 8, colour, 3.2, dashed)
         x += 32 + canvas.text(x + 32, y, name, 12, SKETCH_INK) + 22
@@ -5736,8 +5950,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
                     title=TITLE)
         return
     bands = LevelBands(detail_line_heights(detail_lines))
-    network = build_network(values, detail_lines, bands)
-    measure_tree(nodes, network, values, bands)
+    measure_tree(nodes, values, detail_lines, bands)
 
     path = None
     try:
@@ -5903,8 +6116,7 @@ def main():
             return
 
     bands = LevelBands(detail_line_heights(detail_lines))
-    network = build_network(values, detail_lines, bands)
-    result = measure_connections(network, values, bands, connections)
+    network, result = measure_all(values, detail_lines, bands, connections)
     if not result["routes"]:
         forms.alert(
             "No route could be measured.\n\n" + "\n".join(
