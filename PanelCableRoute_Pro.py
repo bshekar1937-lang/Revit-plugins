@@ -164,6 +164,16 @@ BUSBAR_TAP_MM = 5000.0
 # choosing the path, so the feeder stays on the busbar as far as it can.
 BUSBAR_TO_TRAY_MM = 3000.0
 CABLE_AFTER_BUSBAR_WEIGHT = 4.0
+# The parameter naming each busbar (ELE_SequenceNumber "BB-A1-02"): every
+# parameter whose name has one of these words (spaces, _ and - left out) is
+# read. Each busbar is measured on its own, so two busbars side by side in a
+# shaft are never mixed up, and a board with that name (the busbar as it is
+# in the Revit circuits) feeds the boards along that busbar.
+BUSBAR_TAG_WORDS = ("sequencenumber",)
+# Busbar names are used only when a name is shared by this many busbar runs
+# on average (a number on every piece would say nothing about the busbar).
+BUSBAR_RUNS_PER_NAME = 2.5
+ANY_BUSBAR = u"*"           # a board named as a busbar, but not which one
 
 DEFAULT_SETTINGS = {
     "dest_feeds": "1",          # panels / boards fed by the source panel
@@ -180,7 +190,7 @@ DEFAULT_SETTINGS = {
     "add_drops": "0",           # vertical tray-to-equipment drops, same level
     "branch_only": "0",         # draw only the branch lines, not the tray run
     "tree_view": "1",           # distribution tree: also a drafting view
-    "busbar": "1",              # MDB -> board feeders follow the busbar
+    "busbar": "1",              # MDB / busbar -> board feeders on the busbar
     "busbar_words": DEFAULT_BUSBAR_WORDS,
 }
 
@@ -875,18 +885,31 @@ class RouteNetwork(object):
                         self.add_edge(previous, node, length, kind,
                                       segment["id"], [first, second])
                 previous = node
+        self.finalized = True
 
-    def components(self):
+    def busbar_nodes(self):
+        """The nodes on the busbar (an end of a busbar edge)."""
+        return set(node for node, edges in self.graph.items()
+                   if any(edge.get("busbar") for edge in edges))
+
+    def components(self, busbar_only=False):
+        """{node: group number}, group count. busbar_only: groups joined by
+        the busbar alone (its nodes only)."""
         component = {}
         count = 0
+        allowed = self.busbar_nodes() if busbar_only else None
         for start in self.points:
             if start in component or start in self.equipment_nodes:
+                continue
+            if allowed is not None and start not in allowed:
                 continue
             component[start] = count
             pending = [start]
             while pending:
                 node = pending.pop()
                 for edge in self.graph.get(node, ()):
+                    if busbar_only and not edge.get("busbar"):
+                        continue
                     target = edge["to"]
                     if target in component or target in self.equipment_nodes:
                         continue
@@ -895,12 +918,47 @@ class RouteNetwork(object):
             count += 1
         return component, count
 
-    def bridge_gaps(self, max_gap_mm):
+    def open_end_direction(self, node):
+        """Pointing out of an open end of a run (a node with one edge), or
+        None where the node is not an open end."""
+        edges = [edge for edge in self.graph.get(node, ())
+                 if edge["to"] not in self.equipment_nodes]
+        if len(edges) != 1:
+            return None
+        start = self.points[node]
+        for point in edges[0]["points"][1:]:
+            if distance3(start, point) > 1e-6:
+                return tuple(start[axis] - point[axis] for axis in range(3))
+        return None
+
+    def bridge_gaps(self, max_gap_mm, busbar_only=False, facing=False):
         """Close small modelling gaps between tray runs (real length, no
-        weighting). Bigger gaps are for a detail line to close."""
-        component, self.component_count = self.components()
-        if self.component_count <= 1 or max_gap_mm <= 0.0:
+        weighting). Bigger gaps are for a detail line to close.
+        busbar_only: gaps in the busbar only (busbar end to busbar).
+        facing: only from an open end of a run to what lies ahead of it
+        (a left-out piece or fitting), never sideways across to a run
+        alongside (two busbars side by side)."""
+        component, count = self.components(busbar_only)
+        if not busbar_only:
+            self.component_count = count
+        if count <= 1 or max_gap_mm <= 0.0:
             return
+        directions = {}
+
+        def faces(node, other):
+            if node not in directions:
+                directions[node] = self.open_end_direction(node)
+            outward = directions[node]
+            if outward is None:
+                return False
+            a, b = self.points[node], self.points[other]
+            ahead = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+            size = (math.sqrt(sum(value * value for value in ahead))
+                    * math.sqrt(sum(value * value for value in outward)))
+            if size < 1e-12:
+                return True
+            return sum(ahead[axis] * outward[axis]
+                       for axis in range(3)) / size >= 0.5
         max_gap = feet(max_gap_mm)
         size = max(max_gap, feet(300.0))
         buckets = {}
@@ -928,9 +986,13 @@ class RouteNetwork(object):
                             if component[other] == component[node]:
                                 continue
                             gap = distance3(point, self.points[other])
-                            if gap <= max_gap and (best is None
-                                                   or gap < best[0]):
-                                best = (gap, other)
+                            if gap > max_gap or (best is not None
+                                                 and gap >= best[0]):
+                                continue
+                            if facing and not (faces(node, other)
+                                               or faces(other, node)):
+                                continue
+                            best = (gap, other)
             if best is None:
                 continue
             gap, other = best
@@ -1788,6 +1850,226 @@ def busbar_settings(values):
             busbar_matcher(values.get("busbar_words", DEFAULT_BUSBAR_WORDS)))
 
 
+_TAG_CACHE = {}
+_BUSBAR_INFO = {}
+
+
+def reset_busbar_caches():
+    for cache in (_BUSBAR_CACHE, _TEXT_CACHE, _TAG_CACHE, _BUSBAR_INFO):
+        cache.clear()
+
+
+def busbar_key(text):
+    """A name as compared: trimmed, single spaces, upper case."""
+    return re.sub(r"\s+", u" ", u"{}".format(text or u"").strip()).upper()
+
+
+def busbar_tag(element):
+    """The name a busbar run carries (ELE_SequenceNumber, e.g. BB-A1-02),
+    as busbar_key gives it; u"" if it has none."""
+    try:
+        key = element_id_value(element.Id)
+    except Exception:
+        key = None
+    if key is not None and key in _TAG_CACHE:
+        return _TAG_CACHE[key]
+    tag = u""
+    for owner in (element, get_symbol(element)):
+        if owner is None or tag:
+            continue
+        try:
+            parameters = list(owner.Parameters)
+        except Exception:
+            continue
+        for parameter in parameters:
+            try:
+                name = parameter.Definition.Name or u""
+            except Exception:
+                continue
+            flat = re.sub(r"[\s_\-]", u"", name).lower()
+            if not any(word in flat for word in BUSBAR_TAG_WORDS):
+                continue
+            tag = busbar_key(_parameter_text(parameter))
+            if tag:
+                break
+    if key is not None:
+        _TAG_CACHE[key] = tag
+    return tag
+
+
+def busbar_info(values):
+    """The busbars in the model, from the busbar runs:
+    {"trays": busbar run count, "names": {family : type: count},
+     "groups": {busbar name: run count}, "named": True if the runs are
+     told apart by their names (ELE_SequenceNumber), "boards": {}}.
+    Worked out once per word list (reset_busbar_caches starts again)."""
+    words = values.get("busbar_words", DEFAULT_BUSBAR_WORDS)
+    if words in _BUSBAR_INFO:
+        return _BUSBAR_INFO[words]
+    matcher = busbar_matcher(words)
+    trays = 0
+    names = {}
+    groups = {}
+    tagged = 0
+    for tray in collect_trays():
+        try:
+            if not is_busbar(tray, matcher):
+                continue
+        except Exception:
+            continue
+        trays += 1
+        name = family_type_name(tray)
+        names[name] = names.get(name, 0) + 1
+        tag = busbar_tag(tray)
+        if tag:
+            tagged += 1
+            groups[tag] = groups.get(tag, 0) + 1
+    named = bool(groups) and tagged >= BUSBAR_RUNS_PER_NAME * len(groups)
+    info = {"trays": trays, "names": names, "groups": groups,
+            "named": named, "matcher": matcher, "boards": {}}
+    _BUSBAR_INFO[words] = info
+    return info
+
+
+def busbar_group(element, info):
+    """The busbar a run or fitting belongs to (its name), or None: no name,
+    or the busbars are not told apart by name. A fitting with no name of
+    its own belongs to the busbar run it joins."""
+    if not info or not info.get("named"):
+        return None
+    tag = busbar_tag(element)
+    if tag:
+        return tag
+    try:
+        is_run = is_category(element, BuiltInCategory.OST_CableTray)
+    except Exception:
+        is_run = True
+    if is_run:
+        return None
+    for connector in get_connectors(element):
+        try:
+            owners = [ref.Owner for ref in connector.AllRefs]
+        except Exception:
+            continue
+        for owner in owners:
+            try:
+                if owner is None or not is_category(
+                        owner, BuiltInCategory.OST_CableTray):
+                    continue
+            except Exception:
+                continue
+            other = busbar_tag(owner)
+            if other:
+                return other
+    return None
+
+
+def board_busbar(element, info):
+    """The busbar a board stands for in the Revit circuits (a board placed
+    for the busbar, its tap-offs circuited from it): the busbar's name when
+    the board's name is one (BB-A1-02), ANY_BUSBAR when its name only says
+    busbar (has a busbar word), None for an ordinary board."""
+    if not info:
+        return None
+    try:
+        key = element_id_value(element.Id)
+    except Exception:
+        key = None
+    cache = info["boards"]
+    if key is not None and key in cache:
+        return cache[key]
+    try:
+        name = busbar_key(get_name(element))
+    except Exception:
+        name = u""
+    found = None
+    if name and not MDB_PATTERN.search(name):
+        matches = []
+        for group in info.get("groups", {}):
+            if (re.match(re.escape(group) + u"(?![A-Z0-9])", name)
+                    or re.match(re.escape(name) + u"(?![A-Z0-9])", group)):
+                matches.append(group)
+        if len(matches) == 1 and info.get("named"):
+            found = matches[0]
+        elif matches or info["matcher"](name):
+            found = ANY_BUSBAR
+    if key is not None:
+        cache[key] = found
+    return found
+
+
+def busbar_keep(matcher, info, group):
+    """Test for the busbar runs and fittings of one busbar (runs with no
+    name belong to every busbar); group None: every busbar."""
+    if group is None or not info or not info.get("named"):
+        return lambda element: is_busbar(element, matcher)
+    return lambda element: (is_busbar(element, matcher)
+                            and busbar_group(element, info) in (group, None))
+
+
+def feeder_busbars(source, destination, info):
+    """The busbars a feeder may run on: the one its source board (or its
+    destination) is, else every busbar. [None]: the busbars are not told
+    apart, all of them are one network."""
+    if not info or not info.get("named"):
+        return [None]
+    for element in (source, destination):
+        group = board_busbar(element, info)
+        if group and group != ANY_BUSBAR:
+            return [group]
+    return sorted(info["groups"])
+
+
+def busbar_lengths(values, bands, info):
+    """[(busbar name or u"", [(level name, length)], vertical length, runs)]
+    - the busbar runs level by level, added up the way a schedule of their
+    lengths would (fittings not included)."""
+    matcher = busbar_settings(values)[1]
+    found = {}
+    for tray in collect_trays():
+        try:
+            if not is_busbar(tray, matcher):
+                continue
+            curve = tray.Location.Curve
+            start = to_tuple(curve.GetEndPoint(0))
+            end = to_tuple(curve.GetEndPoint(1))
+        except Exception:
+            continue
+        entry = found.setdefault(busbar_group(tray, info) or u"",
+                                 {"levels": {}, "vertical": 0.0, "runs": 0})
+        entry["runs"] += 1
+        length = distance3(start, end)
+        if (plan_distance(start, end) < feet(50.0)
+                and abs(start[2] - end[2]) > feet(50.0)):
+            entry["vertical"] += length
+            continue
+        level_id = bands.band_of_height((start[2] + end[2]) / 2.0)
+        entry["levels"][level_id] = entry["levels"].get(level_id, 0.0) \
+            + length
+    result = []
+    for name in sorted(found):
+        entry = found[name]
+        levels = sorted(entry["levels"].items(),
+                        key=lambda item: bands.height.get(item[0], 0.0))
+        result.append((name, [(level_name_of_id(level_id)
+                               if level_id is not None else u"?", length)
+                              for level_id, length in levels],
+                       entry["vertical"], entry["runs"]))
+    return result
+
+
+def busbar_length_text(item):
+    """'BB-A1-02: B02 5.7 m, MEZZ 83.0 m, vertical 31.0 m (34 runs)'."""
+    name, levels, vertical, runs = item
+    parts = [u"{} {:.1f} m".format(level, metres(length))
+             for level, length in levels]
+    if vertical > EPSILON:
+        parts.append(u"vertical {:.1f} m".format(metres(vertical)))
+    return u"{}: {} ({} run{})".format(
+        name or u"busbar", u", ".join(parts) or u"-", runs,
+        u"" if runs == 1 else u"s")
+
+
 def add_trays_and_fittings(network, keep, busbar=False):
     """Cable trays and their fittings for which keep(element) is True
     (busbar: they are busbar runs, marked so on the network)."""
@@ -1850,28 +2132,30 @@ def add_busbar_risers(network, values, bands):
     network.edge_tag = None
 
 
-def build_busbar_network(values, bands):
+def build_busbar_network(values, bands, group=None, info=None):
     """Only the busbar (bus duct) runs: the horizontal busbars, their
     fittings and the vertical busbar risers. Boards are tapped straight off
-    the busbar, the riser included."""
+    the busbar, the riser included. group: only that busbar (by name)."""
     use_busbar, matcher = busbar_settings(values)
     network = RouteNetwork(values["tolerance"])
     network.tray_elements = {}
     network.is_busbar = True
-    add_trays_and_fittings(network, lambda element: is_busbar(element,
-                                                              matcher),
+    network.busbar_name = group
+    add_trays_and_fittings(network, busbar_keep(matcher, info, group),
                            busbar=True)
     add_busbar_risers(network, values, bands)
     network.riser_tray_count = network.busbar_riser_count
     return network
 
 
-def build_network(values, detail_lines, bands, with_busbar=False):
+def build_network(values, detail_lines, bands, with_busbar=False,
+                  busbar_group=None, info=None):
     """The cable trays (never the busbar), detail lines and risers.
 
-    with_busbar: also the busbar and its risers, joined to the cable trays
-    at tap-off points, for feeders that run on the busbar as far as it goes
-    and on the cable trays from there."""
+    with_busbar: also the busbar (busbar_group: only that one) and its
+    risers, joined to the cable trays at tap-off points, for feeders that
+    run on the busbar as far as it goes and on the cable trays from
+    there."""
     network = RouteNetwork(values["tolerance"])
     network.tray_elements = {}
     use_busbar, matcher = busbar_settings(values)
@@ -1930,11 +2214,12 @@ def build_network(values, detail_lines, bands, with_busbar=False):
                            stack["high"] + feet(1500.0)), modelled=True)
     if with_busbar and use_busbar:
         add_trays_and_fittings(network,
-                               lambda element: is_busbar(element, matcher),
+                               busbar_keep(matcher, info, busbar_group),
                                busbar=True)
         add_busbar_risers(network, values, bands)
         network.link_busbar_to_trays(BUSBAR_TO_TRAY_MM)
         network.prefer_busbar = True
+        network.busbar_name = busbar_group
     return network
 
 
@@ -2410,11 +2695,20 @@ def measure_connections(network, values, bands, connections, busbar=False):
         attached[key] = (node, how)
 
     network.finalize()
+    # A gap in a busbar (a piece or fitting left out) is joined end on only,
+    # never sideways across to another busbar running alongside it.
     if busbar:
         network.edge_tag = {"busbar": True}     # a gap in the busbar
-        network.bridge_gaps(max(values["bridge_gap"], BUSBAR_BRIDGE_MM))
+        network.bridge_gaps(max(values["bridge_gap"], BUSBAR_BRIDGE_MM),
+                            facing=True)
         network.edge_tag = None
     else:
+        if getattr(network, "prefer_busbar", False):
+            # the busbar's own gaps first, as on the busbar alone
+            network.edge_tag = {"busbar": True}
+            network.bridge_gaps(max(values["bridge_gap"], BUSBAR_BRIDGE_MM),
+                                busbar_only=True, facing=True)
+            network.edge_tag = None
         network.bridge_gaps(values["bridge_gap"])
     if getattr(network, "prefer_busbar", False):
         network.weight_cable_after_busbar(CABLE_AFTER_BUSBAR_WEIGHT)
@@ -2481,8 +2775,13 @@ def measure_connections(network, values, bands, connections, busbar=False):
                     continue
                 route = make_route(source, destination, circuit,
                                    measurement, (source_how, destination_how))
+                # the cost the path was chosen by: the busbar giving the
+                # cheapest route wins where several could feed a board
+                route["weight"] = reach["distances"].get(destination_node,
+                                                         route["total"])
                 if measurement.get("busbar", 0.0) > EPSILON:
-                    mark_busbar_route(route, measurement)
+                    mark_busbar_route(route, measurement,
+                                      getattr(network, "busbar_name", None))
                 route["legs"] = legs_text(measurement.get("legs", []), bands)
                 route["leg_list"] = measurement.get("legs", [])
                 route["level_marks"] = level_marks(bands, measurement)
@@ -2500,27 +2799,31 @@ def measure_connections(network, values, bands, connections, busbar=False):
             "cancelled": cancelled}
 
 
-def mark_busbar_route(route, measurement):
+def mark_busbar_route(route, measurement, name=None):
     """A feeder on the busbar: all the way, or to a tap-off and then on
-    along the cable trays."""
+    along the cable trays. name: the busbar's name (BB-A1-02)."""
     busbar = measurement.get("busbar", 0.0)
     run = measurement.get("busbar_run", 0.0)
     cable_tray = max(measurement["tray"] - run, 0.0)
     cable_rise = max(measurement["riser"] - (busbar - run), 0.0)
     route["busbar"] = busbar
     route["busbar_run"] = run
+    route["busbar_name"] = name or u""
+    label = u"busbar {} (bus duct)".format(name) if name else \
+        u"busbar (bus duct)"
     notes = [note for note in route["note"].split("; ")
              if note and note != "through shaft"]
     if cable_tray + cable_rise > feet(100.0) or measurement.get("tap", 0.0) \
             > EPSILON:
         route["via"] = "busbar + tray"
-        first = (u"busbar (bus duct) {:.2f} m to the tap-off, then cable "
-                 u"{:.2f} m along the cable trays to the board".format(
-                     metres(busbar), metres(cable_tray + cable_rise
-                                            + measurement.get("tap", 0.0))))
+        first = (u"{} {:.2f} m to the tap-off, then cable {:.2f} m along "
+                 u"the cable trays to the board".format(
+                     label, metres(busbar),
+                     metres(cable_tray + cable_rise
+                            + measurement.get("tap", 0.0))))
     else:
         route["via"] = "busbar"
-        first = u"along the busbar (bus duct)"
+        first = u"along the " + label
         if busbar - run > EPSILON:
             first += u", up the busbar riser"
     route["note"] = u"; ".join([first] + notes)
@@ -2541,12 +2844,31 @@ def nearest_busbar(network, point):
     return best
 
 
-def busbar_diagnosis(network, source, destination):
-    """Why a feeder found no busbar path, in words."""
+def busbar_diagnosis(networks, source, destination):
+    """Why a feeder found no busbar path, in words. networks: the busbar
+    network(s) it could run on; the busbar nearest the destination board
+    is the one looked at."""
+    if not isinstance(networks, (list, tuple)):
+        networks = [networks]
+    networks = [network for network in networks
+                if network is not None and network.tray_count]
+    if not networks:
+        return u"no busbar near the boards"
+    target = equipment_point(destination)
+
+    def nearness(network):
+        found = (nearest_busbar(network, target) if target is not None
+                 else None)
+        return found[0] if found is not None else float("inf")
+
+    network = min(networks, key=nearness)
+    if not getattr(network, "finalized", False):
+        network.finalize()
     try:
         component = network.components()[0]
     except Exception:
         component = {}
+    name = getattr(network, "busbar_name", None)
     parts = []
     groups = []
     for element in (source, destination):
@@ -2556,8 +2878,8 @@ def busbar_diagnosis(network, source, destination):
             return u"no busbar near the boards"
         gap, index = found
         groups.append(component.get(network.segments[index]["stations"][0][1]))
-        parts.append(u"{} is {:.1f} m from the nearest busbar{}".format(
-            get_name(element), metres(gap),
+        parts.append(u"{} is {:.1f} m from the nearest busbar{}{}".format(
+            get_name(element), metres(gap), u" " + name if name else u"",
             u" (more than {:g} m: not taken as fed off it)".format(
                 BUSBAR_TAP_MM / 1000.0)
             if gap > feet(BUSBAR_TAP_MM) else u""))
@@ -2569,83 +2891,159 @@ def busbar_diagnosis(network, source, destination):
     return u", ".join(parts)
 
 
-def is_board_feeder(source, destination):
-    """A feeder from a main board (MDB) to another board: on the busbar."""
+def is_board_feeder(source, destination, info=None):
+    """A feeder to a board from the main board (MDB), or from a busbar as
+    it is in the Revit circuits (a board named BB-A1-02, or with a busbar
+    word in its name): it runs on the busbar."""
     try:
-        return (MDB_PATTERN.search(get_name(source) or u"") is not None
-                and destination_type(destination) == "panel")
+        if destination_type(destination) != "panel":
+            return False
+        if MDB_PATTERN.search(get_name(source) or u"") is not None:
+            return True
+        return board_busbar(source, info) is not None
     except Exception:
         return False
 
 
-def measure_all(values, detail_lines, bands, connections):
-    """Feeders from the MDB to boards run on the busbar (bus duct) where one
-    joins the two; every other cable, and a feeder no busbar reaches, runs
-    on the cable trays. Returns (cable tray network, result)."""
-    _BUSBAR_CACHE.clear()
-    _TEXT_CACHE.clear()
-    network = build_network(values, detail_lines, bands)
+def measure_all(values, detail_lines, bands, connections, info=None):
+    """Feeders to boards from the MDB, or from a busbar board (BB-A1-02),
+    run on the busbar (bus duct) where one joins the two. Each busbar
+    (named by ELE_SequenceNumber) is measured on its own: a busbar board's
+    feeders on its own busbar, an MDB's feeders on the busbar giving the
+    best route. Every other cable, and a feeder no busbar reaches, runs on
+    the cable trays. info: busbar_info, if already worked out. Returns
+    (cable tray network, result)."""
     use_busbar = busbar_settings(values)[0]
-    feeders = [item for item in connections
-               if use_busbar and is_board_feeder(item[0], item[1])]
-    others = [item for item in connections
-              if not (use_busbar and is_board_feeder(item[0], item[1]))]
+    if info is None:
+        reset_busbar_caches()
+        if use_busbar:
+            info = busbar_info(values)
+    if not use_busbar:
+        info = None
+    network = build_network(values, detail_lines, bands)
+    feeders = []
+    others = []
+    for item in connections:
+        if use_busbar and is_board_feeder(item[0], item[1], info):
+            feeders.append(item)
+        else:
+            others.append(item)
 
     def key(source, destination, circuit):
         return (element_id_value(source.Id),
                 element_id_value(destination.Id), circuit)
 
-    busbar_routes = []
-    busbar_network = None
-    missed = feeders
+    def keep_best(best, routes, only_busbar=False):
+        for route in routes:
+            if only_busbar and not route.get("via"):
+                continue
+            item_key = key(route["source"], route["destination"],
+                           route["circuit"])
+            if (item_key not in best
+                    or route["weight"] < best[item_key]["weight"]):
+                best[item_key] = route
+
+    candidates = {}
+    groups = []
+    for item in feeders:
+        candidates[key(*item)] = feeder_busbars(item[0], item[1], info)
+        for group in candidates[key(*item)]:
+            if group not in groups:
+                groups.append(group)
+    busbar_networks = {}
+    best = {}
     cancelled = False
-    if feeders:
-        busbar_network = build_busbar_network(values, bands)
-        if busbar_network.tray_count:
-            busbar_result = measure_connections(busbar_network, values, bands,
-                                                feeders, busbar=True)
-            cancelled = busbar_result["cancelled"]
-            busbar_routes = busbar_result["routes"]
-            done = set(key(route["source"], route["destination"],
-                           route["circuit"]) for route in busbar_routes)
-            missed = [item for item in feeders if key(*item) not in done]
+    if feeders and info and info["trays"]:
+        for group in groups:
+            subset = [item for item in feeders
+                      if group in candidates[key(*item)]]
+            busbar_network = build_busbar_network(values, bands, group, info)
+            busbar_networks[group] = busbar_network
+            if not busbar_network.tray_count:
+                continue
+            found = measure_connections(busbar_network, values, bands,
+                                        subset, busbar=True)
+            if found["cancelled"]:
+                cancelled = True
+                break
+            keep_best(best, found["routes"])
+    missed = [item for item in feeders if key(*item) not in best]
     # A board the busbar does not reach: the feeder runs on the busbar to
     # the tap-off nearest the board, then along the cable trays.
-    hybrid = None
-    if (missed and not cancelled and busbar_network is not None
-            and busbar_network.tray_count):
-        feeder_network = build_network(values, detail_lines, bands,
-                                       with_busbar=True)
-        hybrid = measure_connections(feeder_network, values, bands, missed)
-        cancelled = hybrid["cancelled"]
-        for route in hybrid["routes"]:
-            if route.get("via"):
-                busbar_routes.append(route)
-        done = set(key(route["source"], route["destination"],
-                       route["circuit"]) for route in busbar_routes)
-        missed = [item for item in missed if key(*item) not in done]
+    if missed and not cancelled:
+        # a feeder that could run on several busbars tries the two that
+        # come nearest its board (each try is a whole cable tray network)
+        nearest = {}
+        for item in missed:
+            options = [group for group in candidates[key(*item)]
+                       if getattr(busbar_networks.get(group), "tray_count",
+                                  0)]
+            point = equipment_point(item[1]) if len(options) > 2 else None
+            if point is not None:
+                options.sort(key=lambda group: (nearest_busbar(
+                    busbar_networks[group], point) or (float("inf"),))[0])
+                options = options[:2]
+            nearest[key(*item)] = options
+        partly = {}
+        for group in groups:
+            subset = [item for item in missed
+                      if group in nearest[key(*item)]]
+            if not subset or not getattr(busbar_networks.get(group),
+                                         "tray_count", 0):
+                continue
+            feeder_network = build_network(values, detail_lines, bands,
+                                           with_busbar=True,
+                                           busbar_group=group, info=info)
+            found = measure_connections(feeder_network, values, bands,
+                                        subset)
+            if found["cancelled"]:
+                cancelled = True
+                break
+            keep_best(partly, found["routes"], only_busbar=True)
+        best.update(partly)
+        missed = [item for item in missed if key(*item) not in best]
+    busbar_routes = list(best.values())
     if cancelled:
         result = {"routes": busbar_routes, "unreachable": [], "bands": bands,
                   "cancelled": True}
     else:
         result = measure_connections(network, values, bands, others + missed)
-        if busbar_network is not None and busbar_network.tray_count:
+        if any(busbar_network.tray_count
+               for busbar_network in busbar_networks.values()):
             missed_keys = set(key(*item) for item in missed)
             for route in result["routes"]:
-                if key(route["source"], route["destination"],
-                       route["circuit"]) in missed_keys:
-                    route["note"] = u"; ".join(
-                        note for note in (
-                            u"CHECK - no busbar path, measured along the "
-                            u"cable trays: " + busbar_diagnosis(
-                                busbar_network, route["source"],
-                                route["destination"]),
-                            route["note"]) if note)
+                item_key = key(route["source"], route["destination"],
+                               route["circuit"])
+                if item_key not in missed_keys:
+                    continue
+                route["note"] = u"; ".join(
+                    note for note in (
+                        u"CHECK - no busbar path, measured along the "
+                        u"cable trays: " + busbar_diagnosis(
+                            [busbar_networks[group]
+                             for group in candidates.get(item_key, [])
+                             if group in busbar_networks],
+                            route["source"], route["destination"]),
+                        route["note"]) if note)
         result["routes"] = sorted(
             busbar_routes + result["routes"],
             key=lambda item: (item["source_name"].lower(),
                               item["destination_name"].lower()))
-    result["busbar_network"] = busbar_network
+    # the busbar network with the most runs stands for all of them where a
+    # single one is asked for
+    result["busbar_networks"] = busbar_networks
+    result["busbar_network"] = max(
+        busbar_networks.values(), key=lambda item: item.tray_count) \
+        if busbar_networks else None
+    result["busbar_info"] = info
+    result["busbar_lengths"] = (busbar_lengths(values, bands, info)
+                                if info and info["trays"] else [])
+    boards = set()
+    for source, destination, _ in feeders:
+        for element in (source, destination):
+            if board_busbar(element, info) is not None:
+                boards.add(get_name(element))
+    result["busbar_boards"] = sorted(boards)
     result["busbar_routes"] = len(busbar_routes)
     result["busbar_partly"] = len([route for route in busbar_routes
                                    if route.get("via") == "busbar + tray"])
@@ -2888,29 +3286,45 @@ def report_lines(result, values, network):
 
 
 def busbar_summary(result, values):
-    """One line on the busbar: found or not, feeders on it."""
+    """One line on the busbar: what was found (each busbar level by level,
+    to check against the model), and the feeders on it."""
     if not values.get("busbar"):
         return u""
-    if not result.get("busbar_feeders"):
-        return u"Busbar: no MDB to board feeders to measure."
-    busbar_network = result.get("busbar_network")
-    names = getattr(busbar_network, "busbar_names", {})
+    info = result.get("busbar_info") or {}
+    if not info.get("trays"):
+        return (u"Busbar: NO BUSBAR FOUND - no cable tray whose name, "
+                u"service type, comments or other text has: {}. Feeders "
+                u"from the MDB measured along the cable trays.".format(
+                    values.get("busbar_words", DEFAULT_BUSBAR_WORDS)))
+    names = info.get("names", {})
     shown = u", ".join(u"{} ({})".format(name, count) for name, count in
                        sorted(names.items(), key=lambda item: -item[1])[:3])
-    return (
-            u"Busbar: {} busbar run(s) [{}], {} busbar riser(s); {} of {} MDB "
-            u"feeder(s) on the busbar ({} of them on to the board along the "
-            u"cable trays from a tap-off); the rest along the cable trays "
-            u"(flagged CHECK).".format(
-                getattr(busbar_network, "tray_count", 0), shown,
-                getattr(busbar_network, "riser_tray_count", 0),
-                result.get("busbar_routes", 0), result["busbar_feeders"],
-                result.get("busbar_partly", 0))
-            if getattr(busbar_network, "tray_count", 0) else
-            u"Busbar: NO BUSBAR FOUND - no cable tray whose name, service "
-            u"type, comments or other text has: {}. MDB feeders measured "
-            u"along the cable trays.".format(
-                values.get("busbar_words", DEFAULT_BUSBAR_WORDS)))
+    lengths = result.get("busbar_lengths") or []
+    text = u"Busbar: {} busbar run(s) [{}]{}".format(
+        info["trays"], shown,
+        u", told apart by their ELE_SequenceNumber" if info.get("named")
+        and len(info.get("groups", {})) > 1 else u"")
+    if lengths:
+        text += u" - " + u";  ".join(busbar_length_text(item)
+                                    for item in lengths)
+    text += u"."
+    boards = result.get("busbar_boards") or []
+    if boards:
+        text += u" Busbar board(s) in the circuits: {}.".format(
+            u", ".join(boards[:6]) + (u" +{}".format(len(boards) - 6)
+                                       if len(boards) > 6 else u""))
+    feeders = result.get("busbar_feeders", 0)
+    if not feeders:
+        text += u" No feeder from the MDB or a busbar board to a board here."
+    else:
+        text += (u" {} of {} feeder(s) from the MDB / busbar board(s) on the "
+                 u"busbar ({} of them on to the board along the cable trays "
+                 u"from a tap-off){}.".format(
+                     result.get("busbar_routes", 0), feeders,
+                     result.get("busbar_partly", 0),
+                     u"; the rest along the cable trays (flagged CHECK)"
+                     if result.get("busbar_routes", 0) < feeders else u""))
+    return text
 
 
 def _finish_report_lines(lines, result, network, routes):
@@ -3249,7 +3663,7 @@ SETUP_XAML = """
                           Content="Also what the chosen boards feed (their DBs and isolators)"/>
                 <CheckBox x:Name="cbTreeMdbOnly" Margin="0,6,0,0"
                           Content="MDB and its directly connected elements only"
-                          ToolTip="Only what is on the MDB's own circuits: SMDBs / DBs (along the busbar), isolators, chillers, pumps and any other load. Nothing further down."/>
+                          ToolTip="Only what is on the MDB's own circuits: SMDBs / DBs (along the busbar), isolators, chillers, pumps and any other load - and the boards on a busbar board (BB-A1-02) it feeds. Nothing further down."/>
                 <CheckBox x:Name="cbTreeView" Margin="0,8,0,0"
                           Content="Also draw the single-line diagram in a Revit drafting view"/>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
@@ -3313,14 +3727,14 @@ SETUP_XAML = """
             <TextBlock Style="{StaticResource Hint}"
                        Text="Without detail lines the cable branches straight off the nearest tray to each item. To force a different path, draw a detail line in plan: start it ON the tray, end it AT the equipment. The red lines this tool draws are never used."/>
             <CheckBox x:Name="cbBusbar" Margin="0,12,0,0"
-                      Content="Feeders from the MDB to boards follow the busbar (bus duct)"
-                      ToolTip="MDB to SMDB / DB feeders are measured along the busbar runs and busbar risers only. Where no busbar joins the two boards, the cable trays are used and the row is flagged CHECK. Other cables never run in a busbar."/>
+                      Content="Feeders from the MDB / busbar board to boards follow the busbar (bus duct)"
+                      ToolTip="Feeders to SMDBs / DBs from the MDB, or from a board standing for the busbar in the circuits (named like the busbar, e.g. BB-A1-02), are measured along the busbar runs and busbar risers. Each busbar (its ELE_SequenceNumber) is measured on its own. Where no busbar joins the two boards, the cable trays are used and the row is flagged CHECK. Other cables never run in a busbar."/>
             <TextBlock Text="Busbar family / type names contain (comma separated)"
                        Style="{StaticResource Label}" Margin="20,6,0,5"
                        IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"/>
             <TextBox x:Name="tbBusbarWords" Margin="20,0,0,0"
                      IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"
-                     ToolTip="Cable trays whose Service Type (or type name, comments, mark) has one of these words are busbar, e.g. Service Type BUD. Fittings joined to them are busbar too. Words of 4 letters or less match whole words only."/>
+                     ToolTip="Cable trays whose type name (or Service Type, comments, mark, ELE_SequenceNumber) has one of these words are busbar, e.g. type ELE-CTF-Busbar-CH2 or Service Type BUD. Fittings joined to them are busbar too. Words of 4 letters or less match whole words only."/>
             <CheckBox x:Name="cbDrops" Margin="0,12,0,0"
                       Content="Also add the vertical drop from tray to each panel / equipment"
                       ToolTip="Off: vertical length is added only for the level difference when the destination is on another level. On: the drop from tray height down to the panel / equipment connector is added at both ends too."/>
@@ -4588,9 +5002,11 @@ class TreeNode(object):
 
 
 
-def find_main_boards(panels, by_panel):
+def find_main_boards(panels, by_panel, info=None):
     """The MDB(s): boards named MDB (not SMDB) that nothing feeds; else the
-    named ones; else every board that feeds others but is fed by none."""
+    named ones; else every board that feeds others but is fed by none.
+    A busbar board (BB-A1-02) that feeds boards but is fed by nothing in
+    the circuits starts a tree of its own as well."""
     fed = set()
     for members in by_panel.values():
         for _, member in members:
@@ -4598,10 +5014,15 @@ def find_main_boards(panels, by_panel):
     named = [panel for panel in panels if MDB_PATTERN.search(get_name(panel))]
     unfed_named = [panel for panel in named
                    if element_id_value(panel.Id) not in fed]
+    busbars = [panel for panel in panels
+               if element_id_value(panel.Id) not in fed
+               and by_panel.get(element_id_value(panel.Id))
+               and board_busbar(panel, info) is not None
+               and panel not in named]
     if unfed_named:
-        return unfed_named
+        return unfed_named + busbars
     if named:
-        return named
+        return named + busbars
     return [panel for panel in panels
             if element_id_value(panel.Id) not in fed
             and by_panel.get(element_id_value(panel.Id))]
@@ -4616,12 +5037,23 @@ def node_level_id(node, bands):
     return bands.band_of_height(point[2]) if point is not None else level_id
 
 
-def filter_tree_mdb_feeders(nodes):
+def filter_tree_mdb_feeders(nodes, info=None):
     """Only the main boards and every element on their circuits (boards,
-    isolators, loads)."""
-    kept = [node for node in nodes
-            if node.parent is None or node.depth == 1]
-    kept_set = set(kept)
+    isolators, loads). A busbar board (BB-A1-02) on them is looked
+    through: the boards it feeds along the busbar are kept too."""
+    kept_set = set(node for node in nodes
+                   if node.parent is None or node.depth == 1)
+    pending = [node for node in kept_set
+               if board_busbar(node.element, info) is not None]
+    while pending:
+        node = pending.pop()
+        for child in node.children:
+            if child in kept_set:
+                continue
+            kept_set.add(child)
+            if board_busbar(child.element, info) is not None:
+                pending.append(child)
+    kept = [node for node in nodes if node in kept_set]
     for node in kept:
         node.children = [child for child in node.children
                          if child in kept_set]
@@ -4743,10 +5175,11 @@ def build_tree(roots, by_panel, isolators_by_id):
     return ordered
 
 
-def measure_tree(nodes, values, detail_lines, bands):
+def measure_tree(nodes, values, detail_lines, bands, info=None):
     connections = [(node.parent.element, node.element, node.circuit)
                    for node in nodes if node.parent is not None]
-    network, result = measure_all(values, detail_lines, bands, connections)
+    network, result = measure_all(values, detail_lines, bands, connections,
+                                  info)
     by_pair = {}
     for route in result["routes"]:
         by_pair[(element_id_value(route["source"].Id),
@@ -4771,6 +5204,13 @@ def measure_tree(nodes, values, detail_lines, bands):
 KIND_LABELS = {"main": u"Main board", "panel": u"Board / DB",
                "load": u"Load / equipment",
                "isolator": u"Isolator"}
+BUSBAR_BOARD_LABEL = u"Busbar (bus duct)"
+
+
+def kind_label(node):
+    if getattr(node, "busbar", False):
+        return BUSBAR_BOARD_LABEL
+    return KIND_LABELS[node.kind]
 
 
 def tree_label(node):
@@ -4797,7 +5237,7 @@ def tree_rows(nodes):
         rows.append((
             node.depth,
             tree_label(node),
-            KIND_LABELS[node.kind],
+            kind_label(node),
             node.parent.name if node.parent is not None else u"-",
             node.circuit,
             get_level_name(node.element),
@@ -6824,13 +7264,18 @@ def open_file(path):
 
 def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     by_panel = collect_circuits()
-    roots = find_main_boards(panels, by_panel)
+    reset_busbar_caches()
+    info = busbar_info(values) if values.get("busbar") else None
+    roots = find_main_boards(panels, by_panel, info)
     if not roots:
         forms.alert("No main board (MDB) was found: no electrical equipment "
                     "is named MDB, and no board feeds others through Revit "
                     "circuits.", title=TITLE)
         return
     nodes = build_tree(roots, by_panel, isolators_by_id)
+    for node in nodes:
+        node.busbar = (node.kind in ("main", "panel")
+                       and board_busbar(node.element, info) is not None)
     if len(nodes) <= len(roots):
         forms.alert(u"The main board(s) {} feed no boards or isolators "
                     u"through Revit circuits.".format(
@@ -6840,7 +7285,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     bands = LevelBands(detail_line_heights(detail_lines))
     level_suffix = u""
     if values.get("tree_mdb_only"):
-        nodes = filter_tree_mdb_feeders(nodes)
+        nodes = filter_tree_mdb_feeders(nodes, info)
         level_suffix = u" - MDB feeders"
         if len(nodes) <= len(roots):
             forms.alert(u"The main board(s) feed no boards directly.",
@@ -6877,7 +7322,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
                         u"on the level(s) chosen: {}.".format(
                             u", ".join(level_names)), title=TITLE)
             return
-    tree_result = measure_tree(nodes, values, detail_lines, bands)[1]
+    tree_result = measure_tree(nodes, values, detail_lines, bands, info)[1]
 
     path = None
     try:
@@ -7015,30 +7460,52 @@ def feeders_by_board(by_panel):
     return fed
 
 
-def quick_check_connections(chosen_ids, panels_by_id, by_panel, mdb_only):
+def is_feeding_board(board, info):
+    """A main board (MDB) or a busbar board (BB-A1-02): checking it checks
+    every element on its circuits."""
+    return board is not None and (
+        MDB_PATTERN.search(get_name(board) or u"") is not None
+        or board_busbar(board, info) is not None)
+
+
+def quick_check_connections(chosen_ids, panels_by_id, by_panel, mdb_only,
+                            info=None):
     """(source, element, circuit) for each board chosen: the feeder into
-    it. A main board (MDB, or a board fed by nothing): every element on its
-    circuits."""
+    it. A main board (MDB, or a board fed by nothing) or a busbar board:
+    every element on its circuits, and through a busbar board on them,
+    every board along that busbar."""
     fed = feeders_by_board(by_panel)
     connections = []
     seen = set()
     for board_id in chosen_ids:
         pairs = []
         board = panels_by_id.get(board_id)
-        is_main = board is not None and MDB_PATTERN.search(
-            get_name(board) or u"")
-        if (not is_main and board_id in fed
+        if (not is_feeding_board(board, info) and board_id in fed
                 and fed[board_id][0] in panels_by_id):
             source_id, number = fed[board_id]
             pairs.append((source_id, panels_by_id[board_id], number))
         else:
-            # a main board: every element on its circuits
-            for number, member in by_panel.get(board_id, []):
-                pairs.append((board_id, member, number))
+            # a main board / busbar: every element on its circuits, and on
+            # past each busbar board it feeds
+            pending = [board_id]
+            expanded = set()
+            while pending:
+                source_id = pending.pop(0)
+                if source_id in expanded:
+                    continue
+                expanded.add(source_id)
+                for number, member in by_panel.get(source_id, []):
+                    pairs.append((source_id, member, number))
+                    member_id = element_id_value(member.Id)
+                    if (member_id in panels_by_id
+                            and board_busbar(member, info) is not None):
+                        pending.append(member_id)
         for source_id, target, number in pairs:
-            source = panels_by_id[source_id]
+            source = panels_by_id.get(source_id)
+            if source is None:
+                continue
             target_id = element_id_value(target.Id)
-            if mdb_only and not MDB_PATTERN.search(get_name(source) or u""):
+            if mdb_only and not is_feeding_board(source, info):
                 continue
             if (source_id, target_id) in seen:
                 continue
@@ -7050,6 +7517,8 @@ def quick_check_connections(chosen_ids, panels_by_id, by_panel, mdb_only):
 def run_quick_check(values, panels, detail_lines):
     """One board (or a few): its feeder measured and shown at once."""
     by_panel = collect_circuits()
+    reset_busbar_caches()
+    info = busbar_info(values) if values.get("busbar") else None
     panels_by_id = dict((element_id_value(panel.Id), panel)
                         for panel in panels)
     fed = feeders_by_board(by_panel)
@@ -7059,15 +7528,18 @@ def run_quick_check(values, panels, detail_lines):
         for panel in panels:
             key = element_id_value(panel.Id)
             source = panels_by_id.get(fed.get(key, (None,))[0])
+            feeding = is_feeding_board(panel, info)
             if values.get("tree_mdb_only"):
-                is_main = MDB_PATTERN.search(get_name(panel) or u"")
-                if not ((source is not None and MDB_PATTERN.search(
-                        get_name(source) or u"")) or is_main):
+                if not (feeding or is_feeding_board(source, info)):
                     continue
+            if board_busbar(panel, info) is not None:
+                what = u"busbar - checks every board along it"
+            elif source is not None:
+                what = u"fed from " + get_name(source)
+            else:
+                what = u"main board - checks every board it feeds"
             label = u"{}   |   {}   |   {}".format(
-                get_name(panel), get_level_name(panel) or u"-",
-                u"fed from " + get_name(source) if source is not None
-                else u"main board - checks every board it feeds")
+                get_name(panel), get_level_name(panel) or u"-", what)
             if label in labels:
                 label += u"   |   ID {}".format(key)
             labels[label] = key
@@ -7079,16 +7551,19 @@ def run_quick_check(values, panels, detail_lines):
             return
         chosen_ids = [labels[label] for label in chosen]
     connections = quick_check_connections(
-        chosen_ids, panels_by_id, by_panel, values.get("tree_mdb_only"))
+        chosen_ids, panels_by_id, by_panel, values.get("tree_mdb_only"),
+        info)
     if not connections:
         forms.alert(u"No feeder found for the board(s) chosen{}.".format(
-            u" from an MDB" if values.get("tree_mdb_only") else u""),
-            title=TITLE)
+            u" from an MDB or a busbar" if values.get("tree_mdb_only")
+            else u""), title=TITLE)
         return
     bands = LevelBands(detail_line_heights(detail_lines))
-    result = measure_all(values, detail_lines, bands, connections)[1]
+    result = measure_all(values, detail_lines, bands, connections, info)[1]
     routes = result["routes"]
     lines = [busbar_summary(result, values)] if values.get("busbar") else []
+    for line in lines:
+        output.print_md(line)
     for route in routes:
         output.print_md(u"**{}**  {:.2f} m  -  {}  \n{}".format(
             route_title(route), metres(route["total"]),
