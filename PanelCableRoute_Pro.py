@@ -174,6 +174,14 @@ BUSBAR_TAG_WORDS = ("sequencenumber",)
 # on average (a number on every piece would say nothing about the busbar).
 BUSBAR_RUNS_PER_NAME = 2.5
 ANY_BUSBAR = u"*"           # a board named as a busbar, but not which one
+# Boards whose name starts with one of these stand for the busbar in the
+# circuits (BB-A1-01, BB-A1-02): every circuit from them runs along the
+# busbar, and on along the cable trays where the busbar does not reach.
+DEFAULT_BUSBAR_BOARDS = "BB-"
+# On every level a busbar riser passes, and at the end of a busbar, a
+# tap-off box can feed a cable tray up to this far away (along a straight
+# busbar run the tap-off goes only to a tray within BUSBAR_TO_TRAY_MM).
+BUSBAR_FLOOR_TAP_MM = 10000.0
 
 DEFAULT_SETTINGS = {
     "dest_feeds": "1",          # panels / boards fed by the source panel
@@ -192,6 +200,7 @@ DEFAULT_SETTINGS = {
     "tree_view": "1",           # distribution tree: also a drafting view
     "busbar": "1",              # MDB / busbar -> board feeders on the busbar
     "busbar_words": DEFAULT_BUSBAR_WORDS,
+    "busbar_boards": DEFAULT_BUSBAR_BOARDS,
 }
 
 
@@ -587,7 +596,7 @@ class RouteNetwork(object):
 
     # ----- equipment -----------------------------------------------------------
     def attach_equipment(self, point, box, band, level_space, branch_max_mm,
-                         detail_reach_mm):
+                         detail_reach_mm, prefer=None):
         """Join one panel / piece of equipment to the network.
 
         1. A detail line drawn to the equipment wins: the route follows it.
@@ -596,6 +605,10 @@ class RouteNetwork(object):
            (the branch), then drops / rises to the connector.
         3. No tray on that level, or the branch is longer than the limit:
            the nearest tray anywhere is used and the route is flagged.
+
+        prefer: a test for the trays to leave from when one passing it is on
+        the equipment's level within the branch limit (a busbar feeder
+        starts on the busbar).
 
         Returns (equipment node, 'detail' / 'tray' / 'estimate' / None)."""
         node = self._new_node(point, "E")
@@ -628,7 +641,16 @@ class RouteNetwork(object):
         # Vertical riser trays are for going between levels, never for a
         # branch: they always reach the equipment's height, so they would
         # otherwise win every time and pull every route to the riser.
-        options = self._tray_options(point, band, self.branch_from_vertical)
+        options = None
+        if prefer is not None:
+            preferred = self._tray_options(point, band,
+                                           self.branch_from_vertical, prefer)
+            if preferred and min(option[1] for option in preferred) \
+                    <= feet(branch_max_mm):
+                options = preferred
+        if options is None:
+            options = self._tray_options(point, band,
+                                         self.branch_from_vertical)
         attach = "tray"
         if not options:
             # No tray on this level: the trays transfer on another level
@@ -661,9 +683,10 @@ class RouteNetwork(object):
                                attach, band)
         return node, ("detail" if found_detail else attach)
 
-    def _tray_options(self, point, band, allow_vertical):
+    def _tray_options(self, point, band, allow_vertical, only=None):
         """(branch + drop, plan branch, tray, t, tray point) for the trays
-        nearest this point, widening the search until some turn up."""
+        nearest this point, widening the search until some turn up.
+        only: a test the tray must pass (e.g. busbar only)."""
         for radius_mm in (5000.0, 20000.0, 60000.0, None):
             if radius_mm is None:
                 indices = [index for index, segment in enumerate(self.segments)
@@ -673,6 +696,8 @@ class RouteNetwork(object):
             options = []
             for tray_index in indices:
                 tray = self.segments[tray_index]
+                if only is not None and not only(tray):
+                    continue
                 if (not allow_vertical and not tray.get("busbar")
                         and self.is_vertical(tray)):
                     continue
@@ -804,15 +829,35 @@ class RouteNetwork(object):
         """Tap-off points: where a cable tray comes within reach of the
         busbar, a feeder can leave the busbar there and go on along the
         tray. Joined at the closest approach of each busbar / tray pair and
-        at the ends of either one, square (plan run + vertical)."""
+        at the ends of either one, square (plan run + vertical). A busbar
+        riser also feeds the trays of each level it passes, and the end of
+        a busbar the trays around it, up to BUSBAR_FLOOR_TAP_MM away in
+        plan on the same floor: on a floor the busbar does not reach, the
+        feeder goes on along the cable trays from there."""
         reach = feet(reach_mm)
+        floor_reach = feet(max(reach_mm, BUSBAR_FLOOR_TAP_MM))
         busbars = [index for index, segment in enumerate(self.segments)
                    if segment["kind"] == "tray" and segment.get("busbar")]
+        # where a busbar ends (no other busbar piece or fitting there)
+        ends = {}
+        for index in busbars:
+            # the first two stations are the run's two ends
+            for _, node in self.segments[index]["stations"][:2]:
+                ends[node] = ends.get(node, 0) + 1
+        open_ends = set(node for node, count in ends.items()
+                        if count == 1 and not self.graph.get(node))
         made = 0
         for bus_index in busbars:
             bus = self.segments[bus_index]
+            # a busbar riser feeds the cable trays of every level it passes,
+            # and the end of a busbar the trays around it
+            riser = self.is_vertical(bus)
+            bus_open = [end for end, (_, node) in
+                        zip((0.0, 1.0), bus["stations"][:2])
+                        if node in open_ends]
+            far = floor_reach if riser or bus_open else reach
             middle = lerp(bus["a"], bus["b"], 0.5)
-            radius = plan_distance(bus["a"], bus["b"]) / 2.0 + reach
+            radius = plan_distance(bus["a"], bus["b"]) / 2.0 + far
             for tray_index in self.segments_near(middle, radius, "tray"):
                 tray = self.segments[tray_index]
                 if tray.get("busbar"):
@@ -826,12 +871,21 @@ class RouteNetwork(object):
                     pairs.append((parameter_on(bus["a"], bus["b"], end),
                                   parameter_on(tray["a"], tray["b"], end)))
                 joined = set()
-                for t_bus, t_tray in pairs:
+                for number, (t_bus, t_tray) in enumerate(pairs):
                     p_bus = lerp(bus["a"], bus["b"], t_bus)
                     p_tray = lerp(tray["a"], tray["b"], t_tray)
                     plan = plan_distance(p_bus, p_tray)
                     vertical = abs(p_bus[2] - p_tray[2])
-                    if plan + vertical > reach:
+                    if ((riser and number == 0
+                         and not self.is_vertical(tray))
+                            or (number >= 3 and (number - 3.0) in bus_open)):
+                        # riser to a tray of a level it passes, or the end
+                        # of a busbar to a tray around it: the tray further
+                        # off in plan, but on the same floor (a tap-off
+                        # never feeds another floor - the cable riser does)
+                        if plan > floor_reach or vertical > reach:
+                            continue
+                    elif plan + vertical > reach:
                         continue
                     bus_node = self.station(bus_index, t_bus)
                     tray_node = self.station(tray_index, t_tray)
@@ -1150,6 +1204,20 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
                 pieces[-1][1].extend(part_points[1:])
             else:
                 pieces.append((part, list(part_points)))
+    # on and off the busbar: the cable before and after it, and the heights
+    # where the route joins and leaves it
+    on_busbar = [index for index, edge in enumerate(edges)
+                 if edge.get("busbar")]
+    cable_before = cable_after = 0.0
+    busbar_entry = busbar_exit = None
+    if on_busbar:
+        cable_kinds = ("tray", "fitting", "gap", "riser", "tap")
+        cable_before = sum(edge["length"] for edge in edges[:on_busbar[0]]
+                           if edge["kind"] in cable_kinds)
+        cable_after = sum(edge["length"] for edge in edges[on_busbar[-1] + 1:]
+                          if edge["kind"] in cable_kinds)
+        busbar_entry = edges[on_busbar[0]]["points"][0][2]
+        busbar_exit = edges[on_busbar[-1]]["points"][-1][2]
     estimated = any(edge.get("attach") == "estimate"
                     for edge in (first, last))
     backup = any(edge.get("attach") == "backup" for edge in (first, last))
@@ -1166,7 +1234,9 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
         "total": tray + riser + branch + drops, "points": points,
         "pieces": pieces, "estimated": estimated, "backup": backup,
         "transfers": transfers, "legs": legs, "busbar": busbar, "tap": tap,
-        "busbar_run": busbar_run,
+        "busbar_run": busbar_run, "cable_before": cable_before,
+        "cable_after": cable_after, "busbar_entry": busbar_entry,
+        "busbar_exit": busbar_exit,
     }
 
 
@@ -1901,11 +1971,14 @@ def busbar_info(values):
     """The busbars in the model, from the busbar runs:
     {"trays": busbar run count, "names": {family : type: count},
      "groups": {busbar name: run count}, "named": True if the runs are
-     told apart by their names (ELE_SequenceNumber), "boards": {}}.
-    Worked out once per word list (reset_busbar_caches starts again)."""
+     told apart by their names (ELE_SequenceNumber), "boards": {},
+     "prefixes": names of busbar boards start with these}.
+    Worked out once per setting (reset_busbar_caches starts again)."""
     words = values.get("busbar_words", DEFAULT_BUSBAR_WORDS)
-    if words in _BUSBAR_INFO:
-        return _BUSBAR_INFO[words]
+    boards = values.get("busbar_boards", DEFAULT_BUSBAR_BOARDS)
+    cache_key = (words, boards)
+    if cache_key in _BUSBAR_INFO:
+        return _BUSBAR_INFO[cache_key]
     matcher = busbar_matcher(words)
     trays = 0
     names = {}
@@ -1925,9 +1998,13 @@ def busbar_info(values):
             tagged += 1
             groups[tag] = groups.get(tag, 0) + 1
     named = bool(groups) and tagged >= BUSBAR_RUNS_PER_NAME * len(groups)
+    prefixes = [busbar_key(prefix) for prefix in re.split(r"[,;]",
+                                                          boards or u"")
+                if busbar_key(prefix)]
     info = {"trays": trays, "names": names, "groups": groups,
-            "named": named, "matcher": matcher, "boards": {}}
-    _BUSBAR_INFO[words] = info
+            "named": named, "matcher": matcher, "boards": {},
+            "prefixes": prefixes}
+    _BUSBAR_INFO[cache_key] = info
     return info
 
 
@@ -1968,7 +2045,8 @@ def board_busbar(element, info):
     """The busbar a board stands for in the Revit circuits (a board placed
     for the busbar, its tap-offs circuited from it): the busbar's name when
     the board's name is one (BB-A1-02), ANY_BUSBAR when its name only says
-    busbar (has a busbar word), None for an ordinary board."""
+    busbar (starts with a busbar board prefix such as BB-, or has a busbar
+    word), None for an ordinary board."""
     if not info:
         return None
     try:
@@ -1991,7 +2069,9 @@ def board_busbar(element, info):
                 matches.append(group)
         if len(matches) == 1 and info.get("named"):
             found = matches[0]
-        elif matches or info["matcher"](name):
+        elif (matches or info["matcher"](name)
+              or any(name.startswith(prefix)
+                     for prefix in info.get("prefixes", ()))):
             found = ANY_BUSBAR
     if key is not None:
         cache[key] = found
@@ -2655,13 +2735,22 @@ def route_title(route):
                                 route["destination_name"])
 
 
-def measure_connections(network, values, bands, connections, busbar=False):
+def measure_connections(network, values, bands, connections, busbar=False,
+                        busbar_sources=None):
     """Attach every element, then one shortest-path pass per source.
 
     busbar: the network is the busbar only; a route counts only if it runs
-    on the busbar from board to board (no gap crossing, no estimate)."""
+    on the busbar from board to board (no gap crossing, no estimate, no
+    jump to the busbar on another floor). The board fed must be within
+    BUSBAR_TAP_MM of the busbar; the source (the MDB or busbar board the
+    busbar starts at) within the branch limit.
+    busbar_sources: ids of the boards whose feeders start on the busbar
+    (busbar + cable tray network): they leave from the busbar where one is
+    on their level within the branch limit."""
     attached = {}
     elements = {}
+    sources = set(element_id_value(source.Id)
+                  for source, _, _ in connections)
 
     def element_band(element, point):
         level_id = get_element_level_id(element)
@@ -2685,10 +2774,16 @@ def measure_connections(network, values, bands, connections, busbar=False):
             band = (point[2] - feet(LEVEL_BELOW_MM),
                     point[2] + feet(TOP_LEVEL_HEIGHT_MM))
         space = ("D", level_id) if level_id is not None else None
+        limit = values["branch_max"]
+        if busbar and key not in sources:
+            limit = min(limit, BUSBAR_TAP_MM)   # tapped off the busbar
+        prefer = None
+        if busbar_sources and key in busbar_sources and getattr(
+                network, "prefer_busbar", False):
+            prefer = lambda segment: bool(segment.get("busbar"))
         node, how = network.attach_equipment(
-            point, plan_box(element), band, space,
-            min(values["branch_max"], BUSBAR_TAP_MM) if busbar
-            else values["branch_max"], values["detail_reach"])
+            point, plan_box(element), band, space, limit,
+            values["detail_reach"], prefer)
         if how is None:
             unreachable.append((element, "no cable tray in the model"))
             continue
@@ -2754,8 +2849,13 @@ def measure_connections(network, values, bands, connections, busbar=False):
                                       destination_node,
                                       values.get("add_drops", False))
                 if busbar:
+                    # a board on a floor the busbar does not reach is fed
+                    # along the cable trays there, not straight up / down
+                    jump = measurement is not None and any(
+                        abs(rise) > feet(TOP_ENTRY_MM)
+                        for _, rise in measurement.get("transfers", ()))
                     if (measurement is None or measurement["estimated"]
-                            or measurement.get("backup")):
+                            or measurement.get("backup") or jump):
                         unreachable.append((destination,
                                             u"no busbar path"))
                         continue
@@ -2779,9 +2879,12 @@ def measure_connections(network, values, bands, connections, busbar=False):
                 # cheapest route wins where several could feed a board
                 route["weight"] = reach["distances"].get(destination_node,
                                                          route["total"])
+                route["jump"] = (measurement.get("jump", 0.0)
+                                 + measurement.get("jump_vertical", 0.0))
                 if measurement.get("busbar", 0.0) > EPSILON:
                     mark_busbar_route(route, measurement,
-                                      getattr(network, "busbar_name", None))
+                                      getattr(network, "busbar_name", None),
+                                      bands)
                 route["legs"] = legs_text(measurement.get("legs", []), bands)
                 route["leg_list"] = measurement.get("legs", [])
                 route["level_marks"] = level_marks(bands, measurement)
@@ -2799,9 +2902,11 @@ def measure_connections(network, values, bands, connections, busbar=False):
             "cancelled": cancelled}
 
 
-def mark_busbar_route(route, measurement, name=None):
-    """A feeder on the busbar: all the way, or to a tap-off and then on
-    along the cable trays. name: the busbar's name (BB-A1-02)."""
+def mark_busbar_route(route, measurement, name=None, bands=None):
+    """A feeder on the busbar: all the way, or on the busbar where it is
+    and along the cable trays where it is not (to the busbar on another
+    floor, or from the tap-off to the board). name: the busbar's name
+    (BB-A1-02)."""
     busbar = measurement.get("busbar", 0.0)
     run = measurement.get("busbar_run", 0.0)
     cable_tray = max(measurement["tray"] - run, 0.0)
@@ -2813,14 +2918,37 @@ def mark_busbar_route(route, measurement, name=None):
         u"busbar (bus duct)"
     notes = [note for note in route["note"].split("; ")
              if note and note != "through shaft"]
+
+    def level_of(z):
+        if z is None or bands is None:
+            return u""
+        try:
+            return u" on " + level_name_of_height(bands, z)
+        except Exception:
+            return u""
+
+    before = measurement.get("cable_before", 0.0)
+    after = measurement.get("cable_after", 0.0)
     if cable_tray + cable_rise > feet(100.0) or measurement.get("tap", 0.0) \
             > EPSILON:
         route["via"] = "busbar + tray"
-        first = (u"{} {:.2f} m to the tap-off, then cable {:.2f} m along "
-                 u"the cable trays to the board".format(
-                     label, metres(busbar),
-                     metres(cable_tray + cable_rise
-                            + measurement.get("tap", 0.0))))
+        first = u"{} {:.2f} m".format(label, metres(busbar))
+        if after > feet(100.0):
+            first += (u" to the tap-off{}, then cable {:.2f} m along the "
+                      u"cable trays to the board".format(
+                          level_of(measurement.get("busbar_exit")),
+                          metres(after)))
+        elif before > feet(100.0):
+            first += u" to the board"
+        else:
+            first += u" (with {:.2f} m of cable along the cable trays)" \
+                .format(metres(cable_tray + cable_rise
+                               + measurement.get("tap", 0.0)))
+        if before > feet(100.0):
+            first = (u"cable {:.2f} m along the cable trays to the busbar{}, "
+                     u"then {}".format(
+                         metres(before),
+                         level_of(measurement.get("busbar_entry")), first))
     else:
         route["via"] = "busbar"
         first = u"along the " + label
@@ -2892,15 +3020,14 @@ def busbar_diagnosis(networks, source, destination):
 
 
 def is_board_feeder(source, destination, info=None):
-    """A feeder to a board from the main board (MDB), or from a busbar as
-    it is in the Revit circuits (a board named BB-A1-02, or with a busbar
-    word in its name): it runs on the busbar."""
+    """Runs on the busbar: every circuit from a busbar as it is in the Revit
+    circuits (a board named BB-A1-02 - its tap-offs), and a feeder from the
+    main board (MDB) to a board."""
     try:
-        if destination_type(destination) != "panel":
-            return False
-        if MDB_PATTERN.search(get_name(source) or u"") is not None:
+        if board_busbar(source, info) is not None:
             return True
-        return board_busbar(source, info) is not None
+        return (MDB_PATTERN.search(get_name(source) or u"") is not None
+                and destination_type(destination) == "panel")
     except Exception:
         return False
 
@@ -2935,7 +3062,11 @@ def measure_all(values, detail_lines, bands, connections, info=None):
 
     def keep_best(best, routes, only_busbar=False):
         for route in routes:
-            if only_busbar and not route.get("via"):
+            # a route that uses no busbar, or gets there only by jumping a
+            # gap or with a branch too long, is not a busbar route
+            if only_busbar and (not route.get("via")
+                                or route.get("jump", 0.0) > EPSILON
+                                or route["estimated"]):
                 continue
             item_key = key(route["source"], route["destination"],
                            route["circuit"])
@@ -2994,8 +3125,10 @@ def measure_all(values, detail_lines, bands, connections, info=None):
             feeder_network = build_network(values, detail_lines, bands,
                                            with_busbar=True,
                                            busbar_group=group, info=info)
-            found = measure_connections(feeder_network, values, bands,
-                                        subset)
+            found = measure_connections(
+                feeder_network, values, bands, subset,
+                busbar_sources=set(element_id_value(item[0].Id)
+                                   for item in subset))
             if found["cancelled"]:
                 cancelled = True
                 break
@@ -3728,13 +3861,19 @@ SETUP_XAML = """
                        Text="Without detail lines the cable branches straight off the nearest tray to each item. To force a different path, draw a detail line in plan: start it ON the tray, end it AT the equipment. The red lines this tool draws are never used."/>
             <CheckBox x:Name="cbBusbar" Margin="0,12,0,0"
                       Content="Feeders from the MDB / busbar board to boards follow the busbar (bus duct)"
-                      ToolTip="Feeders to SMDBs / DBs from the MDB, or from a board standing for the busbar in the circuits (named like the busbar, e.g. BB-A1-02), are measured along the busbar runs and busbar risers. Each busbar (its ELE_SequenceNumber) is measured on its own. Where no busbar joins the two boards, the cable trays are used and the row is flagged CHECK. Other cables never run in a busbar."/>
+                      ToolTip="Every circuit from a busbar board (name starting with BB-, e.g. BB-A1-02), and feeders to SMDBs / DBs from the MDB, are measured along the busbar runs and busbar risers - each busbar (its ELE_SequenceNumber) on its own. On a floor the busbar does not reach, the route leaves the busbar at a tap-off and goes on along the cable trays. Where the busbar cannot be used at all, the cable trays are used and the row is flagged CHECK. Other cables never run in a busbar."/>
             <TextBlock Text="Busbar family / type names contain (comma separated)"
                        Style="{StaticResource Label}" Margin="20,6,0,5"
                        IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"/>
             <TextBox x:Name="tbBusbarWords" Margin="20,0,0,0"
                      IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"
                      ToolTip="Cable trays whose type name (or Service Type, comments, mark, ELE_SequenceNumber) has one of these words are busbar, e.g. type ELE-CTF-Busbar-CH2 or Service Type BUD. Fittings joined to them are busbar too. Words of 4 letters or less match whole words only."/>
+            <TextBlock Text="Busbar boards - names start with (comma separated)"
+                       Style="{StaticResource Label}" Margin="20,6,0,5"
+                       IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"/>
+            <TextBox x:Name="tbBusbarBoards" Margin="20,0,0,0"
+                     IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"
+                     ToolTip="A board standing for the busbar in the Revit circuits, e.g. BB-A1-02: every circuit from it runs along the busbar (its own busbar, by ELE_SequenceNumber) to the tap-off, and along the cable trays on a floor the busbar does not reach."/>
             <CheckBox x:Name="cbDrops" Margin="0,12,0,0"
                       Content="Also add the vertical drop from tray to each panel / equipment"
                       ToolTip="Off: vertical length is added only for the level difference when the destination is on another level. On: the drop from tray height down to the panel / equipment connector is added at both ends too."/>
@@ -3795,6 +3934,7 @@ class SetupWindow(forms.WPFWindow):
         self.cbTreeView.IsChecked = settings["tree_view"] == "1"
         self.cbBusbar.IsChecked = settings["busbar"] == "1"
         self.tbBusbarWords.Text = settings["busbar_words"]
+        self.tbBusbarBoards.Text = settings["busbar_boards"]
         self.tbTolerance.Text = settings["tolerance"]
         self.tbBridge.Text = settings["bridge_gap"]
         self.tbBranchMax.Text = settings["branch_max"]
@@ -3926,6 +4066,7 @@ class SetupWindow(forms.WPFWindow):
             "busbar": self.cbBusbar.IsChecked == True,
             "busbar_words": (self.tbBusbarWords.Text or u"").strip()
             or DEFAULT_BUSBAR_WORDS,
+            "busbar_boards": (self.tbBusbarBoards.Text or u"").strip(),
             "panel_ids": self.panel_ids,
             "tree_levels": self.tree_level_ids,
             "tree_boards": self.tree_board_ids,
@@ -3992,6 +4133,7 @@ def values_to_settings(values):
                 "tree_view", "busbar"):
         settings[key] = "1" if values[key] else "0"
     settings["busbar_words"] = values["busbar_words"]
+    settings["busbar_boards"] = values.get("busbar_boards", u"")
     for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
                 "detail_reach"):
         settings[key] = "{:g}".format(values[key])
