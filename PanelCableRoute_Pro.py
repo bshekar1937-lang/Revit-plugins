@@ -2884,6 +2884,23 @@ SETUP_XAML = """
                   <Button x:Name="btnTreeLevels" Grid.Column="2"
                           Content="Levels..." Style="{StaticResource SecondaryButton}"/>
                 </Grid>
+                <Grid Margin="0,6,0,0">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="10"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <Border Background="White" BorderBrush="#DDD6FE"
+                          BorderThickness="1" CornerRadius="6" Padding="10,6">
+                    <TextBlock x:Name="tbTreeBoards" TextWrapping="Wrap"
+                               ToolTip="Only these boards are reported, with the route to each from the MDB (the boards feeding it)."/>
+                  </Border>
+                  <Button x:Name="btnTreeBoards" Grid.Column="2"
+                          Content="Boards..." Style="{StaticResource SecondaryButton}"/>
+                </Grid>
+                <CheckBox x:Name="cbTreeDownstream" Margin="0,6,0,0"
+                          IsChecked="True"
+                          Content="Also what the chosen boards feed (their DBs and isolators)"/>
                 <CheckBox x:Name="cbTreeView" Margin="0,8,0,0"
                           Content="Also draw the single-line diagram in a Revit drafting view"/>
                 <Button x:Name="btnTree" Content="Distribution tree from MDB..."
@@ -2995,6 +3012,7 @@ class SetupWindow(forms.WPFWindow):
         self.panels = panels
         self.panel_ids = None
         self.tree_level_ids = None      # None: every level
+        self.tree_board_ids = None      # None: every board
         self.values = None
         try:
             self.MaxHeight = SystemParameters.WorkArea.Height - 20
@@ -3027,6 +3045,8 @@ class SetupWindow(forms.WPFWindow):
         self.btnChoosePanels.Click += self.on_choose_panels
         self.btnTreeLevels.Click += self.on_tree_levels
         self.update_tree_levels_text()
+        self.btnTreeBoards.Click += self.on_tree_boards
+        self.update_tree_boards_text()
         self.btnPick.Click += self.on_pick
         self.btnTree.Click += self.on_tree
         self.btnRun.Click += self.on_run
@@ -3051,6 +3071,36 @@ class SetupWindow(forms.WPFWindow):
         names = [level.Name for level in model_levels()
                  if element_id_value(level.Id) in self.tree_level_ids]
         self.tbTreeLevels.Text = u"Levels: " + u", ".join(names)
+
+    def update_tree_boards_text(self):
+        if not self.tree_board_ids:
+            self.tbTreeBoards.Text = u"Boards: all"
+            self.cbTreeDownstream.IsEnabled = False
+            return
+        self.cbTreeDownstream.IsEnabled = True
+        names = sorted(get_name(panel) for panel in self.panels
+                       if element_id_value(panel.Id) in self.tree_board_ids)
+        shown = u", ".join(names[:6])
+        if len(names) > 6:
+            shown += u" and {} more".format(len(names) - 6)
+        self.tbTreeBoards.Text = u"Boards: " + shown
+
+    def on_tree_boards(self, sender, args):
+        labels = {}
+        for panel in self.panels:
+            label = u"{}   |   {}".format(get_name(panel),
+                                         get_level_name(panel) or u"-")
+            if label in labels:
+                label += u"   |   ID {}".format(element_id_value(panel.Id))
+            labels[label] = element_id_value(panel.Id)
+        chosen = forms.SelectFromList.show(
+            sorted(labels, key=lambda text: text.lower()),
+            title="Distribution tree: boards to report (MDB, SMDB, DB)",
+            button_name="Use these boards", multiselect=True)
+        if chosen is not None:
+            self.tree_board_ids = set(labels[label] for label in chosen) \
+                or None
+        self.update_tree_boards_text()
 
     def on_tree_levels(self, sender, args):
         labels = {}
@@ -3110,6 +3160,8 @@ class SetupWindow(forms.WPFWindow):
             or DEFAULT_BUSBAR_WORDS,
             "panel_ids": self.panel_ids,
             "tree_levels": self.tree_level_ids,
+            "tree_boards": self.tree_board_ids,
+            "tree_downstream": self.cbTreeDownstream.IsChecked == True,
             "tolerance": self.read_number(self.tbTolerance.Text,
                                           "Connection tolerance", 1.0),
             "bridge_gap": self.read_number(self.tbBridge.Text,
@@ -4198,6 +4250,31 @@ def node_level_id(node, bands):
         return level_id
     point = equipment_point(node.element)
     return bands.band_of_height(point[2]) if point is not None else level_id
+
+
+def filter_tree_boards(nodes, board_ids, downstream=True):
+    """Only the chosen boards, with the boards feeding each (the route from
+    the MDB) and, with downstream, everything they feed. The tree is
+    pruned in place; returns the nodes kept, in order."""
+    if not board_ids:
+        return nodes
+    kept = set()
+    for node in nodes:
+        if element_id_value(node.element.Id) not in board_ids:
+            continue
+        kept.add(node)
+        kept.update(node.ancestors())
+        if downstream:
+            pending = list(node.children)
+            while pending:
+                child = pending.pop()
+                kept.add(child)
+                pending.extend(child.children)
+    for node in nodes:
+        node.children = [child for child in node.children if child in kept]
+        for index, child in enumerate(node.children):
+            child.last = index == len(node.children) - 1
+    return [node for node in nodes if node in kept]
 
 
 def filter_tree_levels(nodes, level_ids, bands):
@@ -6263,15 +6340,33 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
                     title=TITLE)
         return
     bands = LevelBands(detail_line_heights(detail_lines))
-    level_ids = values.get("tree_levels")
     level_suffix = u""
+    board_ids = values.get("tree_boards")
+    if board_ids:
+        nodes = filter_tree_boards(nodes, board_ids,
+                                   values.get("tree_downstream", True))
+        if not nodes:
+            forms.alert(u"None of the boards chosen is fed from a main board "
+                        u"(MDB) through Revit circuits.", title=TITLE)
+            return
+        roots = [node.element for node in nodes if node.parent is None]
+        chosen = [node.name for node in nodes
+                  if element_id_value(node.element.Id) in board_ids]
+        level_suffix = u" - " + u", ".join(chosen[:4]) + (
+            u" +{}".format(len(chosen) - 4) if len(chosen) > 4 else u"")
+        if len(nodes) <= len(roots):
+            forms.alert(u"Only main board(s) chosen, with nothing it feeds: "
+                        u"tick 'Also what the chosen boards feed', or choose "
+                        u"the SMDB / DB to measure to.", title=TITLE)
+            return
+    level_ids = values.get("tree_levels")
     if level_ids:
         nodes = filter_tree_levels(nodes, level_ids, bands)
         level_names = [level_name_of_id(level_id)
                        for level_id in sorted(level_ids,
                                               key=lambda key: bands.height.get(
                                                   key, 0.0))]
-        level_suffix = u" - " + u", ".join(level_names)
+        level_suffix += u" - " + u", ".join(level_names)
         if len(nodes) <= len(roots):
             forms.alert(u"No board or isolator fed from the main board(s) is "
                         u"on the level(s) chosen: {}.".format(
@@ -6305,7 +6400,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     summary_lines = [
         u"Model: {}    Main board(s): {}{}".format(
             doc.Title, u", ".join(get_name(root) for root in roots),
-            u"    Levels reported: {} (with the boards feeding them)".format(
+            u"    Reported: {} (with the boards feeding them)".format(
                 level_suffix[3:]) if level_suffix else u""),
         u"{} board(s) / DB(s) and {} isolator(s) fed from the main board(s); "
         u"{} connection(s) measured, total cable {:.1f} m{}.".format(
