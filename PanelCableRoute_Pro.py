@@ -108,6 +108,8 @@ BRANCH_STYLE_NAME = "Auto Cable Branch"           # tray to equipment
 TOOL_STYLE_NAMES = (ROUTE_STYLE_NAME, BRANCH_STYLE_NAME)
 ANY_STYLE = "<Any line style>"
 BACKUP_WEIGHT = 1.0e5       # feet: a backup branch is used only if nothing else
+SHAFT_WEIGHT = 2.0          # a rise through a named shaft / opening costs more
+SHAFT_PENALTY = 32.8        # feet (10 m): than one up a modelled riser tray
 
 # A level's band runs from a little below it up to the next level: trays and
 # detail lines in that band serve equipment on that level.
@@ -625,7 +627,8 @@ class RouteNetwork(object):
         return []
 
     # ----- shafts: where the trays go from one level to the next ---------------
-    def add_shaft(self, shaft_id, box, bands, reach_mm, z_range=None):
+    def add_shaft(self, shaft_id, box, bands, reach_mm, z_range=None,
+                  modelled=False):
         """Join the trays of every level at a shaft.
 
         On each level the tray point nearest the shaft (within its footprint
@@ -661,11 +664,13 @@ class RouteNetwork(object):
             if lower == upper:
                 continue
             first, second = self.points[lower], self.points[upper]
-            self.add_edge(lower, upper,
-                          abs(second[2] - first[2])
-                          + plan_distance(first, second),
-                          "riser", shaft_id,
-                          [first, (first[0], first[1], second[2]), second])
+            length = abs(second[2] - first[2]) + plan_distance(first, second)
+            # A shaft known only from a room name or opening is used only
+            # where no modelled riser tray does the job.
+            self.add_edge(lower, upper, length, "riser", shaft_id,
+                          [first, (first[0], first[1], second[2]), second],
+                          weight=length if modelled
+                          else length * SHAFT_WEIGHT + SHAFT_PENALTY)
             joined += 1
         if joined:
             self.shaft_count += 1
@@ -828,8 +833,25 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
     if not edges:
         return None
     tray = riser = branch = drops = gap = detail = 0.0
+    legs = []           # (kind, length, z from, z to): the route leg by leg
     for edge in edges:
         kind = edge["kind"]
+        edge_points = edge["points"]
+        if kind in ("tray", "fitting", "gap"):
+            middle = sum(point[2] for point in edge_points) / len(edge_points)
+            legs.append(("tray", edge["length"], middle, middle))
+        elif kind == "riser":
+            legs.append(("rise", edge["length"], edge_points[0][2],
+                         edge_points[-1][2]))
+        elif kind in ("detail", "link"):
+            legs.append(("branch", edge["length"], 0.0, 0.0))
+        elif kind == "drop":
+            for a, b in zip(edge_points, edge_points[1:]):
+                if plan_distance(a, b) < 1e-6:
+                    if edge.get("cross_level") and abs(a[2] - b[2]) > 1e-6:
+                        legs.append(("rise", abs(a[2] - b[2]), a[2], b[2]))
+                else:
+                    legs.append(("branch", plan_distance(a, b), 0.0, 0.0))
         if kind in ("tray", "fitting"):
             tray += edge["length"]
         elif kind == "gap":
@@ -909,7 +931,7 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
         "gap": gap, "detail": detail,
         "total": tray + riser + branch + drops, "points": points,
         "pieces": pieces, "estimated": estimated, "backup": backup,
-        "transfers": transfers,
+        "transfers": transfers, "legs": legs,
     }
 
 
@@ -1031,6 +1053,12 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
                          for group, points in reversed(second["pieces"])])
     result["estimated"] = first["estimated"] or second["estimated"]
     result["backup"] = first.get("backup") or second.get("backup")
+    result["legs"] = (list(first.get("legs", [])) +
+                      [("gap", jump, point_a[2], point_a[2])] +
+                      ([("rise", jump_vertical, point_a[2], point_b[2])]
+                       if jump_vertical > EPSILON else []) +
+                      [(kind, length, z1, z0) for kind, length, z0, z1
+                       in reversed(second.get("legs", []))])
     result["transfers"] = list(first.get("transfers", [])) + [
         ("destination", rise) for _, rise in second.get("transfers", [])]
     return result
@@ -1492,7 +1520,7 @@ def build_network(values, detail_lines, bands):
         network.add_shaft(("riser tray", key), box, level_bands,
                           values["shaft_reach"],
                           (stack["low"] - feet(1500.0),
-                           stack["high"] + feet(1500.0)))
+                           stack["high"] + feet(1500.0)), modelled=True)
     return network
 
 
@@ -1855,9 +1883,10 @@ def measure_connections(network, values, bands, connections):
                         u"detail line across the gap".format(
                             get_name(source))))
                     continue
-                routes.append(make_route(
-                    source, destination, circuit, measurement,
-                    (source_how, destination_how)))
+                route = make_route(source, destination, circuit,
+                                   measurement, (source_how, destination_how))
+                route["legs"] = legs_text(measurement.get("legs", []), bands)
+                routes.append(route)
             reach = None
     finally:
         if progress is not None:
@@ -1871,6 +1900,53 @@ def measure_connections(network, values, bands, connections):
             "cancelled": cancelled}
 
 
+_LEVEL_NAMES = {}
+
+
+def level_name_of_height(bands, z):
+    level_id = bands.band_of_height(z)
+    if level_id is None:
+        return u"?"
+    if level_id not in _LEVEL_NAMES:
+        try:
+            _LEVEL_NAMES[level_id] = doc.GetElement(ElementId(level_id)).Name
+        except Exception:
+            _LEVEL_NAMES[level_id] = u"?"
+    return _LEVEL_NAMES[level_id]
+
+
+def legs_text(legs, bands):
+    """'B02: tray 35.2 m > up 9.5 m to MEZZ > MEZZ: tray 62.0 m > ...'."""
+    merged = []         # [kind, length, z from, z to, level]
+    for kind, length, z_from, z_to in legs:
+        level = level_name_of_height(bands, z_from) if kind == "tray" else None
+        if merged:
+            last = merged[-1]
+            same_way = kind == "rise" and last[0] == "rise" and (
+                (z_to - z_from) * (last[3] - last[2]) >= 0)
+            if last[0] == kind and (kind in ("branch", "gap") or same_way
+                                    or (kind == "tray" and last[4] == level)):
+                last[1] += length
+                last[3] = z_to
+                continue
+        merged.append([kind, length, z_from, z_to, level])
+    parts = []
+    for kind, length, z_from, z_to, level in merged:
+        if metres(length) < 0.05:
+            continue
+        if kind == "tray":
+            parts.append(u"{}: tray {:.1f} m".format(level, metres(length)))
+        elif kind == "rise":
+            parts.append(u"{} {:.1f} m to {}".format(
+                u"up" if z_to > z_from else u"down", metres(length),
+                level_name_of_height(bands, z_to)))
+        elif kind == "gap":
+            parts.append(u"GAP {:.1f} m".format(metres(length)))
+        else:
+            parts.append(u"branch {:.1f} m".format(metres(length)))
+    return u" > ".join(parts)
+
+
 # =============================================================================
 # Export
 # =============================================================================
@@ -1880,7 +1956,7 @@ EXPORT_HEADER = (
     "Destination family : type", "Circuit", "Tray route (m)",
     "Level difference / riser (m)", "Branch to equipment (m)",
     "Vertical drops (m)",
-    "Total length (m)", "Note",
+    "Total length (m)", "Note", "Route (level by level)",
 )
 
 
@@ -1898,6 +1974,7 @@ def export_rows(routes):
             round(metres(route["drops"]), 2),
             round(metres(route["total"]), 2),
             route["note"],
+            route.get("legs", u""),
         ))
     return rows
 
@@ -3632,7 +3709,7 @@ TREE_HEADER = (
     u"Model level", u"Comments", u"Family : type", u"Tray route (m)",
     u"Level difference / riser (m)", u"Branch (m)", u"Vertical drops (m)",
     u"Cable length (m)", u"Note",
-    u"Level change",
+    u"Level change", u"Route (level by level)",
 )
 
 
@@ -3656,6 +3733,7 @@ def tree_rows(nodes):
             metres_or_blank(route["total"]) if route else u"",
             (route["note"] if route else node.problem) or u"",
             level_change(node) if hasattr(node, "level_name") else u"",
+            route.get("legs", u"") if route else u"",
         ))
     return rows
 
@@ -4580,7 +4658,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
         u"or isolator it feeds. No allowance added.".format(
             u" + vertical drops" if values.get("add_drops") else u""),
     ]
-    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 50, 22)
+    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 50, 22, 90)
     bold = set(index for index, node in enumerate(nodes)
                if node.kind != "isolator")
     sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
@@ -4605,16 +4683,16 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     for line in summary_lines:
         output.print_md(u"- {}".format(line))
     output.print_md(u"| Board / isolator | Fed from | Type | Circuit | "
-                    u"Cable (m) | Note |")
-    output.print_md(u"|---|---|---|---|---:|---|")
+                    u"Cable (m) | Route (level by level) | Note |")
+    output.print_md(u"|---|---|---|---|---:|---|---|")
     for node, row in zip(nodes, rows):
         try:
             link = output.linkify(node.element.Id, title=node.name)
         except Exception:
             link = node.name
-        output.print_md(u"| {}{} | {} | {} | {} | {} | {} |".format(
+        output.print_md(u"| {}{} | {} | {} | {} | {} | {} | {} |".format(
             u"&nbsp;&nbsp;&nbsp;&nbsp;" * node.depth, link, row[3], row[2],
-            row[4] or u"-", row[12],
+            row[4] or u"-", row[12], row[15] or u"-",
             u"{}".format(row[13]).replace(u"|", u"/")))
     view = None
     if values.get("tree_view"):
