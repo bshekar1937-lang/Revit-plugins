@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 __title__ = "Hide Linked\nGuestroom Lights"
 __doc__ = (
-    "Hide linked light fixtures that sit inside rooms whose Short Name "
-    "parameter has a value (e.g. guestrooms). The rooms can come from the "
-    "fixture's own link, any other link (e.g. the architectural model) or "
+    "Automatically hide linked light fixtures that sit inside rooms whose "
+    "Short Name parameter has any value (e.g. guestrooms). The rooms can "
+    "come from the fixture's own link, any other link (e.g. the architectural model) or "
     "the host model's rooms / MEP spaces."
 )
 
@@ -15,22 +15,17 @@ __doc__ = (
 #   2. You tick the level(s) to process. The list shows every level of the
 #      chosen link(s) that has light fixtures, with the fixture count; the
 #      active view's level is ticked by default.
-#   3. You enter the ROOM parameter that holds the short name
-#      (default: Short Name) and, optionally, the exact short-name values
-#      to hide (e.g. 3BA-C, 1BA-A). Blank = any room whose short name is
-#      filled in.
-#   4. Optionally you also limit by room-name keywords (blank = any room).
-#   5. Every Lighting Fixture on the chosen levels is located in a room /
+#   3. Every Lighting Fixture on the chosen levels is located in a room /
 #      space. The room is searched in: the fixture's own link, every other
 #      loaded link (architectural model) and the host model (rooms and
 #      spaces). Ceiling fixtures above the room's upper limit are caught by
 #      also testing points 1, 3 and 6 ft below the fixture.
-#      A fixture matches when that room's short name is filled in / is one
-#      of your values.
-#   6. The matching linked fixtures are selected in the active view and
+#      A fixture matches when that room's "Short Name" parameter has any
+#      value - nothing has to be typed in (see ROOM_SHORT_NAME_PARAMS).
+#   4. The matching linked fixtures are selected in the active view and
 #      Revit's "Hide in View > Elements" command is posted, so they are
 #      hidden as soon as the script finishes (Revit 2024+ can hide linked
-#      elements). You can instead choose "Select only".
+#      elements).
 #      Run it once in each view where the fixtures must be hidden.
 #
 # Does NOT modify the linked files. The hide is a normal view-level hide:
@@ -65,6 +60,10 @@ uidoc = uiapp.ActiveUIDocument
 doc = uidoc.Document
 view = doc.ActiveView
 output = script.get_output()
+
+# Room parameter(s) holding the short name. Any room where one of these has
+# a value is treated as a guestroom - no values need to be typed in.
+ROOM_SHORT_NAME_PARAMS = ["Short Name"]
 
 # Test points below the fixture (feet) - ceiling lights often sit above the
 # room's upper limit, so points straight below them are tested as well.
@@ -313,37 +312,7 @@ chosen_levels = set(c if not hasattr(c, "item") else c.item
                     for c in chosen_levels)
 entries = [e for e in entries if e[4] in chosen_levels]
 
-pn_text = forms.ask_for_string(
-    default="Short Name",
-    prompt="ROOM parameter that holds the short name\n"
-           "(several names allowed, comma separated):",
-    title="Room short name parameter")
-if pn_text is None:
-    script.exit()
-param_names = split_list(pn_text)
-if not param_names:
-    forms.alert("The parameter name cannot be empty.", exitscript=True)
-
-val_text = forms.ask_for_string(
-    default="",
-    prompt="Room short-name values to hide, comma separated "
-           "(e.g. 3BA-C, 1BA-A).\n"
-           "Leave BLANK = every room whose short name is filled in:",
-    title="Room short name values")
-if val_text is None:
-    script.exit()
-wanted_values = set(v.upper() for v in split_list(val_text))
-
-kw_text = forms.ask_for_string(
-    default="",
-    prompt="Optional: room NAME must also contain one of these words\n"
-           "(e.g. GUEST, BEDROOM). Leave BLANK = any room name:",
-    title="Room name keywords (optional)")
-if kw_text is None:
-    script.exit()
-keywords = [k.upper() for k in split_list(kw_text)]
-
-matcher = Matcher(param_names, wanted_values, keywords)
+matcher = Matcher(ROOM_SHORT_NAME_PARAMS, set(), [])
 
 # -----------------------------------------------------------------------------
 # collect
@@ -400,7 +369,7 @@ output.print_md("Levels: **{}**".format(", ".join(
     n for n in level_names if n in chosen_levels)))
 output.print_md(
     "Fixtures checked: **{total}** | no room found: {no_room} | "
-    "room without matching short name: {no_match}".format(**stats))
+    "room has no Short Name value: {no_match}".format(**stats))
 output.print_md("**Matching fixtures: {}**".format(len(rows)))
 if rows:
     output.print_table(rows, columns=["Link", "Level", "Element Id", "Family",
@@ -409,14 +378,8 @@ if rows:
 
 if not rows:
     forms.alert("No linked light fixtures matched.\n"
-                "Check the parameter name / values and that the rooms "
-                "(or spaces) exist and are placed.", exitscript=True)
-
-action = forms.CommandSwitchWindow.show(
-    ["Hide in active view", "Select only"],
-    message="{} linked fixtures found. What next?".format(len(rows)))
-if not action:
-    script.exit()
+                "Check that the rooms (or spaces) are placed and that their "
+                "'Short Name' parameter has a value.", exitscript=True)
 
 try:
     uidoc.Selection.SetReferences(refs)
@@ -424,16 +387,13 @@ except Exception as err:
     forms.alert("Could not select linked elements (needs Revit 2023+):\n{}"
                 .format(err), exitscript=True)
 
-if action == "Hide in active view":
-    cmd = RevitCommandId.LookupPostableCommandId(PostableCommand.HideElements)
-    if cmd is not None and uiapp.CanPostCommand(cmd):
-        # runs right after this script ends, on the current selection
-        uiapp.PostCommand(cmd)
-        output.print_md("Hide in View > Elements posted for **{}** fixtures. "
-                        "Use *Reveal Hidden Elements* to bring them back."
-                        .format(len(rows)))
-    else:
-        forms.alert("The fixtures are selected - press EH (Hide in View > "
-                    "Elements) to hide them.")
+cmd = RevitCommandId.LookupPostableCommandId(PostableCommand.HideElements)
+if cmd is not None and uiapp.CanPostCommand(cmd):
+    # runs right after this script ends, on the current selection
+    uiapp.PostCommand(cmd)
+    output.print_md("Hide in View > Elements posted for **{}** fixtures. "
+                    "Use *Reveal Hidden Elements* to bring them back."
+                    .format(len(rows)))
 else:
-    output.print_md("**{}** linked fixtures selected.".format(len(rows)))
+    forms.alert("The fixtures are selected - press EH (Hide in View > "
+                "Elements) to hide them.")
