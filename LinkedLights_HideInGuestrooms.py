@@ -50,14 +50,13 @@ from Autodesk.Revit.DB import (
     FilteredElementCollector,
     Level,
     LocationPoint,
-    PostableCommand,
     Reference,
     RevitLinkInstance,
     StorageType,
     ViewType,
     XYZ,
 )
-from Autodesk.Revit.UI import RevitCommandId
+from Autodesk.Revit.UI import PostableCommand, RevitCommandId
 from System.Collections.Generic import List
 
 uiapp = __revit__  # noqa: F821  (pyRevit global)
