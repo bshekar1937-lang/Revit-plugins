@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 __title__ = "Hide Linked\nGuestroom Lights"
 __doc__ = (
-    "Find light fixtures inside linked models that sit in guestrooms and "
-    "carry a Short Name value, then hide them in the active view. The room "
-    "can come from the same link, any other link (e.g. the architectural "
-    "model) or the host model's rooms / MEP spaces."
+    "Hide linked light fixtures that sit inside rooms whose Short Name "
+    "parameter has a value (e.g. guestrooms). The rooms can come from the "
+    "fixture's own link, any other link (e.g. the architectural model) or "
+    "the host model's rooms / MEP spaces."
 )
 
 # =============================================================================
@@ -12,25 +12,23 @@ __doc__ = (
 # -----------------------------------------------------------------------------
 # What it does
 #   1. You choose the linked model(s) that hold the light fixtures.
-#   2. You enter the room-name keywords that mean "guestroom"
-#      (default: GUEST, BEDROOM, APARTMENT, SUITE, KING, QUEEN) and the
-#      words that must NOT match (default: CORRIDOR, LOBBY, BOH, STAIR).
-#   3. You enter the "short name" parameter name(s) (default: Short Name)
-#      and, optionally, the exact short-name values to hide (e.g. L5, EM1).
-#      Blank values = any fixture whose short name is filled in.
-#   4. Every Lighting Fixture in the chosen links is tested:
-#        - short name parameter (instance first, then type) is filled in /
-#          matches one of your values, AND
-#        - it is inside a room / space whose name contains a keyword.
-#      The room is searched in: the fixture's own link, every other loaded
-#      link (architectural model) and the host model (rooms and spaces).
-#      Ceiling fixtures above the room's upper limit are caught by also
-#      testing points 1, 3 and 6 ft below the fixture.
+#   2. You enter the ROOM parameter that holds the short name
+#      (default: Short Name) and, optionally, the exact short-name values
+#      to hide (e.g. 3BA-C, 1BA-A). Blank = any room whose short name is
+#      filled in.
+#   3. Optionally you also limit by room-name keywords (blank = any room).
+#   4. Every Lighting Fixture in the chosen links is located in a room /
+#      space. The room is searched in: the fixture's own link, every other
+#      loaded link (architectural model) and the host model (rooms and
+#      spaces). Ceiling fixtures above the room's upper limit are caught by
+#      also testing points 1, 3 and 6 ft below the fixture.
+#      A fixture matches when that room's short name is filled in / is one
+#      of your values.
 #   5. The matching linked fixtures are selected in the active view and
 #      Revit's "Hide in View > Elements" command is posted, so they are
 #      hidden as soon as the script finishes (Revit 2024+ can hide linked
-#      elements). You can instead choose "Select only" and hide/override
-#      them yourself.
+#      elements). You can instead choose "Select only".
+#      Run it once in each view where the fixtures must be hidden.
 #
 # Does NOT modify the linked files. The hide is a normal view-level hide:
 # undo with "Reveal Hidden Elements" or Ctrl+Z.
@@ -64,7 +62,7 @@ view = doc.ActiveView
 output = script.get_output()
 
 # Test points below the fixture (feet) - ceiling lights often sit above the
-# room's upper limit, so a point straight below them is tested as well.
+# room's upper limit, so points straight below them are tested as well.
 Z_DROPS = (0.0, 1.0, 3.0, 6.0)
 
 
@@ -91,18 +89,20 @@ def param_text(p):
     return (p.AsValueString() or "").strip()
 
 
-def get_short_name(elem, link_doc, param_names):
-    """Instance parameter first, then type parameter."""
+def room_name(room):
+    p = room.get_Parameter(BuiltInParameter.ROOM_NAME)
+    return param_text(p) or (room.Name or "")
+
+
+def room_number(room):
+    return param_text(room.get_Parameter(BuiltInParameter.ROOM_NUMBER))
+
+
+def room_short_name(room, param_names):
     for name in param_names:
-        val = param_text(elem.LookupParameter(name))
+        val = param_text(room.LookupParameter(name))
         if val:
             return val
-    etype = link_doc.GetElement(elem.GetTypeId())
-    if etype is not None:
-        for name in param_names:
-            val = param_text(etype.LookupParameter(name))
-            if val:
-                return val
     return ""
 
 
@@ -116,23 +116,6 @@ def fixture_point(elem):
     return None
 
 
-def room_name(room):
-    if room is None:
-        return ""
-    p = room.get_Parameter(BuiltInParameter.ROOM_NAME)
-    name = param_text(p) or (room.Name or "")
-    return name
-
-
-def is_guestroom(name, keywords, excludes):
-    up = name.upper()
-    if not up:
-        return False
-    if any(x in up for x in excludes):
-        return False
-    return any(k in up for k in keywords)
-
-
 def placed_room_count(d):
     return (FilteredElementCollector(d)
             .OfCategory(BuiltInCategory.OST_Rooms)
@@ -144,22 +127,18 @@ def placed_room_count(d):
 # room sources: (document, transform host->that doc, label)
 # -----------------------------------------------------------------------------
 def build_room_sources(all_links):
-    sources = []
-    # host model rooms / spaces (identity transform)
-    sources.append((doc, None, "Host"))
+    sources = [(doc, None, "Host")]
     for li in all_links:
         ldoc = li.GetLinkDocument()
-        if ldoc is None:
+        if ldoc is None or placed_room_count(ldoc) == 0:
             continue
-        if placed_room_count(ldoc) == 0:
-            continue
-        # host -> link coordinates
         sources.append((ldoc, li.GetTotalTransform().Inverse, ldoc.Title))
     return sources
 
 
-def find_room(host_pt, sources):
-    """Return (room name, source label) of the first room/space found."""
+def rooms_at(host_pt, sources):
+    """Yield (room/space, source label) for every room or space found at the
+    point or below it, nearest first."""
     for drop in Z_DROPS:
         pt = XYZ(host_pt.X, host_pt.Y, host_pt.Z - drop)
         for sdoc, inv_tf, label in sources:
@@ -169,14 +148,33 @@ def find_room(host_pt, sources):
             except Exception:
                 rm = None
             if rm is not None:
-                return room_name(rm), label
+                yield rm, label
             try:
                 sp = sdoc.GetSpaceAtPoint(local)
             except Exception:
                 sp = None
             if sp is not None:
-                return room_name(sp), label + " (space)"
-    return "", ""
+                yield sp, label + " (space)"
+
+
+class Matcher(object):
+    def __init__(self, param_names, wanted_values, keywords):
+        self.param_names = param_names
+        self.wanted = wanted_values
+        self.keywords = keywords
+
+    def check(self, room):
+        """Return the room's short name if the room qualifies, else ''."""
+        short = room_short_name(room, self.param_names)
+        if not short:
+            return ""
+        if self.wanted and short.upper() not in self.wanted:
+            return ""
+        if self.keywords:
+            up = room_name(room).upper()
+            if not any(k in up for k in self.keywords):
+                return ""
+        return short
 
 
 # -----------------------------------------------------------------------------
@@ -215,43 +213,37 @@ chosen = forms.SelectFromList.show(
 if not chosen:
     script.exit()
 
-kw_text = forms.ask_for_string(
-    default="GUEST, BEDROOM, APARTMENT, SUITE, KING, QUEEN",
-    prompt="Room name keywords that mean GUESTROOM (comma separated):",
-    title="Guestroom keywords")
-if kw_text is None:
-    script.exit()
-keywords = [k.upper() for k in split_list(kw_text)]
-
-ex_text = forms.ask_for_string(
-    default="CORRIDOR, LOBBY, BOH, STAIR, SHAFT",
-    prompt="Room name words to EXCLUDE (comma separated, blank = none):",
-    title="Exclude rooms")
-if ex_text is None:
-    script.exit()
-excludes = [k.upper() for k in split_list(ex_text)]
-
 pn_text = forms.ask_for_string(
     default="Short Name",
-    prompt="Short-name parameter name(s), comma separated\n"
-           "(instance checked first, then type):",
-    title="Short name parameter")
+    prompt="ROOM parameter that holds the short name\n"
+           "(several names allowed, comma separated):",
+    title="Room short name parameter")
 if pn_text is None:
     script.exit()
 param_names = split_list(pn_text)
+if not param_names:
+    forms.alert("The parameter name cannot be empty.", exitscript=True)
 
 val_text = forms.ask_for_string(
     default="",
-    prompt="Short-name values to hide, comma separated (e.g. L5, EM1).\n"
-           "Leave BLANK to hide every fixture whose short name is filled in:",
-    title="Short name values")
+    prompt="Room short-name values to hide, comma separated "
+           "(e.g. 3BA-C, 1BA-A).\n"
+           "Leave BLANK = every room whose short name is filled in:",
+    title="Room short name values")
 if val_text is None:
     script.exit()
 wanted_values = set(v.upper() for v in split_list(val_text))
 
-if not keywords or not param_names:
-    forms.alert("Keywords and parameter name cannot be empty.",
-                exitscript=True)
+kw_text = forms.ask_for_string(
+    default="",
+    prompt="Optional: room NAME must also contain one of these words\n"
+           "(e.g. GUEST, BEDROOM). Leave BLANK = any room name:",
+    title="Room name keywords (optional)")
+if kw_text is None:
+    script.exit()
+keywords = [k.upper() for k in split_list(kw_text)]
+
+matcher = Matcher(param_names, wanted_values, keywords)
 
 # -----------------------------------------------------------------------------
 # collect
@@ -259,8 +251,7 @@ if not keywords or not param_names:
 room_sources = build_room_sources(all_links)
 refs = List[Reference]()
 rows = []
-stats = {"total": 0, "no_short": 0, "value_skip": 0, "no_room": 0,
-         "not_guest": 0}
+stats = {"total": 0, "no_room": 0, "no_match": 0}
 
 with forms.ProgressBar(title="Checking linked light fixtures...",
                        cancellable=True) as pb:
@@ -279,56 +270,55 @@ with forms.ProgressBar(title="Checking linked light fixtures...",
             pb.update_progress(i + 1, max(n, 1))
             stats["total"] += 1
 
-            short = get_short_name(fx, ldoc, param_names)
-            if not short:
-                stats["no_short"] += 1
-                continue
-            if wanted_values and short.upper() not in wanted_values:
-                stats["value_skip"] += 1
-                continue
-
-            # room: own Room property first (same link), then point search
-            rname, src = "", ""
+            # candidate rooms: the fixture's own Room first, then every
+            # room / space at (or below) the fixture in the host and links
+            found = None
+            any_room = False
             try:
                 own = fx.Room
             except Exception:
                 own = None
             if own is not None:
-                rname, src = room_name(own), ldoc.Title
-            if not is_guestroom(rname, keywords, excludes):
+                any_room = True
+                if matcher.check(own):
+                    found = (own, ldoc.Title)
+            if found is None:
                 pt = fixture_point(fx)
-                if pt is None:
-                    stats["no_room"] += 1
-                    continue
-                rname, src = find_room(tf.OfPoint(pt), room_sources)
-            if not rname:
-                stats["no_room"] += 1
-                continue
-            if not is_guestroom(rname, keywords, excludes):
-                stats["not_guest"] += 1
+                if pt is not None:
+                    for rm, src in rooms_at(tf.OfPoint(pt), room_sources):
+                        any_room = True
+                        if matcher.check(rm):
+                            found = (rm, src)
+                            break
+
+            if found is None:
+                stats["no_match" if any_room else "no_room"] += 1
                 continue
 
+            rm, src = found
             refs.Add(Reference(fx).CreateLinkReference(link))
             fam = fx.Symbol.Family.Name if fx.Symbol else ""
-            rows.append([ldoc.Title, str(element_id_value(fx.Id)), short,
-                         fam, rname, src])
+            rows.append([ldoc.Title, str(element_id_value(fx.Id)), fam,
+                         room_number(rm), room_name(rm),
+                         matcher.check(rm), src])
 
 # -----------------------------------------------------------------------------
 # report
 # -----------------------------------------------------------------------------
-output.print_md("## Linked guestroom lights - view: **{}**".format(view.Name))
+output.print_md("## Linked lights in short-name rooms - view: **{}**"
+                .format(view.Name))
 output.print_md(
-    "Fixtures checked: **{total}** | no short name: {no_short} | "
-    "short name not in list: {value_skip} | no room found: {no_room} | "
-    "room not a guestroom: {not_guest}".format(**stats))
+    "Fixtures checked: **{total}** | no room found: {no_room} | "
+    "room without matching short name: {no_match}".format(**stats))
 output.print_md("**Matching fixtures: {}**".format(len(rows)))
 if rows:
-    output.print_table(rows, columns=["Link", "Element Id", "Short Name",
-                                      "Family", "Room", "Room found in"])
+    output.print_table(rows, columns=["Link", "Element Id", "Family",
+                                      "Room No", "Room Name",
+                                      "Room Short Name", "Room found in"])
 
 if not rows:
     forms.alert("No linked light fixtures matched.\n"
-                "Check the keywords, the parameter name and that the rooms "
+                "Check the parameter name / values and that the rooms "
                 "(or spaces) exist and are placed.", exitscript=True)
 
 action = forms.CommandSwitchWindow.show(
