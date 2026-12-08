@@ -187,8 +187,12 @@ def build_rule_filter(cats, family_types):
 
 def get_or_create_filter(name, category_ids, family_types=None):
     """family_types None -> category only filter (every element)."""
-    from System.Collections.Generic import List
-    cats = List[DB.ElementId](category_ids)
+    from System.Collections.Generic import HashSet
+    # ISet needed by ElementFilterIsAcceptableForParameterFilterElement;
+    # a HashSet is also an ICollection for Create / SetCategories.
+    cats = HashSet[DB.ElementId]()
+    for cid in category_ids:
+        cats.Add(cid)
     elem_filter, by_type = None, True
     if family_types:
         elem_filter, by_type = build_rule_filter(cats, family_types)
