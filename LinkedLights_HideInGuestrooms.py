@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 __title__ = "Hide Linked\nGuestroom Lights"
 __doc__ = (
-    "Automatically hide linked light fixtures that sit inside rooms whose "
+    "Automatically hide linked light fixtures and lighting devices that "
+    "sit inside rooms whose "
     "Short Name parameter has any value (e.g. guestrooms). The rooms can "
     "come from the fixture's own link, any other link (e.g. the architectural model) or "
     "the host model's rooms / MEP spaces."
@@ -11,11 +12,12 @@ __doc__ = (
 # HIDE LINKED GUESTROOM LIGHTS
 # -----------------------------------------------------------------------------
 # What it does
-#   1. You choose the linked model(s) that hold the light fixtures.
+#   1. You choose the linked model(s) that hold the lighting.
 #   2. You tick the level(s) to process. The list shows every level of the
-#      chosen link(s) that has light fixtures, with the fixture count; the
+#      chosen link(s) that has lighting elements, with their count; the
 #      active view's level is ticked by default.
-#   3. Every Lighting Fixture on the chosen levels is located in a room /
+#   3. Every Lighting Fixture and Lighting Device (switch, sensor ...) on
+#      the chosen levels is located in a room /
 #      space. The room is searched in: the fixture's own link, every other
 #      loaded link (architectural model) and the host model (rooms and
 #      spaces). Ceiling fixtures above the room's upper limit are caught by
@@ -42,6 +44,7 @@ from Autodesk.Revit.DB import (
     BuiltInCategory,
     BuiltInParameter,
     ElementId,
+    ElementMulticategoryFilter,
     FilteredElementCollector,
     Level,
     LocationPoint,
@@ -132,6 +135,19 @@ def fixture_point(elem):
     if bb is not None:
         return (bb.Min + bb.Max) * 0.5
     return None
+
+
+# Categories collected from the links: light fixtures AND lighting devices
+# (switches, sensors, dimmers ...).
+LIGHTING_CATEGORIES = (BuiltInCategory.OST_LightingFixtures,
+                       BuiltInCategory.OST_LightingDevices)
+
+
+def lighting_filter():
+    cats = List[BuiltInCategory]()
+    for c in LIGHTING_CATEGORIES:
+        cats.Add(c)
+    return ElementMulticategoryFilter(cats)
 
 
 LEVEL_PARAMS = (BuiltInParameter.FAMILY_LEVEL_PARAM,
@@ -254,7 +270,7 @@ class LinkItem(forms.TemplateListItem):
 # -----------------------------------------------------------------------------
 chosen = forms.SelectFromList.show(
     [LinkItem(li) for li in all_links],
-    title="Linked model(s) holding the light fixtures",
+    title="Linked model(s) holding the lighting fixtures / devices",
     multiselect=True,
     button_name="Next")
 if not chosen:
@@ -270,7 +286,7 @@ for link in chosen_links:
     ldoc = link.GetLinkDocument()
     tf = link.GetTotalTransform()
     for fx in (FilteredElementCollector(ldoc)
-               .OfCategory(BuiltInCategory.OST_LightingFixtures)
+               .WherePasses(lighting_filter())
                .WhereElementIsNotElementType()):
         lvl = fixture_level(fx, ldoc)
         if lvl is not None:
@@ -284,14 +300,15 @@ for link in chosen_links:
         info[1] += 1
 
 if not entries:
-    forms.alert("No light fixtures found in the chosen link(s).",
+    forms.alert("No lighting fixtures or devices found in the chosen "
+                "link(s).",
                 exitscript=True)
 
 
 class LevelItem(forms.TemplateListItem):
     @property
     def name(self):
-        return "{}   ({} fixtures)".format(self.item,
+        return "{}   ({} lighting elements)".format(self.item,
                                            level_info[self.item][1])
 
 
@@ -321,8 +338,9 @@ room_sources = build_room_sources(all_links)
 refs = List[Reference]()
 rows = []
 stats = {"total": 0, "no_room": 0, "no_match": 0}
+cat_count = {}
 
-with forms.ProgressBar(title="Checking linked light fixtures...",
+with forms.ProgressBar(title="Checking linked lighting...",
                        cancellable=True) as pb:
     n = len(entries)
     for i, (link, ldoc, tf, fx, lname) in enumerate(entries):
@@ -355,8 +373,11 @@ with forms.ProgressBar(title="Checking linked light fixtures...",
 
         rm, src = found
         refs.Add(Reference(fx).CreateLinkReference(link))
-        fam = fx.Symbol.Family.Name if fx.Symbol else ""
-        rows.append([ldoc.Title, lname, str(element_id_value(fx.Id)), fam,
+        sym = getattr(fx, "Symbol", None)
+        fam = sym.Family.Name if sym is not None else ""
+        cat = fx.Category.Name if fx.Category is not None else ""
+        cat_count[cat] = cat_count.get(cat, 0) + 1
+        rows.append([ldoc.Title, lname, cat, str(element_id_value(fx.Id)), fam,
                      room_number(rm), room_name(rm),
                      matcher.check(rm), src])
 
@@ -368,16 +389,19 @@ output.print_md("## Linked lights in short-name rooms - view: **{}**"
 output.print_md("Levels: **{}**".format(", ".join(
     n for n in level_names if n in chosen_levels)))
 output.print_md(
-    "Fixtures checked: **{total}** | no room found: {no_room} | "
+    "Elements checked: **{total}** | no room found: {no_room} | "
     "room has no Short Name value: {no_match}".format(**stats))
-output.print_md("**Matching fixtures: {}**".format(len(rows)))
+output.print_md("**Matching elements: {}**  ({})".format(
+    len(rows), ", ".join("{}: {}".format(k, v)
+                         for k, v in sorted(cat_count.items()))))
 if rows:
-    output.print_table(rows, columns=["Link", "Level", "Element Id", "Family",
+    output.print_table(rows, columns=["Link", "Level", "Category",
+                                      "Element Id", "Family",
                                       "Room No", "Room Name",
                                       "Room Short Name", "Room found in"])
 
 if not rows:
-    forms.alert("No linked light fixtures matched.\n"
+    forms.alert("No linked lighting fixtures / devices matched.\n"
                 "Check that the rooms (or spaces) are placed and that their "
                 "'Short Name' parameter has a value.", exitscript=True)
 
@@ -391,7 +415,7 @@ cmd = RevitCommandId.LookupPostableCommandId(PostableCommand.HideElements)
 if cmd is not None and uiapp.CanPostCommand(cmd):
     # runs right after this script ends, on the current selection
     uiapp.PostCommand(cmd)
-    output.print_md("Hide in View > Elements posted for **{}** fixtures. "
+    output.print_md("Hide in View > Elements posted for **{}** elements. "
                     "Use *Reveal Hidden Elements* to bring them back."
                     .format(len(rows)))
 else:
