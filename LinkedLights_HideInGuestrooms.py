@@ -12,19 +12,22 @@ __doc__ = (
 # -----------------------------------------------------------------------------
 # What it does
 #   1. You choose the linked model(s) that hold the light fixtures.
-#   2. You enter the ROOM parameter that holds the short name
+#   2. You tick the level(s) to process. The list shows every level of the
+#      chosen link(s) that has light fixtures, with the fixture count; the
+#      active view's level is ticked by default.
+#   3. You enter the ROOM parameter that holds the short name
 #      (default: Short Name) and, optionally, the exact short-name values
 #      to hide (e.g. 3BA-C, 1BA-A). Blank = any room whose short name is
 #      filled in.
-#   3. Optionally you also limit by room-name keywords (blank = any room).
-#   4. Every Lighting Fixture in the chosen links is located in a room /
+#   4. Optionally you also limit by room-name keywords (blank = any room).
+#   5. Every Lighting Fixture on the chosen levels is located in a room /
 #      space. The room is searched in: the fixture's own link, every other
 #      loaded link (architectural model) and the host model (rooms and
 #      spaces). Ceiling fixtures above the room's upper limit are caught by
 #      also testing points 1, 3 and 6 ft below the fixture.
 #      A fixture matches when that room's short name is filled in / is one
 #      of your values.
-#   5. The matching linked fixtures are selected in the active view and
+#   6. The matching linked fixtures are selected in the active view and
 #      Revit's "Hide in View > Elements" command is posted, so they are
 #      hidden as soon as the script finishes (Revit 2024+ can hide linked
 #      elements). You can instead choose "Select only".
@@ -43,7 +46,9 @@ from pyrevit import forms, script
 from Autodesk.Revit.DB import (
     BuiltInCategory,
     BuiltInParameter,
+    ElementId,
     FilteredElementCollector,
+    Level,
     LocationPoint,
     PostableCommand,
     Reference,
@@ -114,6 +119,33 @@ def fixture_point(elem):
     if bb is not None:
         return (bb.Min + bb.Max) * 0.5
     return None
+
+
+LEVEL_PARAMS = (BuiltInParameter.FAMILY_LEVEL_PARAM,
+                BuiltInParameter.INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM,
+                BuiltInParameter.SCHEDULE_LEVEL_PARAM,
+                BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM)
+
+
+def fixture_level(elem, link_doc):
+    """Return the fixture's Level element (or None)."""
+    lid = elem.LevelId
+    if lid is None or lid == ElementId.InvalidElementId:
+        lid = None
+        for bip in LEVEL_PARAMS:
+            p = elem.get_Parameter(bip)
+            if p is not None and p.StorageType == StorageType.ElementId:
+                v = p.AsElementId()
+                if v is not None and v != ElementId.InvalidElementId:
+                    lid = v
+                    break
+    if lid is None:
+        return None
+    lvl = link_doc.GetElement(lid)
+    return lvl if isinstance(lvl, Level) else None
+
+
+NO_LEVEL = "<no level>"
 
 
 def placed_room_count(d):
@@ -212,6 +244,58 @@ chosen = forms.SelectFromList.show(
     button_name="Next")
 if not chosen:
     script.exit()
+chosen_links = [c if isinstance(c, RevitLinkInstance) else c.item
+                for c in chosen]
+
+# --- gather fixtures and their levels --------------------------------------
+# entries: (link, link doc, transform, fixture, level name)
+entries = []
+level_info = {}    # level name -> [host elevation, fixture count]
+for link in chosen_links:
+    ldoc = link.GetLinkDocument()
+    tf = link.GetTotalTransform()
+    for fx in (FilteredElementCollector(ldoc)
+               .OfCategory(BuiltInCategory.OST_LightingFixtures)
+               .WhereElementIsNotElementType()):
+        lvl = fixture_level(fx, ldoc)
+        if lvl is not None:
+            lname = lvl.Name
+            elev = lvl.ProjectElevation + tf.Origin.Z
+        else:
+            lname, elev = NO_LEVEL, -1e9
+        entries.append((link, ldoc, tf, fx, lname))
+        info = level_info.setdefault(lname, [elev, 0])
+        info[0] = min(info[0], elev)
+        info[1] += 1
+
+if not entries:
+    forms.alert("No light fixtures found in the chosen link(s).",
+                exitscript=True)
+
+
+class LevelItem(forms.TemplateListItem):
+    @property
+    def name(self):
+        return "{}   ({} fixtures)".format(self.item,
+                                           level_info[self.item][1])
+
+
+view_level = view.GenLevel.Name if view.GenLevel is not None else None
+level_names = sorted(level_info, key=lambda n: level_info[n][0])
+level_items = [LevelItem(n, checked=(view_level is None
+                                     or n.upper() == view_level.upper()))
+               for n in level_names]
+
+chosen_levels = forms.SelectFromList.show(
+    level_items,
+    title="Levels to process (active view level is ticked)",
+    multiselect=True,
+    button_name="Next")
+if not chosen_levels:
+    script.exit()
+chosen_levels = set(c if not hasattr(c, "item") else c.item
+                    for c in chosen_levels)
+entries = [e for e in entries if e[4] in chosen_levels]
 
 pn_text = forms.ask_for_string(
     default="Short Name",
@@ -255,64 +339,58 @@ stats = {"total": 0, "no_room": 0, "no_match": 0}
 
 with forms.ProgressBar(title="Checking linked light fixtures...",
                        cancellable=True) as pb:
-    for li_item in chosen:
-        link = li_item if isinstance(li_item, RevitLinkInstance) \
-            else li_item.item
-        ldoc = link.GetLinkDocument()
-        tf = link.GetTotalTransform()
-        fixtures = list(FilteredElementCollector(ldoc)
-                        .OfCategory(BuiltInCategory.OST_LightingFixtures)
-                        .WhereElementIsNotElementType())
-        n = len(fixtures)
-        for i, fx in enumerate(fixtures):
-            if pb.cancelled:
-                script.exit()
-            pb.update_progress(i + 1, max(n, 1))
-            stats["total"] += 1
+    n = len(entries)
+    for i, (link, ldoc, tf, fx, lname) in enumerate(entries):
+        if pb.cancelled:
+            script.exit()
+        pb.update_progress(i + 1, max(n, 1))
+        stats["total"] += 1
 
-            # candidate rooms: the fixture's own Room first, then every
-            # room / space at (or below) the fixture in the host and links
-            found = None
-            any_room = False
-            try:
-                own = fx.Room
-            except Exception:
-                own = None
-            if own is not None:
-                any_room = True
-                if matcher.check(own):
-                    found = (own, ldoc.Title)
-            if found is None:
-                pt = fixture_point(fx)
-                if pt is not None:
-                    for rm, src in rooms_at(tf.OfPoint(pt), room_sources):
-                        any_room = True
-                        if matcher.check(rm):
-                            found = (rm, src)
-                            break
+        # candidate rooms: the fixture's own Room first, then every
+        # room / space at (or below) the fixture in the host and links
+        found = None
+        any_room = False
+        try:
+            own = fx.Room
+        except Exception:
+            own = None
+        if own is not None:
+            any_room = True
+            if matcher.check(own):
+                found = (own, ldoc.Title)
+        if found is None:
+            pt = fixture_point(fx)
+            if pt is not None:
+                for rm, src in rooms_at(tf.OfPoint(pt), room_sources):
+                    any_room = True
+                    if matcher.check(rm):
+                        found = (rm, src)
+                        break
 
-            if found is None:
-                stats["no_match" if any_room else "no_room"] += 1
-                continue
+        if found is None:
+            stats["no_match" if any_room else "no_room"] += 1
+            continue
 
-            rm, src = found
-            refs.Add(Reference(fx).CreateLinkReference(link))
-            fam = fx.Symbol.Family.Name if fx.Symbol else ""
-            rows.append([ldoc.Title, str(element_id_value(fx.Id)), fam,
-                         room_number(rm), room_name(rm),
-                         matcher.check(rm), src])
+        rm, src = found
+        refs.Add(Reference(fx).CreateLinkReference(link))
+        fam = fx.Symbol.Family.Name if fx.Symbol else ""
+        rows.append([ldoc.Title, lname, str(element_id_value(fx.Id)), fam,
+                     room_number(rm), room_name(rm),
+                     matcher.check(rm), src])
 
 # -----------------------------------------------------------------------------
 # report
 # -----------------------------------------------------------------------------
 output.print_md("## Linked lights in short-name rooms - view: **{}**"
                 .format(view.Name))
+output.print_md("Levels: **{}**".format(", ".join(
+    n for n in level_names if n in chosen_levels)))
 output.print_md(
     "Fixtures checked: **{total}** | no room found: {no_room} | "
     "room without matching short name: {no_match}".format(**stats))
 output.print_md("**Matching fixtures: {}**".format(len(rows)))
 if rows:
-    output.print_table(rows, columns=["Link", "Element Id", "Family",
+    output.print_table(rows, columns=["Link", "Level", "Element Id", "Family",
                                       "Room No", "Room Name",
                                       "Room Short Name", "Room found in"])
 
