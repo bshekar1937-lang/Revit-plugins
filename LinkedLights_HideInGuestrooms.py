@@ -52,6 +52,7 @@ from Autodesk.Revit.DB import (
     LocationPoint,
     Reference,
     RevitLinkInstance,
+    SpatialElement,
     StorageType,
     ViewType,
     XYZ,
@@ -100,6 +101,20 @@ def room_name(room):
 
 def room_number(room):
     return param_text(room.get_Parameter(BuiltInParameter.ROOM_NUMBER))
+
+
+def own_room(fx, link_doc):
+    """Room of the fixture in its own model, for the fixture's phase.
+    FamilyInstance.Room is an indexed property in IronPython (Room[phase]),
+    so the phase must be given explicitly."""
+    try:
+        phase = link_doc.GetElement(fx.CreatedPhaseId)
+        if phase is None:
+            return None
+        rm = fx.Room[phase]
+    except Exception:
+        return None
+    return rm if isinstance(rm, SpatialElement) else None
 
 
 def room_short_name(room, param_names):
@@ -196,6 +211,8 @@ class Matcher(object):
 
     def check(self, room):
         """Return the room's short name if the room qualifies, else ''."""
+        if not isinstance(room, SpatialElement):
+            return ""
         short = room_short_name(room, self.param_names)
         if not short:
             return ""
@@ -349,10 +366,7 @@ with forms.ProgressBar(title="Checking linked light fixtures...",
         # room / space at (or below) the fixture in the host and links
         found = None
         any_room = False
-        try:
-            own = fx.Room
-        except Exception:
-            own = None
+        own = own_room(fx, ldoc)
         if own is not None:
             any_room = True
             if matcher.check(own):
