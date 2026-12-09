@@ -4,9 +4,9 @@ __doc__ = (
     "Hide linked light fixtures and lighting devices - also those inside "
     "model groups - that sit inside rooms whose Short Name parameter has "
     "any value, in several level views.\n"
-    "Click: first time choose the link and the views; every next click "
+    "Click: first time choose the link and the levels; every next click "
     "opens the next view and hides there.\n"
-    "Shift+Click: start a new list of views.\n"
+    "Shift+Click: start a new list of levels.\n"
     "Ctrl+Click: TEST - only select the items in the active view."
 )
 
@@ -16,9 +16,14 @@ __doc__ = (
 # What it does
 #   FIRST CLICK (or Shift+Click to start again)
 #     1. You choose the linked model(s) that hold the lighting.
-#     2. You tick the VIEWS to hide in - floor / ceiling plans of any levels
-#        (the active view is ticked by default).
-#     The list is saved, the first view is opened and its items are hidden.
+#     2. You tick the LEVELS to hide in. Next to each level the view that
+#        will be used is shown: the view of the same series as the active
+#        view (same name apart from the level name, e.g. "... LIGHTING
+#        LAYOUT - LEVEL 01/02/03", else the same view template). The active
+#        view's level is ticked by default. Start in a view of the series
+#        you want, e.g. the Level 01 lighting layout.
+#     The list is saved, the first level's view is opened and its items are
+#     hidden.
 #   EVERY NEXT CLICK
 #     No dialogs: the next view on the list is opened and its items are
 #     hidden. The output window says how many views are left. When the
@@ -99,7 +104,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v6 (2026-12-09)"
+VERSION = "v7 (2026-12-09)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -118,8 +123,6 @@ LEVEL_TOLERANCE = 1.0
 
 PLAN_TYPES = (ViewType.FloorPlan, ViewType.CeilingPlan,
               ViewType.EngineeringPlan, ViewType.AreaPlan)
-OTHER_TYPES = (ViewType.ThreeD, ViewType.Section, ViewType.Elevation,
-               ViewType.Detail)
 
 QUEUE_FILE = script.get_document_data_file("hide_linked_lights_queue",
                                            "json")
@@ -418,12 +421,44 @@ class LinkItem(forms.TemplateListItem):
                                  self.item.Name)
 
 
-class ViewItem(forms.TemplateListItem):
+class LevelItem(forms.TemplateListItem):
+    """A host level and the view(s) that will be used on it."""
     @property
     def name(self):
-        v = self.item
-        lvl = v.GenLevel.Name if v.GenLevel is not None else "all levels"
-        return "{}   [{} - {}]".format(v.Name, v.ViewType, lvl)
+        lvl, views = self.item
+        return "{}   ->   {}".format(lvl.Name,
+                                     "  |  ".join(v.Name for v in views))
+
+
+def series_key(v):
+    """View name without its level name: 'LAYOUT - LEVEL 01' and
+    'LAYOUT - LEVEL 02' give the same key."""
+    name = v.Name.upper()
+    if v.GenLevel is not None:
+        name = name.replace(v.GenLevel.Name.upper(), "#")
+    return " ".join(name.split())
+
+
+def views_like_active():
+    """Plan views of the same series as the active view, on any level:
+    same name apart from the level name, else the same view template."""
+    active = doc.ActiveView
+    vtype = active.ViewType if active.ViewType in PLAN_TYPES \
+        else ViewType.FloorPlan
+    plans = [v for v in FilteredElementCollector(doc).OfClass(View)
+             if not v.IsTemplate and v.ViewType == vtype
+             and v.GenLevel is not None]
+    if active.ViewType in PLAN_TYPES and active.GenLevel is not None:
+        key = series_key(active)
+        same = [v for v in plans if series_key(v) == key]
+        if len(same) > 1:
+            return same
+        tid = active.ViewTemplateId
+        if tid is not None and tid != ElementId.InvalidElementId:
+            same = [v for v in plans if v.ViewTemplateId == tid]
+            if len(same) > 1:
+                return same
+    return plans
 
 
 def pick_links():
@@ -448,22 +483,26 @@ def new_queue():
     links = pick_links()
 
     active = doc.ActiveView
-    views = [v for v in FilteredElementCollector(doc).OfClass(View)
-             if not v.IsTemplate and (v.ViewType in PLAN_TYPES or
-                                      (v.ViewType in OTHER_TYPES and
-                                       v.Id == active.Id))]
-    views.sort(key=lambda v: (v.GenLevel.ProjectElevation
-                              if v.GenLevel is not None else 1e9, v.Name))
-    if not views:
+    by_level = {}
+    for v in views_like_active():
+        by_level.setdefault(element_id_value(v.GenLevel.Id),
+                            (v.GenLevel, []))[1].append(v)
+    if not by_level:
         forms.alert("No plan views found.", exitscript=True)
+    entries = sorted(by_level.values(),
+                     key=lambda e: e[0].ProjectElevation)
+    for _lvl, vs in entries:
+        vs.sort(key=lambda v: v.Name)
+    act_lvl = active.GenLevel.Id if active.GenLevel is not None else None
 
     picked = forms.SelectFromList.show(
-        [ViewItem(v, checked=(v.Id == active.Id)) for v in views],
-        title="Views to hide in - any levels (one view per click)",
+        [LevelItem(e, checked=(e[0].Id == act_lvl)) for e in entries],
+        title="Levels to hide in (the view used on each level is shown)",
         multiselect=True, button_name="Start")
     if not picked:
         script.exit()
-    picked = [c if isinstance(c, View) else c.item for c in picked]
+    picked = [c.item if isinstance(c, LevelItem) else c for c in picked]
+    picked = [v for _lvl, vs in picked for v in vs]
 
     # ids stored as text: ElementId.Value is a .NET Int64, which IronPython's
     # json module cannot write
