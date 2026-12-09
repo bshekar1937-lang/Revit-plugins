@@ -1,47 +1,58 @@
 # -*- coding: utf-8 -*-
 __title__ = "Hide Linked\nGuestroom Lights"
 __doc__ = (
-    "Automatically hide linked light fixtures and lighting devices - also "
-    "those inside model groups - that sit inside rooms whose Short Name "
-    "parameter has any value (e.g. guestrooms). The rooms can come from "
-    "the fixture's own link, any other link (e.g. the architectural model) "
-    "or the host model's rooms / MEP spaces."
+    "Hide linked light fixtures and lighting devices - also those inside "
+    "model groups - that sit inside rooms whose Short Name parameter has "
+    "any value, in several level views.\n"
+    "Click: first time choose the link and the views; every next click "
+    "opens the next view and hides there.\n"
+    "Shift+Click: start a new list of views."
 )
 
 # =============================================================================
-# HIDE LINKED GUESTROOM LIGHTS
+# HIDE LINKED GUESTROOM LIGHTS  -  multi-view, one click per view
 # -----------------------------------------------------------------------------
 # What it does
-#   1. You choose the linked model(s) that hold the lighting.
-#   2. You tick the level(s) to process. The list shows every level of the
-#      chosen link(s) that has lighting elements, with their count; the
-#      active view's level is ticked by default (matched by name or by
-#      height, so link level "L05" ticks for host level "LEVEL 05").
-#   3. Every Lighting Fixture and Lighting Device (switch, sensor ...) on
-#      the chosen levels is located in a room /
-#      space. The room is searched in: the fixture's own link, every other
-#      loaded link (architectural model) and the host model (rooms and
-#      spaces). Ceiling fixtures above the room's upper limit are caught by
-#      also testing points 1, 3 and 6 ft below the fixture.
-#      A fixture matches when that room's "Short Name" parameter has any
-#      value - nothing has to be typed in (see ROOM_SHORT_NAME_PARAMS).
-#      MODEL GROUPS: fixtures / devices inside linked model groups are
-#      checked one by one and hidden individually (the rest of the group,
-#      e.g. corridor lights, stays visible). Group members without a level
-#      of their own use the level of their group.
-#   4. The matching linked fixtures are selected in the active view and
-#      Revit's "Hide in View > Elements" command is posted, so they are
-#      hidden as soon as the script finishes (Revit 2024+ can hide linked
-#      elements).
-#      Run it once in each view where the fixtures must be hidden.
+#   FIRST CLICK (or Shift+Click to start again)
+#     1. You choose the linked model(s) that hold the lighting.
+#     2. You tick the VIEWS to hide in - floor / ceiling plans of any levels
+#        (the active view is ticked by default).
+#     The list is saved, the first view is opened and its items are hidden.
+#   EVERY NEXT CLICK
+#     No dialogs: the next view on the list is opened and its items are
+#     hidden. The output window says how many views are left. When the
+#     last view is done the list is cleared.
+#
+#   Which items are hidden in a view
+#     - Every Lighting Fixture and Lighting Device of the chosen links,
+#       INCLUDING the ones inside model groups (each member on its own; the
+#       rest of the group, e.g. corridor lights, stays visible).
+#     - It must be on the view's level. Levels are matched by HEIGHT, not by
+#       name, so link level "L05" matches host level "LEVEL 05". Group
+#       members without a level of their own use their group's level.
+#       3D views / sections (no level) take every level.
+#     - It must sit in a room / space whose "Short Name" parameter has any
+#       value (see ROOM_SHORT_NAME_PARAMS). Rooms are searched in the
+#       item's own link, every other loaded link (architectural model) and
+#       the host (rooms and spaces); points 1, 3 and 6 ft below the item are
+#       tested too, for ceiling lights above the room's upper limit.
+#
+#   Why one click per view
+#     The Revit API cannot hide linked elements directly. The only way is
+#     to select them and run Revit's "Hide in View > Elements", and Revit
+#     runs that command once, after the script ends, in the ACTIVE view.
+#     So each click opens one view, selects its items and runs the hide.
 #
 # Does NOT modify the linked files. The hide is a normal view-level hide:
-# undo with "Reveal Hidden Elements" or Ctrl+Z.
+# undo with "Reveal Hidden Elements".
 #
 # Revit versions: 2024, 2025, 2026, 2027 (pyRevit, IronPython engine).
 #   Selecting linked elements uses Selection.SetReferences (Revit 2023+);
 #   hiding linked elements in a view needs Revit 2024+.
 # =============================================================================
+
+import json
+import os
 
 from pyrevit import forms, script
 
@@ -58,6 +69,7 @@ from Autodesk.Revit.DB import (
     RevitLinkInstance,
     SpatialElement,
     StorageType,
+    View,
     ViewType,
     XYZ,
 )
@@ -67,16 +79,35 @@ from System.Collections.Generic import List
 uiapp = __revit__  # noqa: F821  (pyRevit global)
 uidoc = uiapp.ActiveUIDocument
 doc = uidoc.Document
-view = doc.ActiveView
 output = script.get_output()
+
+try:
+    SHIFT_CLICK = __shiftclick__  # noqa: F821  (pyRevit global)
+except NameError:
+    SHIFT_CLICK = False
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
 ROOM_SHORT_NAME_PARAMS = ["Short Name"]
 
-# Test points below the fixture (feet) - ceiling lights often sit above the
-# room's upper limit, so points straight below them are tested as well.
+# Categories collected from the links.
+LIGHTING_CATEGORIES = (BuiltInCategory.OST_LightingFixtures,
+                       BuiltInCategory.OST_LightingDevices)
+
+# Test points below the item (feet).
 Z_DROPS = (0.0, 1.0, 3.0, 6.0)
+
+# An item belongs to the highest host level at or below its own level
+# (+ this tolerance, feet), so small level differences between models are OK.
+LEVEL_TOLERANCE = 1.0
+
+PLAN_TYPES = (ViewType.FloorPlan, ViewType.CeilingPlan,
+              ViewType.EngineeringPlan, ViewType.AreaPlan)
+OTHER_TYPES = (ViewType.ThreeD, ViewType.Section, ViewType.Elevation,
+               ViewType.Detail)
+
+QUEUE_FILE = script.get_document_data_file("hide_linked_lights_queue",
+                                           "json")
 
 
 # -----------------------------------------------------------------------------
@@ -89,9 +120,11 @@ def element_id_value(eid):
         return eid.IntegerValue   # older
 
 
-def split_list(text):
-    return [t.strip() for t in (text or "").replace(";", ",").split(",")
-            if t.strip()]
+def to_element_id(value):
+    try:
+        return ElementId(long(value))   # noqa: F821  (IronPython 2)
+    except NameError:
+        return ElementId(int(value))
 
 
 def param_text(p):
@@ -111,29 +144,30 @@ def room_number(room):
     return param_text(room.get_Parameter(BuiltInParameter.ROOM_NUMBER))
 
 
-def own_room(fx, link_doc):
-    """Room of the fixture in its own model, for the fixture's phase.
-    FamilyInstance.Room is an indexed property in IronPython (Room[phase]),
-    so the phase must be given explicitly."""
-    try:
-        phase = link_doc.GetElement(fx.CreatedPhaseId)
-        if phase is None:
-            return None
-        rm = fx.Room[phase]
-    except Exception:
-        return None
-    return rm if isinstance(rm, SpatialElement) else None
-
-
-def room_short_name(room, param_names):
-    for name in param_names:
+def room_short_name(room):
+    if not isinstance(room, SpatialElement):
+        return ""
+    for name in ROOM_SHORT_NAME_PARAMS:
         val = param_text(room.LookupParameter(name))
         if val:
             return val
     return ""
 
 
-def fixture_point(elem):
+def own_room(elem, link_doc):
+    """Room of the element in its own model, for the element's phase.
+    FamilyInstance.Room is an indexed property in IronPython (Room[phase])."""
+    try:
+        phase = link_doc.GetElement(elem.CreatedPhaseId)
+        if phase is None:
+            return None
+        rm = elem.Room[phase]
+    except Exception:
+        return None
+    return rm if isinstance(rm, SpatialElement) else None
+
+
+def element_point(elem):
     loc = elem.Location
     if isinstance(loc, LocationPoint):
         return loc.Point
@@ -143,23 +177,11 @@ def fixture_point(elem):
     return None
 
 
-# Categories collected from the links: light fixtures AND lighting devices
-# (switches, sensors, dimmers ...).
-LIGHTING_CATEGORIES = (BuiltInCategory.OST_LightingFixtures,
-                       BuiltInCategory.OST_LightingDevices)
-
-
 def lighting_filter():
     cats = List[BuiltInCategory]()
     for c in LIGHTING_CATEGORIES:
         cats.Add(c)
     return ElementMulticategoryFilter(cats)
-
-
-LEVEL_PARAMS = (BuiltInParameter.FAMILY_LEVEL_PARAM,
-                BuiltInParameter.INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM,
-                BuiltInParameter.SCHEDULE_LEVEL_PARAM,
-                BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM)
 
 
 def top_group(elem, link_doc):
@@ -175,16 +197,13 @@ def top_group(elem, link_doc):
     return grp
 
 
-def fixture_level(elem, link_doc, grp=None):
-    """Return the fixture's Level element (or None). Model group members
-    without a level of their own get the level of their group."""
-    lvl = _own_level(elem, link_doc)
-    if lvl is None and grp is not None:
-        lvl = _own_level(grp, link_doc)
-    return lvl
+LEVEL_PARAMS = (BuiltInParameter.FAMILY_LEVEL_PARAM,
+                BuiltInParameter.INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM,
+                BuiltInParameter.SCHEDULE_LEVEL_PARAM,
+                BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM)
 
 
-def _own_level(elem, link_doc):
+def own_level(elem, link_doc):
     lid = elem.LevelId
     if lid is None or lid == ElementId.InvalidElementId:
         lid = None
@@ -204,7 +223,12 @@ def _own_level(elem, link_doc):
     return lvl if isinstance(lvl, Level) else None
 
 
-NO_LEVEL = "<no level>"
+def item_level(elem, link_doc, grp):
+    """Element's level; group members without one use the group's level."""
+    lvl = own_level(elem, link_doc)
+    if lvl is None and grp is not None:
+        lvl = own_level(grp, link_doc)
+    return lvl
 
 
 def placed_room_count(d):
@@ -215,11 +239,11 @@ def placed_room_count(d):
 
 
 # -----------------------------------------------------------------------------
-# room sources: (document, transform host->that doc, label)
+# rooms
 # -----------------------------------------------------------------------------
-def build_room_sources(all_links):
+def build_room_sources():
     sources = [(doc, None, "Host")]
-    for li in all_links:
+    for li in FilteredElementCollector(doc).OfClass(RevitLinkInstance):
         ldoc = li.GetLinkDocument()
         if ldoc is None or placed_room_count(ldoc) == 0:
             continue
@@ -228,8 +252,6 @@ def build_room_sources(all_links):
 
 
 def rooms_at(host_pt, sources):
-    """Yield (room/space, source label) for every room or space found at the
-    point or below it, nearest first."""
     for drop in Z_DROPS:
         pt = XYZ(host_pt.X, host_pt.Y, host_pt.Z - drop)
         for sdoc, inv_tf, label in sources:
@@ -248,46 +270,86 @@ def rooms_at(host_pt, sources):
                 yield sp, label + " (space)"
 
 
-class Matcher(object):
-    def __init__(self, param_names, wanted_values, keywords):
-        self.param_names = param_names
-        self.wanted = wanted_values
-        self.keywords = keywords
-
-    def check(self, room):
-        """Return the room's short name if the room qualifies, else ''."""
-        if not isinstance(room, SpatialElement):
-            return ""
-        short = room_short_name(room, self.param_names)
-        if not short:
-            return ""
-        if self.wanted and short.upper() not in self.wanted:
-            return ""
-        if self.keywords:
-            up = room_name(room).upper()
-            if not any(k in up for k in self.keywords):
-                return ""
-        return short
+def find_short_name_room(elem, ldoc, tf, sources):
+    """(room, short name, source, any_room_found)."""
+    any_room = False
+    own = own_room(elem, ldoc)
+    if own is not None:
+        any_room = True
+        short = room_short_name(own)
+        if short:
+            return own, short, ldoc.Title, True
+    pt = element_point(elem)
+    if pt is not None:
+        for rm, src in rooms_at(tf.OfPoint(pt), sources):
+            any_room = True
+            short = room_short_name(rm)
+            if short:
+                return rm, short, src, True
+    return None, "", "", any_room
 
 
 # -----------------------------------------------------------------------------
-# checks
+# levels by height
 # -----------------------------------------------------------------------------
-if view.IsTemplate or view.ViewType in (ViewType.Schedule,
-                                        ViewType.DrawingSheet,
-                                        ViewType.ProjectBrowser,
-                                        ViewType.SystemBrowser,
-                                        ViewType.Legend):
-    forms.alert("Open a plan, ceiling plan, section or 3D view first.",
-                exitscript=True)
-
-all_links = [li for li in FilteredElementCollector(doc)
-             .OfClass(RevitLinkInstance)
-             if li.GetLinkDocument() is not None]
-if not all_links:
-    forms.alert("No loaded Revit links found in this model.", exitscript=True)
+host_levels = sorted(FilteredElementCollector(doc).OfClass(Level),
+                     key=lambda l: l.ProjectElevation)
 
 
+def host_level_at(z):
+    """Highest host level at or below height z (host internal feet)."""
+    if not host_levels:
+        return None
+    best = host_levels[0]
+    for lvl in host_levels:
+        if lvl.ProjectElevation <= z + LEVEL_TOLERANCE:
+            best = lvl
+        else:
+            break
+    return best
+
+
+def item_host_level(elem, ldoc, tf, grp):
+    """(host Level or None, link level name)."""
+    lvl = item_level(elem, ldoc, grp)
+    if lvl is not None:
+        z = tf.OfPoint(XYZ(0, 0, lvl.ProjectElevation)).Z
+        return host_level_at(z), lvl.Name
+    pt = element_point(elem)
+    if pt is not None:
+        return host_level_at(tf.OfPoint(pt).Z), "<no level>"
+    return None, "<no level>"
+
+
+# -----------------------------------------------------------------------------
+# queue file
+# -----------------------------------------------------------------------------
+def load_queue():
+    if not os.path.exists(QUEUE_FILE):
+        return None
+    try:
+        with open(QUEUE_FILE, "r") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def save_queue(q):
+    with open(QUEUE_FILE, "w") as f:
+        json.dump(q, f)
+
+
+def clear_queue():
+    if os.path.exists(QUEUE_FILE):
+        try:
+            os.remove(QUEUE_FILE)
+        except Exception:
+            pass
+
+
+# -----------------------------------------------------------------------------
+# dialogs (first click / Shift+Click)
+# -----------------------------------------------------------------------------
 class LinkItem(forms.TemplateListItem):
     @property
     def name(self):
@@ -295,177 +357,173 @@ class LinkItem(forms.TemplateListItem):
                                  self.item.Name)
 
 
-# -----------------------------------------------------------------------------
-# user input
-# -----------------------------------------------------------------------------
-chosen = forms.SelectFromList.show(
-    [LinkItem(li) for li in all_links],
-    title="Linked model(s) holding the lighting fixtures / devices",
-    multiselect=True,
-    button_name="Next")
-if not chosen:
-    script.exit()
-chosen_links = [c if isinstance(c, RevitLinkInstance) else c.item
-                for c in chosen]
-
-# --- gather fixtures and their levels --------------------------------------
-# entries: (link, link doc, transform, fixture, level name, group)
-# Lighting inside MODEL GROUPS is collected too (each member on its own).
-entries = []
-level_info = {}    # level name -> [host elevation, fixture count]
-for link in chosen_links:
-    ldoc = link.GetLinkDocument()
-    tf = link.GetTotalTransform()
-    for fx in (FilteredElementCollector(ldoc)
-               .WherePasses(lighting_filter())
-               .WhereElementIsNotElementType()):
-        grp = top_group(fx, ldoc)
-        lvl = fixture_level(fx, ldoc, grp)
-        if lvl is not None:
-            lname = lvl.Name
-            elev = lvl.ProjectElevation + tf.Origin.Z
-        else:
-            lname, elev = NO_LEVEL, -1e9
-        entries.append((link, ldoc, tf, fx, lname, grp))
-        info = level_info.setdefault(lname, [elev, 0])
-        info[0] = min(info[0], elev)
-        info[1] += 1
-
-if not entries:
-    forms.alert("No lighting fixtures or devices found in the chosen "
-                "link(s).",
-                exitscript=True)
-
-
-class LevelItem(forms.TemplateListItem):
+class ViewItem(forms.TemplateListItem):
     @property
     def name(self):
-        return "{}   ({} lighting elements)".format(self.item,
-                                           level_info[self.item][1])
+        v = self.item
+        lvl = v.GenLevel.Name if v.GenLevel is not None else "all levels"
+        return "{}   [{} - {}]".format(v.Name, v.ViewType, lvl)
 
 
-level_names = sorted(level_info, key=lambda n: level_info[n][0])
+def new_queue():
+    all_links = [li for li in FilteredElementCollector(doc)
+                 .OfClass(RevitLinkInstance)
+                 if li.GetLinkDocument() is not None]
+    if not all_links:
+        forms.alert("No loaded Revit links found in this model.",
+                    exitscript=True)
 
+    chosen = forms.SelectFromList.show(
+        [LinkItem(li) for li in all_links],
+        title="Linked model(s) holding the lighting",
+        multiselect=True, button_name="Next")
+    if not chosen:
+        script.exit()
+    links = [c if isinstance(c, RevitLinkInstance) else c.item
+             for c in chosen]
 
-def is_view_level(name):
-    """Tick the link level that matches the active view's level by name OR
-    by height (link "L05" = host "LEVEL 05"). No level in view = tick all."""
-    gl = view.GenLevel
-    if gl is None:
-        return True
-    if name.upper() == gl.Name.upper():
-        return True
-    return abs(level_info[name][0] - gl.ProjectElevation) <= 1.0  # feet
+    active = doc.ActiveView
+    views = [v for v in FilteredElementCollector(doc).OfClass(View)
+             if not v.IsTemplate and (v.ViewType in PLAN_TYPES or
+                                      (v.ViewType in OTHER_TYPES and
+                                       v.Id == active.Id))]
+    views.sort(key=lambda v: (v.GenLevel.ProjectElevation
+                              if v.GenLevel is not None else 1e9, v.Name))
+    if not views:
+        forms.alert("No plan views found.", exitscript=True)
 
+    picked = forms.SelectFromList.show(
+        [ViewItem(v, checked=(v.Id == active.Id)) for v in views],
+        title="Views to hide in - any levels (one view per click)",
+        multiselect=True, button_name="Start")
+    if not picked:
+        script.exit()
+    picked = [c if isinstance(c, View) else c.item for c in picked]
 
-level_items = [LevelItem(n, checked=is_view_level(n)) for n in level_names]
+    q = {"links": [element_id_value(l.Id) for l in links],
+         "views": [element_id_value(v.Id) for v in picked],
+         "next": 0}
+    save_queue(q)
+    return q
 
-chosen_levels = forms.SelectFromList.show(
-    level_items,
-    title="Levels to process (active view level is ticked)",
-    multiselect=True,
-    button_name="Next")
-if not chosen_levels:
-    script.exit()
-chosen_levels = set(c if not hasattr(c, "item") else c.item
-                    for c in chosen_levels)
-entries = [e for e in entries if e[4] in chosen_levels]
-
-matcher = Matcher(ROOM_SHORT_NAME_PARAMS, set(), [])
 
 # -----------------------------------------------------------------------------
-# collect
+# items for one view
 # -----------------------------------------------------------------------------
-room_sources = build_room_sources(all_links)
-refs = List[Reference]()
-rows = []
-stats = {"total": 0, "no_room": 0, "no_match": 0}
-cat_count = {}
-in_group = 0
-
-with forms.ProgressBar(title="Checking linked lighting...",
-                       cancellable=True) as pb:
-    n = len(entries)
-    for i, (link, ldoc, tf, fx, lname, grp) in enumerate(entries):
-        if pb.cancelled:
-            script.exit()
-        pb.update_progress(i + 1, max(n, 1))
-        stats["total"] += 1
-
-        # candidate rooms: the fixture's own Room first, then every
-        # room / space at (or below) the fixture in the host and links
-        found = None
-        any_room = False
-        own = own_room(fx, ldoc)
-        if own is not None:
-            any_room = True
-            if matcher.check(own):
-                found = (own, ldoc.Title)
-        if found is None:
-            pt = fixture_point(fx)
-            if pt is not None:
-                for rm, src in rooms_at(tf.OfPoint(pt), room_sources):
-                    any_room = True
-                    if matcher.check(rm):
-                        found = (rm, src)
-                        break
-
-        if found is None:
-            stats["no_match" if any_room else "no_room"] += 1
+def items_for_view(target, links, sources):
+    """List of (Reference, row) to hide in the target view."""
+    view_level_id = target.GenLevel.Id if target.GenLevel is not None \
+        else None
+    result = []
+    stats = {"checked": 0, "no_room": 0, "no_short": 0}
+    for link in links:
+        ldoc = link.GetLinkDocument()
+        if ldoc is None:
             continue
+        tf = link.GetTotalTransform()
+        for el in (FilteredElementCollector(ldoc)
+                   .WherePasses(lighting_filter())
+                   .WhereElementIsNotElementType()):
+            grp = top_group(el, ldoc)
+            hlvl, lname = item_host_level(el, ldoc, tf, grp)
+            if view_level_id is not None and hlvl is not None \
+                    and hlvl.Id != view_level_id:
+                continue
+            stats["checked"] += 1
+            rm, short, src, any_room = find_short_name_room(el, ldoc, tf,
+                                                            sources)
+            if rm is None:
+                stats["no_short" if any_room else "no_room"] += 1
+                continue
+            sym = getattr(el, "Symbol", None)
+            row = [ldoc.Title, lname,
+                   el.Category.Name if el.Category is not None else "",
+                   str(element_id_value(el.Id)),
+                   sym.Family.Name if sym is not None else "",
+                   grp.Name if grp is not None else "",
+                   room_number(rm), room_name(rm), short, src]
+            result.append((Reference(el).CreateLinkReference(link), row))
+    return result, stats
 
-        rm, src = found
-        refs.Add(Reference(fx).CreateLinkReference(link))
-        sym = getattr(fx, "Symbol", None)
-        fam = sym.Family.Name if sym is not None else ""
-        cat = fx.Category.Name if fx.Category is not None else ""
-        cat_count[cat] = cat_count.get(cat, 0) + 1
-        if grp is not None:
-            in_group += 1
-        rows.append([ldoc.Title, lname, cat, str(element_id_value(fx.Id)),
-                     fam, grp.Name if grp is not None else "",
-                     room_number(rm), room_name(rm),
-                     matcher.check(rm), src])
 
 # -----------------------------------------------------------------------------
-# report
+# main
 # -----------------------------------------------------------------------------
-output.print_md("## Linked lights in short-name rooms - view: **{}**"
-                .format(view.Name))
-output.print_md("Levels: **{}**".format(", ".join(
-    n for n in level_names if n in chosen_levels)))
-output.print_md(
-    "Elements checked: **{total}** | no room found: {no_room} | "
-    "room has no Short Name value: {no_match}".format(**stats))
-output.print_md("**Matching elements: {}**  ({})".format(
-    len(rows), ", ".join("{}: {}".format(k, v)
-                         for k, v in sorted(cat_count.items()))))
-output.print_md("Of these, inside model groups: **{}**".format(in_group))
-if rows:
-    output.print_table(rows, columns=["Link", "Level", "Category",
-                                      "Element Id", "Family",
-                                      "Model Group",
-                                      "Room No", "Room Name",
-                                      "Room Short Name", "Room found in"])
+hide_cmd = RevitCommandId.LookupPostableCommandId(PostableCommand.HideElements)
+if hide_cmd is None:
+    forms.alert("Revit's 'Hide in View > Elements' command is not "
+                "available (needs Revit 2024+).", exitscript=True)
 
-if not rows:
-    forms.alert("No linked lighting fixtures / devices matched.\n"
-                "Check that the rooms (or spaces) are placed and that their "
-                "'Short Name' parameter has a value.", exitscript=True)
+queue = None if SHIFT_CLICK else load_queue()
+if queue is None or queue.get("next", 0) >= len(queue.get("views", [])):
+    queue = new_queue()
 
-try:
-    uidoc.Selection.SetReferences(refs)
-except Exception as err:
-    forms.alert("Could not select linked elements (needs Revit 2023+):\n{}"
-                .format(err), exitscript=True)
+links = []
+for lid in queue["links"]:
+    li = doc.GetElement(to_element_id(lid))
+    if isinstance(li, RevitLinkInstance) and li.GetLinkDocument() is not None:
+        links.append(li)
+if not links:
+    clear_queue()
+    forms.alert("The saved link(s) are no longer loaded - click again to "
+                "start a new list.", exitscript=True)
 
-cmd = RevitCommandId.LookupPostableCommandId(PostableCommand.HideElements)
-if cmd is not None and uiapp.CanPostCommand(cmd):
-    # runs right after this script ends, on the current selection
-    uiapp.PostCommand(cmd)
-    output.print_md("Hide in View > Elements posted for **{}** elements. "
-                    "Use *Reveal Hidden Elements* to bring them back."
-                    .format(len(rows)))
+sources = build_room_sources()
+total_views = len(queue["views"])
+
+# find the next view that has something to hide
+target, items, stats = None, [], None
+while queue["next"] < total_views:
+    v = doc.GetElement(to_element_id(queue["views"][queue["next"]]))
+    queue["next"] += 1
+    if not isinstance(v, View):
+        continue
+    items, stats = items_for_view(v, links, sources)
+    if items:
+        target = v
+        break
+    output.print_md("- **{}**: nothing to hide, skipped".format(v.Name))
+
+if queue["next"] >= total_views:
+    clear_queue()
 else:
-    forms.alert("The fixtures are selected - press EH (Hide in View > "
+    save_queue(queue)
+
+if target is None:
+    forms.alert("Finished - nothing (more) to hide in the chosen views.",
+                exitscript=True)
+
+# open the view, select its items, run Hide in View after the script ends
+if doc.ActiveView.Id != target.Id:
+    uidoc.ActiveView = target
+
+refs = List[Reference]()
+for ref, _row in items:
+    refs.Add(ref)
+
+output.print_md("## {}  ({} of {})".format(target.Name, queue["next"],
+                                           total_views))
+output.print_md(
+    "Items on this level: **{checked}** | no room found: {no_room} | room "
+    "has no Short Name value: {no_short}".format(**stats))
+in_groups = len([1 for _r, row in items if row[5]])
+output.print_md("**Hidden: {}** (inside model groups: {})".format(
+    len(items), in_groups))
+output.print_table([row for _r, row in items],
+                   columns=["Link", "Link Level", "Category", "Element Id",
+                            "Family", "Model Group", "Room No", "Room Name",
+                            "Room Short Name", "Room found in"])
+
+remaining = total_views - queue["next"]
+if remaining > 0:
+    output.print_md("**{} view(s) left - click the button again for the "
+                    "next one.**".format(remaining))
+else:
+    output.print_md("**All views done.**")
+
+uidoc.Selection.SetReferences(refs)
+if uiapp.CanPostCommand(hide_cmd):
+    uiapp.PostCommand(hide_cmd)
+else:
+    forms.alert("The items are selected - press EH (Hide in View > "
                 "Elements) to hide them.")
