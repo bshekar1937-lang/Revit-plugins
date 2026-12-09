@@ -44,8 +44,9 @@ __doc__ = (
 #     - It must sit in a room / space whose "Short Name" parameter has any
 #       value (see ROOM_SHORT_NAME_PARAMS). Rooms are searched in the
 #       item's own link, every other loaded link (architectural model) and
-#       the host (rooms and spaces); points 1, 3 and 6 ft below the item are
-#       tested too, for ceiling lights above the room's upper limit.
+#       the host (rooms and spaces) by PLAN position: the item is inside the
+#       room's outline, on the storey just below it. Phases and the room's
+#       height do not matter.
 #
 #   CTRL+CLICK = TEST: active view only, the items are SELECTED but not
 #     hidden and the list of views is not touched.
@@ -65,6 +66,7 @@ __doc__ = (
 # =============================================================================
 
 import json
+import math
 import os
 
 from pyrevit import forms, script
@@ -81,6 +83,7 @@ from Autodesk.Revit.DB import (
     Reference,
     RevitLinkInstance,
     SpatialElement,
+    SpatialElementBoundaryOptions,
     StorageType,
     View,
     ViewType,
@@ -104,7 +107,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v7 (2026-12-09)"
+VERSION = "v8 (2026-12-09)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -113,9 +116,6 @@ ROOM_SHORT_NAME_PARAMS = ["Short Name"]
 # Categories collected from the links.
 LIGHTING_CATEGORIES = (BuiltInCategory.OST_LightingFixtures,
                        BuiltInCategory.OST_LightingDevices)
-
-# Test points below the item (feet).
-Z_DROPS = (0.0, 1.0, 3.0, 6.0)
 
 # An item belongs to the highest host level at or below its own level
 # (+ this tolerance, feet), so small level differences between models are OK.
@@ -291,43 +291,149 @@ def item_level(elem, link_doc, grp):
     return lvl
 
 
-def placed_room_count(d):
-    return (FilteredElementCollector(d)
-            .OfCategory(BuiltInCategory.OST_Rooms)
-            .WhereElementIsNotElementType()
-            .GetElementCount())
+# -----------------------------------------------------------------------------
+# rooms - found by PLAN position on the right storey (no GetRoomAtPoint:
+# that uses the model's last phase and the room's height, and missed the
+# architectural rooms)
+# -----------------------------------------------------------------------------
+class RoomIndex(object):
+    """Rooms and spaces of one model, bucketed on a plan grid."""
+    CELL = 10.0          # feet
+    STOREY_MAX = 25.0    # feet: an item belongs to rooms up to this far below
+
+    def __init__(self, sdoc, inv_tf, label):
+        self.doc = sdoc
+        self.inv = inv_tf        # host -> this model
+        self.label = label
+        self.grid = {}
+        self._loops = {}
+        self.count = 0
+        for cat, suffix in ((BuiltInCategory.OST_Rooms, ""),
+                            (BuiltInCategory.OST_MEPSpaces, " (space)")):
+            for rm in (FilteredElementCollector(sdoc).OfCategory(cat)
+                       .WhereElementIsNotElementType()):
+                try:
+                    if rm.Area <= 0:
+                        continue          # not placed / not enclosed
+                except Exception:
+                    continue
+                ext = self.extents(rm)
+                if ext is None:
+                    continue
+                lvl = sdoc.GetElement(rm.LevelId)
+                if isinstance(lvl, Level):
+                    base = lvl.ProjectElevation
+                else:
+                    bb = rm.get_BoundingBox(None)
+                    if bb is None:
+                        continue
+                    base = bb.Min.Z
+                entry = (rm, ext, base, label + suffix)
+                for i in range(self._c(ext[0]), self._c(ext[2]) + 1):
+                    for j in range(self._c(ext[1]), self._c(ext[3]) + 1):
+                        self.grid.setdefault((i, j), []).append(entry)
+                self.count += 1
+
+    def _c(self, v):
+        return int(math.floor(v / self.CELL))
+
+    def extents(self, rm):
+        """(xmin, ymin, xmax, ymax) in plan: from the boundary outline, else
+        from the bounding box (rooms without computed volume may have none)."""
+        loops = self.outline(rm)
+        if loops:
+            xs = [q[0] for pts in loops for q in pts]
+            ys = [q[1] for pts in loops for q in pts]
+            return min(xs), min(ys), max(xs), max(ys)
+        bb = rm.get_BoundingBox(None)
+        if bb is None:
+            return None
+        return bb.Min.X, bb.Min.Y, bb.Max.X, bb.Max.Y
+
+    def outline(self, rm):
+        """Room boundary loops as lists of (x, y), cached."""
+        key = element_id_value(rm.Id)
+        if key not in self._loops:
+            loops = []
+            try:
+                for loop in rm.GetBoundarySegments(
+                        SpatialElementBoundaryOptions()):
+                    pts = []
+                    for seg in loop:
+                        for q in seg.GetCurve().Tessellate():
+                            pts.append((q.X, q.Y))
+                    if len(pts) >= 3:
+                        loops.append(pts)
+            except Exception:
+                loops = []
+            self._loops[key] = loops
+        return self._loops[key]
+
+    def inside(self, rm, p, base):
+        """2D test against the room's boundary (even-odd over all loops, so
+        holes count); falls back to IsPointInRoom / IsPointInSpace."""
+        loops = self.outline(rm)
+        if loops:
+            x, y = p.X, p.Y
+            inside = False
+            for pts in loops:
+                n = len(pts)
+                for k in range(n):
+                    x1, y1 = pts[k]
+                    x2, y2 = pts[(k + 1) % n]
+                    if (y1 > y) != (y2 > y):
+                        xc = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+                        if xc > x:
+                            inside = not inside
+            return inside
+        test = XYZ(p.X, p.Y, base + 1.0)
+        try:
+            if hasattr(rm, "IsPointInRoom"):
+                return rm.IsPointInRoom(test)
+            return rm.IsPointInSpace(test)
+        except Exception:
+            return False
+
+    def find(self, host_pt):
+        """Rooms/spaces whose outline contains the point in plan, on the
+        storey just below the point (highest room level at or below it)."""
+        p = self.inv.OfPoint(host_pt) if self.inv is not None else host_pt
+        hits = []
+        for rm, ext, base, label in self.grid.get((self._c(p.X),
+                                                   self._c(p.Y)), ()):
+            if not (ext[0] <= p.X <= ext[2] and ext[1] <= p.Y <= ext[3]):
+                continue
+            if not (base - LEVEL_TOLERANCE <= p.Z <= base + self.STOREY_MAX):
+                continue
+            if self.inside(rm, p, base):
+                hits.append((base, rm, label))
+        if not hits:
+            return []
+        top = max(h[0] for h in hits)
+        return [(rm, label) for base, rm, label in hits
+                if base >= top - LEVEL_TOLERANCE]
 
 
-# -----------------------------------------------------------------------------
-# rooms
-# -----------------------------------------------------------------------------
 def build_room_sources():
-    sources = [(doc, None, "Host")]
+    """RoomIndex for the host and for every loaded link that has rooms."""
+    sources = [RoomIndex(doc, None, "Host")]
     for li in FilteredElementCollector(doc).OfClass(RevitLinkInstance):
         ldoc = li.GetLinkDocument()
-        if ldoc is None or placed_room_count(ldoc) == 0:
+        if ldoc is None:
             continue
-        sources.append((ldoc, li.GetTotalTransform().Inverse, ldoc.Title))
+        idx = RoomIndex(ldoc, li.GetTotalTransform().Inverse, ldoc.Title)
+        if idx.count:
+            sources.append(idx)
     return sources
 
 
 def rooms_at(host_pt, sources):
-    for drop in Z_DROPS:
-        pt = XYZ(host_pt.X, host_pt.Y, host_pt.Z - drop)
-        for sdoc, inv_tf, label in sources:
-            local = inv_tf.OfPoint(pt) if inv_tf is not None else pt
-            try:
-                rm = sdoc.GetRoomAtPoint(local)
-            except Exception:
-                rm = None
-            if rm is not None:
-                yield rm, label
-            try:
-                sp = sdoc.GetSpaceAtPoint(local)
-            except Exception:
-                sp = None
-            if sp is not None:
-                yield sp, label + " (space)"
+    """Rooms first (they carry Short Name), then spaces."""
+    found = []
+    for idx in sources:
+        found.extend(idx.find(host_pt))
+    found.sort(key=lambda h: 1 if h[1].endswith("(space)") else 0)
+    return found
 
 
 def find_short_name_room(elem, ldoc, tf, sources):
@@ -575,8 +681,8 @@ def print_diagnostics(sources, links):
     output.print_md("Lighting links: " + ", ".join(
         l.GetLinkDocument().Title for l in links))
     output.print_md("Models searched for rooms / spaces: " + ", ".join(
-        "{} ({} rooms)".format(label, placed_room_count(sdoc))
-        for sdoc, _tf, label in sources))
+        "{} ({} rooms/spaces)".format(idx.label, idx.count)
+        for idx in sources))
     if TOTAL_CHECKED[0] == 0:
         output.print_md(
             "**No lighting item of the link was on the level of the chosen "
