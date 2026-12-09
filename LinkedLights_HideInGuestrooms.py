@@ -21,7 +21,9 @@ __doc__ = (
 #        view (same name apart from the level name, e.g. "... LIGHTING
 #        LAYOUT - LEVEL 01/02/03", else the same view template). The active
 #        view's level is ticked by default. Start in a view of the series
-#        you want, e.g. the Level 01 lighting layout.
+#        you want, e.g. the Level 01 lighting layout. Only PARENT views are
+#        used: dependent views share the parent's hidden elements, so each
+#        level needs one click (a dependent active view means its parent).
 #     The list is saved, the first level's view is opened and its items are
 #     hidden.
 #   EVERY NEXT CLICK
@@ -114,7 +116,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v9 (2026-12-09)"
+VERSION = "v10 (2026-12-09)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -552,15 +554,33 @@ def series_key(v):
     return " ".join(name.split())
 
 
+def primary_view(v):
+    """The parent view of a dependent view, else the view itself."""
+    try:
+        pid = v.GetPrimaryViewId()
+    except Exception:
+        return v
+    if pid is None or pid == ElementId.InvalidElementId:
+        return v
+    parent = doc.GetElement(pid)
+    return parent if isinstance(parent, View) else v
+
+
+def is_dependent(v):
+    return primary_view(v).Id != v.Id
+
+
 def views_like_active():
-    """Plan views of the same series as the active view, on any level:
-    same name apart from the level name, else the same view template."""
-    active = doc.ActiveView
+    """PARENT plan views of the same series as the active view, on any
+    level: same name apart from the level name, else the same view template.
+    Dependent views are left out - what is hidden in the parent view is
+    hidden in its dependent views too."""
+    active = primary_view(doc.ActiveView)
     vtype = active.ViewType if active.ViewType in PLAN_TYPES \
         else ViewType.FloorPlan
     plans = [v for v in FilteredElementCollector(doc).OfClass(View)
              if not v.IsTemplate and v.ViewType == vtype
-             and v.GenLevel is not None]
+             and v.GenLevel is not None and not is_dependent(v)]
     if active.ViewType in PLAN_TYPES and active.GenLevel is not None:
         key = series_key(active)
         same = [v for v in plans if series_key(v) == key]
@@ -595,7 +615,7 @@ def pick_links():
 def new_queue():
     links = pick_links()
 
-    active = doc.ActiveView
+    active = primary_view(doc.ActiveView)
     by_level = {}
     for v in views_like_active():
         by_level.setdefault(element_id_value(v.GenLevel.Id),
