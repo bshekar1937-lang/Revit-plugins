@@ -3,34 +3,26 @@ __title__ = "Hide Linked\nGuestroom Lights"
 __doc__ = (
     "Hide linked light fixtures and lighting devices - also those inside "
     "model groups - that sit inside rooms whose Short Name parameter has "
-    "any value, in several level views.\n"
-    "Click: first time choose the link and the levels; every next click "
-    "opens the next view and hides there.\n"
-    "Shift+Click: start a new list of levels.\n"
+    "any value. Fully automatic: tick the levels once and the script opens "
+    "every parent AND dependent view of those levels and hides in each.\n"
     "Ctrl+Click: TEST - only select the items in the active view."
 )
 
 # =============================================================================
-# HIDE LINKED GUESTROOM LIGHTS  -  multi-view, one click per view
+# HIDE LINKED GUESTROOM LIGHTS  -  fully automatic, all levels in one click
 # -----------------------------------------------------------------------------
 # What it does
-#   FIRST CLICK (or Shift+Click to start again)
-#     1. You choose the linked model(s) that hold the lighting.
-#     2. You tick the LEVELS to hide in. Next to each level the view that
-#        will be used is shown: the view of the same series as the active
-#        view (same name apart from the level name, e.g. "... LIGHTING
-#        LAYOUT - LEVEL 01/02/03", else the same view template). The active
-#        view's level is ticked by default. Start in a view of the series
-#        you want, e.g. the Level 01 lighting layout. Only PARENT views are
-#        used: dependent views share the parent's hidden elements, so each
-#        level needs one click (a dependent active view means its parent).
-#     The list is saved, the first level's view is opened and its items are
-#     hidden.
-#   EVERY NEXT CLICK
-#     No dialogs: the items of the next view on the list are hidden. After
-#     each hide the script opens the following view by itself, so ONE click
-#     per view is enough. The output window says how many views are left.
-#     When the last view is done the list is cleared.
+#   1. You choose the linked model(s) that hold the lighting.
+#   2. You tick the LEVELS. Next to each level the views that will be used
+#      are shown: the PARENT view of the same series as the active view
+#      (same name apart from the level name, e.g. "... LIGHTING LAYOUT -
+#      LEVEL 01/02/03", else the same view template) PLUS all its DEPENDENT
+#      views. The active view's level is ticked by default.
+#   3. The script then works through those views by itself: it opens each
+#      view, selects the matching linked items and runs Revit's "Hide in
+#      View > Elements", then goes on to the next view and finally returns
+#      to the view you started in. Every step is written to the output
+#      window. Leave Revit alone until "Finished" appears.
 #
 #   Which items are hidden in a view
 #     - Every Lighting Fixture and Lighting Device of the chosen links,
@@ -39,11 +31,10 @@ __doc__ = (
 #       lighting of a model group is in short-name rooms, the whole group is
 #       hidden as well.
 #     - It must be on the view's storey: from the view's level up to the
-#       next clearly higher host level, compared by HEIGHT (not by name, so
-#       link level "L01" matches host level "LEVEL 01", and duplicate host
-#       levels at the same height do not matter). Group
+#       next clearly higher host level, compared by HEIGHT (link level "L01"
+#       = host level "LEVEL 01"; duplicate host levels do not matter). Group
 #       members without a level of their own use their group's level.
-#       3D views / sections (no level) take every level.
+#     - Views with an active crop region only get the items inside it.
 #     - It must sit in a room / space whose "Short Name" parameter has any
 #       value (see ROOM_SHORT_NAME_PARAMS). Rooms are searched in the
 #       item's own link, every other loaded link (architectural model) and
@@ -51,14 +42,14 @@ __doc__ = (
 #       room's outline, on the storey just below it. Phases and the room's
 #       height do not matter.
 #
-#   CTRL+CLICK = TEST: active view only, the items are SELECTED but not
-#     hidden and the list of views is not touched.
+#   CTRL+CLICK = TEST: active view only, the items are SELECTED, not hidden.
 #
-#   Why one click per view
+#   Why it opens every view
 #     The Revit API cannot hide linked elements directly. The only way is
-#     to select them and run Revit's "Hide in View > Elements", and Revit
-#     runs that command once, after the script ends, in the ACTIVE view.
-#     So each click opens one view, selects its items and runs the hide.
+#     to select them and run Revit's "Hide in View > Elements", which works
+#     in the ACTIVE view only, and Revit switches views only between
+#     commands. So the views are processed one after the other from Revit's
+#     Idling event (with time-based waits, so slow views are not skipped).
 #
 # Does NOT modify the linked files. The hide is a normal view-level hide:
 # undo with "Reveal Hidden Elements".
@@ -68,13 +59,11 @@ __doc__ = (
 #   hiding linked elements in a view needs Revit 2024+.
 # =============================================================================
 
-# keep the IronPython engine alive after the script ends: the hide and the
-# opening of the next view run from Revit's Idling event
+# keep the IronPython engine alive after the script ends: the views are
+# processed from Revit's Idling event
 __persistentengine__ = True
 
-import json
 import math
-import os
 
 from pyrevit import forms, script
 
@@ -98,7 +87,7 @@ from Autodesk.Revit.DB import (
 )
 from Autodesk.Revit.UI import PostableCommand, RevitCommandId
 from Autodesk.Revit.UI.Events import IdlingEventArgs
-from System import EventHandler
+from System import DateTime, EventHandler, AppDomain
 from System.Collections.Generic import List
 
 uiapp = __revit__  # noqa: F821  (pyRevit global)
@@ -107,16 +96,12 @@ doc = uidoc.Document
 output = script.get_output()
 
 try:
-    SHIFT_CLICK = __shiftclick__  # noqa: F821  (pyRevit global)
-except NameError:
-    SHIFT_CLICK = False
-try:
     # Ctrl+Click: TEST mode - only SELECT the items in the active view
     SELECT_ONLY = __forceddebugmode__  # noqa: F821  (pyRevit global)
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v10 (2026-12-09)"
+VERSION = "v11 (2026-12-09)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -133,9 +118,6 @@ LEVEL_TOLERANCE = 1.0
 PLAN_TYPES = (ViewType.FloorPlan, ViewType.CeilingPlan,
               ViewType.EngineeringPlan, ViewType.AreaPlan)
 
-QUEUE_FILE = script.get_document_data_file("hide_linked_lights_queue",
-                                           "json")
-
 
 # -----------------------------------------------------------------------------
 # helpers
@@ -145,14 +127,6 @@ def element_id_value(eid):
         return eid.Value          # Revit 2024+
     except AttributeError:
         return eid.IntegerValue   # older
-
-
-def to_element_id(value):
-    value = str(value).rstrip("Ll")
-    try:
-        return ElementId(long(value))   # noqa: F821  (IronPython 2)
-    except NameError:
-        return ElementId(int(value))
 
 
 def param_text(p):
@@ -501,33 +475,7 @@ def view_height_band(target):
 
 
 # -----------------------------------------------------------------------------
-# queue file
-# -----------------------------------------------------------------------------
-def load_queue():
-    if not os.path.exists(QUEUE_FILE):
-        return None
-    try:
-        with open(QUEUE_FILE, "r") as f:
-            return json.load(f)
-    except Exception:
-        return None
-
-
-def save_queue(q):
-    with open(QUEUE_FILE, "w") as f:
-        json.dump(q, f)
-
-
-def clear_queue():
-    if os.path.exists(QUEUE_FILE):
-        try:
-            os.remove(QUEUE_FILE)
-        except Exception:
-            pass
-
-
-# -----------------------------------------------------------------------------
-# dialogs (first click / Shift+Click)
+# dialogs
 # -----------------------------------------------------------------------------
 class LinkItem(forms.TemplateListItem):
     @property
@@ -537,12 +485,17 @@ class LinkItem(forms.TemplateListItem):
 
 
 class LevelItem(forms.TemplateListItem):
-    """A host level and the view(s) that will be used on it."""
+    """A host level and the views (parents + dependents) used on it."""
     @property
     def name(self):
         lvl, views = self.item
-        return "{}   ->   {}".format(lvl.Name,
-                                     "  |  ".join(v.Name for v in views))
+        parents = [v for v in views if not is_dependent(v)]
+        n_dep = len(views) - len(parents)
+        text = "  |  ".join(v.Name for v in parents)
+        if n_dep:
+            text += "   (+{} dependent view{})".format(
+                n_dep, "s" if n_dep > 1 else "")
+        return "{}   ->   {}".format(lvl.Name, text)
 
 
 def series_key(v):
@@ -570,11 +523,23 @@ def is_dependent(v):
     return primary_view(v).Id != v.Id
 
 
-def views_like_active():
-    """PARENT plan views of the same series as the active view, on any
-    level: same name apart from the level name, else the same view template.
-    Dependent views are left out - what is hidden in the parent view is
-    hidden in its dependent views too."""
+def dependents_of(v):
+    out = []
+    try:
+        ids = v.GetDependentViewIds()
+    except Exception:
+        ids = []
+    for vid in ids:
+        dv = doc.GetElement(vid)
+        if isinstance(dv, View) and not dv.IsTemplate:
+            out.append(dv)
+    out.sort(key=lambda x: x.Name)
+    return out
+
+
+def parents_like_active():
+    """PARENT plan views of the same series as the active view, any level:
+    same name apart from the level name, else the same view template."""
     active = primary_view(doc.ActiveView)
     vtype = active.ViewType if active.ViewType in PLAN_TYPES \
         else ViewType.FloorPlan
@@ -601,7 +566,6 @@ def pick_links():
     if not all_links:
         forms.alert("No loaded Revit links found in this model.",
                     exitscript=True)
-
     chosen = forms.SelectFromList.show(
         [LinkItem(li) for li in all_links],
         title="Linked model(s) holding the lighting",
@@ -612,49 +576,44 @@ def pick_links():
             for c in chosen]
 
 
-def new_queue():
-    links = pick_links()
-
+def pick_views():
+    """Tick levels; returns the parent + dependent views of those levels."""
     active = primary_view(doc.ActiveView)
     by_level = {}
-    for v in views_like_active():
+    for v in parents_like_active():
         by_level.setdefault(element_id_value(v.GenLevel.Id),
                             (v.GenLevel, []))[1].append(v)
     if not by_level:
         forms.alert("No plan views found.", exitscript=True)
-    entries = sorted(by_level.values(),
-                     key=lambda e: e[0].ProjectElevation)
-    for _lvl, vs in entries:
-        vs.sort(key=lambda v: v.Name)
+    entries = []
+    for lvl, parents in sorted(by_level.values(),
+                               key=lambda e: e[0].ProjectElevation):
+        views = []
+        for pv in sorted(parents, key=lambda x: x.Name):
+            views.append(pv)
+            views.extend(dependents_of(pv))
+        entries.append((lvl, views))
     act_lvl = active.GenLevel.Id if active.GenLevel is not None else None
 
     picked = forms.SelectFromList.show(
         [LevelItem(e, checked=(e[0].Id == act_lvl)) for e in entries],
-        title="Levels to hide in (the view used on each level is shown)",
+        title="Levels to hide in (parent + dependent views of each level)",
         multiselect=True, button_name="Start")
     if not picked:
         script.exit()
     picked = [c.item if isinstance(c, LevelItem) else c for c in picked]
-    picked = [v for _lvl, vs in picked for v in vs]
-
-    # ids stored as text: ElementId.Value is a .NET Int64, which IronPython's
-    # json module cannot write
-    q = {"links": [str(element_id_value(l.Id)) for l in links],
-         "views": [str(element_id_value(v.Id)) for v in picked],
-         "next": 0}
-    save_queue(q)
-    return q
+    return [v for _lvl, vs in picked for v in vs]
 
 
 # -----------------------------------------------------------------------------
-# items for one view
+# items for one level
 # -----------------------------------------------------------------------------
 def items_for_view(target, links, sources):
-    """List of (Reference, row) to hide in the target view."""
+    """List of (Reference, row, host point) to hide on the target's level."""
     band = view_height_band(target)
     result = []
     stats = {"checked": 0, "no_room": 0, "no_short": 0, "groups": 0}
-    group_info = {}   # (link id, group id) -> [link, group, total, matched]
+    group_info = {}   # key -> [link, group, total, matched, point]
     for link in links:
         ldoc = link.GetLinkDocument()
         if ldoc is None:
@@ -671,13 +630,15 @@ def items_for_view(target, links, sources):
             stats["checked"] += 1
             if grp is not None:
                 gkey = (element_id_value(link.Id), element_id_value(grp.Id))
-                gi = group_info.setdefault(gkey, [link, grp, 0, None])
+                gi = group_info.setdefault(gkey, [link, grp, 0, 0, None])
                 gi[2] += 1
             rm, short, src, any_room = find_short_name_room(el, ldoc, tf,
                                                             sources)
             if rm is None:
                 stats["no_short" if any_room else "no_room"] += 1
                 continue
+            pt = element_point(el)
+            hpt = tf.OfPoint(pt) if pt is not None else None
             sym = getattr(el, "Symbol", None)
             row = [ldoc.Title, lname,
                    el.Category.Name if el.Category is not None else "",
@@ -685,19 +646,37 @@ def items_for_view(target, links, sources):
                    sym.Family.Name if sym is not None else "",
                    grp.Name if grp is not None else "",
                    room_number(rm), room_name(rm), short, src]
-            result.append((Reference(el).CreateLinkReference(link), row))
+            result.append((Reference(el).CreateLinkReference(link), row, hpt))
             if grp is not None:
-                gi[3] = (gi[3] or 0) + 1
+                gi[3] += 1
+                if gi[4] is None:
+                    gi[4] = hpt
     # model groups whose lighting is ALL in short-name rooms: hide the whole
     # group as well (in case Revit does not hide single group members)
-    for link, grp, total, matched in group_info.values():
+    for link, grp, total, matched, gpt in group_info.values():
         if matched and matched == total:
             stats["groups"] += 1
             row = ["", "", "Model Group", str(element_id_value(grp.Id)),
-                   grp.Name, grp.Name, "", "", "", "all {} items in short-name "
-                   "rooms".format(total)]
-            result.append((Reference(grp).CreateLinkReference(link), row))
+                   grp.Name, grp.Name, "", "", "",
+                   "all {} items in short-name rooms".format(total)]
+            result.append((Reference(grp).CreateLinkReference(link), row,
+                           gpt))
     return result, stats
+
+
+def in_crop(view, pt, margin=3.0):
+    """True when the point is inside the view's active crop box (plan)."""
+    if pt is None:
+        return True
+    try:
+        if not view.CropBoxActive:
+            return True
+        cb = view.CropBox
+        q = cb.Transform.Inverse.OfPoint(pt)
+        return (cb.Min.X - margin <= q.X <= cb.Max.X + margin and
+                cb.Min.Y - margin <= q.Y <= cb.Max.Y + margin)
+    except Exception:
+        return True
 
 
 # -----------------------------------------------------------------------------
@@ -737,6 +716,153 @@ def print_diagnostics(sources, links):
 
 
 # -----------------------------------------------------------------------------
+# view-by-view runner (Idling event)
+# -----------------------------------------------------------------------------
+RUN_KEY = "HideLinkedGuestroomLights.running"
+
+
+def log(msg):
+    try:
+        output.print_md("{}  {}".format(DateTime.Now.ToString("HH:mm:ss"),
+                                         msg))
+    except Exception:
+        pass
+
+
+class Runner(object):
+    """open view -> select -> Hide in View -> wait -> next view ... -> home.
+    Waits are measured in seconds, not in Idling ticks."""
+    OPEN_TIMEOUT = 90.0      # s to wait for a view to open
+    REREQUEST = 10.0         # s before asking again for the view
+    HIDE_WAIT = 15.0         # s max for the posted Hide to run
+
+    def __init__(self, jobs, home):
+        self.jobs = jobs      # [(view, List[Reference])]
+        self.home = home
+        self.i = 0
+        self.state = "open"
+        self.t0 = DateTime.Now
+        self.asked = None
+        self.done = []
+        self.handler = EventHandler[IdlingEventArgs](self.on_idling)
+
+    def start(self):
+        AppDomain.CurrentDomain.SetData(RUN_KEY, DateTime.Now.Ticks)
+        uiapp.Idling += self.handler
+        log("Started - {} views to do. Leave Revit alone until "
+            "**Finished**.".format(len(self.jobs)))
+
+    def stop(self, app, msg):
+        try:
+            app.Idling -= self.handler
+        except Exception:
+            pass
+        AppDomain.CurrentDomain.SetData(RUN_KEY, None)
+        log(msg)
+        for line in self.done:
+            log("- " + line)
+
+    def secs(self):
+        return (DateTime.Now - self.t0).TotalSeconds
+
+    def set_state(self, state):
+        self.state = state
+        self.t0 = DateTime.Now
+        self.asked = None
+
+    def open_view(self, ui, view):
+        """True once the view is active; asks for it otherwise."""
+        if ui.ActiveView.Id == view.Id:
+            return True
+        if self.asked is None or \
+                (DateTime.Now - self.asked).TotalSeconds > self.REREQUEST:
+            try:
+                ui.ActiveView = view
+            except Exception:
+                ui.RequestViewChange(view)
+            self.asked = DateTime.Now
+        return ui.ActiveView.Id == view.Id
+
+    def keep_going(self, args):
+        """Ask for the next Idling call right away - except in the first 2 s
+        after a view was requested, so Revit has time to switch views."""
+        if self.asked is None or \
+                (DateTime.Now - self.asked).TotalSeconds > 2.0:
+            args.SetRaiseWithoutDelay()
+
+    def on_idling(self, sender, args):
+        app = sender
+        try:
+            ui = app.ActiveUIDocument
+            if ui is None or not ui.Document.Equals(doc):
+                self.stop(app, "Stopped: another model became active.")
+                return
+
+            if self.state == "home":
+                if self.open_view(ui, self.home) or \
+                        self.secs() > self.OPEN_TIMEOUT:
+                    self.stop(app, "**Finished.**")
+                else:
+                    self.keep_going(args)
+                return
+
+            if self.i >= len(self.jobs):
+                self.set_state("home")
+                args.SetRaiseWithoutDelay()
+                return
+
+            view, refs = self.jobs[self.i]
+
+            if self.state == "open":
+                if self.open_view(ui, view):
+                    self.set_state("hide")
+                    args.SetRaiseWithoutDelay()
+                elif self.secs() > self.OPEN_TIMEOUT:
+                    self.done.append("{}: SKIPPED (view did not open)"
+                                     .format(view.Name))
+                    self.i += 1
+                    self.set_state("open")
+                else:
+                    self.keep_going(args)
+                return
+
+            if self.state == "hide":
+                ui.Selection.SetReferences(refs)
+                try:
+                    n = ui.Selection.GetReferences().Count
+                except Exception:
+                    n = refs.Count
+                if app.CanPostCommand(hide_cmd):
+                    app.PostCommand(hide_cmd)
+                    self.done.append("{}: {} items hidden".format(view.Name,
+                                                                 n))
+                    log("{}: hiding {} items".format(view.Name, n))
+                else:
+                    self.done.append("{}: SKIPPED (Hide command not "
+                                     "available)".format(view.Name))
+                self.set_state("wait")
+                args.SetRaiseWithoutDelay()
+                return
+
+            if self.state == "wait":
+                # the posted Hide has run once the selection is empty
+                try:
+                    busy = ui.Selection.GetReferences().Count > 0
+                except Exception:
+                    busy = False
+                if self.secs() < 0.5 or (busy and
+                                         self.secs() < self.HIDE_WAIT):
+                    args.SetRaiseWithoutDelay()
+                    return
+                self.i += 1
+                self.set_state("open")
+                args.SetRaiseWithoutDelay()
+                return
+        except Exception as err:
+            self.stop(app, "Stopped with error: {}".format(err))
+
+
+# -----------------------------------------------------------------------------
 # main
 # -----------------------------------------------------------------------------
 hide_cmd = RevitCommandId.LookupPostableCommandId(PostableCommand.HideElements)
@@ -744,195 +870,81 @@ if hide_cmd is None:
     forms.alert("Revit's 'Hide in View > Elements' command is not "
                 "available (needs Revit 2024+).", exitscript=True)
 
+TOTAL_CHECKED = [0]
+ITEM_COLUMNS = ["Link", "Link Level", "Category", "Element Id", "Family",
+                "Model Group", "Room No", "Room Name", "Room Short Name",
+                "Room found in"]
+
 if SELECT_ONLY:
-    # TEST mode: active view only, select without hiding, queue untouched
+    # TEST mode: active view only, select without hiding
     output.print_md("*Hide Linked Guestroom Lights - {} - TEST (select "
                     "only)*".format(VERSION))
     sources = build_room_sources()
     links = pick_links()
     items, stats = items_for_view(doc.ActiveView, links, sources)
+    items = [it for it in items if in_crop(doc.ActiveView, it[2])]
     output.print_md(
         "Items on this level: **{checked}** | no room found: {no_room} | "
         "room has no Short Name value: {no_short} | whole groups: {groups}"
         .format(**stats))
     output.print_md("**Selected: {}**".format(len(items)))
     if items:
-        output.print_table([row for _r, row in items],
-                           columns=["Link", "Link Level", "Category",
-                                    "Element Id", "Family", "Model Group",
-                                    "Room No", "Room Name",
-                                    "Room Short Name", "Room found in"])
+        output.print_table([it[1] for it in items], columns=ITEM_COLUMNS)
         test_refs = List[Reference]()
-        for ref, _row in items:
-            test_refs.Add(ref)
+        for it in items:
+            test_refs.Add(it[0])
         uidoc.Selection.SetReferences(test_refs)
         output.print_md("The items are now SELECTED (blue). Press **EH** to "
                         "try hiding them by hand.")
     else:
-        TOTAL_CHECKED = [stats["checked"]]
+        TOTAL_CHECKED[0] = stats["checked"]
         print_diagnostics(sources, links)
     script.exit()
 
-queue = None if SHIFT_CLICK else load_queue()
-if queue is None or queue.get("next", 0) >= len(queue.get("views", [])):
-    queue = new_queue()
-
-links = []
-for lid in queue["links"]:
-    li = doc.GetElement(to_element_id(lid))
-    if isinstance(li, RevitLinkInstance) and li.GetLinkDocument() is not None:
-        links.append(li)
-if not links:
-    clear_queue()
-    forms.alert("The saved link(s) are no longer loaded - click again to "
-                "start a new list.", exitscript=True)
+# a run still going? (started less than 15 minutes ago)
+running = AppDomain.CurrentDomain.GetData(RUN_KEY)
+if running is not None and \
+        (DateTime.Now.Ticks - running) < 15 * 60 * 10000000:
+    if not forms.alert("A previous run is still busy. Start a new one "
+                       "anyway?", yes=True, no=True):
+        script.exit()
 
 output.print_md("*Hide Linked Guestroom Lights - {}*".format(VERSION))
+links = pick_links()
+views = pick_views()
 sources = build_room_sources()
-total_views = len(queue["views"])
 
-# find the next view that has something to hide
-target, items, stats = None, [], None
-TOTAL_CHECKED = [0]
-while queue["next"] < total_views:
-    v = doc.GetElement(to_element_id(queue["views"][queue["next"]]))
-    queue["next"] += 1
-    if not isinstance(v, View):
-        continue
-    items, stats = items_for_view(v, links, sources)
-    TOTAL_CHECKED[0] += stats["checked"]
-    if items:
-        target = v
-        break
-    output.print_md(
-        "- **{}**: nothing to hide, skipped (items on this level: {checked}"
-        " | no room found: {no_room} | room has no Short Name value: "
-        "{no_short})".format(v.Name, **stats))
+# items per level (parent and dependents of a level share them)
+level_items = {}
+jobs = []
+summary = []
+for v in views:
+    key = element_id_value(v.GenLevel.Id) if v.GenLevel is not None else -1
+    if key not in level_items:
+        items, stats = items_for_view(v, links, sources)
+        TOTAL_CHECKED[0] += stats["checked"]
+        level_items[key] = (items, stats)
+        output.print_md(
+            "**{}**: items on this level {checked} | no room found "
+            "{no_room} | room has no Short Name value {no_short} | to hide "
+            "**{n}** (whole groups {groups})".format(
+                v.GenLevel.Name if v.GenLevel is not None else v.Name,
+                n=len(items), **stats))
+    items, stats = level_items[key]
+    refs = List[Reference]()
+    for it in items:
+        if in_crop(v, it[2]):
+            refs.Add(it[0])
+    summary.append([v.Name, "dependent" if is_dependent(v) else "parent",
+                    str(refs.Count)])
+    if refs.Count:
+        jobs.append((v, refs))
 
-if queue["next"] >= total_views:
-    clear_queue()
-else:
-    save_queue(queue)
+output.print_table(summary, columns=["View", "Type", "Items to hide"])
 
-if target is None:
+if not jobs:
     print_diagnostics(sources, links)
-    forms.alert("Nothing (more) to hide in the chosen views.\n"
-                "See the output window: it lists the rooms that were found "
-                "and their name / code parameters.", exitscript=True)
+    forms.alert("Nothing to hide in the chosen views - see the output "
+                "window for the reason.", exitscript=True)
 
-refs = List[Reference]()
-for ref, _row in items:
-    refs.Add(ref)
-
-output.print_md("## {}  ({} of {})".format(target.Name, queue["next"],
-                                           total_views))
-output.print_md(
-    "Items on this level: **{checked}** | no room found: {no_room} | room "
-    "has no Short Name value: {no_short}".format(**stats))
-in_groups = len([1 for _r, row in items
-                 if row[5] and row[2] != "Model Group"])
-output.print_md("**Hidden: {}** (items inside model groups: {} | whole "
-                "model groups: {})".format(len(items), in_groups,
-                                           stats["groups"]))
-output.print_table([row for _r, row in items],
-                   columns=["Link", "Link Level", "Category", "Element Id",
-                            "Family", "Model Group", "Room No", "Room Name",
-                            "Room Short Name", "Room found in"])
-
-# the view the NEXT click will work on - opened right after this hide
-next_view = None
-if queue["next"] < total_views:
-    nv = doc.GetElement(to_element_id(queue["views"][queue["next"]]))
-    if isinstance(nv, View):
-        next_view = nv
-
-remaining = total_views - queue["next"]
-if remaining > 0:
-    output.print_md("**{} view(s) left - the next view opens by itself; "
-                    "click the button again to hide there.**"
-                    .format(remaining))
-else:
-    output.print_md("**All views done.**")
-
-
-# -----------------------------------------------------------------------------
-# Revit switches views only after the script ends, and the switch clears the
-# selection. So the steps after the script are done from the Idling event,
-# one per idle moment:  [open target view] -> select + Hide in View ->
-# wait for the hide -> open the next view (ready for the next click).
-# -----------------------------------------------------------------------------
-class AfterScript(object):
-    MAX_TICKS = 300
-
-    def __init__(self, target, refs, next_view):
-        self.target = target
-        self.refs = refs
-        self.next_view = next_view
-        self.step = "open" if doc.ActiveView.Id != target.Id else "hide"
-        self.requested = False
-        self.ticks = 0
-        self.handler = EventHandler[IdlingEventArgs](self.on_idling)
-
-    def start(self):
-        uiapp.Idling += self.handler
-
-    def stop(self, app):
-        try:
-            app.Idling -= self.handler
-        except Exception:
-            pass
-
-    def go_to(self, ui, view):
-        if ui.ActiveView.Id == view.Id:
-            self.requested = False
-            return True
-        if not self.requested:
-            ui.RequestViewChange(view)
-            self.requested = True
-        return False
-
-    def on_idling(self, sender, args):
-        app = sender
-        try:
-            ui = app.ActiveUIDocument
-            if ui is None or not ui.Document.Equals(doc):
-                self.stop(app)
-                return
-            args.SetRaiseWithoutDelay()
-            self.ticks += 1
-            if self.ticks > self.MAX_TICKS:
-                self.stop(app)
-                return
-            if self.step == "open":
-                if self.go_to(ui, self.target):
-                    self.step = "hide"
-                return
-            if self.step == "hide":
-                ui.Selection.SetReferences(self.refs)
-                if app.CanPostCommand(hide_cmd):
-                    app.PostCommand(hide_cmd)
-                self.step = "wait"
-                self.ticks = 0
-                return
-            if self.step == "wait":
-                # the posted Hide has run once the selection is empty
-                try:
-                    busy = ui.Selection.GetReferences().Count > 0
-                except Exception:
-                    busy = False
-                if busy and self.ticks < 50:
-                    return
-                if self.next_view is None:
-                    self.stop(app)
-                    return
-                self.step = "next"
-                self.ticks = 0
-                return
-            if self.step == "next":
-                if self.go_to(ui, self.next_view):
-                    self.stop(app)
-        except Exception:
-            self.stop(app)
-
-
-AfterScript(target, refs, next_view).start()
+Runner(jobs, doc.ActiveView).start()
