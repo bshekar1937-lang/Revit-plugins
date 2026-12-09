@@ -3292,6 +3292,82 @@ def place_loads(targets, values, plan):
     return report
 
 
+def failure_reason(target):
+    """Short, groupable reason why a placed load is not connected."""
+    text = target.circuit_error or target.reason or u"not connected"
+    if text.startswith(u"no DB"):
+        return u"no DB found for the room"
+    if text.startswith(u"DB is not editable"):
+        return u"DB not editable (owned by another user)"
+    text = text.split(u"(")[0].strip().rstrip(u".")
+    return text[:80] or u"not connected"
+
+
+def reason_groups(targets):
+    """[(reason, count, [room labels])] for placed loads not connected,
+    most frequent first."""
+    groups = {}
+    for target in targets:
+        if target.instance is None or target.circuited:
+            continue
+        reason = failure_reason(target)
+        entry = groups.setdefault(reason, [0, []])
+        entry[0] += 1
+        if len(entry[1]) < 6:
+            entry[1].append(target.room_label)
+    return sorted(((r, n, rooms) for r, (n, rooms) in groups.items()),
+                  key=lambda item: -item[1])
+
+
+def reasons_text(targets):
+    groups = reason_groups(targets)
+    if not groups:
+        return u""
+    total = sum(n for _, n, _ in groups)
+    return u"{} not connected:  ".format(total) + u"   |   ".join(
+        u"{} x {}".format(n, reason) for reason, n, _ in groups)
+
+
+def save_csv(targets, values):
+    """Full log as CSV next to the model (or in Documents); returns path."""
+    import io
+    import os
+    folder = os.path.dirname(doc.PathName or u"")
+    if not folder or not os.path.isdir(folder):
+        folder = os.path.join(os.path.expanduser(u"~"), u"Documents")
+    if not os.path.isdir(folder):
+        folder = os.path.expanduser(u"~")
+    path = os.path.join(folder, u"DummyLoadPlacer_log.csv")
+    columns = [u"Level", u"Room", u"Short", u"Load", u"Phase", u"DB",
+               u"Matched by", u"Dummy load id", u"Connected", u"Reason"]
+
+    def cell(value):
+        value = u"{}".format(value if value is not None else u"")
+        return u'"' + value.replace(u'"', u'""') + u'"'
+    lines = [u",".join(columns)]
+    for target in targets:
+        panel = target.panel
+        lines.append(u",".join(cell(v) for v in (
+            target.level.Name, target.room_label, target.short,
+            format_load(target.load), target.phase,
+            panel_label(panel) if panel is not None else u"",
+            PANEL_MATCH_METHOD.get(element_id_value(panel.Id), u"")
+            if panel is not None else u"",
+            element_id_value(target.instance.Id)
+            if target.instance is not None else u"",
+            u"yes" if target.circuited else (
+                u"already had dummy" if target.existing is not None
+                else u"no"),
+            u"" if target.circuited else failure_reason(target)
+            if target.instance is not None else target.place_error)))
+    try:
+        with io.open(path, "w", encoding="utf-8-sig") as handle:
+            handle.write(u"\n".join(lines))
+        return path
+    except Exception:
+        return u""
+
+
 def write_log(targets, values, report):
     """Line-by-line record in the pyRevit output window, with clickable
     element ids to zoom to each load."""
@@ -3301,6 +3377,17 @@ def write_log(targets, values, report):
         return
     try:
         output.print_md(u"## Dummy Load Placer - log")
+        groups = reason_groups(targets)
+        if groups:
+            output.print_md(u"### Why loads are not connected")
+            output.print_table(
+                table_data=[[str(n), reason, u", ".join(rooms) + (
+                    u" ..." if n > len(rooms) else u"")]
+                    for reason, n, rooms in groups],
+                columns=["Count", "Reason", "Rooms (examples)"])
+        csv_path = save_csv(targets, values)
+        if csv_path:
+            output.print_md(u"Full log saved: **{}**".format(csv_path))
         rows = []
         for target in targets:
             if target.instance is not None:
@@ -3362,6 +3449,7 @@ __HEADER__
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto"/>
         <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
         <RowDefinition Height="*"/>
       </Grid.RowDefinitions>
       <UniformGrid Grid.Row="0" Rows="1" Columns="5" Margin="0,0,-8,12">
@@ -3399,11 +3487,17 @@ __HEADER__
           </StackPanel>
         </Border>
       </UniformGrid>
-      <DockPanel Grid.Row="1" Margin="0,0,0,8">
+      <Border x:Name="reasonBanner" Grid.Row="1" Background="#FEF2F2"
+              BorderBrush="#FECACA" BorderThickness="1" CornerRadius="8"
+              Padding="14,10" Margin="0,0,0,12">
+        <TextBlock x:Name="txtReasons" TextWrapping="Wrap" FontSize="15"
+                   FontWeight="SemiBold" Foreground="#991B1B"/>
+      </Border>
+      <DockPanel Grid.Row="2" Margin="0,0,0,8">
         <TextBlock Text="Result in 3D" Style="{StaticResource CardTitle}" Margin="0,0,16,0"/>
 __LEGEND__
       </DockPanel>
-      <Grid Grid.Row="2">
+      <Grid Grid.Row="3">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="5*"/>
           <ColumnDefinition Width="12"/>
@@ -3470,6 +3564,11 @@ class ResultWindow(forms.WPFWindow):
         self.preview = PreviewHost(self.previewBorder)
         self.Closed += self.on_closed
         self.txtSummary.Text = summary
+        reasons = reasons_text(targets)
+        if reasons:
+            self.txtReasons.Text = reasons
+        else:
+            self.reasonBanner.Visibility = Visibility.Collapsed
         self.tableHeader.Child = table_row(
             ("Mark", "Level", "Room", "Room type", "Short", "Load", "Phase",
              "DB / status"),
