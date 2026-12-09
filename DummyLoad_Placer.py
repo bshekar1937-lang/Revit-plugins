@@ -54,6 +54,10 @@ __doc__ = (
 #      Phase: the DB's distribution system decides (1-phase / 3-phase);
 #      if Revit still refuses, the load is swapped 1PH <-> 3PH and retried.
 #      The log lists the bulk-load result per DB.
+#      NO DISTRIBUTION SYSTEM - Revit refuses every circuit on a DB without
+#      one. Such DBs get the system most used by boards of the same family
+#      type (else the most used one of their phase, TPN = 3-ph / SPN =
+#      1-ph), or a system chosen in the dialog, before connecting.
 #      SAFE TO RUN AGAIN - a room whose DB already has a dummy load is
 #      skipped (no second dummy), but its bulk / spare loads are still
 #      removed - so a second run just cleans up.
@@ -147,6 +151,7 @@ SHORT_MODES = (
 SHORT_HAS_VALUE, SHORT_WORD, SHORT_ANYWHERE, SHORT_EQUALS = range(4)
 
 NO_PANEL = "<No circuit>"
+AUTO_DIST = "<Automatic - what boards of the same type use>"
 NO_THREE_PHASE = "<None - single-phase everywhere>"
 SAME_ROOM = "<DB in the same room>"
 
@@ -175,6 +180,8 @@ DEFAULT_SETTINGS = {
     "skip_existing": "1",
     "db_prefix": "DB-",
     "db_reach_mm": "1500",
+    "assign_dist": "1",
+    "dist_choice": AUTO_DIST,
     "offset_mm": "0",
     "load_param": "Apparent Load",
     "load_value": "1000",
@@ -1482,6 +1489,107 @@ def expand_targets(base_targets, values):
     return result
 
 
+# =============================================================================
+# Distribution system for DBs that have none
+# =============================================================================
+_dist_cache = {}
+
+
+def panel_dist_system(panel):
+    parameter = panel.get_Parameter(
+        DB.BuiltInParameter.RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
+    if parameter is None:
+        return None
+    try:
+        return doc.GetElement(parameter.AsElementId())
+    except Exception:
+        return None
+
+
+def all_dist_systems():
+    from Autodesk.Revit.DB.Electrical import DistributionSysType
+    return sorted(DB.FilteredElementCollector(doc).OfClass(
+        DistributionSysType).ToElements(), key=element_name)
+
+
+def dist_usage():
+    """{'type': {type id: {dist id: count}}, 'phase': {1|3: {dist id: n}}}
+    from every DB that HAS a distribution system."""
+    if "usage" in _dist_cache:
+        return _dist_cache["usage"]
+    by_type, by_phase = {}, {}
+    for panel in all_panels():
+        dist = panel_dist_system(panel)
+        if dist is None:
+            continue
+        key = element_id_value(dist.Id)
+        counts = by_type.setdefault(element_id_value(panel.GetTypeId()), {})
+        counts[key] = counts.get(key, 0) + 1
+        phase = 3 if dist.ElectricalPhase == ElectricalPhase.ThreePhase else 1
+        counts = by_phase.setdefault(phase, {})
+        counts[key] = counts.get(key, 0) + 1
+    _dist_cache["usage"] = {"type": by_type, "phase": by_phase}
+    return _dist_cache["usage"]
+
+
+def name_phase(panel):
+    name = normalise(family_and_type(panel))
+    if DB_HINT_3.search(name):
+        return 3
+    if DB_HINT_1.search(name):
+        return 1
+    return None
+
+
+def choose_dist_system(panel, values):
+    """The distribution system to give a DB that has none:
+    a fixed choice from the dialog, else the one most used by boards of
+    the same family type, else the most used one of the board's phase
+    (TPN = 3-ph, SPN = 1-ph), else the first system of that phase."""
+    fixed = values.get("dist_fixed")
+    if fixed is not None:
+        return fixed
+    usage = dist_usage()
+    counts = usage["type"].get(element_id_value(panel.GetTypeId()))
+    if counts:
+        return doc.GetElement(element_id_from_value(
+            max(counts, key=counts.get)))
+    phase = name_phase(panel)
+    if phase is not None:
+        counts = usage["phase"].get(phase)
+        if counts:
+            return doc.GetElement(element_id_from_value(
+                max(counts, key=counts.get)))
+        for dist in all_dist_systems():
+            dist_phase = 3 if dist.ElectricalPhase == \
+                ElectricalPhase.ThreePhase else 1
+            if dist_phase == phase:
+                return dist
+    return None
+
+
+def element_id_from_value(value):
+    """ElementId from an integer on every Revit version (Int64 from 2024)."""
+    try:
+        from System import Int64
+        return DB.ElementId(Int64(value))
+    except Exception:
+        return DB.ElementId(int(value))
+
+
+def dist_plan_text(panel, values):
+    """Preview note for a DB without a distribution system."""
+    if panel_dist_system(panel) is not None:
+        return u""
+    if not values.get("assign_dist", True):
+        return u"  - NO distribution system (cannot connect)"
+    dist = choose_dist_system(panel, values)
+    if dist is None:
+        return u"  - NO distribution system, none to assign"
+    return u"  - no distribution system -> will get '{}'".format(
+        element_name(dist))
+
+
 _existing_cache = {}
 
 
@@ -2082,6 +2190,9 @@ __HEADER__
               <TextBox x:Name="tbDbReach"/>
               <TextBlock Style="{StaticResource Hint}"
                          Text="A DB inside the room outline is always used, whatever the distance to the dummy load. This allows boards in a thick wall or a recessed entrance; the nearest room wins."/>
+              <CheckBox x:Name="chkAssignDist"
+                        Content="Give DBs without a distribution system one (else Revit cannot connect)"/>
+              <ComboBox x:Name="cbDist" Margin="0,6,0,0"/>
               <CheckBox x:Name="chkOnePerPanel"
                         Content="One dummy load per DB when a room has several DBs"/>
               <CheckBox x:Name="chkSkipExisting"
@@ -2352,7 +2463,8 @@ def plan_rows(targets, plan, room_type_param, values):
                       phase_label(target, values),
                       panel_label(target.panel) + matched_by(target.panel) +
                       (u"  - already has a dummy load, skipped"
-                       if target.existing is not None else u""),
+                       if target.existing is not None else u"") +
+                      dist_plan_text(target.panel, values),
                       bulk_text), accent, False))
     return rows
 
@@ -2433,6 +2545,12 @@ class DummyLoadForm(forms.WPFWindow):
         self.chkSkipExisting.IsChecked = settings["skip_existing"] == "1"
         self.tbDbPrefix.Text = settings["db_prefix"]
         self.tbDbReach.Text = settings["db_reach_mm"]
+        self.dist_systems = all_dist_systems()
+        self.chkAssignDist.IsChecked = settings["assign_dist"] == "1"
+        self.cbDist.SelectedIndex = self._fill(
+            self.cbDist, [AUTO_DIST] + [element_name(d)
+                                        for d in self.dist_systems],
+            settings["dist_choice"])
         self.tbOffset.Text = settings["offset_mm"]
         self.tbLoadParam.Text = settings["load_param"]
         self.tbLoad.Text = settings["load_value"]
@@ -2530,6 +2648,8 @@ class DummyLoadForm(forms.WPFWindow):
         self.chkOnePerPanel.IsEnabled = same_room
         self.tbDbPrefix.IsEnabled = same_room
         self.tbDbReach.IsEnabled = same_room
+        self.chkAssignDist.IsEnabled = self.cbCircuit.SelectedItem != NO_PANEL
+        self.cbDist.IsEnabled = self.chkAssignDist.IsEnabled
         self.chkRemoveBulk.IsEnabled = \
             self.cbCircuit.SelectedItem != NO_PANEL
         self.tbBulkKeyword.IsEnabled = self.chkRemoveBulk.IsEnabled
@@ -2765,6 +2885,9 @@ class DummyLoadForm(forms.WPFWindow):
             "bulk_keyword": bulk_keyword,
             "loaded_spares_only": bool(self.chkLoadedSpares.IsChecked),
             "skip_existing": bool(self.chkSkipExisting.IsChecked),
+            "assign_dist": bool(self.chkAssignDist.IsChecked),
+            "dist_fixed": (self.dist_systems[self.cbDist.SelectedIndex - 1]
+                           if self.cbDist.SelectedIndex > 0 else None),
             "db_reach_mm": parse_float(self.tbDbReach.Text or "0",
                                        "DB distance to the room outline"),
             "db_prefixes": [normalise(t) for t in
@@ -2812,6 +2935,8 @@ class DummyLoadForm(forms.WPFWindow):
             "skip_existing": "1" if self.chkSkipExisting.IsChecked else "0",
             "db_prefix": self.tbDbPrefix.Text,
             "db_reach_mm": self.tbDbReach.Text,
+            "assign_dist": "1" if self.chkAssignDist.IsChecked else "0",
+            "dist_choice": self.cbDist.SelectedItem or AUTO_DIST,
             "offset_mm": self.tbOffset.Text,
             "load_param": self.tbLoadParam.Text,
             "load_value": self.tbLoad.Text,
@@ -3201,7 +3326,8 @@ def place_loads(targets, values, plan):
     offset = mm_to_internal(values["offset_mm"])
     report = {"failed": [], "offset": 0, "load": [], "warnings": 0,
               "removed": 0, "remove_error": "", "errors": [],
-              "blocked": [], "bulk_by_db": {}}
+              "blocked": [], "bulk_by_db": {}, "dist_assigned": [],
+              "dist_failed": []}
 
     # ---- 1. dummy loads in (nothing else, so nothing can undo it) ----------
     transaction, swallower = safe_transaction("Place dummy loads")
@@ -3301,6 +3427,29 @@ def place_loads(targets, values, plan):
     transaction, swallower = safe_transaction("Connect dummy loads")
     transaction.Start()
     try:
+        # 0) DBs without a distribution system get one (else Revit refuses
+        #    every circuit: 'The panel and circuit do not match').
+        if values.get("assign_dist", True):
+            for key, panel in panels.items():
+                if any(element_id_value(e.Id) == key for e, _ in blocked):
+                    continue
+                if panel_dist_system(panel) is not None:
+                    continue
+                dist = choose_dist_system(panel, values)
+                parameter = panel.get_Parameter(DB.BuiltInParameter
+                                                .RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
+                if dist is None or parameter is None or parameter.IsReadOnly:
+                    report["dist_failed"].append(panel_label(panel))
+                    continue
+                try:
+                    parameter.Set(dist.Id)
+                    report["dist_assigned"].append(
+                        (panel_label(panel), element_name(dist)))
+                except Exception as error:
+                    report["dist_failed"].append(u"{} ({})".format(
+                        panel_label(panel), error))
+            _db_phase_cache.clear()
+            doc.Regenerate()
         # a) connect (with 1PH <-> 3PH retry)
         for target in to_circuit:
             target.circuited = connect(target, values, offset)
@@ -3486,6 +3635,11 @@ def write_log(targets, values, report):
         output.print_table(table_data=rows, columns=[
             "Level", "Room", "Short", "Load", "Phase", "Dummy load",
             "Result"])
+        if report.get("dist_assigned"):
+            output.print_md(u"### Distribution system assigned")
+            output.print_table(table_data=[list(r) for r in
+                                           report["dist_assigned"]],
+                               columns=["DB", "Distribution system"])
         if report.get("bulk_by_db"):
             output.print_md(u"### Bulk loads per DB")
             output.print_table(
@@ -3706,6 +3860,16 @@ def build_summary(targets, values, report):
         if kept:
             lines.append("{} DB(s) kept their bulk load because the dummy "
                          "load could not be connected.".format(len(kept)))
+    if report.get("dist_assigned"):
+        names = {}
+        for _, dist in report["dist_assigned"]:
+            names[dist] = names.get(dist, 0) + 1
+        lines.append("Distribution system given to {} DB(s): {}.".format(
+            len(report["dist_assigned"]), u", ".join(
+                u"{} x '{}'".format(n, d) for d, n in names.items())))
+    if report.get("dist_failed"):
+        lines.append("{} DB(s) still have no distribution system: {}".format(
+            len(report["dist_failed"]), u", ".join(report["dist_failed"][:5])))
     swapped = len([t for t in placed if u"swapped" in (t.phase or u"")])
     if swapped:
         lines.append("{} load(s) switched 1PH/3PH to match their DB.".format(
