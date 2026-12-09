@@ -6,7 +6,8 @@ __doc__ = (
     "any value, in several level views.\n"
     "Click: first time choose the link and the views; every next click "
     "opens the next view and hides there.\n"
-    "Shift+Click: start a new list of views."
+    "Shift+Click: start a new list of views.\n"
+    "Ctrl+Click: TEST - only select the items in the active view."
 )
 
 # =============================================================================
@@ -26,9 +27,13 @@ __doc__ = (
 #   Which items are hidden in a view
 #     - Every Lighting Fixture and Lighting Device of the chosen links,
 #       INCLUDING the ones inside model groups (each member on its own; the
-#       rest of the group, e.g. corridor lights, stays visible).
-#     - It must be on the view's level. Levels are matched by HEIGHT, not by
-#       name, so link level "L05" matches host level "LEVEL 05". Group
+#       rest of the group, e.g. corridor lights, stays visible). When ALL the
+#       lighting of a model group is in short-name rooms, the whole group is
+#       hidden as well.
+#     - It must be on the view's storey: from the view's level up to the
+#       next clearly higher host level, compared by HEIGHT (not by name, so
+#       link level "L01" matches host level "LEVEL 01", and duplicate host
+#       levels at the same height do not matter). Group
 #       members without a level of their own use their group's level.
 #       3D views / sections (no level) take every level.
 #     - It must sit in a room / space whose "Short Name" parameter has any
@@ -36,6 +41,9 @@ __doc__ = (
 #       item's own link, every other loaded link (architectural model) and
 #       the host (rooms and spaces); points 1, 3 and 6 ft below the item are
 #       tested too, for ceiling lights above the room's upper limit.
+#
+#   CTRL+CLICK = TEST: active view only, the items are SELECTED but not
+#     hidden and the list of views is not touched.
 #
 #   Why one click per view
 #     The Revit API cannot hide linked elements directly. The only way is
@@ -85,8 +93,13 @@ try:
     SHIFT_CLICK = __shiftclick__  # noqa: F821  (pyRevit global)
 except NameError:
     SHIFT_CLICK = False
+try:
+    # Ctrl+Click: TEST mode - only SELECT the items in the active view
+    SELECT_ONLY = __forceddebugmode__  # noqa: F821  (pyRevit global)
+except NameError:
+    SELECT_ONLY = False
 
-VERSION = "v5 (2026-12-09)"
+VERSION = "v6 (2026-12-09)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -149,8 +162,9 @@ def room_number(room):
 
 def room_short_name(room):
     """Value of the room's short-name parameter: the exact names in
-    ROOM_SHORT_NAME_PARAMS first, then ANY parameter whose name contains
-    'short' (e.g. 'Unit Short Name', 'Short_Name', 'ShortName')."""
+    ROOM_SHORT_NAME_PARAMS first, then any parameter whose name ENDS with
+    'Short Name' (e.g. 'Unit Short Name', 'Short_Name', 'ShortName').
+    Others such as 'Floor Short value with project number' are ignored."""
     if not isinstance(room, SpatialElement):
         return ""
     for name in ROOM_SHORT_NAME_PARAMS:
@@ -162,7 +176,8 @@ def room_short_name(room):
             pname = p.Definition.Name
         except Exception:
             continue
-        if "SHORT" in pname.upper().replace(" ", "").replace("_", ""):
+        key = pname.upper().replace(" ", "").replace("_", "")
+        if key.endswith("SHORTNAME"):
             val = param_text(p)
             if val:
                 return val
@@ -340,29 +355,31 @@ host_levels = sorted(FilteredElementCollector(doc).OfClass(Level),
                      key=lambda l: l.ProjectElevation)
 
 
-def host_level_at(z):
-    """Highest host level at or below height z (host internal feet)."""
-    if not host_levels:
-        return None
-    best = host_levels[0]
-    for lvl in host_levels:
-        if lvl.ProjectElevation <= z + LEVEL_TOLERANCE:
-            best = lvl
-        else:
-            break
-    return best
-
-
-def item_host_level(elem, ldoc, tf, grp):
-    """(host Level or None, link level name)."""
+def item_height(elem, ldoc, tf, grp):
+    """(height in host feet or None, link level name). The height of the
+    item's level (group members: their group's level), else its own Z."""
     lvl = item_level(elem, ldoc, grp)
     if lvl is not None:
-        z = tf.OfPoint(XYZ(0, 0, lvl.ProjectElevation)).Z
-        return host_level_at(z), lvl.Name
+        return tf.OfPoint(XYZ(0, 0, lvl.ProjectElevation)).Z, lvl.Name
     pt = element_point(elem)
     if pt is not None:
-        return host_level_at(tf.OfPoint(pt).Z), "<no level>"
+        return tf.OfPoint(pt).Z, "<no level>"
     return None, "<no level>"
+
+
+def view_height_band(target):
+    """(bottom, top) heights of the view's storey in host feet, or None for
+    views without a level (3D, sections: everything). The storey runs from
+    the view's level up to the next host level that is clearly higher, so
+    duplicate levels at the same height do not matter."""
+    gl = target.GenLevel
+    if gl is None:
+        return None
+    bottom = gl.ProjectElevation - LEVEL_TOLERANCE
+    higher = [l.ProjectElevation for l in host_levels
+              if l.ProjectElevation > gl.ProjectElevation + LEVEL_TOLERANCE]
+    top = (min(higher) - LEVEL_TOLERANCE) if higher else 1e9
+    return bottom, top
 
 
 # -----------------------------------------------------------------------------
@@ -409,7 +426,7 @@ class ViewItem(forms.TemplateListItem):
         return "{}   [{} - {}]".format(v.Name, v.ViewType, lvl)
 
 
-def new_queue():
+def pick_links():
     all_links = [li for li in FilteredElementCollector(doc)
                  .OfClass(RevitLinkInstance)
                  if li.GetLinkDocument() is not None]
@@ -423,8 +440,12 @@ def new_queue():
         multiselect=True, button_name="Next")
     if not chosen:
         script.exit()
-    links = [c if isinstance(c, RevitLinkInstance) else c.item
-             for c in chosen]
+    return [c if isinstance(c, RevitLinkInstance) else c.item
+            for c in chosen]
+
+
+def new_queue():
+    links = pick_links()
 
     active = doc.ActiveView
     views = [v for v in FilteredElementCollector(doc).OfClass(View)
@@ -458,10 +479,10 @@ def new_queue():
 # -----------------------------------------------------------------------------
 def items_for_view(target, links, sources):
     """List of (Reference, row) to hide in the target view."""
-    view_level_id = target.GenLevel.Id if target.GenLevel is not None \
-        else None
+    band = view_height_band(target)
     result = []
-    stats = {"checked": 0, "no_room": 0, "no_short": 0}
+    stats = {"checked": 0, "no_room": 0, "no_short": 0, "groups": 0}
+    group_info = {}   # (link id, group id) -> [link, group, total, matched]
     for link in links:
         ldoc = link.GetLinkDocument()
         if ldoc is None:
@@ -471,11 +492,15 @@ def items_for_view(target, links, sources):
                    .WherePasses(lighting_filter())
                    .WhereElementIsNotElementType()):
             grp = top_group(el, ldoc)
-            hlvl, lname = item_host_level(el, ldoc, tf, grp)
-            if view_level_id is not None and hlvl is not None \
-                    and hlvl.Id != view_level_id:
+            z, lname = item_height(el, ldoc, tf, grp)
+            if band is not None and z is not None \
+                    and not (band[0] <= z < band[1]):
                 continue
             stats["checked"] += 1
+            if grp is not None:
+                gkey = (element_id_value(link.Id), element_id_value(grp.Id))
+                gi = group_info.setdefault(gkey, [link, grp, 0, None])
+                gi[2] += 1
             rm, short, src, any_room = find_short_name_room(el, ldoc, tf,
                                                             sources)
             if rm is None:
@@ -489,6 +514,17 @@ def items_for_view(target, links, sources):
                    grp.Name if grp is not None else "",
                    room_number(rm), room_name(rm), short, src]
             result.append((Reference(el).CreateLinkReference(link), row))
+            if grp is not None:
+                gi[3] = (gi[3] or 0) + 1
+    # model groups whose lighting is ALL in short-name rooms: hide the whole
+    # group as well (in case Revit does not hide single group members)
+    for link, grp, total, matched in group_info.values():
+        if matched and matched == total:
+            stats["groups"] += 1
+            row = ["", "", "Model Group", str(element_id_value(grp.Id)),
+                   grp.Name, grp.Name, "", "", "", "all {} items in short-name "
+                   "rooms".format(total)]
+            result.append((Reference(grp).CreateLinkReference(link), row))
     return result, stats
 
 
@@ -535,6 +571,35 @@ hide_cmd = RevitCommandId.LookupPostableCommandId(PostableCommand.HideElements)
 if hide_cmd is None:
     forms.alert("Revit's 'Hide in View > Elements' command is not "
                 "available (needs Revit 2024+).", exitscript=True)
+
+if SELECT_ONLY:
+    # TEST mode: active view only, select without hiding, queue untouched
+    output.print_md("*Hide Linked Guestroom Lights - {} - TEST (select "
+                    "only)*".format(VERSION))
+    sources = build_room_sources()
+    links = pick_links()
+    items, stats = items_for_view(doc.ActiveView, links, sources)
+    output.print_md(
+        "Items on this level: **{checked}** | no room found: {no_room} | "
+        "room has no Short Name value: {no_short} | whole groups: {groups}"
+        .format(**stats))
+    output.print_md("**Selected: {}**".format(len(items)))
+    if items:
+        output.print_table([row for _r, row in items],
+                           columns=["Link", "Link Level", "Category",
+                                    "Element Id", "Family", "Model Group",
+                                    "Room No", "Room Name",
+                                    "Room Short Name", "Room found in"])
+        test_refs = List[Reference]()
+        for ref, _row in items:
+            test_refs.Add(ref)
+        uidoc.Selection.SetReferences(test_refs)
+        output.print_md("The items are now SELECTED (blue). Press **EH** to "
+                        "try hiding them by hand.")
+    else:
+        TOTAL_CHECKED = [stats["checked"]]
+        print_diagnostics(sources, links)
+    script.exit()
 
 queue = None if SHIFT_CLICK else load_queue()
 if queue is None or queue.get("next", 0) >= len(queue.get("views", [])):
@@ -596,9 +661,11 @@ output.print_md("## {}  ({} of {})".format(target.Name, queue["next"],
 output.print_md(
     "Items on this level: **{checked}** | no room found: {no_room} | room "
     "has no Short Name value: {no_short}".format(**stats))
-in_groups = len([1 for _r, row in items if row[5]])
-output.print_md("**Hidden: {}** (inside model groups: {})".format(
-    len(items), in_groups))
+in_groups = len([1 for _r, row in items
+                 if row[5] and row[2] != "Model Group"])
+output.print_md("**Hidden: {}** (items inside model groups: {} | whole "
+                "model groups: {})".format(len(items), in_groups,
+                                           stats["groups"]))
 output.print_table([row for _r, row in items],
                    columns=["Link", "Link Level", "Category", "Element Id",
                             "Family", "Model Group", "Room No", "Room Name",
