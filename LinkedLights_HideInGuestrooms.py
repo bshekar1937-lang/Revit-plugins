@@ -121,6 +121,7 @@ def element_id_value(eid):
 
 
 def to_element_id(value):
+    value = str(value).rstrip("Ll")
     try:
         return ElementId(long(value))   # noqa: F821  (IronPython 2)
     except NameError:
@@ -400,8 +401,10 @@ def new_queue():
         script.exit()
     picked = [c if isinstance(c, View) else c.item for c in picked]
 
-    q = {"links": [element_id_value(l.Id) for l in links],
-         "views": [element_id_value(v.Id) for v in picked],
+    # ids stored as text: ElementId.Value is a .NET Int64, which IronPython's
+    # json module cannot write
+    q = {"links": [str(element_id_value(l.Id)) for l in links],
+         "views": [str(element_id_value(v.Id)) for v in picked],
          "next": 0}
     save_queue(q)
     return q
