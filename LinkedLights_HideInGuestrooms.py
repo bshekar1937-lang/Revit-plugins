@@ -86,6 +86,8 @@ try:
 except NameError:
     SHIFT_CLICK = False
 
+VERSION = "v5 (2026-12-09)"
+
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
 ROOM_SHORT_NAME_PARAMS = ["Short Name"]
@@ -146,13 +148,52 @@ def room_number(room):
 
 
 def room_short_name(room):
+    """Value of the room's short-name parameter: the exact names in
+    ROOM_SHORT_NAME_PARAMS first, then ANY parameter whose name contains
+    'short' (e.g. 'Unit Short Name', 'Short_Name', 'ShortName')."""
     if not isinstance(room, SpatialElement):
         return ""
     for name in ROOM_SHORT_NAME_PARAMS:
         val = param_text(room.LookupParameter(name))
         if val:
             return val
+    for p in room.Parameters:
+        try:
+            pname = p.Definition.Name
+        except Exception:
+            continue
+        if "SHORT" in pname.upper().replace(" ", "").replace("_", ""):
+            val = param_text(p)
+            if val:
+                return val
     return ""
+
+
+# rooms met while searching - listed in the output when nothing matches
+SEEN_ROOMS = {}
+
+
+def remember_room(room, src):
+    try:
+        key = (room.Document.Title, element_id_value(room.Id))
+    except Exception:
+        return
+    if key not in SEEN_ROOMS:
+        SEEN_ROOMS[key] = (room, src)
+
+
+def interesting_params(room):
+    """'name = value' of the room's parameters that look like names/codes."""
+    out = []
+    for p in room.Parameters:
+        try:
+            pname = p.Definition.Name
+        except Exception:
+            continue
+        up = pname.upper()
+        if "NAME" in up or "SHORT" in up or "CODE" in up or "TYPE" in up:
+            out.append("{} = {}".format(pname, param_text(p) or "(empty)"))
+    return "; ".join(sorted(out))
 
 
 def own_room(elem, link_doc):
@@ -277,6 +318,7 @@ def find_short_name_room(elem, ldoc, tf, sources):
     own = own_room(elem, ldoc)
     if own is not None:
         any_room = True
+        remember_room(own, ldoc.Title)
         short = room_short_name(own)
         if short:
             return own, short, ldoc.Title, True
@@ -284,6 +326,7 @@ def find_short_name_room(elem, ldoc, tf, sources):
     if pt is not None:
         for rm, src in rooms_at(tf.OfPoint(pt), sources):
             any_room = True
+            remember_room(rm, src)
             short = room_short_name(rm)
             if short:
                 return rm, short, src, True
@@ -450,6 +493,42 @@ def items_for_view(target, links, sources):
 
 
 # -----------------------------------------------------------------------------
+# diagnostics when nothing matches
+# -----------------------------------------------------------------------------
+def print_diagnostics(sources, links):
+    output.print_md("### Why nothing was hidden")
+    output.print_md("Lighting links: " + ", ".join(
+        l.GetLinkDocument().Title for l in links))
+    output.print_md("Models searched for rooms / spaces: " + ", ".join(
+        "{} ({} rooms)".format(label, placed_room_count(sdoc))
+        for sdoc, _tf, label in sources))
+    if TOTAL_CHECKED[0] == 0:
+        output.print_md(
+            "**No lighting item of the link was on the level of the chosen "
+            "view(s).** Check that the right link was picked and that the "
+            "views are on the floors where the lights are.")
+        return
+    if not SEEN_ROOMS:
+        output.print_md(
+            "**No room or space was found at any light position.** The "
+            "rooms are not in the host or in any loaded link, are not placed, "
+            "or are on another phase.")
+        return
+    output.print_md(
+        "**{} rooms were found at light positions, but none has a value in "
+        "a parameter called 'Short Name' (or containing 'short').** Their "
+        "name / code parameters are below - find the one holding values "
+        "like 3BA-C and put its exact name in ROOM_SHORT_NAME_PARAMS at the "
+        "top of the script.".format(len(SEEN_ROOMS)))
+    rows = []
+    for (title, rid), (room, src) in list(SEEN_ROOMS.items())[:15]:
+        rows.append([src, room_number(room), room_name(room),
+                     interesting_params(room)])
+    output.print_table(rows, columns=["Found in", "Room No", "Room Name",
+                                      "Name / code parameters"])
+
+
+# -----------------------------------------------------------------------------
 # main
 # -----------------------------------------------------------------------------
 hide_cmd = RevitCommandId.LookupPostableCommandId(PostableCommand.HideElements)
@@ -471,21 +550,27 @@ if not links:
     forms.alert("The saved link(s) are no longer loaded - click again to "
                 "start a new list.", exitscript=True)
 
+output.print_md("*Hide Linked Guestroom Lights - {}*".format(VERSION))
 sources = build_room_sources()
 total_views = len(queue["views"])
 
 # find the next view that has something to hide
 target, items, stats = None, [], None
+TOTAL_CHECKED = [0]
 while queue["next"] < total_views:
     v = doc.GetElement(to_element_id(queue["views"][queue["next"]]))
     queue["next"] += 1
     if not isinstance(v, View):
         continue
     items, stats = items_for_view(v, links, sources)
+    TOTAL_CHECKED[0] += stats["checked"]
     if items:
         target = v
         break
-    output.print_md("- **{}**: nothing to hide, skipped".format(v.Name))
+    output.print_md(
+        "- **{}**: nothing to hide, skipped (items on this level: {checked}"
+        " | no room found: {no_room} | room has no Short Name value: "
+        "{no_short})".format(v.Name, **stats))
 
 if queue["next"] >= total_views:
     clear_queue()
@@ -493,8 +578,10 @@ else:
     save_queue(queue)
 
 if target is None:
-    forms.alert("Finished - nothing (more) to hide in the chosen views.",
-                exitscript=True)
+    print_diagnostics(sources, links)
+    forms.alert("Nothing (more) to hide in the chosen views.\n"
+                "See the output window: it lists the rooms that were found "
+                "and their name / code parameters.", exitscript=True)
 
 # open the view, select its items, run Hide in View after the script ends
 if doc.ActiveView.Id != target.Id:
