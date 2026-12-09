@@ -25,9 +25,10 @@ __doc__ = (
 #     The list is saved, the first level's view is opened and its items are
 #     hidden.
 #   EVERY NEXT CLICK
-#     No dialogs: the next view on the list is opened and its items are
-#     hidden. The output window says how many views are left. When the
-#     last view is done the list is cleared.
+#     No dialogs: the items of the next view on the list are hidden. After
+#     each hide the script opens the following view by itself, so ONE click
+#     per view is enough. The output window says how many views are left.
+#     When the last view is done the list is cleared.
 #
 #   Which items are hidden in a view
 #     - Every Lighting Fixture and Lighting Device of the chosen links,
@@ -65,6 +66,10 @@ __doc__ = (
 #   hiding linked elements in a view needs Revit 2024+.
 # =============================================================================
 
+# keep the IronPython engine alive after the script ends: the hide and the
+# opening of the next view run from Revit's Idling event
+__persistentengine__ = True
+
 import json
 import math
 import os
@@ -90,6 +95,8 @@ from Autodesk.Revit.DB import (
     XYZ,
 )
 from Autodesk.Revit.UI import PostableCommand, RevitCommandId
+from Autodesk.Revit.UI.Events import IdlingEventArgs
+from System import EventHandler
 from System.Collections.Generic import List
 
 uiapp = __revit__  # noqa: F821  (pyRevit global)
@@ -107,7 +114,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v8 (2026-12-09)"
+VERSION = "v9 (2026-12-09)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -793,10 +800,6 @@ if target is None:
                 "See the output window: it lists the rooms that were found "
                 "and their name / code parameters.", exitscript=True)
 
-# open the view, select its items, run Hide in View after the script ends
-if doc.ActiveView.Id != target.Id:
-    uidoc.ActiveView = target
-
 refs = List[Reference]()
 for ref, _row in items:
     refs.Add(ref)
@@ -816,16 +819,100 @@ output.print_table([row for _r, row in items],
                             "Family", "Model Group", "Room No", "Room Name",
                             "Room Short Name", "Room found in"])
 
+# the view the NEXT click will work on - opened right after this hide
+next_view = None
+if queue["next"] < total_views:
+    nv = doc.GetElement(to_element_id(queue["views"][queue["next"]]))
+    if isinstance(nv, View):
+        next_view = nv
+
 remaining = total_views - queue["next"]
 if remaining > 0:
-    output.print_md("**{} view(s) left - click the button again for the "
-                    "next one.**".format(remaining))
+    output.print_md("**{} view(s) left - the next view opens by itself; "
+                    "click the button again to hide there.**"
+                    .format(remaining))
 else:
     output.print_md("**All views done.**")
 
-uidoc.Selection.SetReferences(refs)
-if uiapp.CanPostCommand(hide_cmd):
-    uiapp.PostCommand(hide_cmd)
-else:
-    forms.alert("The items are selected - press EH (Hide in View > "
-                "Elements) to hide them.")
+
+# -----------------------------------------------------------------------------
+# Revit switches views only after the script ends, and the switch clears the
+# selection. So the steps after the script are done from the Idling event,
+# one per idle moment:  [open target view] -> select + Hide in View ->
+# wait for the hide -> open the next view (ready for the next click).
+# -----------------------------------------------------------------------------
+class AfterScript(object):
+    MAX_TICKS = 300
+
+    def __init__(self, target, refs, next_view):
+        self.target = target
+        self.refs = refs
+        self.next_view = next_view
+        self.step = "open" if doc.ActiveView.Id != target.Id else "hide"
+        self.requested = False
+        self.ticks = 0
+        self.handler = EventHandler[IdlingEventArgs](self.on_idling)
+
+    def start(self):
+        uiapp.Idling += self.handler
+
+    def stop(self, app):
+        try:
+            app.Idling -= self.handler
+        except Exception:
+            pass
+
+    def go_to(self, ui, view):
+        if ui.ActiveView.Id == view.Id:
+            self.requested = False
+            return True
+        if not self.requested:
+            ui.RequestViewChange(view)
+            self.requested = True
+        return False
+
+    def on_idling(self, sender, args):
+        app = sender
+        try:
+            ui = app.ActiveUIDocument
+            if ui is None or not ui.Document.Equals(doc):
+                self.stop(app)
+                return
+            args.SetRaiseWithoutDelay()
+            self.ticks += 1
+            if self.ticks > self.MAX_TICKS:
+                self.stop(app)
+                return
+            if self.step == "open":
+                if self.go_to(ui, self.target):
+                    self.step = "hide"
+                return
+            if self.step == "hide":
+                ui.Selection.SetReferences(self.refs)
+                if app.CanPostCommand(hide_cmd):
+                    app.PostCommand(hide_cmd)
+                self.step = "wait"
+                self.ticks = 0
+                return
+            if self.step == "wait":
+                # the posted Hide has run once the selection is empty
+                try:
+                    busy = ui.Selection.GetReferences().Count > 0
+                except Exception:
+                    busy = False
+                if busy and self.ticks < 50:
+                    return
+                if self.next_view is None:
+                    self.stop(app)
+                    return
+                self.step = "next"
+                self.ticks = 0
+                return
+            if self.step == "next":
+                if self.go_to(ui, self.next_view):
+                    self.stop(app)
+        except Exception:
+            self.stop(app)
+
+
+AfterScript(target, refs, next_view).start()
