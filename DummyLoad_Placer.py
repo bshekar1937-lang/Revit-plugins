@@ -33,11 +33,14 @@ __doc__ = (
 #      the board's family / type name, else its distribution system).
 #      Rooms without a DB fall back to room-name words (e.g. APARTMENT).
 #   5. CONNECT - each dummy load is circuited to the room's DB, always on
-#      the same level (L04 = H L04):
-#        1. the DB inside the room region (outline, or within 150 mm);
+#      the same level (L04 = H L04), whatever its distance to the load:
+#        1. the DB inside the room OUTLINE (2D, read from the room's
+#           boundary - independent of room height / volume / phase);
 #        2. else the DB whose LOCATION names the room ("... ROOM 422");
 #        3. else the DB numbered after the room (DB-A1-L01-21 -> 121);
-#        4. else the wall-mounted DB 300 / 600 mm from the room.
+#        4. else the room whose outline is nearest to the DB, up to the
+#           distance set in the dialog (default 1500 mm) - boards in a
+#           thick wall or recessed entrance. All rooms compete.
 #      ("one load per DB" when a room has several; or <No circuit> / a
 #      fixed panel.) The preview shows how each DB was matched.
 #   6. REPLACE BULK / SPARE LOADS - spare circuits whose Load Name
@@ -171,6 +174,7 @@ DEFAULT_SETTINGS = {
     "keep_empty_spares": "0",
     "skip_existing": "1",
     "db_prefix": "DB-",
+    "db_reach_mm": "1500",
     "offset_mm": "0",
     "load_param": "Apparent Load",
     "load_value": "1000",
@@ -530,6 +534,60 @@ class AreaRef(object):
         except Exception:
             return False
 
+    @property
+    def loops(self):
+        """The room outline in plan, in THIS model's coordinates:
+        [[(x, y), ...], ...] (curved edges tessellated). Read from the
+        room's boundary, so it does not depend on room height, volume
+        computation or phase."""
+        if getattr(self, "_loops", None) is None:
+            loops = []
+            try:
+                options = DB.SpatialElementBoundaryOptions()
+                for loop in self.element.GetBoundarySegments(options):
+                    points = []
+                    for segment in loop:
+                        for p in segment.GetCurve().Tessellate():
+                            q = self.transform.OfPoint(p) if self.transform \
+                                else p
+                            if not points or \
+                                    abs(points[-1][0] - q.X) > 1e-6 or \
+                                    abs(points[-1][1] - q.Y) > 1e-6:
+                                points.append((q.X, q.Y))
+                    if len(points) >= 3:
+                        loops.append(points)
+            except Exception:
+                loops = []
+            self._loops = loops
+        return self._loops
+
+    def plan_distance(self, x, y):
+        """0 when (x, y) is inside the outline (plan), else the distance to
+        the nearest edge; None when the outline cannot be read."""
+        loops = self.loops
+        if not loops:
+            return None
+        inside = False
+        best = None
+        for points in loops:
+            count = len(points)
+            for i in range(count):
+                x1, y1 = points[i]
+                x2, y2 = points[(i + 1) % count]
+                if (y1 > y) != (y2 > y):        # even-odd rule (holes ok)
+                    cross = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+                    if x < cross:
+                        inside = not inside
+                dx, dy = x2 - x1, y2 - y1
+                length = dx * dx + dy * dy
+                t = 0.0 if length < 1e-12 else max(0.0, min(1.0, (
+                    (x - x1) * dx + (y - y1) * dy) / length))
+                px, py = x1 + t * dx - x, y1 + t * dy - y
+                distance = (px * px + py * py) ** 0.5
+                if best is None or distance < best:
+                    best = distance
+        return 0.0 if inside else best
+
 
 def loaded_links():
     links = []
@@ -839,8 +897,10 @@ def nearest_panel_text(area, panels):
         point = element_point(panel)
         if point is None or not same_floor(panel, area):
             continue                    # only DBs of the room's own floor
-        plan = DB.XYZ(point.X, point.Y, 0).DistanceTo(
-            DB.XYZ(centre.X, centre.Y, 0))
+        plan = area.plan_distance(point.X, point.Y)
+        if plan is None:
+            plan = DB.XYZ(point.X, point.Y, 0).DistanceTo(
+                DB.XYZ(centre.X, centre.Y, 0))
         if best is None or plan < best[0]:
             best = (plan, panel, point.Z - floor)
     if best is None:
@@ -849,7 +909,7 @@ def nearest_panel_text(area, panels):
     owner = PANEL_OWNER.get(element_id_value(best[1].Id))
     went = u", given to room {} by {}".format(*owner) if owner else \
         u", not matched to any room"
-    return u"no DB in this room (nearest {} {:.1f} m away{})".format(
+    return u"no DB in this room (nearest {} {:.2f} m from the outline{})".format(
         panel_label(best[1]), best[0] * to_m, went)
 
 
@@ -899,6 +959,44 @@ def match_by_location(panel, areas, floor_rooms):
         if number in area_level_numbers(area) and \
                 area_matches_text(area, text):
             return area
+    return None
+
+
+def outline_distances(panel, floor_rooms):
+    """[(distance, room)] from the DB to each room's outline in plan
+    (0 = inside), nearest first. Rooms whose outline cannot be read fall
+    back to Revit's room test."""
+    point = element_point(panel)
+    if point is None:
+        return []
+    found = []
+    probe = mm_to_internal(ROOM_PROBE_MM)
+    for area in floor_rooms:
+        distance = area.plan_distance(point.X, point.Y)
+        if distance is None:
+            inside = area.contains(point) or area.contains(
+                DB.XYZ(point.X, point.Y, area.floor_z + probe))
+            distance = 0.0 if inside else None
+        if distance is not None:
+            found.append((distance, area))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def match_inside(panel, floor_rooms):
+    """Room whose outline (plan) contains the DB."""
+    found = outline_distances(panel, floor_rooms)
+    if found and found[0][0] <= mm_to_internal(5.0):
+        return found[0][1]
+    return None
+
+
+def match_nearest_outline(panel, floor_rooms, reach_mm):
+    """Room whose outline is nearest to the DB, within reach_mm - a board
+    in a thick wall or a recessed entrance, just outside the outline."""
+    found = outline_distances(panel, floor_rooms)
+    if found and found[0][0] <= mm_to_internal(reach_mm):
+        return found[0][1]
     return None
 
 
@@ -965,7 +1063,7 @@ def match_by_numbering(panel, floor_rooms):
     return None
 
 
-def assign_panels(areas, panels):
+def assign_panels(areas, panels, reach_mm=1500.0):
     """{area key: [DBs]} - each DB goes to ONE room on its own level:
       1. POSITION: the room whose outline contains it (or within 150 mm);
       2. LOCATION: the room named in its Location parameter (L04 = H L04);
@@ -987,14 +1085,15 @@ def assign_panels(areas, panels):
                            number in area_level_numbers(a)]
         owner, method = None, u""
         for method, find in (
+                (u"inside room", lambda: match_inside(panel, floor_rooms)),
                 (u"position", lambda: match_by_position(
                     panel, floor_rooms, max_ring=STRICT_RING_MM)),
                 (u"Location", lambda: match_by_location(
                     panel, areas, floor_rooms)),
                 (u"numbering", lambda: match_by_numbering(
                     panel, floor_rooms)),
-                (u"position (wall)", lambda: match_by_position(
-                    panel, floor_rooms, min_ring=STRICT_RING_MM + 1))):
+                (u"nearest outline", lambda: match_nearest_outline(
+                    panel, floor_rooms, reach_mm))):
             owner = find()
             if owner is not None and not same_floor(panel, owner):
                 owner = None            # safety net - wrong floor
@@ -1345,7 +1444,8 @@ def expand_targets(base_targets, values):
                             if not prefixes or any(
                                 normalise(panel_label(p)).startswith(x)
                                 for x in prefixes)]
-        owners = assign_panels(rooms, candidate_panels)
+        owners = assign_panels(rooms, candidate_panels,
+                               values.get("db_reach_mm", 1500.0))
     for target in kept:
         if circuit is None:
             result.append(target)
@@ -1978,6 +2078,10 @@ __HEADER__
               <TextBox x:Name="tbDbPrefix"/>
               <TextBlock Style="{StaticResource Hint}"
                          Text="Comma separated, e.g. 'DB-'. SMDB / PDB / EDB boards are then never used. Empty = every DB."/>
+              <TextBlock Style="{StaticResource Label}" Text="DB may stand outside the room outline up to (mm)"/>
+              <TextBox x:Name="tbDbReach"/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="A DB inside the room outline is always used, whatever the distance to the dummy load. This allows boards in a thick wall or a recessed entrance; the nearest room wins."/>
               <CheckBox x:Name="chkOnePerPanel"
                         Content="One dummy load per DB when a room has several DBs"/>
               <CheckBox x:Name="chkSkipExisting"
@@ -2328,6 +2432,7 @@ class DummyLoadForm(forms.WPFWindow):
         self.chkLoadedSpares.IsChecked = settings["keep_empty_spares"] == "1"
         self.chkSkipExisting.IsChecked = settings["skip_existing"] == "1"
         self.tbDbPrefix.Text = settings["db_prefix"]
+        self.tbDbReach.Text = settings["db_reach_mm"]
         self.tbOffset.Text = settings["offset_mm"]
         self.tbLoadParam.Text = settings["load_param"]
         self.tbLoad.Text = settings["load_value"]
@@ -2424,6 +2529,7 @@ class DummyLoadForm(forms.WPFWindow):
         same_room = self.cbCircuit.SelectedItem == SAME_ROOM
         self.chkOnePerPanel.IsEnabled = same_room
         self.tbDbPrefix.IsEnabled = same_room
+        self.tbDbReach.IsEnabled = same_room
         self.chkRemoveBulk.IsEnabled = \
             self.cbCircuit.SelectedItem != NO_PANEL
         self.tbBulkKeyword.IsEnabled = self.chkRemoveBulk.IsEnabled
@@ -2659,6 +2765,8 @@ class DummyLoadForm(forms.WPFWindow):
             "bulk_keyword": bulk_keyword,
             "loaded_spares_only": bool(self.chkLoadedSpares.IsChecked),
             "skip_existing": bool(self.chkSkipExisting.IsChecked),
+            "db_reach_mm": parse_float(self.tbDbReach.Text or "0",
+                                       "DB distance to the room outline"),
             "db_prefixes": [normalise(t) for t in
                             self.tbDbPrefix.Text.split(",") if t.strip()],
             "offset_mm": parse_float(self.tbOffset.Text, "Offset",
@@ -2703,6 +2811,7 @@ class DummyLoadForm(forms.WPFWindow):
             else "0",
             "skip_existing": "1" if self.chkSkipExisting.IsChecked else "0",
             "db_prefix": self.tbDbPrefix.Text,
+            "db_reach_mm": self.tbDbReach.Text,
             "offset_mm": self.tbOffset.Text,
             "load_param": self.tbLoadParam.Text,
             "load_value": self.tbLoad.Text,
