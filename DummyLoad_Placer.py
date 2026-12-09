@@ -57,7 +57,9 @@ __doc__ = (
 #      NO DISTRIBUTION SYSTEM - Revit refuses every circuit on a DB without
 #      one. Such DBs get the system most used by boards of the same family
 #      type (else the most used one of their phase, TPN = 3-ph / SPN =
-#      1-ph), or a system chosen in the dialog, before connecting.
+#      1-ph), or a system chosen in the dialog - as the FIRST step, before
+#      the loads are placed, so the 1PH / 3PH family follows the real
+#      system and the assignment is kept even if a circuit fails.
 #      SAFE TO RUN AGAIN - a room whose DB already has a dummy load is
 #      skipped (no second dummy), but its bulk / spare loads are still
 #      removed - so a second run just cleans up.
@@ -3319,15 +3321,71 @@ def restore_instance(target, values, offset):
                  format_comment(values["comments"], target))
 
 
+def assign_distribution_systems(targets, values, report):
+    """Step 0 - before anything is placed: every DB that will receive a
+    dummy load and has NO distribution system gets one (Revit refuses
+    every circuit on such a DB). Own transaction, so the assignment is
+    kept even if a circuit fails later; the dummy family's phase is then
+    chosen from the DB's real system."""
+    panels = {}
+    for target in targets:
+        if target.panel is not None and \
+                panel_dist_system(target.panel) is None:
+            panels[element_id_value(target.panel.Id)] = target.panel
+    if not panels:
+        return
+    editable, blocked = borrow(list(panels.values()))
+    for panel, why in blocked:
+        report["dist_failed"].append(u"{} ({})".format(panel_label(panel),
+                                                      why))
+    if not editable:
+        return
+    transaction, swallower = safe_transaction("Assign distribution systems")
+    transaction.Start()
+    try:
+        for panel in editable:
+            dist = choose_dist_system(panel, values)
+            parameter = panel.get_Parameter(
+                DB.BuiltInParameter.RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
+            if dist is None or parameter is None or parameter.IsReadOnly:
+                report["dist_failed"].append(u"{} (no system to assign)"
+                                             .format(panel_label(panel)))
+                continue
+            try:
+                parameter.Set(dist.Id)
+                report["dist_assigned"].append(
+                    (panel_label(panel), element_name(dist)))
+            except Exception as error:
+                report["dist_failed"].append(u"{} ({})".format(
+                    panel_label(panel), error))
+        status = transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    report["warnings"] += swallower.count
+    report["errors"].extend(swallower.errors)
+    if status != DB.TransactionStatus.Committed:
+        report["dist_failed"].extend(name for name, _ in
+                                     report["dist_assigned"])
+        report["dist_assigned"] = []
+    _db_phase_cache.clear()     # phase now comes from the real system
+
+
 def place_loads(targets, values, plan):
-    """Remove bulk loads and place the dummy loads (transaction 1), then
-    circuit them (transaction 2) - a circuit problem can never undo the
-    placement. Runs inside the caller's TransactionGroup."""
+    """0. give DBs without a distribution system one (own transaction),
+    1. place the dummy loads (own transaction - nothing can undo it),
+    2. connect them and replace the bulk / spare loads.
+    Runs inside the caller's TransactionGroup (one undo step)."""
     offset = mm_to_internal(values["offset_mm"])
     report = {"failed": [], "offset": 0, "load": [], "warnings": 0,
               "removed": 0, "remove_error": "", "errors": [],
               "blocked": [], "bulk_by_db": {}, "dist_assigned": [],
               "dist_failed": []}
+
+    # ---- 0. distribution systems first (own step) --------------------------
+    if values.get("assign_dist", True):
+        assign_distribution_systems(targets, values, report)
 
     # ---- 1. dummy loads in (nothing else, so nothing can undo it) ----------
     transaction, swallower = safe_transaction("Place dummy loads")
@@ -3427,29 +3485,6 @@ def place_loads(targets, values, plan):
     transaction, swallower = safe_transaction("Connect dummy loads")
     transaction.Start()
     try:
-        # 0) DBs without a distribution system get one (else Revit refuses
-        #    every circuit: 'The panel and circuit do not match').
-        if values.get("assign_dist", True):
-            for key, panel in panels.items():
-                if any(element_id_value(e.Id) == key for e, _ in blocked):
-                    continue
-                if panel_dist_system(panel) is not None:
-                    continue
-                dist = choose_dist_system(panel, values)
-                parameter = panel.get_Parameter(DB.BuiltInParameter
-                                                .RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
-                if dist is None or parameter is None or parameter.IsReadOnly:
-                    report["dist_failed"].append(panel_label(panel))
-                    continue
-                try:
-                    parameter.Set(dist.Id)
-                    report["dist_assigned"].append(
-                        (panel_label(panel), element_name(dist)))
-                except Exception as error:
-                    report["dist_failed"].append(u"{} ({})".format(
-                        panel_label(panel), error))
-            _db_phase_cache.clear()
-            doc.Regenerate()
         # a) connect (with 1PH <-> 3PH retry)
         for target in to_circuit:
             target.circuited = connect(target, values, offset)
