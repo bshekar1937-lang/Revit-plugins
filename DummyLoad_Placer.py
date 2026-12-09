@@ -2983,10 +2983,47 @@ def fix_elevation(instance, level, offset):
     return abs(wanted - instance.Location.Point.Z) < mm_to_internal(1.0)
 
 
+LOAD_NAME_HINTS = ("APPARENT LOAD", "JAC_EL_LOAD", "LOAD")
+
+
+def find_load_parameter(instance):
+    """The instance's load parameter when the named one is missing: an
+    apparent-power / electrical-power parameter, else a writable number
+    parameter whose name contains 'LOAD' (e.g. JAC_EL_Load)."""
+    candidates = []
+    for parameter in instance.Parameters:
+        try:
+            if parameter.IsReadOnly or \
+                    parameter.StorageType != DB.StorageType.Double:
+                continue
+            name = normalise(parameter.Definition.Name)
+            try:
+                spec = parameter.Definition.GetDataType()
+                power = spec in (DB.SpecTypeId.ApparentPower,
+                                 DB.SpecTypeId.ElectricalPower)
+            except Exception:
+                power = False
+            rank = None
+            if power:
+                rank = 0
+            for index, hint in enumerate(LOAD_NAME_HINTS):
+                if hint in name:
+                    rank = index + 1 if rank is None else rank
+                    break
+            if rank is not None:
+                candidates.append((rank, parameter))
+        except Exception:
+            continue
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1] if candidates else None
+
+
 def set_load(instance, name, value):
     """Set a numeric load parameter on the instance. Electrical power
     parameters are converted from VA / W; other numbers use display units."""
-    parameter = instance.LookupParameter(name)
+    parameter = instance.LookupParameter(name) if name else None
+    if parameter is None:
+        parameter = find_load_parameter(instance)
     if parameter is None:
         return "not found on the instance (is it a type parameter?)"
     if parameter.IsReadOnly:
@@ -3047,13 +3084,41 @@ def create_circuit(instance, panel):
         raise Exception("the dummy family has no power connector")
     try:
         system.SelectPanel(panel)
-    except Exception:
+    except Exception as error:
+        detail = circuit_detail(system, panel)
         try:
             doc.Delete(system.Id)      # never leave a circuit without DB
         except Exception:
             pass
-        raise
+        raise Exception(u"{}{}".format(
+            str(error).strip().rstrip(u"."),
+            u" ({})".format(detail) if detail else u""))
     return system
+
+
+def circuit_detail(system, panel):
+    """'load 1-pole 230 V, DB system 400/230V 3-ph' - why Revit refused."""
+    parts = []
+    try:
+        volts = DB.UnitUtils.ConvertFromInternalUnits(
+            system.Voltage, DB.UnitTypeId.Volts)
+        parts.append(u"load {}-pole {:.0f} V".format(system.PolesNumber,
+                                                     volts))
+    except Exception:
+        pass
+    try:
+        parameter = panel.get_Parameter(
+            DB.BuiltInParameter.RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
+        dist = doc.GetElement(parameter.AsElementId())
+        if dist is None:
+            parts.append(u"DB has NO distribution system")
+        else:
+            phase = u"3-ph" if dist.ElectricalPhase == \
+                ElectricalPhase.ThreePhase else u"1-ph"
+            parts.append(u"DB system {} {}".format(element_name(dist), phase))
+    except Exception:
+        pass
+    return u", ".join(parts)
 
 
 def other_symbol(instance, values):
@@ -3069,38 +3134,50 @@ def other_symbol(instance, values):
     return None
 
 
+def symbol_phase(symbol, values):
+    three = values.get("symbol3")
+    return u"3PH" if three is not None and symbol.Id == three.Id else u"1PH"
+
+
 def connect(target, values, offset):
     """Circuit the dummy load to its DB. If Revit refuses (e.g. 'The panel
-    and circuit do not match' - 3-phase load on a 1-phase board), swap to
-    the other dummy type and try again; if that fails too, swap back."""
+    and circuit do not match'), place a NEW load of the other dummy type
+    (1PH <-> 3PH) at the same spot and try that; the old load is deleted
+    only when the new one connects. Both errors are kept."""
+    current = doc.GetElement(target.instance.GetTypeId())
     try:
         create_circuit(target.instance, target.panel)
         return True
     except Exception as error:
-        first_error = str(error)
+        attempts = [u"{}: {}".format(symbol_phase(current, values), error)]
     swap = other_symbol(target.instance, values)
-    if swap is None:
-        target.circuit_error = first_error
-        return False
-    original = target.instance.GetTypeId()
-    try:
-        target.instance.ChangeTypeId(swap.Id)
-        doc.Regenerate()
-        restore_instance(target, values, offset)
-        create_circuit(target.instance, target.panel)
-        target.phase = u"3PH" if values.get("symbol3") is not None and \
-            swap.Id == values["symbol3"].Id else u"1PH"
-        target.phase += u" (swapped)"
-        return True
-    except Exception:
-        try:
-            target.instance.ChangeTypeId(original)
-            doc.Regenerate()
-            restore_instance(target, values, offset)
-        except Exception:
-            pass
-        target.circuit_error = first_error
-        return False
+    if swap is not None:
+        old = target.instance
+        location = DB.XYZ(target.point.X, target.point.Y,
+                          level_z(target.level))
+        new, error = create_instance(location, swap, target.level)
+        if new is None:
+            attempts.append(u"{}: could not be placed ({})".format(
+                symbol_phase(swap, values), error))
+        else:
+            target.instance = new
+            try:
+                doc.Regenerate()
+                restore_instance(target, values, offset)
+                create_circuit(new, target.panel)
+                doc.Delete(old.Id)
+                target.phase = symbol_phase(swap, values) + u" (swapped)"
+                return True
+            except Exception as error:
+                attempts.append(u"{}: {}".format(symbol_phase(swap, values),
+                                                 error))
+                target.instance = old
+                try:
+                    doc.Delete(new.Id)
+                except Exception:
+                    pass
+    target.circuit_error = u"  /  ".join(attempts)
+    return False
 
 
 def restore_instance(target, values, offset):
@@ -3299,8 +3376,7 @@ def failure_reason(target):
         return u"no DB found for the room"
     if text.startswith(u"DB is not editable"):
         return u"DB not editable (owned by another user)"
-    text = text.split(u"(")[0].strip().rstrip(u".")
-    return text[:80] or u"not connected"
+    return text.strip().rstrip(u".")[:160] or u"not connected"
 
 
 def reason_groups(targets):
