@@ -35,8 +35,7 @@ namespace CircuitManagerPro
 
         private readonly List<string> _log = new List<string>();
         private readonly List<long> _fixtures = new List<long>();
-        private readonly Dictionary<long, List<KeyValuePair<string, string>>> _famCache =
-            new Dictionary<long, List<KeyValuePair<string, string>>>();
+        private readonly Dictionary<long, List<FamConn>> _famCache = new Dictionary<long, List<FamConn>>();
         private LcResult _lc;
         private Dictionary<string, List<long>> _lcGroupIds = new Dictionary<string, List<long>>();
         private Dictionary<long, int> _lcUse = new Dictionary<long, int>();
@@ -672,16 +671,18 @@ namespace CircuitManagerPro
                 _lcGroupIds[gtag] = rows.Where(r => r.Kind != "feeder").Select(r => r.Id).ToList();
                 bool red = k != LoadClass.KeyInfo
                            && (!LoadClass.IsIdKey(k) || res.Dups.ContainsKey(LoadClass.IdOf(k)));
-                var head = ListItem($"■  {res.Labels[k]}    [{rows.Count}]", gtag);
+                var head = ListItem($"■  {res.Labels[k]}    [{rows.Count}]    ⚡ {res.GroupLoad[k]}", gtag);
                 head.FontWeight = FontWeights.Bold;
                 head.Background = Color(red ? "#FDE7E5" : "#E6EEF9");
                 lstLcRows.Items.Add(head);
                 foreach (LcRow r in rows)
                 {
                     string txt = $"      {r.Ckt}    {r.Label}\n          via {(r.How.Count > 0 ? string.Join(";  ", r.How) : "-")}";
+                    foreach (string load in r.Load) txt += "\n          ⚡ " + load;
                     foreach (string prob in r.Problems) txt += "\n          ⚠ " + prob;
                     var it = ListItem(txt, r.Id);
                     if (r.Problems.Count > 0) it.Foreground = Brushes.Firebrick;
+                    else if (r.LoadWarn) it.Foreground = Brushes.DarkOrange;
                     lstLcRows.Items.Add(it);
                 }
             }

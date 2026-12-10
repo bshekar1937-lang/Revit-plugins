@@ -10,7 +10,9 @@ that stays open while you keep working in Revit. The panel has four tabs:
 3. **Add / remove elements**: change the elements on a circuit.
 4. **Load classification check**: see which load classification each load really uses,
    find duplicate or nearly identical classifications, set loads to one classification,
-   and create, rename, clean, delete or merge classifications.
+   and create, rename, clean, delete or merge classifications. Each load also shows its
+   **apparent load** and what drives it: an instance or type parameter (with its formula),
+   or a value fixed inside the family. The panel total Revit counts is shown too.
 
 Every action is one Undo step.
 

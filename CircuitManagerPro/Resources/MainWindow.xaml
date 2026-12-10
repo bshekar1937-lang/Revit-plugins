@@ -443,13 +443,13 @@
                 <CheckBox x:Name="chkLcDown" IsChecked="True" Margin="4"
                           Content="Include downstream panels / transformers"/>
                 <CheckBox x:Name="chkLcDeep" IsChecked="True" Margin="4"
-                          Content="Read the families' connectors (slower, finds hidden causes)"/>
+                          Content="Read the families' connectors (slower - shows what drives load classification and apparent load)"/>
               </WrapPanel>
               <Border DockPanel.Dock="Top" x:Name="bdLcVerdict" CornerRadius="8" Padding="10,6"
                       Margin="0,4,0,6" Background="#EEF2F8" BorderBrush="#C9D4E3" BorderThickness="1">
                 <ScrollViewer MaxHeight="130" VerticalScrollBarVisibility="Auto">
                   <TextBlock x:Name="txtLcVerdict" TextWrapping="Wrap" Foreground="#1B2A41"
-                             Text="Choose a panel and press Run check. Every load on the panel is listed under the load classification its electrical connector really uses."/>
+                             Text="Choose a panel and press Run check. Every load on the panel is listed under the load classification its electrical connector really uses, with its apparent load and the parameter that drives it (&#x26A1;)."/>
                 </ScrollViewer>
               </Border>
               <ListBox x:Name="lstLcRows" SelectionMode="Extended"/>

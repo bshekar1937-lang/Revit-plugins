@@ -18,6 +18,29 @@ namespace CircuitManagerPro
         public List<string> How = new List<string>();
         public List<string> Problems = new List<string>();
         public List<string> Drive;            // parameter names linked to the connectors; null = unknown
+
+        // apparent load
+        public List<string> Load = new List<string>();     // lines shown under the row
+        public List<string> Drivers = new List<string>();  // what drives each connector's apparent load
+        public bool LoadWarn;                 // a VA parameter does not drive the connector
+        public double? Va;                    // element's apparent load (internal units), null = unknown
+    }
+
+    /// <summary>One electrical connector read from a family file.</summary>
+    internal class FamConn
+    {
+        public string LcName, LcAssoc;        // load classification and its linked family parameter
+        public List<FamLoad> Loads = new List<FamLoad>();  // "Apparent Load", or one per phase
+    }
+
+    /// <summary>Apparent load value of a connector, as set in the family.</summary>
+    internal class FamLoad
+    {
+        public string Label;                  // "Apparent Load" or "Apparent Load Phase 1"...
+        public double? Value;                 // value stored in the family (internal units)
+        public string Param;                  // linked family parameter; null = fixed in the family
+        public bool IsInstance;
+        public string Formula;                // formula of that family parameter, if any
     }
 
     internal class LcResult
@@ -32,6 +55,7 @@ namespace CircuitManagerPro
         public Dictionary<long, List<long>> Dups;
         public List<string> Verdict = new List<string>();
         public bool? Ok;
+        public Dictionary<string, string> GroupLoad = new Dictionary<string, string>();  // total VA per group
     }
 
     /// <summary>
@@ -169,10 +193,10 @@ namespace CircuitManagerPro
             return found;
         }
 
-        /// <summary>Reads the element's family file: (classification name, linked
-        /// family parameter name or null) for every power connector. null = unreadable.</summary>
-        public static List<KeyValuePair<string, string>> FamilyConnectors(
-            Document doc, FamilyInstance fi, Dictionary<long, List<KeyValuePair<string, string>>> cache)
+        /// <summary>Reads the element's family file: load classification and
+        /// apparent load of every power connector, with the family parameter
+        /// each one is linked to. null = unreadable.</summary>
+        public static List<FamConn> FamilyConnectors(Document doc, FamilyInstance fi, Dictionary<long, List<FamConn>> cache)
         {
             Family fam = fi.Symbol?.Family;
             if (fam == null) return null;
@@ -184,23 +208,28 @@ namespace CircuitManagerPro
                 return null;
             }
 
-            List<KeyValuePair<string, string>> result = null;
+            List<FamConn> result = null;
             var alreadyOpen = doc.Application.Documents.Cast<Document>().ToList();
             Document fdoc = null;
             try
             {
                 fdoc = doc.EditFamily(fam);
-                result = new List<KeyValuePair<string, string>>();
+                FamilyManager fm = fdoc.FamilyManager;
+                result = new List<FamConn>();
                 foreach (ConnectorElement ce in new FilteredElementCollector(fdoc).OfClass(typeof(ConnectorElement)))
                 {
                     if (ce.Domain != Domain.DomainElectrical) continue;
                     Parameter p = ce.get_Parameter(BuiltInParameter.RBS_ELEC_LOAD_CLASSIFICATION);
                     if (p == null) continue;          // data / comms connector
-                    string name = fdoc.GetElement(p.AsElementId())?.Name;
-                    string assoc = null;
-                    try { assoc = fdoc.FamilyManager.GetAssociatedFamilyParameter(p)?.Definition.Name; }
+                    var fc = new FamConn { LcName = fdoc.GetElement(p.AsElementId())?.Name };
+                    try { fc.LcAssoc = fm.GetAssociatedFamilyParameter(p)?.Definition.Name; }
                     catch (Exception) { }
-                    result.Add(new KeyValuePair<string, string>(name, assoc));
+                    ReadLoad(fm, ce, BuiltInParameter.RBS_ELEC_APPARENT_LOAD, "Apparent Load", fc);
+                    ReadLoad(fm, ce, BuiltInParameter.RBS_ELEC_APPARENT_LOAD_PHASE1, "Apparent Load Phase 1", fc);
+                    ReadLoad(fm, ce, BuiltInParameter.RBS_ELEC_APPARENT_LOAD_PHASE2, "Apparent Load Phase 2", fc);
+                    ReadLoad(fm, ce, BuiltInParameter.RBS_ELEC_APPARENT_LOAD_PHASE3, "Apparent Load Phase 3", fc);
+                    TidyLoads(fc);
+                    result.Add(fc);
                 }
             }
             catch (Exception)
@@ -216,6 +245,138 @@ namespace CircuitManagerPro
             }
             cache[key] = result;
             return result;
+        }
+
+        private static void ReadLoad(FamilyManager fm, ConnectorElement ce, BuiltInParameter bip, string label, FamConn fc)
+        {
+            Parameter p = ce.get_Parameter(bip);
+            if (p == null || p.StorageType != StorageType.Double) return;
+            var fl = new FamLoad { Label = label, Value = p.HasValue ? p.AsDouble() : (double?)null };
+            FamilyParameter fp = null;
+            try { fp = fm.GetAssociatedFamilyParameter(p); } catch (Exception) { }
+            if (fp != null)
+            {
+                fl.Param = fp.Definition.Name;
+                fl.IsInstance = fp.IsInstance;
+                fl.Formula = string.IsNullOrEmpty(fp.Formula) ? null : fp.Formula;
+            }
+            fc.Loads.Add(fl);
+        }
+
+        /// <summary>Balanced connectors use "Apparent Load", unbalanced ones the
+        /// three phase loads: drop the unused entries (unlinked and zero).</summary>
+        private static void TidyLoads(FamConn fc)
+        {
+            bool Used(FamLoad l) => l.Param != null || (l.Value ?? 0) != 0;
+            FamLoad main = fc.Loads.FirstOrDefault(l => l.Label == "Apparent Load");
+            bool phasesUsed = fc.Loads.Any(l => l != main && Used(l));
+            if (main != null && phasesUsed && !Used(main)) fc.Loads.Remove(main);
+            if (main != null && Used(main)) fc.Loads.RemoveAll(l => l != main && !Used(l));
+            if (main != null && !Used(main) && !phasesUsed)
+                fc.Loads.RemoveAll(l => l != main);       // nothing set: keep "Apparent Load" only
+        }
+
+        /// <summary>Apparent load in the project's units, e.g. "1200 VA".</summary>
+        public static string FmtVa(Document doc, double? internalValue)
+        {
+            if (internalValue == null) return "?";
+            try { return UnitFormatUtils.Format(doc.GetUnits(), SpecTypeId.ApparentPower, internalValue.Value, false); }
+            catch (Exception) { return internalValue.Value.ToString("0.##"); }
+        }
+
+        private static bool IsVaParam(Parameter p)
+        {
+            try { return p.StorageType == StorageType.Double && p.Definition.GetDataType() == SpecTypeId.ApparentPower; }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>Apparent-load parameters on the element ("instance") and its type ("type").</summary>
+        private static List<KeyValuePair<string, Parameter>> VaParams(Element el)
+        {
+            var found = new List<KeyValuePair<string, Parameter>>();
+            foreach (var owner in Owners(el))
+                foreach (Parameter p in owner.Value.Parameters)
+                    if (IsVaParam(p)) found.Add(new KeyValuePair<string, Parameter>(owner.Key, p));
+            return found;
+        }
+
+        /// <summary>Fills row.Load / Drivers / Va: which parameter drives the
+        /// element's apparent load, its value, and what Revit counts on the circuit.</summary>
+        private static void DescribeLoad(Document doc, Element el, ElectricalSystem circuit, List<FamConn> fam, bool deep, LcRow row)
+        {
+            var vaParams = VaParams(el);
+            if (fam != null && fam.Count > 0 && fam.Any(c => c.Loads.Count > 0))
+            {
+                var driving = new HashSet<string>();
+                double sum = 0;
+                bool known = true;
+                int nLoads = fam.Sum(c => c.Loads.Count);
+                for (int ci = 0; ci < fam.Count; ci++)
+                {
+                    foreach (FamLoad fl in fam[ci].Loads)
+                    {
+                        string label = (fam.Count > 1 ? $"Connector {ci + 1} " : "") + (nLoads > 1 ? fl.Label : "Apparent load");
+                        double? v;
+                        if (fl.Param != null)
+                        {
+                            driving.Add(fl.Param);
+                            string where = fl.IsInstance ? "instance" : "type";
+                            Element owner = fl.IsInstance ? el : (el as FamilyInstance)?.Symbol;
+                            Parameter pp = owner?.LookupParameter(fl.Param);
+                            bool found = pp != null && pp.StorageType == StorageType.Double;
+                            v = found ? pp.AsDouble() : fl.Value;
+                            string line = $"{label}: {FmtVa(doc, v)}  <- {where} parameter '{fl.Param}'";
+                            if (!found) line += " (not found on the element - value from the family file)";
+                            if (fl.Formula != null) line += $"  (formula: {fl.Formula})";
+                            row.Load.Add(line);
+                            row.Drivers.Add($"{where} parameter '{fl.Param}'" + (fl.Formula != null ? " (formula)" : ""));
+                        }
+                        else
+                        {
+                            v = fl.Value;
+                            row.Load.Add($"{label}: {FmtVa(doc, v)}  <- fixed inside the family (not a parameter)");
+                            row.Drivers.Add("fixed inside the family");
+                        }
+                        if (v == null) known = false;
+                        else sum += v.Value;
+                    }
+                }
+                row.Va = known ? sum : (double?)null;
+                var notDriving = vaParams.Select(wp => wp.Value.Definition.Name).Where(n => !driving.Contains(n))
+                    .Distinct().Select(n => "'" + n + "'").ToList();
+                if (notDriving.Count > 0)
+                {
+                    row.LoadWarn = true;
+                    row.Load.Add($"parameter {string.Join(", ", notDriving)} looks like an apparent load but does NOT drive "
+                                 + "the connector - changing it does nothing");
+                }
+            }
+            else if (vaParams.Count > 0)
+            {
+                foreach (var wp in vaParams)
+                    row.Load.Add($"Apparent load parameter: {wp.Key} '{wp.Value.Definition.Name}' = {FmtVa(doc, wp.Value.AsDouble())}"
+                                 + (deep ? "" : "  (tick 'Read the families' to confirm it drives the connector)"));
+                row.Drivers.Add(deep ? "unknown (family not readable)" : "unknown (families not read)");
+                if (vaParams.Count == 1) row.Va = vaParams[0].Value.AsDouble();
+            }
+            else
+            {
+                row.Load.Add(deep ? "Apparent load: the family could not be read (in-place or protected family)"
+                                  : "Apparent load: set inside the family - tick 'Read the families' to see it");
+                row.Drivers.Add(deep ? "unknown (family not readable)" : "unknown (families not read)");
+            }
+            AddCircuitLoad(doc, circuit, row);
+        }
+
+        private static void AddCircuitLoad(Document doc, ElectricalSystem circuit, LcRow row)
+        {
+            try
+            {
+                int n = circuit.Elements.Size;
+                row.Load.Add($"Revit counts {FmtVa(doc, circuit.ApparentLoad)} on this circuit"
+                             + (n > 1 ? $" ({n} elements)" : ""));
+            }
+            catch (Exception) { }
         }
 
         /// <summary>Key for a classification name set inside a family.</summary>
@@ -269,9 +430,9 @@ namespace CircuitManagerPro
         }
 
         // ------------------------------------------------------------- analysis
-        private static LcRow Analyse(Document doc, Element el, string ckt,
+        private static LcRow Analyse(Document doc, Element el, ElectricalSystem circuit, string ckt,
             Dictionary<long, ElectricalLoadClassification> lcs, bool deep, bool spare,
-            Dictionary<long, List<KeyValuePair<string, string>>> famCache)
+            Dictionary<long, List<FamConn>> famCache)
         {
             var row = new LcRow
             {
@@ -286,17 +447,17 @@ namespace CircuitManagerPro
                 pvals.Add(new[] { wp.Key, wp.Value.Definition.Name, lcs.ContainsKey(v) ? KeyId(v) : KeyNone });
             }
 
-            List<KeyValuePair<string, string>> fam = null;
+            List<FamConn> fam = null;
             if (deep && !spare && el is FamilyInstance fi) fam = FamilyConnectors(doc, fi, famCache);
 
             if (fam != null && fam.Count > 0)
             {
-                row.Drive = fam.Where(c => c.Value != null).Select(c => c.Value).ToList();
-                foreach (var con in fam)
+                row.Drive = fam.Where(c => c.LcAssoc != null).Select(c => c.LcAssoc).ToList();
+                foreach (FamConn con in fam)
                 {
-                    if (con.Value != null)
+                    if (con.LcAssoc != null)
                     {
-                        string[] match = pvals.FirstOrDefault(pv => pv[1] == con.Value);
+                        string[] match = pvals.FirstOrDefault(pv => pv[1] == con.LcAssoc);
                         if (match != null)
                         {
                             row.Eff.Add(match[2]);
@@ -306,14 +467,14 @@ namespace CircuitManagerPro
                         else
                         {
                             row.Eff.Add(KeyNone);
-                            row.How.Add($"connector uses parameter '{con.Value}'");
-                            row.Problems.Add($"connector is linked to '{con.Value}', which was not found on the element");
+                            row.How.Add($"connector uses parameter '{con.LcAssoc}'");
+                            row.Problems.Add($"connector is linked to '{con.LcAssoc}', which was not found on the element");
                         }
                     }
                     else
                     {
-                        row.Eff.Add(ResolveName(con.Key, lcs));
-                        row.How.Add("fixed inside the family: " + Visible(con.Key));
+                        row.Eff.Add(ResolveName(con.LcName, lcs));
+                        row.How.Add("fixed inside the family: " + Visible(con.LcName));
                     }
                 }
                 var notDriving = pvals.Where(pv => !row.Drive.Contains(pv[1])).Select(pv => "'" + pv[1] + "'").ToList();
@@ -349,11 +510,25 @@ namespace CircuitManagerPro
             if (pvals.Count == 0)
                 foreach (string[] t in LcTextParams(el))
                     row.Problems.Add($"{t[0]} parameter '{t[1]}' = '{t[2]}' is only TEXT - it is not the connector's load classification");
+
+            if (spare)
+            {
+                try
+                {
+                    row.Va = circuit.ApparentLoad;
+                    row.Load.Add($"Spare load: {FmtVa(doc, circuit.ApparentLoad)}  <- set on the circuit");
+                }
+                catch (Exception) { }
+            }
+            else
+            {
+                DescribeLoad(doc, el, circuit, fam, deep, row);
+            }
             return row;
         }
 
         public static LcResult Run(Document doc, FamilyInstance panel, bool downstream, bool deep,
-            Dictionary<long, List<KeyValuePair<string, string>>> famCache)
+            Dictionary<long, List<FamConn>> famCache)
         {
             var res = new LcResult { Panel = Rvt.PanelName(panel), Lcs = All(doc) };
             res.Dups = Duplicates(res.Lcs);
@@ -372,6 +547,7 @@ namespace CircuitManagerPro
 
             var circuitValues = new Dictionary<string, int>();
             var visited = new HashSet<long>();
+            double panelVa = 0;
 
             void Walk(Element equip, string path)
             {
@@ -380,6 +556,10 @@ namespace CircuitManagerPro
                 foreach (ElectricalSystem c in circuits.OrderBy(Rvt.CircuitNo))
                 {
                     if (c.SystemType != ElectricalSystemType.PowerCircuit) continue;
+                    if (Rvt.Val(equip.Id) == Rvt.Val(panel.Id))
+                    {
+                        try { panelVa += c.ApparentLoad; } catch (Exception) { }
+                    }
                     string ckt = $"{path} / Ckt {(string.IsNullOrEmpty(c.CircuitNumber) ? "-" : c.CircuitNumber)}";
                     string val = "";
                     try { val = c.LoadClassifications ?? ""; } catch (Exception) { }
@@ -388,7 +568,7 @@ namespace CircuitManagerPro
                     var elems = c.Elements.Cast<Element>().ToList();
                     if (elems.Count == 0)
                     {
-                        res.Rows.Add(Analyse(doc, c, ckt, lcs, deep, true, famCache));
+                        res.Rows.Add(Analyse(doc, c, c, ckt, lcs, deep, true, famCache));
                         continue;
                     }
                     foreach (Element e in elems)
@@ -407,11 +587,13 @@ namespace CircuitManagerPro
                                 row.How.Add($"feeds panel '{sub}'");
                                 row.Problems.Add($"Revit adds the loads of '{sub}' (and their load classifications) to this "
                                                  + "panel - tick 'Include downstream panels' to check them");
+                                try { row.Va = c.ApparentLoad; } catch (Exception) { }
+                                AddCircuitLoad(doc, c, row);
                                 res.Rows.Add(row);
                             }
                             continue;
                         }
-                        res.Rows.Add(Analyse(doc, e, ckt, lcs, deep, false, famCache));
+                        res.Rows.Add(Analyse(doc, e, c, ckt, lcs, deep, false, famCache));
                     }
                 }
             }
@@ -439,7 +621,13 @@ namespace CircuitManagerPro
             var counted = order.Where(k => k != KeyInfo).OrderByDescending(k => res.Groups[k].Count).ToList();
             res.Order.AddRange(counted);
             if (res.Groups.ContainsKey(KeyInfo)) res.Order.Add(KeyInfo);
-            foreach (string k in res.Order) res.Labels[k] = KeyLabel(k, lcs, res.Dups);
+            foreach (string k in res.Order)
+            {
+                res.Labels[k] = KeyLabel(k, lcs, res.Dups);
+                var rowsK = res.Groups[k];
+                double total = rowsK.Where(r => r.Va != null).Sum(r => r.Va.Value);
+                res.GroupLoad[k] = (rowsK.Any(r => r.Va == null) ? "at least " : "") + FmtVa(doc, total);
+            }
 
             int nLoads = res.Rows.Count(r => r.Kind == "load");
             int nProb = res.Rows.Count(r => r.Problems.Count > 0);
@@ -473,6 +661,14 @@ namespace CircuitManagerPro
                     res.Verdict.Add("Tip: tick 'Read the families' - the value you see in Properties is not always the one "
                                     + "the electrical connector uses.");
             }
+            var drivers = res.Rows.Where(r => r.Kind == "load").SelectMany(r => r.Drivers)
+                .GroupBy(d => d).OrderByDescending(g => g.Count()).Select(g => $"{g.Key} ({g.Count()})").ToList();
+            if (drivers.Count > 0)
+                res.Verdict.Add($"APPARENT LOAD of '{res.Panel}': {FmtVa(doc, panelVa)} counted by Revit. Driven by: "
+                                + string.Join(";  ", drivers));
+            int nLoadWarn = res.Rows.Count(r => r.LoadWarn);
+            if (nLoadWarn > 0)
+                res.Verdict.Add($"{nLoadWarn} load(s) have an apparent-load parameter that does not drive the connector (orange rows).");
             if (circuitValues.Count > 0)
                 res.Verdict.Add("Revit's circuit 'Load Classification' values: " + string.Join(";  ",
                     circuitValues.OrderByDescending(kv => kv.Value).Take(8).Select(kv => $"{Visible(kv.Key)} ({kv.Value} ckt)")));
