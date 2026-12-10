@@ -13,7 +13,7 @@ __persistentengine__ = True
 # =============================================================================
 # CIRCUIT MANAGER PRO  -  pyRevit script for Revit electrical circuits
 # -----------------------------------------------------------------------------
-# Opens one dialog with three tabs:
+# Opens one dialog with five tabs:
 #
 #   1. CREATE   Pick many fixtures / devices and give EACH ONE its own power
 #               circuit (one circuit per element), optionally assigned straight
@@ -36,6 +36,12 @@ __persistentengine__ = True
 #               classification in one click. The project's load
 #               classifications can be created, renamed (abbreviation, demand
 #               factor), cleaned of hidden spaces, deleted, or merged.
+#   5. MISSING  Lists the Electrical Equipment, Electrical Fixtures, Lighting
+#               Fixtures, Lighting Devices (optionally mechanical and low-
+#               voltage devices) that do NOT have a parameter such as
+#               "JSEL Load Classification" (on the element or its type), or
+#               have it empty. Grouped by family; select / zoom in Revit,
+#               export to CSV for Excel.
 #
 # Every action runs in its own Revit transaction, so each one can be undone
 # separately with Ctrl+Z.
@@ -778,6 +784,170 @@ def project_lc_refs(lcs):
                 add(c, p)
     return refs
 
+# =============================================================================
+# Missing parameter check (tab 5)
+# =============================================================================
+PM_DEFAULT_NAME = u"JSEL Load Classification"
+PM_CATEGORIES = [
+    ("chkPmEquip", [DB.BuiltInCategory.OST_ElectricalEquipment]),
+    ("chkPmFixt", [DB.BuiltInCategory.OST_ElectricalFixtures]),
+    ("chkPmLight", [DB.BuiltInCategory.OST_LightingFixtures]),
+    ("chkPmLdev", [DB.BuiltInCategory.OST_LightingDevices]),
+    ("chkPmMech", [DB.BuiltInCategory.OST_MechanicalEquipment]),
+    ("chkPmOther", [DB.BuiltInCategory.OST_DataDevices, DB.BuiltInCategory.OST_CommunicationDevices,
+                    DB.BuiltInCategory.OST_FireAlarmDevices, DB.BuiltInCategory.OST_SecurityDevices,
+                    DB.BuiltInCategory.OST_NurseCallDevices, DB.BuiltInCategory.OST_TelephoneDevices]),
+]
+
+
+def _settings_file():
+    return System.IO.Path.Combine(
+        System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData),
+        "CircuitManagerPro", "settings.txt")
+
+
+def setting_get(key, fallback):
+    """Small saved choices, shared with the Circuit Manager Pro add-in."""
+    try:
+        path = _settings_file()
+        if System.IO.File.Exists(path):
+            for line in System.IO.File.ReadAllLines(path):
+                if line.startswith(key + "="):
+                    return line[len(key) + 1:]
+    except Exception:
+        pass
+    return fallback
+
+
+def setting_set(key, value):
+    try:
+        path = _settings_file()
+        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path))
+        lines = []
+        if System.IO.File.Exists(path):
+            lines = [l for l in System.IO.File.ReadAllLines(path) if not l.startswith(key + "=")]
+        lines.append(key + "=" + value)
+        System.IO.File.WriteAllText(path, u"\r\n".join(lines) + u"\r\n")
+    except Exception:
+        pass
+
+
+def pm_norm(name):
+    """Compare names ignoring case, spaces, underscores and hyphens."""
+    return u"".join(ch for ch in (name or u"") if ch.isalnum()).lower()
+
+
+def pm_find(owner, name, norm):
+    if owner is None:
+        return None
+    p = owner.LookupParameter(name)
+    if p is not None:
+        return p
+    for q in owner.Parameters:
+        try:
+            if pm_norm(q.Definition.Name) == norm:
+                return q
+        except Exception:
+            pass
+    return None
+
+
+def pm_is_empty(p):
+    if not p.HasValue:
+        return True
+    if p.StorageType == DB.StorageType.String:
+        txt = p.AsString()
+        return txt is None or not txt.strip()
+    if p.StorageType == DB.StorageType.ElementId:
+        return eid_val(p.AsElementId()) < 0
+    return False
+
+
+def pm_level_name(el):
+    try:
+        lid = el.LevelId
+        if lid is None or eid_val(lid) < 0:
+            prm = el.get_Parameter(DB.BuiltInParameter.INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM)
+            lid = prm.AsElementId() if prm is not None else None
+        if lid is None or eid_val(lid) < 0:
+            return u""
+        lv = doc.GetElement(lid)
+        return lv.Name if lv is not None else u""
+    except Exception:
+        return u""
+
+
+def run_param_check(view, cats, name):
+    """Elements of the categories that do NOT have the parameter (on the
+    element or its type) -> "missing", or have it without a value -> "empty"."""
+    res = {"name": name, "checked": 0, "filled": 0, "missing": [], "empty": [], "matched": set(),
+           "scope": u"whole project" if view is None else u"view '{0}'".format(view.Name)}
+    norm = pm_norm(name)
+    bics = List[DB.BuiltInCategory]()
+    for b in cats:
+        bics.Add(b)
+    col = DB.FilteredElementCollector(doc) if view is None else DB.FilteredElementCollector(doc, view.Id)
+    col = col.WherePasses(DB.ElementMulticategoryFilter(bics)).WhereElementIsNotElementType()
+
+    name_by_type = {}            # a type's instances all have the same parameters
+    for fi in col:
+        if not isinstance(fi, DB.FamilyInstance):
+            continue
+        res["checked"] += 1
+        sym = fi.Symbol
+        tk = eid_val(sym.Id) if sym is not None else -1
+        if tk in name_by_type:
+            known = name_by_type[tk]
+            p = None
+            if known is not None:
+                p = fi.LookupParameter(known)
+                if p is None and sym is not None:
+                    p = sym.LookupParameter(known)
+        else:
+            p = pm_find(fi, name, norm)
+            if p is None:
+                p = pm_find(sym, name, norm)
+            name_by_type[tk] = p.Definition.Name if p is not None else None
+
+        if p is not None:
+            res["matched"].add(p.Definition.Name)
+            if not pm_is_empty(p):
+                res["filled"] += 1
+                continue
+        mark = fi.get_Parameter(DB.BuiltInParameter.ALL_MODEL_MARK)
+        family = (sym.FamilyName if sym is not None else u"?")
+        if fi.SuperComponent is not None:
+            family += u" (nested)"
+        row = {
+            "id": eid_val(fi.Id),
+            "status": "Missing" if p is None else "Empty",
+            "category": fi.Category.Name if fi.Category is not None else u"?",
+            "family": family,
+            "type": sym.Name if sym is not None else u"?",
+            "level": pm_level_name(fi),
+            "mark": (mark.AsString() if mark is not None else None) or u"",
+            "circuit": u", ".join((s.PanelName or u"<no panel>") + u"/" + (s.CircuitNumber or u"-")
+                                  for s in power_systems(fi)),
+        }
+        (res["missing"] if p is None else res["empty"]).append(row)
+
+    def key(r):
+        return (r["category"].lower(), r["family"].lower(), r["type"].lower(), r["level"].lower(), r["id"])
+    res["missing"].sort(key=key)
+    res["empty"].sort(key=key)
+    return res
+
+
+def pm_to_csv(res, with_empty):
+    def q(txt):
+        return u'"' + (txt or u"").replace(u'"', u'""') + u'"'
+    lines = [u"Status,Category,Family,Type,Element Id,Level,Mark,Panel / Circuit"]
+    for r in res["missing"] + (res["empty"] if with_empty else []):
+        status = (u"No '{0}'" if r["status"] == "Missing" else u"'{0}' empty").format(res["name"])
+        lines.append(u",".join([q(status), q(r["category"]), q(r["family"]), q(r["type"]), str(r["id"]),
+                                q(r["level"]), q(r["mark"]), q(r["circuit"])]))
+    return u"\r\n".join(lines) + u"\r\n"
+
 
 BRUSH = BrushConverter()
 
@@ -1316,6 +1486,59 @@ XAML = u"""
           </Border>
         </Grid>
       </TabItem>
+      <!-- ===== TAB 5 : MISSING PARAMETER ===== -->
+      <TabItem Header="&#x2753;  Missing parameter">
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="320"/>
+          </Grid.ColumnDefinitions>
+          <Border Style="{StaticResource Card}">
+            <DockPanel>
+              <WrapPanel DockPanel.Dock="Top">
+                <TextBlock Text="Parameter name:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
+                <TextBox x:Name="txtPmName" Width="290" Padding="4" Margin="4" Text="JSEL Load Classification"/>
+                <Button x:Name="btnPmRun" Style="{StaticResource BtnGreen}" Content="&#x1F50D; Find elements without it"/>
+              </WrapPanel>
+              <WrapPanel DockPanel.Dock="Top" Margin="0,4,0,0">
+                <TextBlock Text="Categories:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
+                <CheckBox x:Name="chkPmEquip" Margin="4" IsChecked="True" Content="Electrical Equipment"/>
+                <CheckBox x:Name="chkPmFixt" Margin="4" IsChecked="True" Content="Electrical Fixtures"/>
+                <CheckBox x:Name="chkPmLight" Margin="4" IsChecked="True" Content="Lighting Fixtures"/>
+                <CheckBox x:Name="chkPmLdev" Margin="4" IsChecked="True" Content="Lighting Devices"/>
+                <CheckBox x:Name="chkPmMech" Margin="4" Content="Mechanical Equipment"/>
+                <CheckBox x:Name="chkPmOther" Margin="4" Content="Data / comms / fire alarm / security devices"/>
+              </WrapPanel>
+              <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                <CheckBox x:Name="chkPmView" Margin="4" Content="Only elements in the active view"/>
+                <CheckBox x:Name="chkPmEmpty" Margin="4" IsChecked="True" Content="Also list elements where the parameter is empty"/>
+              </WrapPanel>
+              <Border DockPanel.Dock="Top" x:Name="bdPmSummary" CornerRadius="8" Padding="10,6"
+                      Margin="0,4,0,6" Background="#EEF2F8" BorderBrush="#C9D4E3" BorderThickness="1">
+                <TextBlock x:Name="txtPmSummary" TextWrapping="Wrap" Foreground="#1B2A41"
+                           Text="Type the parameter name, tick the categories and press Find. Elements whose family or type does not have the parameter are listed, grouped by family."/>
+              </Border>
+              <ListBox x:Name="lstPmRows" SelectionMode="Extended"/>
+            </DockPanel>
+          </Border>
+          <Border Grid.Column="1" Style="{StaticResource Card}">
+            <StackPanel>
+              <TextBlock Style="{StaticResource H2}" Text="Actions"/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Select rows on the left. A section or family header stands for all its elements."/>
+              <Button x:Name="btnPmSelect" Style="{StaticResource Btn3D}" Content="Select in Revit"/>
+              <Button x:Name="btnPmZoom" Style="{StaticResource Btn3D}" Content="Zoom to selected"/>
+              <Button x:Name="btnPmCsv" Style="{StaticResource BtnGreen}" Content="&#x1F4C4; Export list for Excel (CSV)..."/>
+              <Separator Margin="0,14"/>
+              <TextBlock Style="{StaticResource H2}" FontSize="13" Text="How to add the parameter"/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Fastest: Manage &gt; Project Parameters &gt; Add, pick the same shared parameter and tick these categories - every element gets it at once. Or open each family listed and add it under Family Types, then load the family again."/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Names are matched ignoring case, spaces and underscores, so 'JSEL_Load_Classification' also counts. The name you type is remembered."/>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </TabItem>
     </TabControl>
 
     <!-- ===== Log ===== -->
@@ -1405,7 +1628,12 @@ class CircuitManagerWindow(object):
             "txtLcVerdict", "lstLcRows", "cmbLcTarget", "btnLcFixSel", "btnLcFixAll",
             "btnLcSelect", "lstLcProject", "tabsLc", "txtLcName", "txtLcAbbr",
             "cmbLcDemand", "btnLcSave", "btnLcClean", "btnLcDelete", "txtLcNewName",
-            "txtLcNewAbbr", "btnLcNew", "cmbLcMerge", "btnLcMerge"])
+            "txtLcNewAbbr", "btnLcNew", "cmbLcMerge", "btnLcMerge",
+            "txtPmName", "btnPmRun", "chkPmEquip", "chkPmFixt", "chkPmLight", "chkPmLdev",
+            "chkPmMech", "chkPmOther", "chkPmView", "chkPmEmpty", "bdPmSummary", "txtPmSummary",
+            "lstPmRows", "btnPmSelect", "btnPmZoom", "btnPmCsv"])
+        self.pm = None
+        self.pm_groups = {}
         self.lc = None
         self.lc_group_ids = {}
         self.busy = False
@@ -1424,6 +1652,7 @@ class CircuitManagerWindow(object):
         self.fill_lc_demand()
         self.fill_lc_project(_lcs)
         self.fill_lc_target(_lcs)
+        self.c["txtPmName"].Text = setting_get("MissingParameterName", PM_DEFAULT_NAME)
         self.refresh_log()
         self.c["tabs"].SelectedIndex = STATE["tab"]
 
@@ -1441,6 +1670,8 @@ class CircuitManagerWindow(object):
             ("btnLcSave", self.on_lc_save), ("btnLcClean", self.on_lc_clean),
             ("btnLcDelete", self.on_lc_delete), ("btnLcNew", self.on_lc_new),
             ("btnLcMerge", self.on_lc_merge),
+            ("btnPmRun", self.on_pm_run), ("btnPmSelect", self.on_pm_select),
+            ("btnPmZoom", self.on_pm_zoom), ("btnPmCsv", self.on_pm_csv),
         ]
         for name, handler in ev:
             self.c[name].Click += self.safe(handler)
@@ -1449,6 +1680,7 @@ class CircuitManagerWindow(object):
         self.c["lstCircuits"].SelectionChanged += self.safe(self.on_circuit_sel_changed)
         self.c["cmbEditCircuit"].SelectionChanged += self.safe(self.on_edit_circuit_changed)
         self.c["lstLcProject"].SelectionChanged += self.safe(self.on_lc_proj_sel)
+        self.c["chkPmEmpty"].Click += self.safe(self.on_pm_toggle_empty)
 
         # modeless plumbing
         self.win.Activated += self.on_activated
@@ -2302,6 +2534,155 @@ class CircuitManagerWindow(object):
             ids.Add(to_eid(v))
         uidoc.Selection.SetElementIds(ids)
         log(u"Select: {0} element(s) selected in Revit (visible after closing the dialog).".format(ids.Count))
+        self.refresh_log()
+
+    # ------------------------------------------------- TAB 5 (missing parameter)
+    def pm_categories(self):
+        cats = []
+        for name, bics in PM_CATEGORIES:
+            if self.c[name].IsChecked == True:
+                cats.extend(bics)
+        return cats
+
+    def on_pm_run(self, s, e):
+        name = (self.c["txtPmName"].Text or u"").strip()
+        cats = self.pm_categories()
+        if not name or not cats:
+            self.c["txtPmSummary"].Text = u"Type a parameter name and tick at least one category."
+            return
+        setting_set("MissingParameterName", name)
+        view = None
+        if self.c["chkPmView"].IsChecked == True:
+            view = uidoc.ActiveView
+            no_model = (DB.ViewType.Schedule, DB.ViewType.DrawingSheet,
+                        DB.ViewType.ProjectBrowser, DB.ViewType.SystemBrowser)
+            if view is None or view.ViewType in no_model:
+                self.c["txtPmSummary"].Text = (u"The active view has no model elements - open a plan or 3D "
+                                               u"view, or untick 'Only elements in the active view'.")
+                return
+        self.pm = run_param_check(view, cats, name)
+        self.show_pm()
+        log(u"Missing parameter '{0}' ({1}): {2} checked, {3} without it, {4} empty.".format(
+            name, self.pm["scope"], self.pm["checked"], len(self.pm["missing"]), len(self.pm["empty"])))
+        self.refresh_log()
+
+    def on_pm_toggle_empty(self, s, e):
+        if self.pm is not None:
+            self.show_pm()
+
+    def show_pm(self):
+        r = self.pm
+        with_empty = self.c["chkPmEmpty"].IsChecked == True
+        lst = self.c["lstPmRows"]
+        lst.Items.Clear()
+        self.pm_groups = {}
+        self.add_pm_section(u"NOT FOUND - these elements do not have '{0}'".format(r["name"]),
+                            r["missing"], "#FDE7E5")
+        if with_empty:
+            self.add_pm_section(u"EMPTY - '{0}' exists but has no value".format(r["name"]),
+                                r["empty"], "#FFF1DC")
+        fams = len(set(x["family"] for x in r["missing"]))
+        lines = [u"{0} element(s) checked in the {1}:   {2} have '{3}' filled,   {4} have it empty,   "
+                 u"{5} do NOT have it ({6} famil{7}).".format(
+                     r["checked"], r["scope"], r["filled"], r["name"], len(r["empty"]),
+                     len(r["missing"]), fams, u"y" if fams == 1 else u"ies")]
+        other = [n for n in r["matched"] if n != r["name"]]
+        if other:
+            lines.append(u"Matched under the name(s): " + u", ".join(u"'%s'" % n for n in other))
+        if r["missing"]:
+            lines.append(u"To add it to all of them at once: Manage > Project Parameters > Add the same "
+                         u"shared parameter for these categories - or add it to the families listed below.")
+        self.c["txtPmSummary"].Text = u"\n".join(lines)
+        color = "#FDE7E5" if r["missing"] else ("#FFF1DC" if with_empty and r["empty"] else "#E3F6EA")
+        self.c["bdPmSummary"].Background = BRUSH.ConvertFromString(color)
+
+    def add_pm_section(self, title, rows, color):
+        lst = self.c["lstPmRows"]
+        if not rows:
+            none = self.list_item(u"\u25A0  {0}:  none".format(title), None)
+            none.FontWeight = FontWeights.Bold
+            none.Background = BRUSH.ConvertFromString("#E3F6EA")
+            lst.Items.Add(none)
+            return
+        stag = u"pm:{0}".format(len(self.pm_groups))
+        self.pm_groups[stag] = [x["id"] for x in rows]
+        fams = len(set(x["family"] for x in rows))
+        head = self.list_item(u"\u25A0  {0}    [{1} element(s), {2} famil{3}]".format(
+            title, len(rows), fams, u"y" if fams == 1 else u"ies"), stag)
+        head.FontWeight = FontWeights.Bold
+        head.Background = BRUSH.ConvertFromString(color)
+        lst.Items.Add(head)
+        groups, order = {}, []
+        for x in rows:
+            k = x["category"] + u" : " + x["family"]
+            if k not in groups:
+                groups[k] = []
+                order.append(k)
+            groups[k].append(x)
+        for k in order:
+            items = groups[k]
+            ftag = u"pm:{0}".format(len(self.pm_groups))
+            self.pm_groups[ftag] = [x["id"] for x in items]
+            fam = self.list_item(u"    {0}    [{1}]".format(k, len(items)), ftag)
+            fam.FontWeight = FontWeights.SemiBold
+            fam.Background = BRUSH.ConvertFromString("#EEF2F8")
+            lst.Items.Add(fam)
+            for x in items:
+                txt = u"        {0}   (id {1})".format(x["type"], x["id"])
+                if x["level"]:
+                    txt += u"   Level: " + x["level"]
+                if x["mark"]:
+                    txt += u"   Mark: " + x["mark"]
+                txt += u"   Circuit: " + (x["circuit"] or u"none")
+                lst.Items.Add(self.list_item(txt, x["id"]))
+
+    def pm_selected_ids(self):
+        ids = []
+        for t in self.selected_tags(self.c["lstPmRows"]):
+            if t is None:
+                continue
+            more = self.pm_groups.get(t, []) if hasattr(t, "startswith") else [t]
+            for v in more:
+                if v not in ids:
+                    ids.append(v)
+        return ids
+
+    def on_pm_select(self, s, e):
+        ids = List[DB.ElementId]()
+        for v in self.pm_selected_ids():
+            ids.Add(to_eid(v))
+        uidoc.Selection.SetElementIds(ids)
+        log(u"Select: {0} element(s) selected in Revit.".format(ids.Count))
+        self.refresh_log()
+
+    def on_pm_zoom(self, s, e):
+        ids = List[DB.ElementId]()
+        for v in self.pm_selected_ids():
+            ids.Add(to_eid(v))
+        if ids.Count == 0:
+            return
+        uidoc.ShowElements(ids)
+        uidoc.Selection.SetElementIds(ids)
+
+    def on_pm_csv(self, s, e):
+        if self.pm is None:
+            log(u"Export: press Find first.")
+            self.refresh_log()
+            return
+        from Microsoft.Win32 import SaveFileDialog
+        safe = u"{0} - without {1}".format(doc.Title, self.pm["name"])
+        for ch in u'\\/:*?"<>|':
+            safe = safe.replace(ch, u"_")
+        dlg = SaveFileDialog()
+        dlg.Title = "Export list"
+        dlg.FileName = safe + u".csv"
+        dlg.DefaultExt = ".csv"
+        dlg.Filter = "CSV for Excel (*.csv)|*.csv"
+        if dlg.ShowDialog(self.win) != True:
+            return
+        System.IO.File.WriteAllText(dlg.FileName, pm_to_csv(self.pm, self.c["chkPmEmpty"].IsChecked == True),
+                                    System.Text.UTF8Encoding(True))
+        log(u"Export: list saved to {0}".format(dlg.FileName))
         self.refresh_log()
 
     def on_close(self, s, e):
