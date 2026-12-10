@@ -22,7 +22,7 @@ namespace CircuitManagerPro
     /// The modeless Circuit Manager Pro panel. UI events are queued to the
     /// ApiQueue and run inside Revit's API context (Run), one at a time.
     /// </summary>
-    internal class MainWindow
+    internal partial class MainWindow
     {
         public readonly Window Win;
 
@@ -107,6 +107,7 @@ namespace CircuitManagerPro
             Click("btnLcSave", OnLcSave); Click("btnLcClean", OnLcClean);
             Click("btnLcDelete", OnLcDelete); Click("btnLcNew", OnLcNew); Click("btnLcMerge", OnLcMerge);
             F<System.Windows.Controls.Button>("btnClose").Click += (s, e) => Win.Close();
+            InitParamCheck();
 
             // lists
             cmbFilterPanel.SelectionChanged += (s, e) => Post(() => FillCircuits(null));

@@ -528,6 +528,59 @@
           </Border>
         </Grid>
       </TabItem>
+      <!-- ===== TAB 5 : MISSING PARAMETER ===== -->
+      <TabItem Header="&#x2753;  Missing parameter">
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="320"/>
+          </Grid.ColumnDefinitions>
+          <Border Style="{StaticResource Card}">
+            <DockPanel>
+              <WrapPanel DockPanel.Dock="Top">
+                <TextBlock Text="Parameter name:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
+                <TextBox x:Name="txtPmName" Width="290" Padding="4" Margin="4" Text="JSEL Load Classification"/>
+                <Button x:Name="btnPmRun" Style="{StaticResource BtnGreen}" Content="&#x1F50D; Find elements without it"/>
+              </WrapPanel>
+              <WrapPanel DockPanel.Dock="Top" Margin="0,4,0,0">
+                <TextBlock Text="Categories:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
+                <CheckBox x:Name="chkPmEquip" Margin="4" IsChecked="True" Content="Electrical Equipment"/>
+                <CheckBox x:Name="chkPmFixt" Margin="4" IsChecked="True" Content="Electrical Fixtures"/>
+                <CheckBox x:Name="chkPmLight" Margin="4" IsChecked="True" Content="Lighting Fixtures"/>
+                <CheckBox x:Name="chkPmLdev" Margin="4" IsChecked="True" Content="Lighting Devices"/>
+                <CheckBox x:Name="chkPmMech" Margin="4" Content="Mechanical Equipment"/>
+                <CheckBox x:Name="chkPmOther" Margin="4" Content="Data / comms / fire alarm / security devices"/>
+              </WrapPanel>
+              <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                <CheckBox x:Name="chkPmView" Margin="4" Content="Only elements in the active view"/>
+                <CheckBox x:Name="chkPmEmpty" Margin="4" IsChecked="True" Content="Also list elements where the parameter is empty"/>
+              </WrapPanel>
+              <Border DockPanel.Dock="Top" x:Name="bdPmSummary" CornerRadius="8" Padding="10,6"
+                      Margin="0,4,0,6" Background="#EEF2F8" BorderBrush="#C9D4E3" BorderThickness="1">
+                <TextBlock x:Name="txtPmSummary" TextWrapping="Wrap" Foreground="#1B2A41"
+                           Text="Type the parameter name, tick the categories and press Find. Elements whose family or type does not have the parameter are listed, grouped by family."/>
+              </Border>
+              <ListBox x:Name="lstPmRows" SelectionMode="Extended"/>
+            </DockPanel>
+          </Border>
+          <Border Grid.Column="1" Style="{StaticResource Card}">
+            <StackPanel>
+              <TextBlock Style="{StaticResource H2}" Text="Actions"/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Select rows on the left. A section or family header stands for all its elements."/>
+              <Button x:Name="btnPmSelect" Style="{StaticResource Btn3D}" Content="Select in Revit"/>
+              <Button x:Name="btnPmZoom" Style="{StaticResource Btn3D}" Content="Zoom to selected"/>
+              <Button x:Name="btnPmCsv" Style="{StaticResource BtnGreen}" Content="&#x1F4C4; Export list for Excel (CSV)..."/>
+              <Separator Margin="0,14"/>
+              <TextBlock Style="{StaticResource H2}" FontSize="13" Text="How to add the parameter"/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Fastest: Manage &gt; Project Parameters &gt; Add, pick the same shared parameter and tick these categories - every element gets it at once. Or open each family listed and add it under Family Types, then load the family again."/>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Names are matched ignoring case, spaces and underscores, so 'JSEL_Load_Classification' also counts. The name you type is remembered."/>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </TabItem>
     </TabControl>
 
     <!-- ===== Log ===== -->

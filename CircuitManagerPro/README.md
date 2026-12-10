@@ -2,7 +2,7 @@
 
 A standalone Revit add-in (no pyRevit or Dynamo needed) for Revit 2022–2027. It adds a
 **Circuit Manager** tab with one button, **Circuit Manager Pro**. The button opens a panel
-that stays open while you keep working in Revit. The panel has four tabs:
+that stays open while you keep working in Revit. The panel has five tabs:
 
 1. **Create circuits**: pick fixtures and give each one its own power circuit,
    optionally on a panel you choose.
@@ -13,6 +13,10 @@ that stays open while you keep working in Revit. The panel has four tabs:
    and create, rename, clean, delete or merge classifications. Each load also shows its
    **apparent load** and what drives it: an instance or type parameter (with its formula),
    or a value fixed inside the family. The panel total Revit counts is shown too.
+5. **Missing parameter**: list the elements (Electrical Equipment, Electrical Fixtures,
+   Lighting Fixtures, Lighting Devices and more) that don't have a given parameter, such as
+   `JSEL Load Classification`, or have it empty. Results are grouped by family, and you can
+   select or zoom to them in Revit or export the list as a CSV for Excel.
 
 Every action is one Undo step.
 
@@ -59,7 +63,9 @@ To change the version number, edit `<Version>` in `CircuitManagerPro.csproj`.
 ```
 src/App.cs          ribbon button, ExternalEvent, ribbon command
 src/ApiQueue.cs     runs panel actions inside Revit's API context (modeless panel)
-src/MainWindow.cs   the panel: all four tabs
+src/MainWindow.cs   the panel: tabs 1-4
+src/MainWindow.ParamCheck.cs   tab 5 (missing parameter)
+src/ParamCheck.cs   missing-parameter search, CSV export, saved settings
 src/LoadClass.cs    load classification check and editing
 src/Rvt.cs          Revit helpers (ids across versions, transactions, labels)
 Resources/MainWindow.xaml   the panel's layout and 3D styling
