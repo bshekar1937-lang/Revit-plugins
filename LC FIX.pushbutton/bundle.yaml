@@ -4,8 +4,8 @@ tooltip: >-
   instance parameter on every fixture, then lists the current values so you
   can set the right JAC_EL classification in a few clicks. Advanced window:
   fixture panel with 3D preview, rotate / flip and all properties, and a
-  TYPE or INSTANCE check of what drives the connector, and 'Convert old
-  parameter -> JAC_EL' (an existing load-classification parameter becomes
-  JAC_EL, values kept).
+  TYPE or INSTANCE check of what drives the connector, and 'Make JAC_EL
+  drive the connector' (every family's connector Load Classification is
+  linked to JAC_EL as an instance parameter, values kept).
 engine:
   persistent: true
