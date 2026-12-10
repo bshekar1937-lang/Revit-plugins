@@ -3,6 +3,7 @@ tooltip: >-
   JAC_EL Load Classification fixer - makes 'JAC_EL_Load Classification' an
   instance parameter on every fixture, then lists the current values so you
   can set the right JAC_EL classification in a few clicks. Advanced window:
-  fixture panel with 3D preview, rotate / flip and all properties.
+  fixture panel with 3D preview, rotate / flip and all properties, and a
+  TYPE or INSTANCE check of what drives the connector.
 engine:
   persistent: true

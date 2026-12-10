@@ -29,6 +29,11 @@ rotated or flipped in the model, and ALL its instance and type properties
 are listed: pick one, type the new value, Set (this fixture) or Set on
 ticked.
 
+TYPE OR INSTANCE? (Advanced window): opens each family read-only and shows
+which family parameter drives the power connector - the classification and
+apparent load the PANEL uses - and whether it is a TYPE or an INSTANCE
+parameter (or fixed in the family).
+
 The window floats: Revit keeps working while it is open.
 
 INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
@@ -37,7 +42,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v21 (2026-12-10)"
+LC_FIX_VERSION = u"v22 (2026-12-10)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -840,13 +845,22 @@ GROUP_HINTS = {
     u"fix": u"Click a group to list its fixtures. A fixture can be in two "
             u"groups (e.g. TYPE parameter AND empty value), so the numbers "
             u"do not add up to the total.",
-    u"all": u"Green = a JAC_EL classification, red = empty or another value. "
-            u"Click a value to list the fixtures that have it - 'in:' shows "
-            u"the parameters that hold it. A fixture with values in several "
-            u"parameters is listed under each.",
-    u"jac": u"Values of the JAC_EL parameter only. Green = a JAC_EL "
-            u"classification, red = empty or another value. Click one to "
+    u"all": u"Each NAME is a load classification text found on the "
+            u"fixtures (green = JAC_EL name, red = other name). Under it: "
+            u"where it is stored and how many fixtures.  [TYPE] = type "
+            u"parameter, one value for every fixture of the family type.  "
+            u"[INSTANCE] = each fixture has its own value.  Revit connector = "
+            u"the value the PANEL really uses. A fixture with several names "
+            u"is counted under each.",
+    u"jac": u"Names in the JAC_EL parameter only. Green = a JAC_EL "
+            u"classification, red = empty or another name. Click one to "
             u"list its fixtures.",
+    u"link": u"Which family parameter drives the power connector (what the "
+             u"PANEL uses).  Green [INSTANCE] = each fixture can have its own "
+             u"value.  Orange [TYPE] = one value for the whole family type.  "
+             u"Red 'fixed in the family' = no parameter, change it in the "
+             u"family.  Each fixture is listed twice: classification and "
+             u"apparent load.",
     u"load": u"Red = no apparent load. Click a load to list the fixtures "
              u"that have it.",
     u"circuit": u"Red = not on a circuit. Click a panel to list its fixtures.",
@@ -969,6 +983,13 @@ def panel_circuits(panel_id):
 # a load classification of the project. Asset codes such as Uniclass /
 # OmniClass "Classification Code" are left out - they are not loads.
 OTHER_PARAM_PATTERN = re.compile(r"load[\s_-]*clas", re.IGNORECASE)
+CONNECTOR_SOURCE = u"Revit connector  [the panel uses this]"
+
+
+def source_label(name, kind):
+    """'Load Classification  [TYPE]' - where a value is stored. kind:
+    instance / type (any case)."""
+    return u"{}  [{}]".format(name, (kind or u"").upper())
 NO_SOURCE = u"(no classification parameter)"
 NO_LOAD = u"<no load>"
 NONE_CLASS = u"<no classification>"
@@ -999,8 +1020,9 @@ def other_class_parameters(holder):
         if OTHER_PARAM_PATTERN.search(name):
             found.append((name, parameter_text(parameter)))
             continue
-        # Any other text / classification parameter whose value is the name
-        # of a load classification in the project (whatever it is called).
+        # Any other text / classification parameter whose value is a
+        # JAC_EL load classification of the project (whatever it is called).
+        # Other text such as RUA_Function = LIGHTING is not a load.
         try:
             storage = parameter.StorageType
         except Exception:
@@ -1008,7 +1030,8 @@ def other_class_parameters(holder):
         if storage not in (DB.StorageType.String, DB.StorageType.ElementId):
             continue
         value = parameter_text(parameter)
-        if value and value.lower() in CLASS_NAMES:
+        if value and is_approved_class(value) and \
+                value.lower() in CLASS_NAMES:
             found.append((name, value))
     found.sort(key=lambda pair: natural_key(pair[0]))
     return found
@@ -1150,21 +1173,33 @@ class Item(object):
         values.update(v for _n, _k, v in self.others if v)
         self.class_values = values or set([NONE_CLASS])
         self.others_text = u";  ".join(
-            u"{} ({}) = {}".format(n, k, v or u"<empty>")
+            u"{} = {}".format(source_label(n, k), v or u"<empty>")
             for n, k, v in self.others) or u"-"
+        self.read_links()
+
+    def read_links(self):
+        """'Classification from' / 'Apparent load from' columns: the family
+        parameter that drives the power connector (from the family check)."""
+        if not self.has_connector:
+            texts = [(u"(no power connector)", "#94A3B8")] * 2
+        else:
+            info = _FAMILY_LINKS.get(self.family_id)
+            texts = [link_text(info, kind) for kind in (u"class", u"load")]
+        (self.class_from, self.class_from_color), \
+            (self.load_from, self.load_from_color) = texts
 
     def sources(self):
         """[(parameter label, value)] for every classification value of the
         fixture: JAC_EL parameter, Revit connector, other parameters."""
         found = []
         if self.value:
-            found.append((u"{} ({})".format(self.jac_name, self.param_kind),
+            found.append((source_label(self.jac_name, self.param_kind),
                           self.value))
         for name in self.connector_names:
-            found.append((u"Revit connector", name))
+            found.append((CONNECTOR_SOURCE, name))
         for name, kind, value in self.others:
             if value:
-                found.append((u"{} ({})".format(name, kind), value))
+                found.append((source_label(name, kind), value))
         return found
 
     def where(self, value=None):
@@ -1176,14 +1211,14 @@ class Item(object):
         if value is not None:
             names = [n for n, v in pairs if v == value]
             if names:
-                jac = u"{} (Instance)".format(self.jac_name)
+                jac = source_label(self.jac_name, u"instance")
                 rest = [n for n in names if n != jac]
                 if jac in names:
                     return u"\u2714 " + jac + (
                         u"   also: " + u", ".join(rest) if rest else u"")
-                return u"\u2718 NOT in {} (Instance)  -  only in: {}".format(
-                    self.jac_name, u", ".join(rest))
-        jac = u"{} (".format(self.jac_name)
+                return u"\u2718 NOT in {}  -  only in: {}".format(
+                    jac, u", ".join(rest))
+        jac = self.jac_name + u"  ["
         return u";  ".join(u"{} = {}".format(n, v) for n, v in pairs
                            if not n.startswith(jac)) or u"-"
 
@@ -1537,6 +1572,94 @@ CONNECTOR_KINDS = {
 }
 
 
+_FAMILY_LINKS = {}     # family id -> {"class": link, "load": link, "error"}
+LINK_PARAMS = (
+    (u"class", ("RBS_ELEC_LOAD_CLASSIFICATION",)),
+    (u"load", ("RBS_ELEC_APPARENT_LOAD", "RBS_ELEC_APPARENT_LOAD_PHASE1",
+               "RBS_ELEC_APPARENT_LOAD_PHASE2", "RBS_ELEC_APPARENT_LOAD_PHASE3")),
+)
+NOT_CHECKED = u"(not checked yet)"
+LINK_FIXED = u"fixed in the family (no parameter)"
+LINK_COLORS = {u"INSTANCE": "#15803D", u"TYPE": "#C2410C",
+               u"FIXED": "#B91C1C"}
+LINK_CLASS = u"Classification from:  "
+LINK_LOAD = u"Apparent load from:  "
+
+
+def connector_link(manager, connector, built_in_names):
+    """(family parameter name, 'INSTANCE' | 'TYPE' | 'FIXED', formula)."""
+    for name in built_in_names:
+        built_in = bip(name)
+        if built_in is None:
+            continue
+        parameter = connector.get_Parameter(built_in)
+        if parameter is None:
+            continue
+        linked = manager.GetAssociatedFamilyParameter(parameter)
+        if linked is not None:
+            return (linked.Definition.Name,
+                    u"INSTANCE" if linked.IsInstance else u"TYPE",
+                    linked.Formula or u"")
+    return (None, u"FIXED", u"")
+
+
+def family_links(family):
+    """Opens the family (read only) once: which family parameter drives its
+    power connector's Load Classification and Apparent Load."""
+    key = element_id_value(family.Id)
+    found = _FAMILY_LINKS.get(key)
+    if found is not None:
+        return found
+    found = {u"class": None, u"load": None, u"error": u""}
+    family_doc = None
+    try:
+        if family.IsInPlace:
+            raise Exception(u"in-place family")
+        if not family.IsEditable:
+            raise Exception(u"the family cannot be opened")
+        family_doc = doc.EditFamily(family)
+        connector = family_power_connector(family_doc)
+        if connector is None:
+            raise Exception(u"connector is in a nested family")
+        manager = family_doc.FamilyManager
+        for kind, names in LINK_PARAMS:
+            found[kind] = connector_link(manager, connector, names)
+    except Exception as error:
+        found[u"error"] = u"{}".format(error)
+    finally:
+        if family_doc is not None:
+            try:
+                family_doc.Close(False)
+            except Exception:
+                pass
+    _FAMILY_LINKS[key] = found
+    return found
+
+
+def link_text(info, kind):
+    """(text, color) for the 'Classification from' / 'Apparent load from'
+    columns."""
+    if info is None:
+        return NOT_CHECKED, "#94A3B8"
+    link = info.get(kind)
+    if link is None:
+        return u"({})".format(info.get(u"error") or u"unknown"), "#94A3B8"
+    name, how, formula = link
+    if how == u"FIXED":
+        return LINK_FIXED, LINK_COLORS[how]
+    return (source_label(name, how) + (u"  = formula" if formula else u""),
+            LINK_COLORS[how])
+
+
+def link_group_color(value):
+    for how in (u"INSTANCE", u"TYPE"):
+        if u"[{}]".format(how) in value:
+            return LINK_COLORS[how]
+    if LINK_FIXED in value:
+        return LINK_COLORS[u"FIXED"]
+    return "#64748B"
+
+
 def link_class_connector(family):
     return link_connector(family, "class")
 
@@ -1547,6 +1670,7 @@ def link_connector(family, kind):
     linked yet or linked to a TYPE one). Returns ((name, is_instance),
     reloaded)."""
     built_in_name, base_name = CONNECTOR_KINDS[kind]
+    _FAMILY_LINKS.pop(element_id_value(family.Id), None)   # it changes now
     if family.IsInPlace:
         raise Exception(u"in-place family - set it in the model")
     family_doc = doc.EditFamily(family)
@@ -2226,17 +2350,26 @@ XAML = u"""
                 <TextBlock DockPanel.Dock="Top" Text="Show fixtures by"
                            FontWeight="SemiBold" Foreground="#334155" Margin="2,0,0,4"/>
                 <StackPanel DockPanel.Dock="Top" Margin="2,0,0,6">
-                  <RadioButton x:Name="rbFix" GroupName="mode" IsChecked="True" Margin="0,0,0,3"
-                               FontWeight="SemiBold" Foreground="#B91C1C"
-                               Content="What needs fixing  (JAC__EL parameter + value)"/>
-                  <RadioButton x:Name="rbAll" GroupName="mode" Margin="0,0,0,3"
-                               Content="Classification values - in any parameter or connector"/>
-                  <RadioButton x:Name="rbJac" GroupName="mode" Margin="0,0,0,3"
-                               Content="Classification values - JAC__EL parameter only"/>
-                  <RadioButton x:Name="rbLoad" GroupName="mode" FontWeight="SemiBold" Margin="0,0,0,3"
-                               Content="Apparent load - find fixtures with no load"/>
-                  <RadioButton x:Name="rbCircuit" GroupName="mode" FontWeight="SemiBold"
-                               Content="Circuit - find fixtures not on a circuit"/>
+                  <RadioButton x:Name="rbFix" GroupName="mode" IsChecked="True" Margin="0,0,0,4"
+                               FontWeight="SemiBold" Foreground="#B91C1C">
+                    <TextBlock TextWrapping="Wrap" Text="What needs fixing  (JAC_EL parameter + value)"/>
+                  </RadioButton>
+                  <RadioButton x:Name="rbAll" GroupName="mode" Margin="0,0,0,4">
+                    <TextBlock TextWrapping="Wrap" Text="Classification NAMES used - everywhere (and where each name is stored: TYPE / INSTANCE parameter or connector)"/>
+                  </RadioButton>
+                  <RadioButton x:Name="rbJac" GroupName="mode" Margin="0,0,0,4">
+                    <TextBlock TextWrapping="Wrap" Text="Classification NAMES used - JAC_EL parameter only"/>
+                  </RadioButton>
+                  <RadioButton x:Name="rbLink" GroupName="mode" FontWeight="SemiBold" Margin="0,0,0,4"
+                               Foreground="#C2410C">
+                    <TextBlock TextWrapping="Wrap" Text="TYPE or INSTANCE?  Which family parameter sets the classification and apparent load the PANEL uses"/>
+                  </RadioButton>
+                  <RadioButton x:Name="rbLoad" GroupName="mode" FontWeight="SemiBold" Margin="0,0,0,4">
+                    <TextBlock TextWrapping="Wrap" Text="Apparent load - find fixtures with no load"/>
+                  </RadioButton>
+                  <RadioButton x:Name="rbCircuit" GroupName="mode" FontWeight="SemiBold">
+                    <TextBlock TextWrapping="Wrap" Text="Circuit - find fixtures not on a circuit"/>
+                  </RadioButton>
                 </StackPanel>
                 <TextBlock DockPanel.Dock="Bottom" x:Name="txtGroupHint" Style="{StaticResource Hint}" Margin="2,6,0,0"/>
                 <ListBox x:Name="groupList" BorderThickness="0" Background="Transparent" FontSize="13"/>
@@ -2280,10 +2413,31 @@ XAML = u"""
                           </DataTemplate>
                         </GridViewColumn.CellTemplate>
                       </GridViewColumn>
+                      <GridViewColumn Header="Panel uses (connector)" Width="150">
+                        <GridViewColumn.CellTemplate>
+                          <DataTemplate>
+                            <TextBlock Text="{Binding connector}" FontWeight="SemiBold" Foreground="#0F172A"/>
+                          </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                      </GridViewColumn>
+                      <GridViewColumn Header="Classification from" Width="240">
+                        <GridViewColumn.CellTemplate>
+                          <DataTemplate>
+                            <TextBlock Text="{Binding class_from}" Foreground="{Binding class_from_color}" FontWeight="SemiBold"/>
+                          </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                      </GridViewColumn>
                       <GridViewColumn Header="Apparent load" Width="110">
                         <GridViewColumn.CellTemplate>
                           <DataTemplate>
                             <TextBlock Text="{Binding load_text}" Foreground="{Binding load_color}" FontWeight="SemiBold"/>
+                          </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                      </GridViewColumn>
+                      <GridViewColumn Header="Apparent load from" Width="220">
+                        <GridViewColumn.CellTemplate>
+                          <DataTemplate>
+                            <TextBlock Text="{Binding load_from}" Foreground="{Binding load_from_color}" FontWeight="SemiBold"/>
                           </DataTemplate>
                         </GridViewColumn.CellTemplate>
                       </GridViewColumn>
@@ -2300,7 +2454,6 @@ XAML = u"""
                       <GridViewColumn Header="Category" Width="120" DisplayMemberBinding="{Binding category}"/>
                       <GridViewColumn Header="Family" Width="210" DisplayMemberBinding="{Binding family}"/>
                       <GridViewColumn Header="Type" Width="110" DisplayMemberBinding="{Binding type_name}"/>
-                      <GridViewColumn Header="Revit connector" Width="140" DisplayMemberBinding="{Binding connector}"/>
                       <GridViewColumn Header="Other load-classification parameters" Width="230" DisplayMemberBinding="{Binding others_text}"/>
                       <GridViewColumn Header="Last change" Width="220">
                         <GridViewColumn.CellTemplate>
@@ -2330,6 +2483,8 @@ XAML = u"""
                              Foreground="#0F172A" TextWrapping="Wrap"/>
                   <TextBlock x:Name="txtPvInfo" Style="{StaticResource Hint}" Margin="0,2,0,0"
                              Text="Click a row in the list: the fixture is shown here in 3D, with all its properties below."/>
+                  <TextBlock x:Name="txtPvLinks" TextWrapping="Wrap" FontSize="11" Margin="0,4,0,0"
+                             Foreground="#334155"/>
                 </StackPanel>
                 <DockPanel Grid.Row="1">
                   <StackPanel DockPanel.Dock="Bottom" Margin="0,6,0,0">
@@ -2874,6 +3029,9 @@ def load_from_label(label):
 
 
 HEADER_ATTRS = {
+    u"Panel uses (connector)": "connector",
+    u"Classification from": "class_from",
+    u"Apparent load from": "load_from",
     u"JAC_EL classification now": "value_label",
     u"Also found in (info only)": "found_in",
     u"JAC_EL parameter": "param_label",
@@ -3549,6 +3707,7 @@ class FixWindow(forms.WPFWindow):
         self.rbJac.Checked += self.on_mode
         self.rbLoad.Checked += self.on_mode
         self.rbCircuit.Checked += self.on_mode
+        self.rbLink.Checked += self.on_mode
         self.cbPanel.SelectionChanged += self.on_panel
         self.cbCircuit.SelectionChanged += self.on_circuit_pick
         self.txtLoad.TextChanged += self.on_load_text
@@ -3785,7 +3944,11 @@ class FixWindow(forms.WPFWindow):
                         continue
                     params = self.group_params.setdefault(value, {})
                     params[name] = params.get(name, 0) + 1
-        if self.rbLoad.IsChecked == True:
+        if self.rbLink.IsChecked == True:
+            ordered = sorted(counts, key=lambda v: (
+                not v.startswith(LINK_CLASS), NOT_CHECKED in v,
+                link_group_color(v) == "#64748B", natural_key(v)))
+        elif self.rbLoad.IsChecked == True:
             ordered = sorted(counts, key=lambda v: (
                 v != NO_LOAD, v.startswith(u"("), load_from_label(v)))
         elif self.rbCircuit.IsChecked == True:
@@ -3824,13 +3987,14 @@ class FixWindow(forms.WPFWindow):
                 else:
                     bad = value == EMPTY or not is_approved_class(value)
                 params = self.group_params.get(value)
-                note = u"in: " + u",  ".join(
-                    u"{} ({})".format(n, c) for n, c in sorted(
-                        params.items(), key=lambda pair: -pair[1])) \
+                note = [u"\u2022 {}:   {}".format(n, c) for n, c in sorted(
+                    params.items(), key=lambda pair: -pair[1])] \
                     if params else None
+                color = link_group_color(value) \
+                    if self.rbLink.IsChecked == True \
+                    else ("#B91C1C" if bad else "#15803D")
                 self.groupList.Items.Add(self.group_item(
-                    value, counts[value], "#B91C1C" if bad else "#15803D",
-                    note))
+                    value, counts[value], color, note))
             index = self.group_values.index(self.group) \
                 if self.group in self.group_values else 0
             self.group = self.group_values[index]
@@ -3842,6 +4006,8 @@ class FixWindow(forms.WPFWindow):
         self.fill_param_state()
 
     def mode_key(self):
+        if self.rbLink.IsChecked == True:
+            return u"link"
         if self.rbLoad.IsChecked == True:
             return u"load"
         if self.rbCircuit.IsChecked == True:
@@ -3854,6 +4020,8 @@ class FixWindow(forms.WPFWindow):
 
     def group_keys(self, item):
         """Groups a fixture is listed under (left panel)."""
+        if self.rbLink.IsChecked == True:
+            return [LINK_CLASS + item.class_from, LINK_LOAD + item.load_from]
         if self.rbLoad.IsChecked == True:
             return [item.load_text]
         if self.rbFix.IsChecked == True:
@@ -3889,6 +4057,11 @@ class FixWindow(forms.WPFWindow):
         self.chkClass.IsChecked = not load_mode and not circuit_mode
         if not getattr(self, "items", None):
             return
+        if self.rbLink.IsChecked == True:
+            self.group = None
+            self.refresh()
+            self.check_links(self.items)
+            return
         if load_mode and any(i.load_missing for i in self.filtered):
             self.group = NO_LOAD
         elif circuit_mode and any(i.circuit_missing for i in self.filtered):
@@ -3914,9 +4087,10 @@ class FixWindow(forms.WPFWindow):
         head.Foreground = brush(color)
         head.FontWeight = System.Windows.FontWeights.SemiBold
         block.Inlines.Add(head)
-        if note:
+        for line in (note if isinstance(note, list) else
+                     [note] if note else []):
             block.Inlines.Add(LineBreak())
-            small = Run(note)
+            small = Run(line)
             small.Foreground = brush("#7C3AED")
             small.FontSize = 11
             block.Inlines.Add(small)
@@ -4335,22 +4509,79 @@ class FixWindow(forms.WPFWindow):
                    u"Level", u"Room", u"Comments",
                    u"Category", u"Family",
                    u"Type", u"Parameter", u"Revit connector",
-                   u"Other classification parameters", u"Mark", u"Id"]
+                   u"Other classification parameters", u"Mark", u"Id",
+                   u"Classification from", u"Apparent load from"]
         rows = [[i.value_label, i.where(), i.load_text, i.circuit_text,
                  i.level,
                  i.room, i.comments,
                  i.category, i.family,
                  i.type_name, i.param_kind, i.connector, i.others_text,
-                 i.mark, i.id] for i in self.listed]
+                 i.mark, i.id, i.class_from, i.load_from]
+                for i in self.listed]
         write_xlsx(path, [(u"Fixtures", columns, rows,
                            [24, 60, 14, 20, 10, 24, 30, 18, 32, 20, 10, 22,
-                            50, 10, 10], 0)])
+                            50, 10, 10, 40, 40], 0)])
         self.status(u"Excel written: {}".format(path))
         try:
             System.Diagnostics.Process.Start(path)
         except Exception:
             pass
 
+
+    # ---- TYPE or INSTANCE? (family check) ------------------------------
+    def check_links(self, items, ask=True):
+        """Opens the families of these fixtures (read only, once each) to
+        see which parameter drives the power connector."""
+        families = {}
+        for item in items:
+            if item.has_connector and item.family_id not in _FAMILY_LINKS:
+                families.setdefault(item.family_id, item)
+        if not families:
+            return
+        seconds = max(1, int(len(families) * 0.5))
+        if ask and len(families) > 10 and not forms.alert(
+                u"To show TYPE or INSTANCE, LC FIX opens {} families "
+                u"(read only - nothing is changed). About {} seconds. "
+                u"Continue?".format(len(families), seconds),
+                title=TITLE, yes=True, no=True):
+            self.status(u"Family check skipped - the groups show "
+                        u"'{}'.".format(NOT_CHECKED))
+            return
+
+        def work(active_uidoc):
+            todo = list(families.values())
+            with progress_bar(TITLE + u" - reading {} families...".format(
+                    len(todo))) as bar:
+                for index, item in enumerate(todo):
+                    try:
+                        family_links(item.element.Symbol.Family)
+                    except Exception as error:
+                        _FAMILY_LINKS[item.family_id] = {
+                            u"class": None, u"load": None,
+                            u"error": u"{}".format(error)}
+                    bar.update_progress(index + 1, len(todo))
+            for item in self.items:
+                item.read_links()
+            self.refresh()
+            if self.current is not None:
+                self.show_links(self.current)
+            self.status(u"{} families checked - see 'Classification from' "
+                        u"and 'Apparent load from'.".format(len(todo)))
+        self.run_in_revit(work, u"Reading {} families (TYPE or "
+                                u"INSTANCE)...".format(len(families)))
+
+    def show_links(self, item):
+        if not item.has_connector:
+            self.txtPvLinks.Text = u"No power connector - the panel gets " \
+                                   u"nothing from this fixture."
+            return
+        self.txtPvLinks.Text = (
+            u"PANEL uses:  {}\n   classification from  {}\n"
+            u"   apparent load {}  from  {}\n"
+            u"[TYPE] = one value for the whole family type,  [INSTANCE] = "
+            u"each fixture its own value.".format(
+                item.connector, item.class_from, item.load_text,
+                item.load_from))
 
     # ---- fixture panel: 3D preview, rotate / flip, all properties --------
     def init_fixture_pane(self):
@@ -4424,6 +4655,7 @@ class FixWindow(forms.WPFWindow):
                 item.id, item.category, item.level or u"-",
                 u"   |   Room " + item.room if item.room else u"",
                 item.circuit_text, item.value_label))
+        self.show_links(item)
         if not self.pane_visible() or self.pv_queued:
             return            # a queued job reads self.current when it runs
         self.pv_queued = True
@@ -4444,6 +4676,15 @@ class FixWindow(forms.WPFWindow):
             self.txtPvInfo.Text = u"{}".format(error)
             return
         self.fill_props(element)
+        if item.has_connector and item.family_id not in _FAMILY_LINKS:
+            try:
+                family_links(element.Symbol.Family)
+            except Exception:
+                pass
+            for other in self.items:
+                if other.family_id == item.family_id:
+                    other.read_links()
+        self.show_links(item)
         if self.chkPvOn.IsChecked == True:
             try:
                 self.preview_fixture()
