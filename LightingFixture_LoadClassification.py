@@ -550,12 +550,22 @@ def instance_is_emergency(instance):
     return value
 
 
-def placed_instances(families):
-    family_ids = set(element_id_value(f.Id) for f in families)
+def placed_instances(family_names):
+    """Placed fixtures of the named families, read FRESH from the model.
+    Names, not Family objects: a Family object becomes invalid after the
+    family is reloaded ('The referenced object is not valid')."""
+    names = set(family_names)
     return [i for i in DB.FilteredElementCollector(doc)
             .OfClass(DB.FamilyInstance)
-            if i.Symbol is not None
-            and element_id_value(i.Symbol.Family.Id) in family_ids]
+            if i.Symbol is not None and i.Symbol.Family.Name in names]
+
+
+def family_by_name(name):
+    """Fresh Family element by name (None if it is gone)."""
+    for family in DB.FilteredElementCollector(doc).OfClass(DB.Family):
+        if family.Name == name:
+            return family
+    return None
 
 
 def load_parameter(instance, guid):
@@ -790,11 +800,15 @@ if emergency_name and emergency_name.lower() != normal_name.lower():
         created_names.append(emergency_name)
 transaction.Commit()
 
+# Names only from here on - Family objects go stale when families reload.
+selected_names = [f.Name for f in selected]
+selected = None
+
 # ---- placed fixtures: no empty old values left before the reload
 prefilled = 0
 prefill_error = None
 try:
-    prefilled = prefill_old_values(placed_instances(selected),
+    prefilled = prefill_old_values(placed_instances(selected_names),
                                    normalise_name(param_name), normal,
                                    emergency)
 except Exception as error:
@@ -805,21 +819,24 @@ load_options = FamilyLoadOptions()
 results = []
 with forms.ProgressBar(title="Updating families ({value} of {max_value})",
                        cancellable=True) as progress:
-    for index, family in enumerate(selected):
+    for index, family_name in enumerate(selected_names):
         if progress.cancelled:
-            results.append((family, "cancelled", []))
+            results.append((family_name, "cancelled", []))
             continue
         try:
+            family = family_by_name(family_name)
+            if family is None:
+                raise Exception("family no longer in the project")
             status, notes = process_family(
                 family, definition, normal.Name,
                 emergency.Name if emergency else None, load_options)
         except Exception as error:
             status, notes = "FAILED", [str(error)]
-        results.append((family, status, notes))
-        progress.update_progress(index + 1, len(selected))
+        results.append((family_name, status, notes))
+        progress.update_progress(index + 1, len(selected_names))
 
 # ---- project values + verification
-instances = placed_instances(selected)
+instances = placed_instances(selected_names)
 fill_error = None
 counts = None
 try:
@@ -849,7 +866,7 @@ elif prefilled:
 
 output.print_md("### Families")
 output.print_table(
-    table_data=[[f.Name, s, "; ".join(n)] for f, s, n in results],
+    table_data=[[f, s, "; ".join(n)] for f, s, n in results],
     columns=["Family", "Result", "Details"])
 
 output.print_md("### Placed fixtures")
