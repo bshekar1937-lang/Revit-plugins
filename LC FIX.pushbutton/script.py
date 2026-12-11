@@ -12,7 +12,9 @@ Very simple, in three steps:
          (<empty> and non-JAC_EL values in red, JAC_EL values in green).
          Click one.
   2      The fixtures with that value are listed (Category / Level /
-         search filters). Click a row to see it in Revit.
+         Family / Type / search filters). Click a row to tick it,
+         SHIFT+click to tick a range, right-click a row to tick or show all
+         fixtures of the same family type / family.
   CIRCUIT  "Circuit" mode lists the fixtures that are on no circuit
          (<no circuit>). Tick them, pick the panel and a new / existing
          circuit, preview and apply. Fixtures already on a circuit are
@@ -65,7 +67,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v25 (2026-12-11)"
+LC_FIX_VERSION = u"v26 (2026-12-11)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -91,11 +93,12 @@ from System.Windows import (  # noqa: E402
     RoutedEventHandler, SystemParameters, Thickness
 )
 from System.Windows.Controls import (  # noqa: E402
-    GridViewColumnHeader, TextBlock, TextBox, TextChangedEventHandler
+    ContextMenu, GridViewColumnHeader, MenuItem, Separator, TextBlock,
+    TextBox, TextChangedEventHandler
 )
 from System.Windows.Controls.Primitives import ButtonBase  # noqa: E402
 from System.Windows.Documents import LineBreak, Run  # noqa: E402
-from System.Windows.Input import Mouse  # noqa: E402
+from System.Windows.Input import Keyboard, ModifierKeys, Mouse  # noqa: E402
 from System.Windows.Media import BrushConverter  # noqa: E402
 
 try:
@@ -2466,6 +2469,12 @@ XAML = u"""
               <ComboBox x:Name="cbCategory" Width="180" Margin="0,0,14,0"/>
               <TextBlock Text="Level" Style="{StaticResource Label}"/>
               <ComboBox x:Name="cbLevel" Width="130" Margin="0,0,14,0"/>
+              <TextBlock Text="Family" Style="{StaticResource Label}"/>
+              <ComboBox x:Name="cbFamily" Width="210" Margin="0,0,14,0"
+                        ToolTip="Show only one family (type the first letters to jump)"/>
+              <TextBlock Text="Type" Style="{StaticResource Label}"/>
+              <ComboBox x:Name="cbType" Width="230" Margin="0,0,14,0"
+                        ToolTip="Show only one family type ('Family : Type')"/>
               <TextBlock Text="Search" Style="{StaticResource Label}"/>
               <TextBox x:Name="txtSearch" Width="200" Margin="0,0,14,0"
                        ToolTip="Family, type, room, mark, id, value..."/>
@@ -3843,12 +3852,17 @@ class FixWindow(forms.WPFWindow):
             ElementHost.EnableModelessKeyboardInterop(self)
         except Exception:
             pass
-        for combo in (self.cbCategory, self.cbLevel):
+        for combo in (self.cbCategory, self.cbLevel, self.cbFamily,
+                      self.cbType):
             combo.SelectionChanged += self.on_filter
             combo.DropDownClosed += self.on_filter
         self.txtSearch.TextChanged += self.on_filter
         self.groupList.SelectionChanged += self.on_group
         self.list.SelectionChanged += self.on_list_select
+        self.list.PreviewMouseLeftButtonDown += self.on_list_mouse_down
+        self.anchor = None            # SHIFT+click range starts here
+        self.menu_row = None          # row right-clicked
+        self.init_row_menu()
         self.list.MouseDoubleClick += self.on_zoom
         self.btnFixParam.Click += self.on_fix_param
         self.btnLinkJac.Click += self.on_link_jac
@@ -3956,8 +3970,32 @@ class FixWindow(forms.WPFWindow):
                 set(i.level for i in items), key=level_sort_key))
         finally:
             self.filling = False
+        self.fill_family_filters()
         self.refresh()
         self.status(message or u"{} fixture(s) read.".format(len(items)))
+
+    def fill_family_filters(self, reset_type=False):
+        """Family combo: families of the chosen category / level. Type combo:
+        'Family : Type' of the chosen family (all when no family);
+        reset_type: a new family was picked -> Type back to (all)."""
+        category = self.cbCategory.SelectedItem
+        level = self.cbLevel.SelectedItem
+        pool = [i for i in self.items
+                if (category in (None, ALL) or i.category == category) and
+                (level in (None, ALL) or i.level == level)]
+        self.filling = True
+        try:
+            self.set_items(self.cbFamily, [ALL] + sorted(
+                set(i.family for i in pool), key=natural_key))
+            family = self.cbFamily.SelectedItem
+            if family not in (None, ALL):
+                pool = [i for i in pool if i.family == family]
+            self.set_items(self.cbType, [ALL] + sorted(
+                set(i.type_label for i in pool), key=natural_key))
+            if reset_type:
+                self.cbType.SelectedIndex = 0
+        finally:
+            self.filling = False
 
     @staticmethod
     def set_items(combo, values):
@@ -4081,18 +4119,28 @@ class FixWindow(forms.WPFWindow):
     # ---- filtering ------------------------------------------------------------
     @safe
     def on_filter(self, sender, args):
-        if not self.filling:
-            self.refresh()
+        if self.filling:
+            return
+        if sender is not self.cbType and sender is not self.txtSearch:
+            self.fill_family_filters(reset_type=sender is self.cbFamily)
+        self.refresh()
 
     def refresh(self):
         category = self.cbCategory.SelectedItem
         level = self.cbLevel.SelectedItem
+        family = self.cbFamily.SelectedItem
+        family_type = self.cbType.SelectedItem
         search = (self.txtSearch.Text or u"").strip().lower()
 
         def ok(item):
             if category not in (None, ALL) and item.category != category:
                 return False
             if level not in (None, ALL) and item.level != level:
+                return False
+            if family not in (None, ALL) and item.family != family:
+                return False
+            if family_type not in (None, ALL) and \
+                    item.type_label != family_type:
                 return False
             if search and search not in u" ".join(
                     [item.family, item.type_name, item.room, item.mark,
@@ -4341,7 +4389,7 @@ class FixWindow(forms.WPFWindow):
         finally:
             self.syncing = False
         self.update_ticked()
-        self.txtList.Text = u"{1} fixture(s){0}  -  click a row to tick / untick it and see it on the right, double-click to zoom to it in Revit{2}".format(
+        self.txtList.Text = u"{1} fixture(s){0}  -  click = tick / untick,  SHIFT+click = tick a range,  right-click = same family type / family,  double-click = zoom in Revit{2}".format(
             u"" if self.group is None else (
                 u" changed just now" if self.group == CHANGED
                 else u" NOT updated" if self.group == NOT_DONE
@@ -4801,6 +4849,148 @@ class FixWindow(forms.WPFWindow):
         clicked = list(args.AddedItems) or list(args.RemovedItems)
         if clicked and isinstance(clicked[-1], Item):
             self.show_fixture(clicked[-1])
+
+    # ---- SHIFT+click range, same family type / family -------------------
+    def tick_rows(self, rows, on=True):
+        """Ticks (on) or unticks rows and keeps the list's ticks in step
+        without redrawing it (the scroll position stays)."""
+        visible = set(i.id for i in self.listed[:ROW_LIMIT])
+        selected = self.list.SelectedItems
+        self.syncing = True
+        try:
+            for row in rows:
+                if on:
+                    self.ticked.add(row.id)
+                else:
+                    self.ticked.discard(row.id)
+                if row.id not in visible:
+                    continue
+                if on and not selected.Contains(row):
+                    selected.Add(row)
+                elif not on and selected.Contains(row):
+                    selected.Remove(row)
+        finally:
+            self.syncing = False
+        self.update_ticked()
+
+    @safe
+    def on_list_mouse_down(self, sender, args):
+        row = getattr(args.OriginalSource, "DataContext", None)
+        if not isinstance(row, Item):
+            return
+        shift = (Keyboard.Modifiers & ModifierKeys.Shift) == \
+            ModifierKeys.Shift
+        ids = [i.id for i in self.listed]
+        if not shift or self.anchor is None or self.anchor.id not in ids or \
+                row.id not in ids:
+            self.anchor = row      # a normal click: the list ticks the row
+            return
+        args.Handled = True        # SHIFT: the whole range takes the anchor's
+        first, last = sorted((ids.index(self.anchor.id), ids.index(row.id)))
+        on = self.anchor.id in self.ticked
+        rows = self.listed[first:last + 1]
+        self.tick_rows(rows, on)
+        self.show_fixture(row)
+        self.status(u"SHIFT+click: {} fixture(s) {} (rows {} - {}).".format(
+            len(rows), u"ticked" if on else u"unticked", first + 1, last + 1))
+
+    def init_row_menu(self):
+        """Right-click menu of the list rows."""
+        self.row_menu = {}
+        menu = ContextMenu()
+        for key, handler in (
+                (u"tick_type", lambda s, a: self.menu_tick(u"type", True)),
+                (u"tick_family", lambda s, a: self.menu_tick(u"family", True)),
+                (u"untick_type", lambda s, a: self.menu_tick(u"type", False)),
+                (None, None),
+                (u"show_type", lambda s, a: self.menu_show(u"type")),
+                (u"show_family", lambda s, a: self.menu_show(u"family")),
+                (u"show_all", lambda s, a: self.menu_show(None)),
+                (None, None),
+                (u"revit_type", lambda s, a: self.menu_revit())):
+            if key is None:
+                menu.Items.Add(Separator())
+                continue
+            entry = MenuItem()
+            entry.Header = TextBlock()      # (no '_' access keys in names)
+            entry.Click += handler
+            menu.Items.Add(entry)
+            self.row_menu[key] = entry
+        self.list.ContextMenu = menu
+        self.list.ContextMenuOpening += self.on_row_menu
+
+    def same_rows(self, row, what):
+        if what == u"type":
+            return [i for i in self.listed if i.type_label == row.type_label]
+        return [i for i in self.listed if i.family_id == row.family_id]
+
+    @safe
+    def on_row_menu(self, sender, args):
+        row = getattr(args.OriginalSource, "DataContext", None)
+        if not isinstance(row, Item):
+            row = self.current
+        if not isinstance(row, Item):
+            args.Handled = True
+            return
+        self.menu_row = row
+        types = len(self.same_rows(row, u"type"))
+        families = len(self.same_rows(row, u"family"))
+        everywhere = sum(1 for i in self.items
+                         if i.type_label == row.type_label)
+        texts = {
+            u"tick_type": u"Tick all of this TYPE in the list:   {}   ({})"
+                          .format(row.type_label, types),
+            u"tick_family": u"Tick all of this FAMILY in the list:   {}   "
+                            u"({})".format(row.family, families),
+            u"untick_type": u"Untick all of this TYPE   ({})".format(types),
+            u"show_type": u"Show only this type   (Type filter)",
+            u"show_family": u"Show only this family   (Family filter)",
+            u"show_all": u"Show all families and types",
+            u"revit_type": u"Select all of this type in Revit   ({} in the "
+                           u"loaded categories)".format(everywhere),
+        }
+        for key, entry in self.row_menu.items():
+            entry.Header.Text = texts[key]
+        filtered = self.cbFamily.SelectedItem not in (None, ALL) or \
+            self.cbType.SelectedItem not in (None, ALL)
+        self.row_menu[u"show_all"].IsEnabled = filtered
+
+    def menu_tick(self, what, on):
+        row = self.menu_row
+        if row is None:
+            return
+        rows = self.same_rows(row, what)
+        self.tick_rows(rows, on)
+        self.status(u"{} fixture(s) of {} '{}' {}.".format(
+            len(rows), what, row.type_label if what == u"type"
+            else row.family, u"ticked" if on else u"unticked"))
+
+    def menu_show(self, what):
+        """Sets the Family / Type filters to the right-clicked row."""
+        row = self.menu_row
+        self.filling = True
+        try:
+            self.cbFamily.SelectedItem = row.family if what and row \
+                else ALL
+        finally:
+            self.filling = False
+        self.fill_family_filters(reset_type=True)
+        self.filling = True
+        try:
+            self.cbType.SelectedItem = row.type_label \
+                if what == u"type" and row else ALL
+        finally:
+            self.filling = False
+        self.refresh()
+
+    def menu_revit(self):
+        row = self.menu_row
+        if row is None:
+            return
+        same = [i for i in self.items if i.type_label == row.type_label]
+        listed = set(i.id for i in self.listed)
+        self.tick_rows([i for i in same if i.id in listed], True)
+        self.zoom_ids([i.element_id for i in same])
 
     @safe
     def on_zoom(self, sender, args):
