@@ -46,6 +46,11 @@ __doc__ = (
 #   - a PROJECT parameter with the same name (any spelling) shows as a
 #     duplicate on every fixture: after confirmation its schedule columns
 #     are switched to the shared parameter and it is deleted;
+#   - FIX BY PANEL: pick the DB(s) - e.g. the open panel schedule - and
+#     ONE classification. Every load on their circuits (ANY category, e.g.
+#     exit signs modelled as Electrical Fixtures) and every spare / space
+#     with its own load gets it; only fixtures on those panels are written.
+#     Each circuit is then read back and anything still different listed.
 #   - Revit errors never block: the family is skipped and the error text is
 #     shown in the report.
 #
@@ -62,7 +67,9 @@ __doc__ = (
 import re
 
 from Autodesk.Revit import DB
-from Autodesk.Revit.DB.Electrical import ElectricalLoadClassification
+from Autodesk.Revit.DB.Electrical import (
+    ElectricalLoadClassification, PanelScheduleView
+)
 from pyrevit import forms, revit, script
 
 doc = revit.doc
@@ -471,8 +478,10 @@ class LoadFailureCatcher(object):
 
 
 def set_family_default(family_doc, family_parameter, classification_name,
-                       notes):
-    """Write the classification into the parameter for EVERY family type.
+                       notes, only_empty=False):
+    """Write the classification into the parameter for EVERY family type
+    (only_empty: only types without a value - used by 'Fix by panel', where
+    the same family may also feed other panels).
     Returns (ok, changed). ok = every type now has a valid value, so the
     connector may be linked (Revit refuses an empty linked value)."""
     manager = family_doc.FamilyManager
@@ -498,7 +507,11 @@ def set_family_default(family_doc, family_parameter, classification_name,
     original = manager.CurrentType
     count = 0
     for family_type in list(manager.Types):
-        if family_type.AsElementId(family_parameter) == target.Id:
+        current_value = family_type.AsElementId(family_parameter)
+        if current_value == target.Id:
+            continue
+        if only_empty and current_value is not None and \
+                current_value != DB.ElementId.InvalidElementId:
             continue
         manager.CurrentType = family_type
         manager.Set(family_parameter, target.Id)
@@ -512,7 +525,7 @@ def set_family_default(family_doc, family_parameter, classification_name,
 
 
 def process_family(family, definition, normal_name, emergency_name,
-                   load_options):
+                   load_options, only_empty_defaults=False):
     """Open, update and reload one family. Returns (status, notes)."""
     notes = []
     family_doc = doc.EditFamily(family)
@@ -533,7 +546,8 @@ def process_family(family, definition, normal_name, emergency_name,
             # 1st the VALUE on every type, 2nd the connector link -
             # a connector may never be linked to an empty parameter.
             ok, value_changed = set_family_default(
-                family_doc, family_parameter, wanted, notes)
+                family_doc, family_parameter, wanted, notes,
+                only_empty_defaults)
             changed = changed or value_changed
             if ok:
                 if associate_connectors(family_doc, family_parameter, notes):
@@ -834,6 +848,103 @@ def verify(instances, guid, normal, emergency):
 
 
 # =============================================================================
+# Fix by panel
+# =============================================================================
+def panel_label(panel):
+    parameter = panel.get_Parameter(DB.BuiltInParameter.RBS_ELEC_PANEL_NAME)
+    name = parameter.AsString() if parameter is not None else None
+    return name or panel.Name
+
+
+def panel_circuits(panel):
+    """Circuits FED BY the panel (spares and spaces included)."""
+    mep = panel.MEPModel
+    try:
+        circuits = list(mep.GetAssignedElectricalSystems())
+    except Exception:
+        circuits = list(mep.GetElectricalSystems())
+    return [c for c in circuits
+            if c.BaseEquipment is not None and c.BaseEquipment.Id == panel.Id]
+
+
+def is_spare_or_space(circuit):
+    try:
+        return str(circuit.CircuitType) != "Circuit"
+    except Exception:
+        return False
+
+
+def circuit_classifications(circuit):
+    try:
+        text = circuit.LoadClassifications or ""
+    except Exception:
+        text = ""
+    return sorted(set(t.strip() for t in text.split(";") if t.strip()))
+
+
+def circuit_classification_parameter(circuit):
+    """Editable Load Classification parameter of a spare / space."""
+    for parameter in circuit.Parameters:
+        if not parameter.IsReadOnly and \
+                is_load_classification(parameter.Definition):
+            return parameter
+    return None
+
+
+class PanelItem(forms.TemplateListItem):
+    @property
+    def name(self):
+        return panel_label(self.item)
+
+
+def choose_panels():
+    """Panels to fix: the open panel schedule is pre-ticked."""
+    current = None
+    if isinstance(doc.ActiveView, PanelScheduleView):
+        current = doc.ActiveView.GetPanel()
+    panels = sorted(
+        DB.FilteredElementCollector(doc)
+        .OfCategory(DB.BuiltInCategory.OST_ElectricalEquipment)
+        .WhereElementIsNotElementType(),
+        key=lambda p: panel_label(p).lower())
+    usable = []
+    for panel in panels:
+        try:
+            if panel.MEPModel is not None and panel_circuits(panel):
+                usable.append(panel)
+        except Exception:
+            pass
+    panels = usable
+    return forms.SelectFromList.show(
+        [PanelItem(p, checked=(current is not None and p.Id == current))
+         for p in panels],
+        title="Panels (DBs) - every load on them gets ONE classification",
+        multiselect=True, button_name="Next", width=500, height=600)
+
+
+def fix_spares(circuit_ids, target):
+    """Spares / spaces with their own classification -> target."""
+    count = 0
+    transaction, collector = start_quiet_transaction(
+        doc, "Spare load classification")
+    try:
+        for circuit_id in circuit_ids:
+            circuit = doc.GetElement(circuit_id)
+            if circuit is None:
+                continue
+            parameter = circuit_classification_parameter(circuit)
+            if parameter is not None and parameter.AsElementId() != target.Id:
+                parameter.Set(target.Id)
+                count += 1
+        commit_quiet(transaction, collector)
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    return count
+
+
+# =============================================================================
 # Main
 # =============================================================================
 if doc.IsFamilyDocument:
@@ -856,6 +967,11 @@ param_name = PARAM_NAME
 normal_name = LOAD_CLASSIFICATION
 emergency_name = EMERGENCY_LOAD_CLASSIFICATION
 selected = families_of([int(c) for c in CATEGORIES])
+panel_mode = False
+panel_instance_ids = set()     # fixtures on the chosen panels
+panel_spare_ids = []           # spare / space circuits on them
+panel_ids = []
+not_editable = []              # families on the panels that cannot be opened
 
 while True:
     choice = forms.alert(
@@ -870,10 +986,65 @@ while True:
             param_name, normal_name,
             emergency_name or "same ({})".format(normal_name)),
         title=TITLE,
-        options=["Run", "Change settings...", "Cancel"],
+        options=["Run", "Fix by panel...", "Change settings...", "Cancel"],
     )
+    if choice == "Fix by panel...":
+        panels = choose_panels()
+        if not panels:
+            continue
+        names = sorted(c.Name for c in DB.FilteredElementCollector(doc)
+                       .OfClass(ElectricalLoadClassification))
+        found = {}
+        for panel in panels:
+            for circuit in panel_circuits(panel):
+                for name in circuit_classifications(circuit):
+                    found[name] = found.get(name, 0) + 1
+        value = forms.ask_for_one_item(
+            names,
+            default=max(found, key=found.get) if found else None,
+            prompt="Panel(s) now show: {}\n\nONE load classification for "
+                   "every load and spare on: {}".format(
+                       ", ".join("{} ({} circuits)".format(n, c)
+                                 for n, c in sorted(found.items())) or "-",
+                       ", ".join(panel_label(p) for p in panels)),
+            title=TITLE)
+        if not value:
+            continue
+        family_map = {}
+        panel_instance_ids = set()
+        panel_spare_ids = []
+        not_editable = []
+        for panel in panels:
+            for circuit in panel_circuits(panel):
+                if is_spare_or_space(circuit):
+                    panel_spare_ids.append(circuit.Id)
+                    continue
+                for element in (circuit.Elements or []):
+                    if not isinstance(element, DB.FamilyInstance):
+                        continue
+                    panel_instance_ids.add(element_id_value(element.Id))
+                    family = element.Symbol.Family
+                    if family.IsEditable and not family.IsInPlace:
+                        family_map[family.Name] = family
+                    else:
+                        not_editable.append(family.Name)
+        panel_mode = True
+        panel_ids = [p.Id for p in panels]
+        normal_name = value
+        emergency_name = None
+        selected = sorted(family_map.values(), key=lambda f: f.Name.lower())
+        forms.alert(
+            "Fix by panel: {} fixture(s) of {} famil(ies), any category, "
+            "and {} spare/space circuit(s) on {} will be set to '{}'.\n\n"
+            "Only fixtures ON these panels are written; family defaults "
+            "are only filled where empty (the families may feed other "
+            "panels too).".format(
+                len(panel_instance_ids), len(selected), len(panel_spare_ids),
+                ", ".join(panel_label(p) for p in panels), value),
+            title=TITLE)
+        continue
     if choice == "Run":
-        if selected:
+        if selected or (panel_mode and panel_spare_ids):
             break
         forms.alert("No families selected.", title=TITLE)
         continue
@@ -939,6 +1110,16 @@ if emergency_name and emergency_name.lower() != normal_name.lower():
         created_names.append(emergency_name)
 transaction.Commit()
 
+def scope_instances(family_names):
+    """Fixtures to write: all of the families, or - by panel - only the
+    fixtures on the chosen panels."""
+    instances = placed_instances(family_names)
+    if panel_mode:
+        instances = [i for i in instances
+                     if element_id_value(i.Id) in panel_instance_ids]
+    return instances
+
+
 # Names only from here on - Family objects go stale when families reload.
 selected_names = [f.Name for f in selected]
 selected = None
@@ -947,7 +1128,7 @@ selected = None
 prefilled = 0
 prefill_error = None
 try:
-    prefilled = prefill_old_values(placed_instances(selected_names),
+    prefilled = prefill_old_values(scope_instances(selected_names),
                                    normalise_name(param_name), normal,
                                    emergency)
 except Exception as error:
@@ -968,14 +1149,15 @@ with forms.ProgressBar(title="Updating families ({value} of {max_value})",
                 raise Exception("family no longer in the project")
             status, notes = process_family(
                 family, definition, normal.Name,
-                emergency.Name if emergency else None, load_options)
+                emergency.Name if emergency else None, load_options,
+                only_empty_defaults=panel_mode)
         except Exception as error:
             status, notes = "FAILED", [str(error)]
         results.append((family_name, status, notes))
         progress.update_progress(index + 1, len(selected_names))
 
 # ---- project values + verification
-instances = placed_instances(selected_names)
+instances = scope_instances(selected_names)
 fill_error = None
 counts = None
 try:
@@ -1005,6 +1187,28 @@ elif duplicates:
         d.Name for _, d in duplicates)]
 
 ok_count, problems = verify(instances, definition.GUID, normal, emergency)
+
+# ---- by panel: spares, then what each panel reports now
+spare_note = None
+panel_rows = []
+if panel_mode:
+    try:
+        spare_note = "{} spare/space circuit(s) set to '{}'".format(
+            fix_spares(panel_spare_ids, normal), normal.Name)
+    except Exception as error:
+        spare_note = "spares NOT set: {}".format(error)
+    for panel_id in panel_ids:
+        panel = doc.GetElement(panel_id)
+        for circuit in panel_circuits(panel):
+            classes = circuit_classifications(circuit)
+            if classes and classes != [normal.Name]:
+                elements = [e for e in (circuit.Elements or [])]
+                panel_rows.append([
+                    panel_label(panel), circuit.CircuitNumber,
+                    str(circuit.CircuitType), ", ".join(classes),
+                    ", ".join(sorted(set(
+                        e.Symbol.Family.Name for e in elements
+                        if isinstance(e, DB.FamilyInstance)))) or "-"])
 
 # ---- report
 output.print_md("## {}".format(TITLE))
@@ -1036,6 +1240,23 @@ if duplicate_notes:
     output.print_md("- Tags: a tag label using the OLD parameter must be "
                     "re-pointed to '{}' in the tag family.".format(
                         param_name))
+
+if panel_mode:
+    output.print_md("### Panels")
+    if spare_note:
+        output.print_md("- " + spare_note)
+    for name in sorted(set(not_editable)):
+        output.print_md("- family **{}** cannot be edited (in-place or "
+                        "locked) - fix its connector by hand".format(name))
+    if panel_rows:
+        output.print_md("**Circuits still NOT '{}':**".format(normal.Name))
+        output.print_table(
+            table_data=panel_rows,
+            columns=["Panel", "Circuit", "Type", "Reports", "Families"])
+    else:
+        output.print_md("**Every circuit on the panel(s) reports '{}'.** "
+                        "Close and reopen the panel schedule if it still "
+                        "shows another row.".format(normal.Name))
 
 output.print_md("### Placed fixtures")
 if fill_error:
