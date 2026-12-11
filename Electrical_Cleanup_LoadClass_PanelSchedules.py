@@ -64,6 +64,7 @@ try:
 except ImportError:
     HashSet = None      # only used for Revit's purge check (optional)
 from System.Windows.Controls import DataGridEditingUnit
+from System.Windows import Visibility
 from System.Windows.Input import Key
 
 from Autodesk.Revit import DB
@@ -79,6 +80,10 @@ uidoc = revit.uidoc
 TITLE = "Electrical Cleanup"
 
 CANDIDATE_FLAGS = ("unused", "orphan")
+
+# {load classification id value: {"circuits": [ElementId], "params":
+#  [(ElementId, parameter name)]}} - filled by collect_load_classifications
+LC_USAGE = {}
 
 
 # =============================================================================
@@ -140,6 +145,19 @@ def split_names(text):
     if not text:
         return []
     return [p.strip() for p in text.replace(",", ";").split(";") if p.strip()]
+
+
+def family_type_label(element):
+    """'Family : Type' for instances and types, else the element name."""
+    try:
+        if isinstance(element, DB.FamilyInstance):
+            return "{} : {}".format(element.Symbol.Family.Name,
+                                    name_of(element.Symbol))
+        if isinstance(element, DB.FamilySymbol):
+            return "{} : {}".format(element.Family.Name, name_of(element))
+    except Exception:
+        pass
+    return name_of(element) or element.GetType().Name
 
 
 def describe_elements(ids):
@@ -250,8 +268,9 @@ def collect_load_classifications(unused_ids):
         return table, elements
 
     by_id = dict((element_id_value(c.Id), c) for c in classifications)
-    circuit_count = dict((k, 0) for k in by_id)
-    element_count = dict((k, 0) for k in by_id)
+    LC_USAGE.clear()
+    for key in by_id:
+        LC_USAGE[key] = {"circuits": [], "params": []}
     id_by_name = {}
     for key, lc in by_id.items():
         id_by_name.setdefault(name_of(lc).strip().lower(), key)
@@ -263,7 +282,7 @@ def collect_load_classifications(unused_ids):
         for part in split_names(text):
             key = id_by_name.get(part.lower())
             if key is not None and key not in seen:
-                circuit_count[key] += 1
+                LC_USAGE[key]["circuits"].append(system.Id)
                 seen.add(key)
 
     # 2. Any ElementId parameter pointing at a classification
@@ -286,7 +305,6 @@ def collect_load_classifications(unused_ids):
             parameters = element.Parameters
         except Exception:
             continue
-        hits = set()
         for parameter in parameters:
             try:
                 if parameter.StorageType != DB.StorageType.ElementId:
@@ -295,9 +313,8 @@ def collect_load_classifications(unused_ids):
             except Exception:
                 continue
             if key in by_id:
-                hits.add(key)
-        for key in hits:
-            element_count[key] += 1
+                LC_USAGE[key]["params"].append(
+                    (element.Id, parameter.Definition.Name))
 
     for key, lc in sorted(by_id.items(), key=lambda kv: name_of(kv[1]).lower()):
         abbreviation = try_attr(lc, "Abbreviation") or ""
@@ -306,15 +323,20 @@ def collect_load_classifications(unused_ids):
         if is_valid_id(demand_id):
             demand = name_of(doc.GetElement(demand_id))
 
+        circuits = len(LC_USAGE[key]["circuits"])
+        holders = len(set(element_id_value(i)
+                          for i, _ in LC_USAGE[key]["params"]))
         usage = []
-        if circuit_count[key]:
-            usage.append("{} circuit(s)".format(circuit_count[key]))
-        if element_count[key]:
-            usage.append("{} element(s)/type(s)".format(element_count[key]))
+        if circuits:
+            usage.append("{} circuit(s)".format(circuits))
+        if holders:
+            usage.append("{} element(s)/type(s)".format(holders))
         if usage:
             flag, status = "used", "In use: " + ", ".join(usage)
         elif unused_ids is not None and key not in unused_ids:
-            flag, status = "used", "Kept by Revit purge (default / referenced)"
+            # Revit's purge never lists load classifications, so this is
+            # not proof of use: no circuit or element was found using it.
+            flag, status = "unused", "No usage found (purge keeps it)"
         else:
             flag, status = "unused", "Unused"
 
@@ -408,7 +430,7 @@ def collect_templates(unused_ids):
         elif is_default:
             flag, status = "protected", "Default template for its type"
         elif unused_ids is not None and key not in unused_ids:
-            flag, status = "used", "Kept by Revit purge (default / referenced)"
+            flag, status = "unused", "No schedule uses it (purge keeps it)"
         else:
             flag, status = "unused", "Unused"
         add_row(table, template, flag, status, {
@@ -689,6 +711,12 @@ WINDOW_XAML = """
               DockPanel.Dock="Right" Style="{StaticResource Primary}"/>
       <Button x:Name="refresh_btn" Content="Refresh" DockPanel.Dock="Right"
               Style="{StaticResource Ghost}" Height="32"/>
+      <Button x:Name="replace_btn" Content="Replace with..."
+              DockPanel.Dock="Right" Style="{StaticResource Ghost}" Height="32"
+              ToolTip="Move everything using the ticked / selected load classification to another one"/>
+      <Button x:Name="whereused_btn" Content="Where used"
+              DockPanel.Dock="Right" Style="{StaticResource Ghost}" Height="32"
+              ToolTip="List the circuits and elements using the ticked / selected load classifications"/>
     </DockPanel>
   </Grid>
 </Window>
@@ -855,6 +883,9 @@ class CleanupWindow(forms.WPFWindow):
         )
         self.FindName("tabs").SelectionChanged += lambda s, e: self.update_buttons()
         self.FindName("check_btn").Click += self.on_check
+        self.FindName("whereused_btn").Click += self.on_where_used
+        self.FindName("replace_btn").Click += self.on_replace
+        self.select_on_close = None
         self.FindName("delete_btn").Click += self.on_delete
         self.FindName("refresh_btn").Click += lambda s, e: self.reload()
         self.FindName("close_btn").Click += lambda s, e: self.Close()
@@ -884,6 +915,198 @@ class CleanupWindow(forms.WPFWindow):
         check, delete = self.FindName("check_btn"), self.FindName("delete_btn")
         check.IsEnabled = delete.IsEnabled = ticked > 0
         delete.Content = "Delete ticked ({})".format(ticked) if ticked else "Delete ticked"
+        on_lc = page.prefix == "lc"
+        for name in ("whereused_btn", "replace_btn"):
+            self.FindName(name).Visibility = (
+                Visibility.Visible if on_lc else Visibility.Collapsed)
+
+    def target_rows(self, page):
+        """Rows highlighted in the grid; if none, the ticked rows."""
+        page.commit()
+        selected = [item.Row for item in page.grid.SelectedItems]
+        return selected or page.ticked_rows()
+
+    # --- where used (load classifications) ----------------------------------
+    def on_where_used(self, sender, args):
+        page = self.pages[0]
+        rows = self.target_rows(page)
+        if not rows:
+            forms.alert("Select or tick a load classification first.",
+                        title=TITLE)
+            return
+        output = script.get_output()
+        output.set_title("Electrical Cleanup - where used")
+        selectable = []
+        for row in rows:
+            usage = LC_USAGE.get(int(row["Id"]), {"circuits": [], "params": []})
+            output.print_md("## Load classification: **{}**".format(row["Name"]))
+            if not usage["circuits"] and not usage["params"]:
+                output.print_md("No circuit or element uses it - "
+                                "safe to delete.")
+                continue
+
+            if usage["circuits"]:
+                circuit_rows = []
+                families = {}
+                for system_id in usage["circuits"]:
+                    system = doc.GetElement(system_id)
+                    if system is None:
+                        continue
+                    devices = list(system.Elements) if system.Elements else []
+                    for device in devices:
+                        label = family_type_label(device)
+                        families[label] = families.get(label, 0) + 1
+                    circuit_rows.append([
+                        try_attr(system, "PanelName") or "",
+                        try_attr(system, "CircuitNumber") or "",
+                        try_attr(system, "LoadName") or "",
+                        try_attr(system, "LoadClassifications") or "",
+                        str(len(devices)),
+                        output.linkify(system_id),
+                    ])
+                    selectable.append(system_id)
+                output.print_table(
+                    table_data=sorted(circuit_rows),
+                    title="Circuits carrying this load ({})"
+                    .format(len(circuit_rows)),
+                    columns=["Panel", "Circuit", "Load name",
+                             "All classifications", "Devices", "Id"],
+                )
+                output.print_table(
+                    table_data=sorted([[k, str(v)] for k, v in families.items()],
+                                      key=lambda r: -int(r[1])),
+                    title="Families connected to those circuits - the load "
+                          "classification is set on the electrical connector "
+                          "of one of these families",
+                    columns=["Family : Type", "Instances"],
+                )
+
+            if usage["params"]:
+                param_rows = []
+                for element_id, parameter_name in usage["params"]:
+                    element = doc.GetElement(element_id)
+                    if element is None:
+                        continue
+                    is_type = isinstance(element, DB.ElementType)
+                    param_rows.append([
+                        element.Category.Name if element.Category else "",
+                        family_type_label(element),
+                        "Type" if is_type else "Instance",
+                        parameter_name,
+                        output.linkify(element_id),
+                    ])
+                    if not is_type:
+                        selectable.append(element_id)
+                output.print_table(
+                    table_data=sorted(param_rows),
+                    title="Elements / types with a parameter set to it ({})"
+                    .format(len(param_rows)),
+                    columns=["Category", "Family : Type", "Kind",
+                             "Parameter", "Id"],
+                )
+        output.print_md(
+            "---\n**How to free a load classification:**\n"
+            "1. *Replace with...* in the tool moves every parameter above to "
+            "another classification in one step.\n"
+            "2. Classifications that come only from circuits are set on the "
+            "electrical connector inside the family: Edit Family > select the "
+            "connector > Load Classification > choose another > Load into "
+            "Project (overwrite).\n"
+            "3. Refresh the tool - when nothing uses it, delete it."
+        )
+
+        unique = []
+        for element_id in selectable:
+            if element_id not in unique:
+                unique.append(element_id)
+        if unique and forms.alert(
+                "The report is in the pyRevit output window.\n\n"
+                "Close this tool and select the {} circuit(s) / element(s) "
+                "in Revit?".format(len(unique)),
+                title=TITLE, yes=True, no=True):
+            self.select_on_close = unique
+            self.Close()
+
+    # --- replace (load classifications) -------------------------------------
+    def on_replace(self, sender, args):
+        page = self.pages[0]
+        rows = self.target_rows(page)
+        if not rows:
+            forms.alert("Select or tick the load classification(s) to "
+                        "replace first.", title=TITLE)
+            return
+        source_ids = set(int(r["Id"]) for r in rows)
+        choices = sorted(
+            [name_of(e) for k, e in page.elements.items()
+             if k not in source_ids],
+            key=lambda n: n.lower())
+        target_name = forms.SelectFromList.show(
+            choices, multiselect=False, button_name="Replace",
+            title="Replace '{}' with:".format(
+                "', '".join(r["Name"] for r in rows)),
+        )
+        if not target_name:
+            return
+        target = [e for k, e in page.elements.items()
+                  if k not in source_ids and name_of(e) == target_name][0]
+
+        changed, read_only, failed = 0, 0, []
+        transaction = DB.Transaction(doc, "Replace load classification")
+        options = transaction.GetFailureHandlingOptions()
+        preprocessor = QuietFailures()
+        options.SetFailuresPreprocessor(preprocessor)
+        transaction.SetFailureHandlingOptions(options)
+        transaction.Start()
+        done = set()
+        for key in source_ids:
+            for element_id, _ in LC_USAGE.get(key, {}).get("params", []):
+                if element_id_value(element_id) in done:
+                    continue
+                done.add(element_id_value(element_id))
+                element = doc.GetElement(element_id)
+                if element is None:
+                    continue
+                for parameter in element.Parameters:
+                    try:
+                        if (parameter.StorageType != DB.StorageType.ElementId
+                                or element_id_value(parameter.AsElementId())
+                                not in source_ids):
+                            continue
+                        if parameter.IsReadOnly:
+                            read_only += 1
+                        elif parameter.Set(target.Id):
+                            changed += 1
+                        else:
+                            read_only += 1
+                    except Exception as error:
+                        failed.append(str(error))
+        status = transaction.Commit()
+        if status != DB.TransactionStatus.Committed:
+            forms.alert("Revit rolled the change back:\n" +
+                        "\n".join(preprocessor.errors), title=TITLE)
+            return
+
+        self.log.append(("Load Classifications",
+                         ", ".join(r["Name"] for r in rows), "",
+                         "Replaced with {} on {} parameter(s)"
+                         .format(target_name, changed)))
+        self.reload()
+        circuits_left = sum(len(LC_USAGE.get(k, {}).get("circuits", []))
+                            for k in source_ids)
+        message = ["Replaced with '{}' on {} parameter(s).".format(
+            target_name, changed)]
+        if read_only:
+            message.append("{} read-only parameter(s) could not be changed."
+                           .format(read_only))
+        if failed:
+            message.append("{} error(s): {}".format(len(failed), failed[0]))
+        if circuits_left:
+            message.append(
+                "\n{} circuit(s) still carry it. That classification is set "
+                "on the electrical connector inside the family - use 'Where "
+                "used' to see which families, then edit the connector there."
+                .format(circuits_left))
+        forms.alert("\n".join(message), title=TITLE)
 
     # --- dry run ----------------------------------------------------------
     def on_check(self, sender, args):
@@ -996,6 +1219,9 @@ if doc.IsFamilyDocument:
 
 window = CleanupWindow()
 window.show_dialog()
+
+if window.select_on_close:
+    uidoc.Selection.SetElementIds(List[DB.ElementId](window.select_on_close))
 
 if window.log:
     output = script.get_output()
