@@ -545,8 +545,14 @@ def set_family_default(family_doc, family_parameter, classification_name,
 
 def process_family(family, definition, normal_name, emergency_name,
                    load_options, only_empty_defaults=False):
-    """Open, update and reload one family. Returns (status, notes)."""
+    """Open, update and reload one family.
+    Returns (status, notes, family id AFTER the reload) - Revit can replace
+    the Family element by a new one with a NEW id when it is reloaded."""
     notes = []
+    family_id = family.Id
+    family_category = family.FamilyCategory.Id if family.FamilyCategory \
+        else None
+    family_name = family.Name
     family_doc = doc.EditFamily(family)
     try:
         transaction, collector = start_quiet_transaction(
@@ -590,9 +596,10 @@ def process_family(family, definition, normal_name, emergency_name,
                 transaction.RollBack()
             raise
         if not changed:
-            return "already OK", notes
-        family_id = family.Id      # the Family OBJECT goes stale on reload
-        error_text = reload_family(family_doc, load_options)
+            return "already OK", notes, family_id
+        error_text, new_id = reload_family(family_doc, load_options)
+        family_id = current_family_id(new_id, family_id, family_name,
+                                      family_category)
         if error_text is None and not project_has_parameter(
                 family_id, definition.GUID):
             error_text = "reload did not bring the parameter in"
@@ -600,20 +607,40 @@ def process_family(family, definition, normal_name, emergency_name,
             # 2nd way: save the family to a temp .rfa and load that file
             notes.append("direct reload failed ({}) - loading from "
                          "file".format(error_text))
-            file_error = reload_family_from_file(family_doc, load_options)
+            file_error, new_id = reload_family_from_file(family_doc,
+                                                         load_options)
+            family_id = current_family_id(new_id, family_id, family_name,
+                                          family_category)
             if file_error is not None:
                 raise Exception("not reloaded - " + file_error)
             if not project_has_parameter(family_id, definition.GUID):
                 raise Exception("reloaded, but the placed fixtures still "
                                 "have no parameter - " +
                                 same_name_report(family_id, definition.GUID))
-        return "updated", notes
+        return "updated", notes, family_id
     finally:
         family_doc.Close(False)
 
 
+def current_family_id(new_id, old_id, name, category_id):
+    """The family's id after a reload: the id Revit returned, else the old
+    one if still valid, else the family with the same name and category."""
+    if new_id is not None and doc.GetElement(new_id) is not None:
+        return new_id
+    if doc.GetElement(old_id) is not None:
+        return old_id
+    for family in DB.FilteredElementCollector(doc).OfClass(DB.Family):
+        if family.Name == name and (
+                category_id is None or (family.FamilyCategory is not None
+                                        and family.FamilyCategory.Id ==
+                                        category_id)):
+            return family.Id
+    return old_id
+
+
 def reload_family(family_doc, load_options):
-    """Load the open family into the project. None = OK, else error text."""
+    """Load the open family into the project.
+    Returns (None or error text, id of the loaded family or None)."""
     FamilyLoadOptions.called = False
     catcher = LoadFailureCatcher()
     handler = catcher.handle       # one reference: added and removed
@@ -621,19 +648,20 @@ def reload_family(family_doc, load_options):
     try:
         loaded = family_doc.LoadFamily(doc, load_options)
     except Exception as error:
-        return str(error)
+        return str(error), None
     finally:
         app.FailuresProcessing -= handler
     if catcher.errors:
-        return "; ".join(catcher.errors)
+        return "; ".join(catcher.errors), None
     if loaded is None:
-        return "Revit did not load it"
-    return None
+        return "Revit did not load it", None
+    return None, loaded.Id
 
 
 def reload_family_from_file(family_doc, load_options):
     """Save the family to %TEMP% and load the file in a project
-    transaction (Revit's errors are collected). None = OK."""
+    transaction (Revit's errors are collected).
+    Returns (None or error text, id of the loaded family or None)."""
     import os
     import tempfile
     path = os.path.join(tempfile.gettempdir(),
@@ -644,25 +672,28 @@ def reload_family_from_file(family_doc, load_options):
     try:
         family_doc.SaveAs(path, options)
     except Exception as error:
-        return "could not save temp file: {}".format(error)
+        return "could not save temp file: {}".format(error), None
     FamilyLoadOptions.called = False
     loaded = clr.Reference[DB.Family]()
     transaction, collector = start_quiet_transaction(doc, "Reload family")
     try:
         if not doc.LoadFamily(path, load_options, loaded):
             transaction.RollBack()
-            return "Revit refused to load the file"
+            return "Revit refused to load the file", None
         commit_quiet(transaction, collector)
     except Exception as error:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
-        return str(error)
+        return str(error), None
     finally:
         try:
             os.remove(path)
         except Exception:
             pass
-    return None
+    try:
+        return None, loaded.Value.Id
+    except Exception:
+        return None, None
 
 
 def project_has_parameter(family_id, guid):
@@ -784,7 +815,8 @@ def same_name_report(family_id, guid=None):
     """Explain a reload that did not reach the placed fixtures."""
     family = doc.GetElement(family_id)
     if family is None:
-        return "family is gone"
+        return "the family element was replaced on reload and its new " \
+               "id could not be found"
     facts = []
     twins = [f for f in DB.FilteredElementCollector(doc).OfClass(DB.Family)
              if f.Name == family.Name and f.Id != family.Id]
@@ -1320,11 +1352,22 @@ transaction.Commit()
 def scope_instances(family_ids):
     """Fixtures to write: all of the families, or - by panel - only the
     fixtures on the chosen panels."""
-    instances = placed_instances(family_ids)
     if panel_mode:
-        instances = [i for i in instances
-                     if element_id_value(i.Id) in panel_instance_ids]
-    return instances
+        # read FRESH from the panels' circuits - ids of reloaded families
+        # (and of their fixtures) can change
+        instances = {}
+        for panel_id in panel_ids:
+            panel = doc.GetElement(panel_id)
+            if panel is None:
+                continue
+            for circuit in panel_circuits(panel):
+                if is_spare_or_space(circuit):
+                    continue
+                for element in (circuit.Elements or []):
+                    if isinstance(element, DB.FamilyInstance):
+                        instances[element_id_value(element.Id)] = element
+        return list(instances.values())
+    return placed_instances(family_ids)
 
 
 # Ids only from here on - Family objects go stale when families reload,
@@ -1365,10 +1408,15 @@ with forms.ProgressBar(title="Updating families ({value} of {max_value})",
             borrowed = borrowed_report(family_id, with_instances=False)
             if borrowed:
                 raise Exception("skipped - " + borrowed)
-            status, notes = process_family(
+            status, notes, new_id = process_family(
                 family, definition, normal.Name,
                 emergency.Name if emergency else None, load_options,
                 only_empty_defaults=panel_mode)
+            if element_id_value(new_id) != element_id_value(family_id):
+                notes.append("Revit gave the family a new id {}".format(
+                    element_id_value(new_id)))
+                selected_ids[index] = new_id
+                results_by_id[element_id_value(new_id)] = (status, notes)
         except Exception as error:
             status, notes = "FAILED", [str(error)]
         results.append((label, status, notes))
