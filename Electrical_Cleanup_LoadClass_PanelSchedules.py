@@ -36,14 +36,33 @@ __doc__ = (
 # =============================================================================
 
 import clr
-clr.AddReference("System.Data")
 clr.AddReference("PresentationFramework")
 clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 
+
+def add_references(*names):
+    """Load .NET assemblies that may or may not exist: type locations differ
+    between .NET Framework 4.8 (Revit 2023-2024) and .NET 8 (Revit 2025+)."""
+    for assembly in names:
+        try:
+            clr.AddReference(assembly)
+        except Exception:
+            pass
+
+
+# DataTable: System.Data (.NET 4.8) / System.Data.Common (.NET 8)
+add_references("System.Data", "System.Data.Common")
+# HashSet: System.Core (.NET 4.8) / System.Collections (.NET 8)
+add_references("System.Core", "System.Collections")
+
 import System
 from System.Data import DataTable
-from System.Collections.Generic import HashSet, List
+from System.Collections.Generic import List
+try:
+    from System.Collections.Generic import HashSet
+except ImportError:
+    HashSet = None      # only used for Revit's purge check (optional)
 from System.Windows.Controls import DataGridEditingUnit
 from System.Windows.Input import Key
 
@@ -108,6 +127,8 @@ def is_valid_id(element_id):
 
 def revit_unused_ids():
     """Ids Revit's Purge Unused would remove (Revit 2024+), else None."""
+    if HashSet is None:
+        return None
     try:
         unused = doc.GetUnusedElements(HashSet[DB.ElementId]())
     except Exception:
