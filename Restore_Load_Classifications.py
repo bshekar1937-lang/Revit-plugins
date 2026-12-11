@@ -1,0 +1,608 @@
+# -*- coding: utf-8 -*-
+__title__ = "Restore Load Classifications"
+__doc__ = (
+    "Rebuild electrical Load Classifications after they were deleted, and "
+    "assign them again PER FAMILY TYPE. Step 1 exports every fixture type "
+    "that has a power connector to a CSV file (with a suggested "
+    "classification). Step 2 reads the edited CSV, recreates any missing "
+    "classifications, links each family's power connector to a type "
+    "parameter, sets the value for every type and reloads the family."
+)
+
+# =============================================================================
+# RESTORE LOAD CLASSIFICATIONS  -  per family type
+# -----------------------------------------------------------------------------
+# Why per type needs a family edit
+#   The Load Classification of an electrical fixture lives on the POWER
+#   CONNECTOR inside the family, so by default every type of a family shares
+#   one value. To let each type carry its own classification the tool:
+#     a. adds a type parameter "Fixture Load Classification" to the family
+#        (or re-uses the family parameter the connector is already linked
+#        to),
+#     b. links (associates) the connector's Load Classification to it,
+#     c. sets the value for every family type from your CSV,
+#     d. reloads the family into the project, overwriting parameter values,
+#     e. sets the value once more on the project types / instances, so types
+#        that were created inside the project are covered too.
+#
+# How to use
+#   1. Run the tool -> "Export fixture types to CSV". Every placed fixture
+#      type that has a power connector is listed (optionally unplaced types
+#      too) with a SUGGESTED classification guessed from the type name,
+#      family name and category (see KEYWORD_RULES below).
+#   2. Open the CSV in Excel, correct the "Load Classification" column.
+#        - leave a cell empty to leave that type untouched
+#        - put * in the Type column to give every type of a family one value
+#        - any new name you type is created as a Load Classification
+#   3. Save the CSV (CSV UTF-8 or normal CSV, comma or semicolon separated).
+#   4. Run the tool -> "Apply load classifications from CSV".
+#
+# MODIFIES THE MODEL - creates load classifications, edits and reloads the
+# listed families and sets parameter values. Save (or back up) the model
+# first: family reloads are separate undo steps. In a workshared model the
+# families must be editable by you (not borrowed by someone else).
+# Demand factors of recreated classifications are NOT restored - set them
+# afterwards in Manage > MEP Settings > Electrical Settings.
+#
+# Revit versions: 2023 - 2027 (pyRevit, IronPython engine). Uses the
+# ForgeTypeId overload of FamilyManager.AddParameter (Revit 2022+).
+# =============================================================================
+
+import csv
+import io
+import re
+
+from Autodesk.Revit import DB
+from Autodesk.Revit.DB.Electrical import (
+    ElectricalLoadClassification, ElectricalSystemType
+)
+from pyrevit import forms, revit, script
+
+import clr
+clr.AddReference("System")
+from System.Collections.Generic import List
+
+TITLE = "Restore Load Classifications"
+FAMILY_PARAM_NAME = "Fixture Load Classification"
+
+doc = revit.doc
+output = script.get_output()
+
+# Categories whose families may carry a power connector.
+CATEGORY_NAMES = [
+    "OST_ElectricalFixtures",
+    "OST_LightingFixtures",
+    "OST_LightingDevices",
+    "OST_ElectricalEquipment",
+    "OST_MechanicalEquipment",
+    "OST_SpecialityEquipment",
+    "OST_PlumbingFixtures",
+    "OST_FireAlarmDevices",
+    "OST_CommunicationDevices",
+    "OST_DataDevices",
+    "OST_SecurityDevices",
+    "OST_NurseCallDevices",
+    "OST_TelephoneDevices",
+]
+CATEGORIES = []
+for _name in CATEGORY_NAMES:
+    try:
+        CATEGORIES.append(getattr(DB.BuiltInCategory, _name))
+    except AttributeError:
+        pass
+
+LIGHTING_CATEGORIES = set(
+    c for c in CATEGORIES
+    if str(c) in ("OST_LightingFixtures", "OST_LightingDevices")
+)
+
+# Suggestions written into the CSV. The first rule whose keyword appears as a
+# whole word in the TYPE name wins; then the FAMILY name is tried; then the
+# category. Edit freely to match your office naming.
+KEYWORD_RULES = [
+    ("HVAC", ["hvac", "ac", "aircon", "vrf", "vrv", "ahu", "split",
+              "ventilation", "exhaust", "fan", "cooling", "chiller"]),
+    ("Heating", ["heater", "heating", "geyser", "boiler"]),
+    ("Motor", ["motor", "pump", "lift", "elevator", "compressor"]),
+    ("Lighting", ["light", "lights", "lighting", "lamp", "luminaire",
+                  "downlight", "led", "exit", "emergency", "batten",
+                  "floodlight", "streetlight"]),
+    ("Power", ["socket", "sockets", "receptacle", "outlet", "power", "sso",
+               "dso", "usb", "plug", "spur", "isolator", "duplex", "gfci",
+               "rcd"]),
+]
+
+CSV_HEADER = ["Category", "Family", "Type", "Placed",
+              "Load Classification", "Suggested From"]
+
+
+# -----------------------------------------------------------------------------
+# Small helpers
+# -----------------------------------------------------------------------------
+def symbol_name(symbol):
+    param = symbol.get_Parameter(DB.BuiltInParameter.SYMBOL_NAME_PARAM)
+    if param is not None and param.AsString():
+        return param.AsString()
+    return DB.Element.Name.GetValue(symbol)
+
+
+def category_name(element):
+    return element.Category.Name if element.Category is not None else ""
+
+
+def tokens(text):
+    return set(t for t in re.split(r"[^a-z0-9]+", (text or "").lower()) if t)
+
+
+def guess_classification(symbol):
+    for source, text in (("type name", symbol_name(symbol)),
+                         ("family name", symbol.Family.Name)):
+        words = tokens(text)
+        for classification, keywords in KEYWORD_RULES:
+            if words.intersection(keywords):
+                return classification, source
+    category = symbol.Category
+    if category is not None:
+        for bic in LIGHTING_CATEGORIES:
+            if category.Id == DB.ElementId(bic):
+                return "Lighting", "category"
+    return "", ""
+
+
+def has_power_connector(instance):
+    mep = instance.MEPModel
+    if mep is None or mep.ConnectorManager is None:
+        return False
+    for connector in mep.ConnectorManager.Connectors:
+        try:
+            if (connector.Domain == DB.Domain.DomainElectrical
+                    and connector.ElectricalSystemType
+                    == ElectricalSystemType.PowerCircuit):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def is_power_connector_element(connector):
+    try:
+        if connector.Domain != DB.Domain.DomainElectrical:
+            return False
+        return connector.SystemClassification in (
+            DB.MEPSystemClassification.PowerBalanced,
+            DB.MEPSystemClassification.PowerUnBalanced,
+        )
+    except Exception:
+        return False
+
+
+def load_classification_param(connector):
+    param = connector.get_Parameter(
+        DB.BuiltInParameter.RBS_ELEC_LOAD_CLASSIFICATION)
+    if param is None:
+        param = connector.LookupParameter("Load Classification")
+    return param
+
+
+def classifications_by_name(target_doc):
+    result = {}
+    for item in DB.FilteredElementCollector(target_doc).OfClass(
+            ElectricalLoadClassification):
+        result[item.Name.strip().lower()] = item
+    return result
+
+
+def ensure_classifications(target_doc, names):
+    """Map every requested name to an ElementId in target_doc, creating the
+    classifications that are missing. Needs an open transaction."""
+    existing = classifications_by_name(target_doc)
+    ids, created = {}, []
+    for name in names:
+        key = name.strip().lower()
+        if key not in existing:
+            existing[key] = ElectricalLoadClassification.Create(
+                target_doc, name.strip())
+            created.append(name.strip())
+        ids[key] = existing[key].Id
+    return ids, created
+
+
+def lookup(type_map, type_name):
+    return type_map.get(type_name) or type_map.get("*")
+
+
+class FamilyLoadOptions(DB.IFamilyLoadOptions):
+    """Always overwrite the project family and its parameter values."""
+
+    def OnFamilyFound(self, familyInUse, overwriteParameterValues):
+        overwriteParameterValues.Value = True
+        return True
+
+    def OnSharedFamilyFound(self, sharedFamily, familyInUse, source,
+                            overwriteParameterValues):
+        source.Value = DB.FamilySource.Family
+        overwriteParameterValues.Value = True
+        return True
+
+
+# -----------------------------------------------------------------------------
+# CSV
+# -----------------------------------------------------------------------------
+def csv_field(value):
+    text = u"{}".format(value if value is not None else "")
+    return u'"' + text.replace(u'"', u'""') + u'"'
+
+
+def write_csv(path, rows):
+    lines = [u",".join(csv_field(v) for v in row) for row in rows]
+    with io.open(path, "w", encoding="utf-8-sig", newline="") as handle:
+        handle.write(u"\r\n".join(lines) + u"\r\n")
+
+
+def read_csv(path):
+    text = None
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            with io.open(path, "r", encoding=encoding) as handle:
+                text = handle.read()
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise ValueError("The CSV file could not be read.")
+    lines = text.splitlines()
+    if not lines:
+        raise ValueError("The CSV file is empty.")
+    first = lines[0]
+    delimiter = ";" if first.count(";") > first.count(",") else ","
+    return list(csv.reader(lines, delimiter=delimiter))
+
+
+def parse_mapping(rows):
+    """Return {family name: {type name or '*': classification}}."""
+    header = [h.strip().lower() for h in rows[0]]
+    try:
+        i_family = header.index("family")
+        i_type = header.index("type")
+        i_class = header.index("load classification")
+    except ValueError:
+        raise ValueError(
+            "The CSV needs the columns Family, Type and Load Classification "
+            "(use the file exported by this tool).")
+    mapping = {}
+    for row in rows[1:]:
+        if len(row) <= max(i_family, i_type, i_class):
+            continue
+        family = row[i_family].strip()
+        type_name = row[i_type].strip() or "*"
+        classification = row[i_class].strip()
+        if family and classification:
+            mapping.setdefault(family, {})[type_name] = classification
+    return mapping
+
+
+# -----------------------------------------------------------------------------
+# Collect fixture types
+# -----------------------------------------------------------------------------
+def category_filter():
+    return DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](CATEGORIES))
+
+
+def collect_symbols(include_unplaced):
+    """Return {symbol id int: (symbol, placed count)}."""
+    found = {}
+    instances = (DB.FilteredElementCollector(doc)
+                 .WherePasses(category_filter())
+                 .OfClass(DB.FamilyInstance))
+    powered = set()
+    for instance in instances:
+        symbol = instance.Symbol
+        if symbol is None:
+            continue
+        key = symbol.Id.ToString()
+        if key not in powered:
+            if not has_power_connector(instance):
+                continue
+            powered.add(key)
+        entry = found.get(key)
+        found[key] = (symbol, (entry[1] if entry else 0) + 1)
+    if include_unplaced:
+        symbols = (DB.FilteredElementCollector(doc)
+                   .WherePasses(category_filter())
+                   .OfClass(DB.FamilySymbol))
+        for symbol in symbols:
+            key = symbol.Id.ToString()
+            if key not in found:
+                found[key] = (symbol, 0)
+    result = []
+    for symbol, count in found.values():
+        family = symbol.Family
+        if family is None or family.IsInPlace or not family.IsEditable:
+            continue
+        result.append((symbol, count))
+    result.sort(key=lambda sc: (category_name(sc[0]), sc[0].Family.Name,
+                                symbol_name(sc[0])))
+    return result
+
+
+# -----------------------------------------------------------------------------
+# Step 1 - export
+# -----------------------------------------------------------------------------
+def run_export():
+    include_unplaced = forms.alert(
+        "Also list fixture types that are NOT placed in the model?\n\n"
+        "No = only placed types that have a power connector (recommended).",
+        title=TITLE, yes=True, no=True)
+    symbols = collect_symbols(include_unplaced)
+    if not symbols:
+        forms.alert("No electrical fixture types with a power connector "
+                    "were found.", title=TITLE)
+        return
+    path = forms.save_file(file_ext="csv",
+                           default_name="Load_Classifications.csv")
+    if not path:
+        return
+    rows = [CSV_HEADER]
+    for symbol, count in symbols:
+        classification, source = guess_classification(symbol)
+        rows.append([category_name(symbol), symbol.Family.Name,
+                     symbol_name(symbol), count, classification, source])
+    write_csv(path, rows)
+
+    existing = sorted(c.Name for c in
+                      classifications_by_name(doc).values())
+    output.print_md("## Load classification list exported")
+    output.print_md("**{}** fixture types written to `{}`".format(
+        len(rows) - 1, path))
+    output.print_md("Load classifications currently in the project: "
+                    "**{}**".format(", ".join(existing) or "none"))
+    output.print_md(
+        "Next: open the CSV, correct the *Load Classification* column "
+        "(empty = leave untouched, `*` in Type = all types of the family), "
+        "save it, then run this tool again and choose **Apply**.")
+
+
+# -----------------------------------------------------------------------------
+# Step 2 - apply
+# -----------------------------------------------------------------------------
+def get_or_create_family_param(family_manager):
+    existing = family_manager.get_Parameter(FAMILY_PARAM_NAME)
+    if existing is not None:
+        return existing, False
+    created = family_manager.AddParameter(
+        FAMILY_PARAM_NAME,
+        DB.GroupTypeId.ElectricalLoads,
+        DB.SpecTypeId.Reference.LoadClassification,
+        False)
+    return created, True
+
+
+def process_family(family, type_map, names):
+    """Edit one family, set the classification per type and reload it.
+    Returns (list of (param name, is instance), warnings, types set)."""
+    warnings, params, types_set = [], [], 0
+    family_doc = doc.EditFamily(family)
+    try:
+        connectors = [c for c in DB.FilteredElementCollector(family_doc)
+                      .OfClass(DB.ConnectorElement)
+                      if is_power_connector_element(c)]
+        if not connectors:
+            raise RuntimeError(
+                "no power connector in the family itself (it may be inside "
+                "a nested family - edit that one instead)")
+        if len(connectors) > 1:
+            warnings.append("{} power connectors - all get the same "
+                            "classification".format(len(connectors)))
+        manager = family_doc.FamilyManager
+        if manager.Types.Size == 0:
+            raise RuntimeError("the family has no types")
+        original_type = manager.CurrentType
+
+        transaction = DB.Transaction(family_doc, "Load classification")
+        transaction.Start()
+        try:
+            class_ids, _ = ensure_classifications(family_doc, names)
+            targets = {}
+            for connector in connectors:
+                param = load_classification_param(connector)
+                if param is None:
+                    warnings.append("a connector has no Load Classification "
+                                    "parameter")
+                    continue
+                family_param = manager.GetAssociatedFamilyParameter(param)
+                if family_param is None:
+                    old_value = param.AsElementId()
+                    family_param, created = get_or_create_family_param(
+                        manager)
+                    if not manager.CanElementParameterBeAssociated(param):
+                        warnings.append("connector parameter cannot be "
+                                        "linked to a family parameter")
+                        continue
+                    manager.AssociateElementParameterToFamilyParameter(
+                        param, family_param)
+                    if created and old_value != DB.ElementId.InvalidElementId:
+                        # keep the old value on types that are not in the CSV
+                        for family_type in manager.Types:
+                            manager.CurrentType = family_type
+                            manager.Set(family_param, old_value)
+                targets[family_param.Definition.Name] = family_param
+
+            if not targets:
+                raise RuntimeError("no connector could be linked")
+
+            for family_type in manager.Types:
+                classification = lookup(type_map, family_type.Name)
+                if not classification:
+                    continue
+                manager.CurrentType = family_type
+                for family_param in targets.values():
+                    manager.Set(family_param,
+                                class_ids[classification.strip().lower()])
+                types_set += 1
+            if original_type is not None:
+                manager.CurrentType = original_type
+            transaction.Commit()
+        except Exception:
+            if transaction.GetStatus() == DB.TransactionStatus.Started:
+                transaction.RollBack()
+            raise
+
+        family_doc.LoadFamily(doc, FamilyLoadOptions())
+        params = [(p.Definition.Name, p.IsInstance) for p in targets.values()]
+    finally:
+        family_doc.Close(False)
+    return params, warnings, types_set
+
+
+def set_project_values(processed, mapping, class_ids):
+    """Write the values on the project types / instances after reload."""
+    count = 0
+    symbols = (DB.FilteredElementCollector(doc)
+               .WherePasses(category_filter())
+               .OfClass(DB.FamilySymbol))
+    by_symbol = {}
+    for symbol in symbols:
+        family_name = symbol.Family.Name
+        if family_name not in processed:
+            continue
+        classification = lookup(mapping[family_name], symbol_name(symbol))
+        if not classification:
+            continue
+        value = class_ids[classification.strip().lower()]
+        for param_name, is_instance in processed[family_name]:
+            if is_instance:
+                by_symbol[symbol.Id.ToString()] = (param_name, value)
+                continue
+            param = symbol.LookupParameter(param_name)
+            if param is not None and not param.IsReadOnly:
+                param.Set(value)
+                count += 1
+    if by_symbol:
+        instances = (DB.FilteredElementCollector(doc)
+                     .WherePasses(category_filter())
+                     .OfClass(DB.FamilyInstance))
+        for instance in instances:
+            entry = by_symbol.get(instance.Symbol.Id.ToString())
+            if entry is None:
+                continue
+            param = instance.LookupParameter(entry[0])
+            if param is not None and not param.IsReadOnly:
+                param.Set(entry[1])
+                count += 1
+    return count
+
+
+def run_apply():
+    path = forms.pick_file(file_ext="csv")
+    if not path:
+        return
+    try:
+        mapping = parse_mapping(read_csv(path))
+    except Exception as error:
+        forms.alert(str(error), title=TITLE, warn_icon=True)
+        return
+    if not mapping:
+        forms.alert("No row in the CSV has a Load Classification filled in.",
+                    title=TITLE)
+        return
+
+    families = {}
+    for family in DB.FilteredElementCollector(doc).OfClass(DB.Family):
+        if family.Name in mapping:
+            families[family.Name] = family
+    missing = sorted(set(mapping) - set(families))
+    names = sorted(set(c for m in mapping.values() for c in m.values()),
+                   key=lambda n: n.lower())
+    names_unique = []
+    for name in names:
+        if name.strip().lower() not in [n.strip().lower()
+                                        for n in names_unique]:
+            names_unique.append(name)
+
+    if not forms.alert(
+            "{} families will be edited and reloaded, and these load "
+            "classifications used (missing ones are created):\n\n{}\n\n"
+            "Save or back up the model first - family reloads are separate "
+            "undo steps. Continue?".format(len(families),
+                                           ", ".join(names_unique)),
+            title=TITLE, yes=True, no=True):
+        return
+
+    transaction = DB.Transaction(doc, "Create load classifications")
+    transaction.Start()
+    try:
+        class_ids, created = ensure_classifications(doc, names_unique)
+        transaction.Commit()
+    except Exception as error:
+        transaction.RollBack()
+        forms.alert("Could not create load classifications:\n{}".format(
+            error), title=TITLE, warn_icon=True)
+        return
+
+    processed, report = {}, []
+    with forms.ProgressBar(title="Updating families ({value} of {max_value})",
+                           cancellable=True) as progress:
+        ordered = sorted(families)
+        for index, family_name in enumerate(ordered):
+            if progress.cancelled:
+                report.append((family_name, "skipped (cancelled)", ""))
+                continue
+            try:
+                params, warnings, types_set = process_family(
+                    families[family_name], mapping[family_name],
+                    names_unique)
+                processed[family_name] = params
+                report.append((family_name,
+                               "{} types set".format(types_set),
+                               "; ".join(warnings)))
+            except Exception as error:
+                report.append((family_name, "FAILED", str(error)))
+            progress.update_progress(index + 1, len(ordered))
+
+    # Re-read ids: family reloads can bring classifications in by name.
+    class_ids = dict((k, v.Id) for k, v in
+                     classifications_by_name(doc).items())
+    project_count = 0
+    if processed:
+        transaction = DB.Transaction(doc, "Set load classifications")
+        transaction.Start()
+        try:
+            project_count = set_project_values(processed, mapping, class_ids)
+            transaction.Commit()
+        except Exception as error:
+            transaction.RollBack()
+            report.append(("(project values)", "FAILED", str(error)))
+
+    output.print_md("## Load classifications restored")
+    if created:
+        output.print_md("Created: **{}**".format(", ".join(created)))
+    output.print_table(
+        table_data=[list(r) for r in report],
+        columns=["Family", "Result", "Notes"])
+    output.print_md("Project values written: **{}**".format(project_count))
+    if missing:
+        output.print_md("Not found in the project (check spelling): "
+                        "{}".format(", ".join(missing)))
+    output.print_md(
+        "Check: set the **demand factors** of recreated classifications in "
+        "*Manage > MEP Settings > Electrical Settings*, then review your "
+        "panel schedules.")
+
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+EXPORT = "1. Export fixture types to CSV"
+APPLY = "2. Apply load classifications from CSV"
+
+if doc.IsFamilyDocument:
+    forms.alert("Run this tool in a project, not in the family editor.",
+                title=TITLE, exitscript=True)
+
+choice = forms.CommandSwitchWindow.show(
+    [EXPORT, APPLY],
+    message="Restore load classifications per fixture type:")
+if choice == EXPORT:
+    run_export()
+elif choice == APPLY:
+    run_apply()
