@@ -823,10 +823,20 @@ def connector_classification(instance):
     return classification_name_of(parameter)
 
 
+def family_result_text(family_name):
+    """Why a family has no parameter: its line from the families table."""
+    for name, status, notes in results:
+        if name == family_name:
+            return "{}{}".format(status, (": " + "; ".join(notes))
+                                 if notes else "")
+    return "not in this run's family list"
+
+
 def verify(instances, guid, normal, emergency):
-    """Read every fixture back. Returns (ok_count, problem rows)."""
+    """Read every fixture back. Returns (ok_count, grouped problem rows):
+    one row per family + problem, with the count and the first ids."""
     ok = 0
-    problems = []
+    groups = {}
     for instance in instances:
         wanted = expected_classification(instance, normal, emergency).Name
         parameter, _ = load_parameter(instance, guid)
@@ -834,16 +844,27 @@ def verify(instances, guid, normal, emergency):
         connector = connector_classification(instance)
         issue = None
         if parameter is None:
-            issue = "parameter missing (family not updated)"
+            issue = "parameter missing - family " + family_result_text(
+                instance.Symbol.Family.Name)
+            host = instance.SuperComponent
+            if host is not None:
+                issue += " | NESTED in '{}' - update that host family" \
+                    .format(host.Symbol.Family.Name)
         elif value != wanted:
             issue = "parameter = '{}'".format(value or "<empty>")
         elif connector is not None and connector != wanted:
             issue = "connector = '{}' (not linked?)".format(connector)
         if issue:
-            problems.append([output.linkify(instance.Id),
-                             instance.Symbol.Family.Name, wanted, issue])
+            key = (instance.Symbol.Family.Name, wanted, issue)
+            groups.setdefault(key, []).append(instance.Id)
         else:
             ok += 1
+    problems = []
+    for (family_name, wanted, issue), ids in sorted(groups.items()):
+        shown = " ".join(output.linkify(i) for i in ids[:5])
+        if len(ids) > 5:
+            shown += " +{} more".format(len(ids) - 5)
+        problems.append([family_name, len(ids), wanted, issue, shown])
     return ok, problems
 
 
@@ -1268,9 +1289,10 @@ elif counts:
                                counts["missing"], counts["locked"]))
 if problems:
     output.print_md("**{} of {} fixtures are NOT correct:**".format(
-        len(problems), len(instances)))
-    output.print_table(table_data=problems,
-                       columns=["Fixture", "Family", "Expected", "Problem"])
+        sum(r[1] for r in problems), len(instances)))
+    output.print_table(
+        table_data=problems,
+        columns=["Family", "Fixtures", "Expected", "Problem", "Ids"])
 else:
     output.print_md("**All {} fixtures verified OK** - parameter and "
                     "connector = expected classification.".format(ok_count))
