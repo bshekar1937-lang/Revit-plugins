@@ -1,18 +1,22 @@
 # -*- coding: utf-8 -*-
-__title__ = "Lighting Load\nClassification"
+__title__ = "Lighting / Emergency\nLoad Classification"
 __doc__ = (
-    "For every lighting fixture family: adds (or converts) the shared "
-    "parameter JAC_EL_Load Classification, links the electrical "
-    "connector's Load Classification to it, reloads the family, then "
-    "fills the parameter on every lighting fixture in the project - "
-    "emergency luminaires can get their own load classification."
+    "For every lighting fixture and emergency light family (any of the "
+    "categories you tick): adds (or converts) the shared parameter "
+    "JAC_EL_Load Classification, links the electrical connector's Load "
+    "Classification to it, reloads the family, then fills the parameter on "
+    "every placed fixture - emergency fittings get their own load "
+    "classification."
 )
 
 # =============================================================================
 # LIGHTING FIXTURE LOAD CLASSIFICATION
 # -----------------------------------------------------------------------------
 # What it does
-#   1. You choose the lighting fixture families (all are ticked), the shared
+#   1. You tick the categories (Lighting Fixtures by default; add Lighting
+#      Devices / Electrical Fixtures / Fire Alarm Devices... if your emergency
+#      lights and exit signs live there), then the families (all ticked;
+#      emergency ones are marked [EM]), the shared
 #      parameter name and the load classification to write into the project.
 #   2. The shared parameter is found in - or created in - the active shared
 #      parameter file (group "Electrical", data type Load Classification).
@@ -59,9 +63,24 @@ TITLE = "Lighting Fixture Load Classification"
 DEFAULT_PARAM_NAME = "JAC_EL_Load Classification"
 SHARED_GROUP_NAME = "Electrical"
 NEW_PARAM_IS_INSTANCE = True
-CATEGORY = DB.BuiltInCategory.OST_LightingFixtures
+# Categories offered in the dialog. Emergency lights / exit signs are often
+# modelled as Lighting Devices, Electrical Fixtures or Fire Alarm Devices -
+# tick them to treat them exactly like the lighting fixtures.
+CANDIDATE_CATEGORIES = [
+    DB.BuiltInCategory.OST_LightingFixtures,
+    DB.BuiltInCategory.OST_LightingDevices,
+    DB.BuiltInCategory.OST_ElectricalFixtures,
+    DB.BuiltInCategory.OST_FireAlarmDevices,
+    DB.BuiltInCategory.OST_SecurityDevices,
+    DB.BuiltInCategory.OST_CommunicationDevices,
+]
+DEFAULT_CATEGORY = DB.BuiltInCategory.OST_LightingFixtures
 # Yes/No parameter(s) that mark an emergency luminaire (first one found).
 EMERGENCY_PARAM_NAMES = ["Emergency Luminaire"]
+# Used only when a fixture has none of the Yes/No parameters above: an
+# emergency fixture is recognised by its family or type name (case ignored),
+# e.g. "EL-LG-LTF-EmExSignPendant..." matches "emex".
+EMERGENCY_NAME_KEYWORDS = ["emergency", "emex", "exit", "escape"]
 DEFAULT_EMERGENCY_CLASSIFICATION = "EL_Emergency Lighting"
 
 
@@ -110,12 +129,6 @@ class FamilyLoadOptions(DB.IFamilyLoadOptions):
         source.Value = DB.FamilySource.Project
         overwriteParameterValues.Value = False
         return True
-
-
-class FamilyItem(forms.TemplateListItem):
-    @property
-    def name(self):
-        return self.item.Name
 
 
 class ClassificationItem(forms.TemplateListItem):
@@ -347,14 +360,24 @@ def yes_no_value(element, names):
     return None
 
 
+def name_says_emergency(symbol):
+    text = "{} {}".format(symbol.Family.Name,
+                          DB.Element.Name.GetValue(symbol)).lower()
+    return any(k in text for k in EMERGENCY_NAME_KEYWORDS)
+
+
 def is_emergency(instance, load_on_type):
-    """Instance value first (unless the load parameter is a type parameter,
-    which can only follow the type), then the type value."""
+    """Emergency Luminaire Yes/No on the instance first (unless the load
+    parameter is a type parameter, which can only follow the type), then on
+    the type; with no such parameter, the family / type name decides."""
     if not load_on_type:
         value = yes_no_value(instance, EMERGENCY_PARAM_NAMES)
         if value is not None:
             return value
-    return bool(yes_no_value(instance.Symbol, EMERGENCY_PARAM_NAMES))
+    value = yes_no_value(instance.Symbol, EMERGENCY_PARAM_NAMES)
+    if value is not None:
+        return value
+    return name_says_emergency(instance.Symbol)
 
 
 def fill_project_values(families, guid, classification_id, only_empty,
@@ -362,9 +385,8 @@ def fill_project_values(families, guid, classification_id, only_empty,
     family_ids = set(element_id_value(f.Id) for f in families)
     instances = [
         i for i in DB.FilteredElementCollector(doc)
-        .OfCategory(CATEGORY).WhereElementIsNotElementType()
-        if isinstance(i, DB.FamilyInstance)
-        and element_id_value(i.Symbol.Family.Id) in family_ids
+        .OfClass(DB.FamilyInstance)
+        if element_id_value(i.Symbol.Family.Id) in family_ids
     ]
     counts = {"set": 0, "set emergency": 0, "kept": 0, "missing": 0,
               "read only": 0}
@@ -418,21 +440,63 @@ if doc.IsFamilyDocument:
     forms.alert("Run this tool in a project, not in the Family Editor.",
                 title=TITLE, exitscript=True)
 
-families = sorted(
-    [f for f in DB.FilteredElementCollector(doc).OfClass(DB.Family)
-     if f.FamilyCategory is not None
-     and element_id_value(f.FamilyCategory.Id) == int(CATEGORY)
-     and f.IsEditable and not f.IsInPlace],
-    key=lambda f: f.Name.lower(),
-)
-if not families:
-    forms.alert("No editable lighting fixture families are loaded.",
+all_families = [
+    f for f in DB.FilteredElementCollector(doc).OfClass(DB.Family)
+    if f.FamilyCategory is not None and f.IsEditable and not f.IsInPlace
+]
+by_category = {}
+for f in all_families:
+    by_category.setdefault(element_id_value(f.FamilyCategory.Id), []).append(f)
+
+
+class CategoryItem(forms.TemplateListItem):
+    @property
+    def name(self):
+        cat_id, label, count = self.item
+        return "{}  ({} famil{})".format(label, count,
+                                         "y" if count == 1 else "ies")
+
+
+category_items = []
+for bic in CANDIDATE_CATEGORIES:
+    fams = by_category.get(int(bic), [])
+    if fams:
+        category_items.append(CategoryItem(
+            (int(bic), fams[0].FamilyCategory.Name, len(fams)),
+            checked=(bic == DEFAULT_CATEGORY)))
+if not category_items:
+    forms.alert("No editable lighting / emergency families are loaded.",
                 title=TITLE, exitscript=True)
 
+chosen_categories = forms.SelectFromList.show(
+    category_items,
+    title="Categories to process (tick the one(s) your emergency "
+          "fittings use)",
+    multiselect=True, button_name="Next", width=550, height=400,
+)
+if not chosen_categories:
+    script.exit()
+
+families = sorted(
+    [f for cat_id, _, _ in chosen_categories for f in by_category[cat_id]],
+    key=lambda f: (f.FamilyCategory.Name, f.Name.lower()),
+)
+
+
+class FamilyListItem(forms.TemplateListItem):
+    @property
+    def name(self):
+        mark = "  [EM]" if any(k in self.item.Name.lower()
+                               for k in EMERGENCY_NAME_KEYWORDS) else ""
+        return "{}  -  {}{}".format(self.item.FamilyCategory.Name,
+                                    self.item.Name, mark)
+
+
 selected = forms.SelectFromList.show(
-    [FamilyItem(f, checked=True) for f in families],
-    title="Lighting fixture families to update ({})".format(len(families)),
-    multiselect=True, button_name="Next", width=600, height=650,
+    [FamilyListItem(f, checked=True) for f in families],
+    title="Families to update ({})  -  [EM] = emergency by name".format(
+        len(families)),
+    multiselect=True, button_name="Next", width=700, height=650,
 )
 if not selected:
     script.exit()
@@ -481,8 +545,11 @@ emergency_classification = None     # ElectricalLoadClassification
 emergency_new_name = None           # created after the confirmation
 if classification is not None:
     emergency_choice = forms.alert(
-        "Fixtures with '{}' ticked (instance or type) - which load "
-        "classification?".format(" / ".join(EMERGENCY_PARAM_NAMES)),
+        "EMERGENCY fixtures - '{}' ticked (instance or type), or, where "
+        "that parameter is missing, a family / type name containing {} - "
+        "which load classification?".format(
+            " / ".join(EMERGENCY_PARAM_NAMES),
+            ", ".join("'{}'".format(k) for k in EMERGENCY_NAME_KEYWORDS)),
         title=TITLE,
         options=["Same as the others ('{}')".format(classification.Name),
                  "Pick an existing classification",
