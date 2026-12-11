@@ -35,8 +35,14 @@ __doc__ = (
 #     -> CONVERTED to the shared parameter (ReplaceParameter keeps values,
 #     formulas and the connector link);
 #   - otherwise the shared parameter is ADDED as an instance parameter;
-#   - every power connector's Load Classification is associated to it;
-#   - the value is set for every family type; then the family is reloaded.
+#   - the value is set for EVERY family type FIRST, then every power
+#     connector's Load Classification is associated to it (Revit refuses a
+#     connector linked to an empty parameter: "The load classification
+#     parameter cannot be empty");
+#   - the family is reloaded. Before that, empty values of the old
+#     parameter on placed fixtures are filled, for the same reason.
+#   - Revit errors never block: the family is skipped and the error text is
+#     shown in the report.
 #
 # Settings: edit the SETTINGS block below. Run = one confirmation. The
 # "Change settings..." button picks other categories / families /
@@ -362,44 +368,111 @@ def family_is_emergency(family_doc, family_name):
     return name_has_emergency_word(family_name)
 
 
+class CollectFailures(DB.IFailuresPreprocessor):
+    """Transaction failure handler: warnings are deleted, an error rolls the
+    transaction back and is reported - no blocking Revit dialog."""
+
+    def __init__(self):
+        self.errors = []
+
+    def PreprocessFailures(self, accessor):
+        has_error = False
+        for message in accessor.GetFailureMessages():
+            if message.GetSeverity() == DB.FailureSeverity.Warning:
+                accessor.DeleteWarning(message)
+            else:
+                has_error = True
+                self.errors.append(message.GetDescriptionText())
+        if has_error:
+            return DB.FailureProcessingResult.ProceedWithRollBack
+        return DB.FailureProcessingResult.Continue
+
+
+def start_quiet_transaction(document, name):
+    """Transaction whose failures are collected instead of shown."""
+    transaction = DB.Transaction(document, name)
+    collector = CollectFailures()
+    options = transaction.GetFailureHandlingOptions()
+    options.SetFailuresPreprocessor(collector)
+    options.SetClearAfterRollback(True)
+    transaction.SetFailureHandlingOptions(options)
+    transaction.Start()
+    return transaction, collector
+
+
+def commit_quiet(transaction, collector):
+    """Commit; raise with Revit's own error text if it was rolled back."""
+    status = transaction.Commit()
+    if status != DB.TransactionStatus.Committed:
+        raise Exception("; ".join(collector.errors) or
+                        "Revit rolled the change back")
+
+
+class LoadFailureCatcher(object):
+    """While loading a family into the project, warnings are deleted and
+    errors roll the load back and are reported instead of shown."""
+
+    def __init__(self):
+        self.errors = []
+
+    def handle(self, sender, args):
+        try:
+            accessor = args.GetFailuresAccessor()
+            if accessor.GetDocument().IsFamilyDocument:
+                return
+            has_error = False
+            for message in accessor.GetFailureMessages():
+                if message.GetSeverity() == DB.FailureSeverity.Warning:
+                    accessor.DeleteWarning(message)
+                else:
+                    has_error = True
+                    self.errors.append(message.GetDescriptionText())
+            if has_error:
+                args.SetProcessingResult(
+                    DB.FailureProcessingResult.ProceedWithRollBack)
+        except Exception:
+            pass
+
+
 def set_family_default(family_doc, family_parameter, classification_name,
                        notes):
-    """Write the classification into the parameter for every family type.
-    Returns True if anything changed."""
+    """Write the classification into the parameter for EVERY family type.
+    Returns (ok, changed). ok = every type now has a valid value, so the
+    connector may be linked (Revit refuses an empty linked value)."""
     manager = family_doc.FamilyManager
     if family_parameter.Formula:
         notes.append("value driven by formula '{}' - left as is".format(
             family_parameter.Formula))
-        return False
+        return True, False
     target = find_classification(family_doc, classification_name)
-    created = False
+    changed = False
     if target is None:
         try:
             target = ElectricalLoadClassification.Create(
                 family_doc, classification_name)
-            created = True
+            changed = True
         except Exception as error:
-            notes.append("could not create '{}' in family ({}) - default "
-                         "not set".format(classification_name, error))
-            return False
-    types = list(manager.Types)
-    if not types:
-        notes.append("family has no types - default not set")
-        return created
+            notes.append("could not create '{}' in family ({})".format(
+                classification_name, error))
+            return False, False
+    if manager.Types.Size == 0:
+        manager.NewType(family_doc.Title.replace(".rfa", ""))
+        notes.append("family had no type - one was created")
+        changed = True
     original = manager.CurrentType
-    changed = 0
-    for family_type in types:
+    count = 0
+    for family_type in list(manager.Types):
         if family_type.AsElementId(family_parameter) == target.Id:
             continue
         manager.CurrentType = family_type
         manager.Set(family_parameter, target.Id)
-        changed += 1
+        count += 1
     if original is not None:
         manager.CurrentType = original
-    if changed:
+    if count:
         notes.append("default '{}' set on {} type(s)".format(
-            classification_name, changed))
-    return bool(changed) or created
+            classification_name, count))
+    return True, changed or bool(count)
 
 
 def process_family(family, definition, normal_name, emergency_name,
@@ -408,23 +481,28 @@ def process_family(family, definition, normal_name, emergency_name,
     notes = []
     family_doc = doc.EditFamily(family)
     try:
-        transaction = DB.Transaction(family_doc, "Load classification")
-        transaction.Start()
+        transaction, collector = start_quiet_transaction(
+            family_doc, "Load classification")
         try:
             family_parameter, changed = prepare_family_parameter(
                 family_doc, definition, notes)
-            if associate_connectors(family_doc, family_parameter, notes):
-                changed = True
             wanted = normal_name
             if emergency_name and family_is_emergency(family_doc,
                                                       family.Name):
                 wanted = emergency_name
                 notes.append("emergency fitting")
-            if set_family_default(family_doc, family_parameter, wanted,
-                                  notes):
-                changed = True
+            # 1st the VALUE on every type, 2nd the connector link -
+            # a connector may never be linked to an empty parameter.
+            ok, value_changed = set_family_default(
+                family_doc, family_parameter, wanted, notes)
+            changed = changed or value_changed
+            if ok:
+                if associate_connectors(family_doc, family_parameter, notes):
+                    changed = True
+            else:
+                notes.append("connector NOT linked (value could not be set)")
             if changed:
-                transaction.Commit()
+                commit_quiet(transaction, collector)
             else:
                 transaction.RollBack()
         except Exception:
@@ -433,7 +511,17 @@ def process_family(family, definition, normal_name, emergency_name,
             raise
         if not changed:
             return "already OK", notes
-        family_doc.LoadFamily(doc, load_options)
+        catcher = LoadFailureCatcher()
+        handler = catcher.handle       # one reference: added and removed
+        app.FailuresProcessing += handler
+        try:
+            loaded = family_doc.LoadFamily(doc, load_options)
+        finally:
+            app.FailuresProcessing -= handler
+        if catcher.errors:
+            raise Exception("not reloaded - " + "; ".join(catcher.errors))
+        if loaded is None:
+            raise Exception("not reloaded")
         return "updated", notes
     finally:
         family_doc.Close(False)
@@ -484,11 +572,49 @@ def expected_classification(instance, normal, emergency):
     return normal
 
 
+def prefill_old_values(instances, param_key, normal, emergency):
+    """BEFORE the families are reloaded: fill every EMPTY Load
+    Classification parameter whose name matches (any spelling, e.g.
+    'JAC_EL_Load Classsification') on placed fixtures and their types.
+    Once that parameter drives the connector, Revit refuses empty values
+    ('The load classification parameter cannot be empty')."""
+    count = 0
+    done = set()
+    transaction, collector = start_quiet_transaction(
+        doc, "Fill empty load classification")
+    try:
+        for instance in instances:
+            wanted = expected_classification(instance, normal, emergency)
+            for owner in (instance, instance.Symbol):
+                key = element_id_value(owner.Id)
+                if key in done:
+                    continue
+                if owner is not instance:
+                    done.add(key)
+                for parameter in owner.Parameters:
+                    definition = parameter.Definition
+                    if definition is None or \
+                            normalise_name(definition.Name) != param_key or \
+                            not is_load_classification(definition) or \
+                            parameter.IsReadOnly:
+                        continue
+                    if parameter.AsElementId() == \
+                            DB.ElementId.InvalidElementId:
+                        parameter.Set(wanted.Id)
+                        count += 1
+        commit_quiet(transaction, collector)
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    return count
+
+
 def fill_project_values(instances, guid, normal, emergency):
     counts = {"set": 0, "already": 0, "missing": 0, "locked": 0}
     done = set()
-    transaction = DB.Transaction(doc, "Fill load classification")
-    transaction.Start()
+    transaction, collector = start_quiet_transaction(
+        doc, "Fill load classification")
     try:
         for instance in instances:
             parameter, owner = load_parameter(instance, guid)
@@ -508,7 +634,7 @@ def fill_project_values(instances, guid, normal, emergency):
                 continue
             parameter.Set(wanted.Id)
             counts["set"] += 1
-        transaction.Commit()
+        commit_quiet(transaction, collector)
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
@@ -664,6 +790,16 @@ if emergency_name and emergency_name.lower() != normal_name.lower():
         created_names.append(emergency_name)
 transaction.Commit()
 
+# ---- placed fixtures: no empty old values left before the reload
+prefilled = 0
+prefill_error = None
+try:
+    prefilled = prefill_old_values(placed_instances(selected),
+                                   normalise_name(param_name), normal,
+                                   emergency)
+except Exception as error:
+    prefill_error = str(error)
+
 # ---- families
 load_options = FamilyLoadOptions()
 results = []
@@ -703,6 +839,13 @@ output.print_md(
 if created_names:
     output.print_md("Created load classification(s): **{}**".format(
         ", ".join(created_names)))
+
+if prefill_error:
+    output.print_md("**Pre-fill of empty values FAILED:** {}".format(
+        prefill_error))
+elif prefilled:
+    output.print_md("{} empty value(s) filled on placed fixtures before "
+                    "the reload.".format(prefilled))
 
 output.print_md("### Families")
 output.print_table(
