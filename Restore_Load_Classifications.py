@@ -27,6 +27,16 @@ __doc__ = (
 #     e. sets the value once more on the project types / instances, so types
 #        that were created inside the project are covered too.
 #
+# Check first (option 0)
+#   Opens every placed fixture family (read only, nothing is saved) and
+#   reports why "Load Classification" is or is not visible:
+#     OK - linked            parameter exists and is linked to the connector
+#     NOT LINKED (normal)    power connector, value hidden in the family ->
+#                            options 4 / 5 add and link the parameter
+#     NOT A POWER CONNECTOR  connector System Type is Data, Controls ...
+#     CONNECTOR IN NESTED    the power connector is in a nested family
+#     NO ELECTRICAL CONNECTOR
+#
 # No backup: from the circuits / DB schedules (option 5)
 #   Every power circuit still reports the load classification(s) of its
 #   elements (ElectricalSystem.LoadClassifications - what the panel / DB
@@ -208,10 +218,13 @@ def is_power_connector_element(connector):
     try:
         if connector.Domain != DB.Domain.DomainElectrical:
             return False
-        return connector.SystemClassification in (
-            DB.MEPSystemClassification.PowerBalanced,
-            DB.MEPSystemClassification.PowerUnBalanced,
-        )
+        power = [DB.MEPSystemClassification.PowerBalanced,
+                 DB.MEPSystemClassification.PowerUnBalanced]
+        try:
+            power.append(DB.MEPSystemClassification.PowerCircuit)
+        except AttributeError:
+            pass
+        return connector.SystemClassification in power
     except Exception:
         return False
 
@@ -1175,11 +1188,130 @@ def run_from_circuits():
 
 
 # -----------------------------------------------------------------------------
+# Step 6 - diagnose: why is "Load Classification" missing?
+# -----------------------------------------------------------------------------
+def diagnose_family(family):
+    """Return (status, detail, fix) for one family."""
+    family_doc = doc.EditFamily(family)
+    try:
+        manager = family_doc.FamilyManager
+        electrical, power = [], []
+        for connector in DB.FilteredElementCollector(family_doc).OfClass(
+                DB.ConnectorElement):
+            try:
+                if connector.Domain != DB.Domain.DomainElectrical:
+                    continue
+            except Exception:
+                continue
+            electrical.append(connector)
+            if is_power_connector_element(connector):
+                power.append(connector)
+
+        if power:
+            linked, unlinked, no_param = [], 0, 0
+            for connector in power:
+                param = load_classification_param(connector)
+                if param is None:
+                    no_param += 1
+                    continue
+                family_param = manager.GetAssociatedFamilyParameter(param)
+                if family_param is None:
+                    unlinked += 1
+                else:
+                    linked.append("{} ({})".format(
+                        family_param.Definition.Name,
+                        "instance" if family_param.IsInstance else "type"))
+            if no_param:
+                return ("CONNECTOR HAS NO LOAD CLASSIFICATION",
+                        "{} power connector(s) without the parameter".format(
+                            no_param),
+                        "Edit family, select the connector, set System Type "
+                        "to Power - Balanced / Unbalanced again")
+            if linked:
+                return ("OK - linked", ", ".join(sorted(set(linked))),
+                        "Shown in Properties under Electrical - Loads")
+            return ("NOT LINKED (normal)",
+                    "{} power connector(s); the value is hidden inside the "
+                    "family".format(unlinked),
+                    "Run option 4 or 5 - it adds the parameter and links it")
+
+        if electrical:
+            systems = sorted(set(str(c.SystemClassification)
+                                 for c in electrical))
+            return ("NOT A POWER CONNECTOR",
+                    "electrical connector system: {}".format(
+                        ", ".join(systems)),
+                    "Only Power connectors have Load Classification. Edit "
+                    "family > connector > System Type = Power - Balanced "
+                    "(if the fixture really takes power)")
+
+        nested = []
+        for nested_family in DB.FilteredElementCollector(family_doc).OfClass(
+                DB.Family):
+            if nested_family.IsEditable and not nested_family.IsInPlace:
+                nested.append(nested_family.Name)
+        if nested:
+            return ("CONNECTOR IN NESTED FAMILY",
+                    "nested: {}".format(", ".join(sorted(nested))),
+                    "Make the nested family Shared (it then appears in the "
+                    "project and is fixed on its own), or edit the nested "
+                    "family / reload this family from the backup")
+        return ("NO ELECTRICAL CONNECTOR", "",
+                "Add a Power electrical connector in the family editor")
+    finally:
+        family_doc.Close(False)
+
+
+def run_diagnose():
+    families = {}
+    instances = (DB.FilteredElementCollector(doc)
+                 .WherePasses(category_filter())
+                 .OfClass(DB.FamilyInstance))
+    for instance in instances:
+        symbol = instance.Symbol
+        if symbol is None:
+            continue
+        family = symbol.Family
+        if family.IsInPlace or not family.IsEditable:
+            continue
+        families[family.Name] = (family, category_name(symbol))
+    if not families:
+        forms.alert("No placed fixture families found.", title=TITLE)
+        return
+    rows = []
+    with forms.ProgressBar(title="Checking families ({value} of "
+                                 "{max_value})", cancellable=True) as progress:
+        ordered = sorted(families)
+        for index, name in enumerate(ordered):
+            if progress.cancelled:
+                break
+            family, category = families[name]
+            try:
+                status, detail, fix = diagnose_family(family)
+            except Exception as error:
+                status, detail, fix = "COULD NOT OPEN", str(error), ""
+            rows.append([category, name, status, detail, fix])
+            progress.update_progress(index + 1, len(ordered))
+    rows.sort(key=lambda r: (r[2], r[0], r[1]))
+    output.print_md("## Load Classification check - placed fixture families")
+    output.print_table(table_data=rows,
+                       columns=["Category", "Family", "Status", "Detail",
+                                "How to fix"])
+    path = forms.save_file(file_ext="csv",
+                           default_name="Load_Classification_Check.csv",
+                           title="Save the check as CSV (Cancel to skip)")
+    if path:
+        write_csv(path, [["Category", "Family", "Status", "Detail",
+                          "How to fix"]] + rows)
+
+
+# -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
 EXPORT = "1. Export fixture types to CSV"
 APPLY = "2. Apply load classifications from CSV"
 BACKUP = "3. Copy load classifications from a backup model"
+DIAGNOSE = "0. Check families - why is Load Classification missing?"
 CIRCUITS = ("5. Read load classifications from circuits / DB schedules "
             "(no backup needed)")
 BACKUP_ELEMENTS = ("4. Copy load classifications PER ELEMENT from a backup "
@@ -1190,7 +1322,7 @@ if doc.IsFamilyDocument:
                 title=TITLE, exitscript=True)
 
 choice = forms.CommandSwitchWindow.show(
-    [CIRCUITS, BACKUP_ELEMENTS, BACKUP, EXPORT, APPLY],
+    [DIAGNOSE, CIRCUITS, BACKUP_ELEMENTS, BACKUP, EXPORT, APPLY],
     message="Restore load classifications per fixture type:")
 if choice == EXPORT:
     run_export()
@@ -1202,3 +1334,5 @@ elif choice == BACKUP_ELEMENTS:
     run_from_backup(instance_mode=True)
 elif choice == CIRCUITS:
     run_from_circuits()
+elif choice == DIAGNOSE:
+    run_diagnose()
