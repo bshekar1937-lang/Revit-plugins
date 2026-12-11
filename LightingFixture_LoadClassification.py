@@ -578,10 +578,10 @@ def process_family(family, definition, normal_name, emergency_name,
             raise
         if not changed:
             return "already OK", notes
-        family_name = family.Name
+        family_id = family.Id      # the Family OBJECT goes stale on reload
         error_text = reload_family(family_doc, load_options)
         if error_text is None and not project_has_parameter(
-                family_name, definition.GUID):
+                family_id, definition.GUID):
             error_text = "reload did not bring the parameter in"
         if error_text is not None:
             # 2nd way: save the family to a temp .rfa and load that file
@@ -590,9 +590,10 @@ def process_family(family, definition, normal_name, emergency_name,
             file_error = reload_family_from_file(family_doc, load_options)
             if file_error is not None:
                 raise Exception("not reloaded - " + file_error)
-            if not project_has_parameter(family_name, definition.GUID):
+            if not project_has_parameter(family_id, definition.GUID):
                 raise Exception("reloaded, but the placed fixtures still "
-                                "have no parameter")
+                                "have no parameter - " +
+                                same_name_report(family_id))
         return "updated", notes
     finally:
         family_doc.Close(False)
@@ -647,15 +648,16 @@ def reload_family_from_file(family_doc, load_options):
     return None
 
 
-def project_has_parameter(family_name, guid):
+def project_has_parameter(family_id, guid):
     """True if a placed fixture (or a type) of the family has the shared
     parameter after the reload - or nothing is placed to check."""
-    family = family_by_name(family_name)
-    if family is None:
+    if doc.GetElement(family_id) is None:
         return False
+    key = element_id_value(family_id)
     instance = None
     for i in DB.FilteredElementCollector(doc).OfClass(DB.FamilyInstance):
-        if i.Symbol is not None and i.Symbol.Family.Name == family_name:
+        if i.Symbol is not None and \
+                element_id_value(i.Symbol.Family.Id) == key:
             instance = i
             break
     if instance is None:
@@ -687,22 +689,36 @@ def instance_is_emergency(instance):
     return value
 
 
-def placed_instances(family_names):
-    """Placed fixtures of the named families, read FRESH from the model.
-    Names, not Family objects: a Family object becomes invalid after the
-    family is reloaded ('The referenced object is not valid')."""
-    names = set(family_names)
+def placed_instances(family_ids):
+    """Placed fixtures of the families, read FRESH from the model.
+    By ElementId - not by name (two families in different categories can
+    share a name) and not by Family object (it becomes invalid after the
+    family is reloaded: 'The referenced object is not valid')."""
+    keys = set(element_id_value(i) for i in family_ids)
     return [i for i in DB.FilteredElementCollector(doc)
             .OfClass(DB.FamilyInstance)
-            if i.Symbol is not None and i.Symbol.Family.Name in names]
+            if i.Symbol is not None
+            and element_id_value(i.Symbol.Family.Id) in keys]
 
 
-def family_by_name(name):
-    """Fresh Family element by name (None if it is gone)."""
-    for family in DB.FilteredElementCollector(doc).OfClass(DB.Family):
-        if family.Name == name:
-            return family
-    return None
+def family_label(family):
+    category = family.FamilyCategory.Name if family.FamilyCategory else "?"
+    return "{}  [{}, id {}]".format(family.Name, category,
+                                    element_id_value(family.Id))
+
+
+def same_name_report(family_id):
+    """Explain a reload that did not reach the placed fixtures."""
+    family = doc.GetElement(family_id)
+    if family is None:
+        return "family is gone"
+    twins = [f for f in DB.FilteredElementCollector(doc).OfClass(DB.Family)
+             if f.Name == family.Name and f.Id != family.Id]
+    if twins:
+        return "another family with the SAME NAME exists: " + ", ".join(
+            family_label(f) for f in twins)
+    return "family {} reloaded without error; Revit kept the placed " \
+           "fixtures' old definition".format(family_label(family))
 
 
 def load_parameter(instance, guid):
@@ -907,13 +923,13 @@ def connector_classification(instance):
     return classification_name_of(parameter)
 
 
-def family_result_text(family_name):
+def family_result_text(family_id):
     """Why a family has no parameter: its line from the families table."""
-    for name, status, notes in results:
-        if name == family_name:
-            return "{}{}".format(status, (": " + "; ".join(notes))
-                                 if notes else "")
-    return "not in this run's family list"
+    entry = results_by_id.get(element_id_value(family_id))
+    if entry is None:
+        return "not in this run's family list"
+    status, notes = entry
+    return "{}{}".format(status, (": " + "; ".join(notes)) if notes else "")
 
 
 def verify(instances, guid, normal, emergency):
@@ -929,7 +945,7 @@ def verify(instances, guid, normal, emergency):
         issue = None
         if parameter is None:
             issue = "parameter missing - family " + family_result_text(
-                instance.Symbol.Family.Name)
+                instance.Symbol.Family.Id)
             host = instance.SuperComponent
             if host is not None:
                 issue += " | NESTED in '{}' - update that host family" \
@@ -939,7 +955,7 @@ def verify(instances, guid, normal, emergency):
         elif connector is not None and connector != wanted:
             issue = "connector = '{}' (not linked?)".format(connector)
         if issue:
-            key = (instance.Symbol.Family.Name, wanted, issue)
+            key = (family_label(instance.Symbol.Family), wanted, issue)
             groups.setdefault(key, []).append(instance.Id)
         else:
             ok += 1
@@ -1130,7 +1146,7 @@ while True:
                     panel_instance_ids.add(element_id_value(element.Id))
                     family = element.Symbol.Family
                     if family.IsEditable and not family.IsInPlace:
-                        family_map[family.Name] = family
+                        family_map[element_id_value(family.Id)] = family
                     else:
                         not_editable.append(family.Name)
         panel_mode = True
@@ -1215,25 +1231,29 @@ if emergency_name and emergency_name.lower() != normal_name.lower():
         created_names.append(emergency_name)
 transaction.Commit()
 
-def scope_instances(family_names):
+def scope_instances(family_ids):
     """Fixtures to write: all of the families, or - by panel - only the
     fixtures on the chosen panels."""
-    instances = placed_instances(family_names)
+    instances = placed_instances(family_ids)
     if panel_mode:
         instances = [i for i in instances
                      if element_id_value(i.Id) in panel_instance_ids]
     return instances
 
 
-# Names only from here on - Family objects go stale when families reload.
-selected_names = [f.Name for f in selected]
+# Ids only from here on - Family objects go stale when families reload,
+# and names are not unique (same name in two categories).
+selected_ids = [f.Id for f in selected]
+selected_labels = dict((element_id_value(f.Id), family_label(f))
+                       for f in selected)
 selected = None
+results_by_id = {}
 
 # ---- placed fixtures: no empty old values left before the reload
 prefilled = 0
 prefill_error = None
 try:
-    prefilled = prefill_old_values(scope_instances(selected_names),
+    prefilled = prefill_old_values(scope_instances(selected_ids),
                                    normalise_name(param_name), normal,
                                    emergency)
 except Exception as error:
@@ -1244,12 +1264,14 @@ load_options = FamilyLoadOptions()
 results = []
 with forms.ProgressBar(title="Updating families ({value} of {max_value})",
                        cancellable=True) as progress:
-    for index, family_name in enumerate(selected_names):
+    for index, family_id in enumerate(selected_ids):
+        label = selected_labels[element_id_value(family_id)]
         if progress.cancelled:
-            results.append((family_name, "cancelled", []))
+            results.append((label, "cancelled", []))
             continue
+        notes = []
         try:
-            family = family_by_name(family_name)
+            family = doc.GetElement(family_id)
             if family is None:
                 raise Exception("family no longer in the project")
             status, notes = process_family(
@@ -1258,11 +1280,12 @@ with forms.ProgressBar(title="Updating families ({value} of {max_value})",
                 only_empty_defaults=panel_mode)
         except Exception as error:
             status, notes = "FAILED", [str(error)]
-        results.append((family_name, status, notes))
-        progress.update_progress(index + 1, len(selected_names))
+        results.append((label, status, notes))
+        results_by_id[element_id_value(family_id)] = (status, notes)
+        progress.update_progress(index + 1, len(selected_ids))
 
 # ---- project values + verification
-instances = scope_instances(selected_names)
+instances = scope_instances(selected_ids)
 fill_error = None
 counts = None
 try:
@@ -1305,7 +1328,14 @@ if panel_mode:
     for panel_id in panel_ids:
         panel = doc.GetElement(panel_id)
         for circuit in panel_circuits(panel):
-            classes = circuit_classifications(circuit)
+            if is_spare_or_space(circuit):
+                # Revit just reports 'Spare' / 'Space' - only a real
+                # classification on the spare counts.
+                parameter = circuit_classification_parameter(circuit)
+                value = classification_name_of(parameter)
+                classes = [value] if value else []
+            else:
+                classes = circuit_classifications(circuit)
             if classes and classes != [normal.Name]:
                 elements = [e for e in (circuit.Elements or [])]
                 panel_rows.append([
