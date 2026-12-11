@@ -31,10 +31,12 @@ __doc__ = (
 #
 # Steps per family (opened in the background, never shown):
 #   - shared parameter present (same GUID)  -> used as is;
-#   - "JAC_EL_Load Classsification" (any spelling, type Load Classification)
-#     -> CONVERTED to the shared parameter (ReplaceParameter keeps values,
-#     formulas and the connector link);
-#   - otherwise the shared parameter is ADDED as an instance parameter;
+#   - otherwise the shared parameter is ADDED (instance). An old
+#     "JAC_EL_Load Classsification" (any spelling) is NOT converted: a new
+#     parameter takes the family value on every placed fixture, a converted
+#     one would keep empty stored values (read-only on nested fixtures)
+#     and Revit would refuse the reload. Its links move to the shared
+#     parameter and it is removed;
 #   - the value is set for EVERY family type FIRST, then every power
 #     connector's Load Classification is associated to it (Revit refuses a
 #     connector linked to an empty parameter: "The load classification
@@ -51,6 +53,9 @@ __doc__ = (
 #     exit signs modelled as Electrical Fixtures) and every spare / space
 #     with its own load gets it; only fixtures on those panels are written.
 #     Each circuit is then read back and anything still different listed.
+#   - if the direct reload fails or does not bring the parameter in, the
+#     family is saved to %TEMP% and loaded from that file; the placed
+#     fixtures are checked after each reload;
 #   - Revit errors never block: the family is skipped and the error text is
 #     shown in the report.
 #
@@ -65,6 +70,8 @@ __doc__ = (
 # =============================================================================
 
 import re
+
+import clr
 
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import (
@@ -289,48 +296,47 @@ def connector_load_parameter(connector):
 
 
 def prepare_family_parameter(family_doc, definition, notes):
-    """Return (shared FamilyParameter, changed) - adding or converting it."""
+    """Return (shared FamilyParameter, changed, pending_links).
+
+    The shared parameter is ADDED as a NEW parameter - the old one
+    ('JAC_EL_Load Classsification', any spelling) is NOT converted.
+    A new parameter takes the family's value on every placed fixture,
+    whereas a converted one keeps the fixtures' stored values - and empty
+    stored values (often read-only on nested fixtures) make Revit refuse
+    the reload: 'The load classification parameter cannot be empty'.
+    The old parameter's links are moved and the old one removed later,
+    once the new one has a value (remove_duplicate_family_parameters)."""
     manager = family_doc.FamilyManager
     existing = find_shared_parameter(manager, definition.GUID)
     if existing is not None:
         notes.append("shared parameter already present")
-        return existing, False
+        return existing, False, []
 
-    target_key = normalise_name(definition.Name)
-    candidates = [p for p in manager.Parameters
-                  if not p.IsShared or p.GUID != definition.GUID]
-    candidates = [p for p in candidates
-                  if p.Definition.BuiltInParameter
-                  == DB.BuiltInParameter.INVALID
-                  and normalise_name(p.Definition.Name) == target_key]
-
-    # Prefer a parameter of the right type: convert it to the shared one.
-    for old in candidates:
-        if not is_load_classification(old.Definition):
+    pending_links = []
+    key = normalise_name(definition.Name)
+    for old in list(manager.Parameters):
+        if old.Definition.BuiltInParameter != DB.BuiltInParameter.INVALID \
+                or old.Definition.Name != definition.Name:
             continue
-        old_name = old.Definition.Name
+        # Exact same name blocks AddParameter - free the name.
         if not old.IsShared:
-            # Free the name first - ReplaceParameter refuses a name in use.
-            manager.RenameParameter(old, old_name + "__tmp_replace")
-        new = manager.ReplaceParameter(
-            old, definition, old.Definition.GetGroupTypeId(), old.IsInstance
-        )
-        notes.append("converted '{}' to shared ({})".format(
-            old_name, "instance" if new.IsInstance else "type"))
-        return new, True
-
-    # Same-name parameter of another type (e.g. Text) blocks the name.
-    for old in candidates:
-        if old.Definition.Name == definition.Name and not old.IsShared:
-            manager.RenameParameter(old, old.Definition.Name + " (old)")
-            notes.append("renamed non Load-Classification parameter "
-                         "'{0}' to '{0} (old)'".format(definition.Name))
+            # trailing '_' keeps the normalised name, so it is still
+            # found and removed as a duplicate later
+            manager.RenameParameter(old, old.Definition.Name + "_")
+        else:
+            pending_links.extend(list(old.AssociatedParameters))
+            manager.RemoveParameter(old)
+            notes.append("old shared '{}' (other GUID) removed".format(
+                definition.Name))
+    if any(normalise_name(p.Definition.Name) == key
+           for p in manager.Parameters):
+        notes.append("old parameter found - replaced by the shared one")
 
     new = manager.AddParameter(definition, electrical_group(),
                                NEW_PARAM_IS_INSTANCE)
     notes.append("added shared parameter ({})".format(
         "instance" if NEW_PARAM_IS_INSTANCE else "type"))
-    return new, True
+    return new, True, pending_links
 
 
 def remove_duplicate_family_parameters(family_doc, family_parameter, notes):
@@ -533,11 +539,8 @@ def process_family(family, definition, normal_name, emergency_name,
         transaction, collector = start_quiet_transaction(
             family_doc, "Load classification")
         try:
-            family_parameter, changed = prepare_family_parameter(
-                family_doc, definition, notes)
-            if remove_duplicate_family_parameters(
-                    family_doc, family_parameter, notes):
-                changed = True
+            family_parameter, changed, pending_links = \
+                prepare_family_parameter(family_doc, definition, notes)
             wanted = normal_name
             if emergency_name and family_is_emergency(family_doc,
                                                       family.Name):
@@ -550,6 +553,17 @@ def process_family(family, definition, normal_name, emergency_name,
                 only_empty_defaults)
             changed = changed or value_changed
             if ok:
+                # links of the old parameter -> new one, old one removed
+                for element_parameter in pending_links:
+                    try:
+                        family_doc.FamilyManager \
+                            .AssociateElementParameterToFamilyParameter(
+                                element_parameter, family_parameter)
+                    except Exception:
+                        pass
+                if remove_duplicate_family_parameters(
+                        family_doc, family_parameter, notes):
+                    changed = True
                 if associate_connectors(family_doc, family_parameter, notes):
                     changed = True
             else:
@@ -564,20 +578,90 @@ def process_family(family, definition, normal_name, emergency_name,
             raise
         if not changed:
             return "already OK", notes
-        catcher = LoadFailureCatcher()
-        handler = catcher.handle       # one reference: added and removed
-        app.FailuresProcessing += handler
-        try:
-            loaded = family_doc.LoadFamily(doc, load_options)
-        finally:
-            app.FailuresProcessing -= handler
-        if catcher.errors:
-            raise Exception("not reloaded - " + "; ".join(catcher.errors))
-        if loaded is None:
-            raise Exception("not reloaded")
+        family_name = family.Name
+        error_text = reload_family(family_doc, load_options)
+        if error_text is None and not project_has_parameter(
+                family_name, definition.GUID):
+            error_text = "reload did not bring the parameter in"
+        if error_text is not None:
+            # 2nd way: save the family to a temp .rfa and load that file
+            notes.append("direct reload failed ({}) - loading from "
+                         "file".format(error_text))
+            file_error = reload_family_from_file(family_doc, load_options)
+            if file_error is not None:
+                raise Exception("not reloaded - " + file_error)
+            if not project_has_parameter(family_name, definition.GUID):
+                raise Exception("reloaded, but the placed fixtures still "
+                                "have no parameter")
         return "updated", notes
     finally:
         family_doc.Close(False)
+
+
+def reload_family(family_doc, load_options):
+    """Load the open family into the project. None = OK, else error text."""
+    catcher = LoadFailureCatcher()
+    handler = catcher.handle       # one reference: added and removed
+    app.FailuresProcessing += handler
+    try:
+        loaded = family_doc.LoadFamily(doc, load_options)
+    except Exception as error:
+        return str(error)
+    finally:
+        app.FailuresProcessing -= handler
+    if catcher.errors:
+        return "; ".join(catcher.errors)
+    if loaded is None:
+        return "Revit did not load it"
+    return None
+
+
+def reload_family_from_file(family_doc, load_options):
+    """Save the family to %TEMP% and load the file in a project
+    transaction (Revit's errors are collected). None = OK."""
+    import os
+    import tempfile
+    path = os.path.join(tempfile.gettempdir(),
+                        re.sub(r'[\\/:*?"<>|]', "_", family_doc.Title)
+                        .replace(".rfa", "") + ".rfa")
+    options = DB.SaveAsOptions()
+    options.OverwriteExistingFile = True
+    try:
+        family_doc.SaveAs(path, options)
+    except Exception as error:
+        return "could not save temp file: {}".format(error)
+    loaded = clr.Reference[DB.Family]()
+    transaction, collector = start_quiet_transaction(doc, "Reload family")
+    try:
+        doc.LoadFamily(path, load_options, loaded)
+        commit_quiet(transaction, collector)
+    except Exception as error:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        return str(error)
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+    return None
+
+
+def project_has_parameter(family_name, guid):
+    """True if a placed fixture (or a type) of the family has the shared
+    parameter after the reload - or nothing is placed to check."""
+    family = family_by_name(family_name)
+    if family is None:
+        return False
+    instance = None
+    for i in DB.FilteredElementCollector(doc).OfClass(DB.FamilyInstance):
+        if i.Symbol is not None and i.Symbol.Family.Name == family_name:
+            instance = i
+            break
+    if instance is None:
+        return True
+    return instance.get_Parameter(guid) is not None or \
+        instance.Symbol.get_Parameter(guid) is not None
 
 
 # =============================================================================
