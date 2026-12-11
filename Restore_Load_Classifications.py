@@ -27,6 +27,15 @@ __doc__ = (
 #     e. sets the value once more on the project types / instances, so types
 #        that were created inside the project are covered too.
 #
+# Per element: from a backup (option 4)
+#   Like option 3, but the connector is linked to an INSTANCE parameter
+#   "Fixture Load Classification (Instance)", so every element carries its
+#   own value. Each element gets the value the SAME element had in the
+#   backup (matched by UniqueId - the backup is an older save of this same
+#   model). Elements placed after the backup get their type's value. The
+#   backup is opened with all worksets so its elements can be read.
+#   Elements borrowed by another user are skipped and counted in the report.
+#
 # Quickest: from a backup (option 3)
 #   Run the tool -> "Copy load classifications from a backup model" and pick
 #   an older .rvt saved BEFORE the deletion (MyProject.0003.rvt, a file from
@@ -83,6 +92,7 @@ from System.Collections.Generic import List
 
 TITLE = "Restore Load Classifications"
 FAMILY_PARAM_NAME = "Fixture Load Classification"
+INSTANCE_PARAM_NAME = "Fixture Load Classification (Instance)"
 
 doc = revit.doc
 output = script.get_output()
@@ -427,20 +437,24 @@ def run_export():
 # -----------------------------------------------------------------------------
 # Step 2 - apply
 # -----------------------------------------------------------------------------
-def get_or_create_family_param(family_manager):
-    existing = family_manager.get_Parameter(FAMILY_PARAM_NAME)
+def get_or_create_family_param(family_manager, is_instance=False):
+    name = INSTANCE_PARAM_NAME if is_instance else FAMILY_PARAM_NAME
+    existing = family_manager.get_Parameter(name)
     if existing is not None:
         return existing, False
     created = family_manager.AddParameter(
-        FAMILY_PARAM_NAME,
+        name,
         DB.GroupTypeId.ElectricalLoads,
         DB.SpecTypeId.Reference.LoadClassification,
-        False)
+        is_instance)
     return created, True
 
 
-def process_family(family, type_map, names):
+def process_family(family, type_map, names, instance_mode=False):
     """Edit one family, set the classification per type and reload it.
+    instance_mode links the connector to an INSTANCE parameter, so every
+    element can carry its own value (the per-type value becomes the
+    default for new elements).
     Returns (list of (param name, is instance), warnings, types set)."""
     warnings, params, types_set = [], [], 0
     family_doc = doc.EditFamily(family)
@@ -477,10 +491,17 @@ def process_family(family, type_map, names):
                                     "parameter")
                     continue
                 family_param = manager.GetAssociatedFamilyParameter(param)
+                if instance_mode and family_param is not None \
+                        and not family_param.IsInstance:
+                    family_param = None     # re-link to an instance param
                 if family_param is None:
                     old_value = param.AsElementId()
                     family_param, created = get_or_create_family_param(
-                        manager)
+                        manager, instance_mode)
+                    if instance_mode and not family_param.IsInstance:
+                        raise RuntimeError(
+                            "'{}' exists as a TYPE parameter".format(
+                                INSTANCE_PARAM_NAME))
                     if not manager.CanElementParameterBeAssociated(param):
                         warnings.append("connector parameter cannot be "
                                         "linked to a family parameter")
@@ -563,6 +584,45 @@ def set_project_values(processed, mapping, class_ids):
     return count
 
 
+def set_instance_values(processed, mapping, element_values, class_ids):
+    """Set the instance parameter of every element: the value the SAME
+    element (same UniqueId) had in the backup, else its type's value.
+    Returns (counts dict, list of skipped element notes)."""
+    counts = {"element": 0, "type": 0, "none": 0, "owned": 0}
+    workshared = doc.IsWorkshared
+    instances = (DB.FilteredElementCollector(doc)
+                 .WherePasses(category_filter())
+                 .OfClass(DB.FamilyInstance))
+    for instance in instances:
+        symbol = instance.Symbol
+        if symbol is None or symbol.Family.Name not in processed:
+            continue
+        family_name = symbol.Family.Name
+        classification = element_values.get(instance.UniqueId)
+        source = "element"
+        if not classification:
+            classification = lookup(mapping.get(family_name, {}),
+                                    symbol_name(symbol))
+            source = "type"
+        value = (class_ids.get(classification.strip().lower())
+                 if classification else None)
+        if value is None:
+            counts["none"] += 1
+            continue
+        if workshared and (DB.WorksharingUtils.GetCheckoutStatus(
+                doc, instance.Id) == DB.CheckoutStatus.OwnedByOtherUser):
+            counts["owned"] += 1
+            continue
+        for param_name, is_instance in processed[family_name]:
+            if not is_instance:
+                continue
+            param = instance.LookupParameter(param_name)
+            if param is not None and not param.IsReadOnly:
+                param.Set(value)
+        counts[source] += 1
+    return counts
+
+
 def run_apply():
     path = forms.pick_file(file_ext="csv")
     if not path:
@@ -579,7 +639,7 @@ def run_apply():
     apply_mapping(mapping)
 
 
-def apply_mapping(mapping, backup_doc=None):
+def apply_mapping(mapping, backup_doc=None, element_values=None):
     """Create the classifications and set them per family type.
     With backup_doc, missing classifications and demand factors are copied
     from the backup model first."""
@@ -588,8 +648,11 @@ def apply_mapping(mapping, backup_doc=None):
         if family.Name in mapping:
             families[family.Name] = family
     missing = sorted(set(mapping) - set(families))
-    names = sorted(set(c for m in mapping.values() for c in m.values()),
-                   key=lambda n: n.lower())
+    instance_mode = element_values is not None
+    all_names = set(c for m in mapping.values() for c in m.values())
+    if instance_mode:
+        all_names.update(element_values.values())
+    names = sorted(all_names, key=lambda n: n.lower())
     names_unique = []
     for name in names:
         if name.strip().lower() not in [n.strip().lower()
@@ -642,7 +705,7 @@ def apply_mapping(mapping, backup_doc=None):
             try:
                 params, warnings, types_set = process_family(
                     families[family_name], mapping[family_name],
-                    names_unique)
+                    names_unique, instance_mode)
                 processed[family_name] = params
                 report.append((family_name,
                                "{} types set".format(types_set),
@@ -672,7 +735,13 @@ def apply_mapping(mapping, backup_doc=None):
         transaction = DB.Transaction(doc, "Set load classifications")
         transaction.Start()
         try:
-            project_count = set_project_values(processed, mapping, class_ids)
+            if instance_mode:
+                counts = set_instance_values(processed, mapping,
+                                             element_values, class_ids)
+                project_count = counts["element"] + counts["type"]
+            else:
+                project_count = set_project_values(processed, mapping,
+                                                   class_ids)
             transaction.Commit()
         except Exception as error:
             transaction.RollBack()
@@ -688,6 +757,12 @@ def apply_mapping(mapping, backup_doc=None):
         table_data=[list(r) for r in report],
         columns=["Family", "Result", "Notes"])
     output.print_md("Project values written: **{}**".format(project_count))
+    if instance_mode and processed and "counts" in locals():
+        output.print_md(
+            "Per element: **{element}** matched the same element in the "
+            "backup, **{type}** took their type's value (new since the "
+            "backup), **{none}** had no value, **{owned}** skipped "
+            "(borrowed by another user).".format(**counts))
     if missing:
         output.print_md("Not found in the project (check spelling): "
                         "{}".format(", ".join(missing)))
@@ -700,8 +775,9 @@ def apply_mapping(mapping, backup_doc=None):
 # -----------------------------------------------------------------------------
 # Step 3 - read the values from an older backup of the model
 # -----------------------------------------------------------------------------
-def open_backup(path):
-    """Open the backup in the background. Returns (document, opened_here)."""
+def open_backup(path, open_worksets=False):
+    """Open the backup in the background. Returns (document, opened_here).
+    open_worksets=True is needed to read the elements themselves."""
     app = doc.Application
     for open_doc in app.Documents:
         if (open_doc.PathName or "").lower() == path.lower():
@@ -714,14 +790,18 @@ def open_backup(path):
             options.DetachFromCentralOption = (
                 DB.DetachFromCentralOption.DetachAndPreserveWorksets)
             options.SetOpenWorksetsConfiguration(DB.WorksetConfiguration(
-                DB.WorksetConfigurationOption.CloseAllWorksets))
+                DB.WorksetConfigurationOption.OpenAllWorksets
+                if open_worksets
+                else DB.WorksetConfigurationOption.CloseAllWorksets))
     except Exception:
         pass
     return app.OpenDocumentFile(model_path, options), True
 
 
-def read_family_classifications(backup_doc, family):
-    """Return {type name or '*': classification name} from the backup."""
+def read_family_classifications(backup_doc, family, info=None):
+    """Return {type name or '*': classification name} from the backup.
+    If info is a dict, info[family name] = (linked parameter name,
+    is instance) is recorded when the connector is linked to one."""
     family_doc = backup_doc.EditFamily(family)
     try:
         names = {}
@@ -740,6 +820,9 @@ def read_family_classifications(backup_doc, family):
             if family_param is None:
                 name = names.get(param.AsElementId().ToString())
                 return {"*": name} if name else {}
+            if info is not None:
+                info[family.Name] = (family_param.Definition.Name,
+                                     family_param.IsInstance)
             result = {}
             for family_type in manager.Types:
                 value = family_type.AsElementId(family_param)
@@ -752,7 +835,7 @@ def read_family_classifications(backup_doc, family):
         family_doc.Close(False)
 
 
-def read_backup_mapping(backup_doc):
+def read_backup_mapping(backup_doc, info=None):
     """Read classifications of every fixture family that is also loaded in
     the current model. Returns (mapping, problems)."""
     current = set()
@@ -776,13 +859,45 @@ def read_backup_mapping(backup_doc):
                 break
             try:
                 values = read_family_classifications(backup_doc,
-                                                     families[name])
+                                                     families[name], info)
                 if values:
                     mapping[name] = values
             except Exception as error:
                 problems.append((name, str(error)))
             progress.update_progress(index + 1, len(ordered))
     return mapping, problems
+
+
+def read_backup_elements(backup_doc, mapping, info):
+    """Return {UniqueId: classification name} for every fixture element in
+    the backup: its own instance value if the family used one, else the
+    value of its type."""
+    result = {}
+    current = set()
+    for symbol in (DB.FilteredElementCollector(doc)
+                   .WherePasses(category_filter()).OfClass(DB.FamilySymbol)):
+        current.add(symbol.Family.Name)
+    instances = (DB.FilteredElementCollector(backup_doc)
+                 .WherePasses(category_filter())
+                 .OfClass(DB.FamilyInstance))
+    for instance in instances:
+        symbol = instance.Symbol
+        if symbol is None or symbol.Family.Name not in current:
+            continue
+        family_name = symbol.Family.Name
+        name = None
+        param_name, is_instance = info.get(family_name, (None, False))
+        if is_instance and param_name:
+            param = instance.LookupParameter(param_name)
+            if param is not None:
+                element = backup_doc.GetElement(param.AsElementId())
+                if element is not None:
+                    name = element.Name
+        if not name:
+            name = lookup(mapping.get(family_name, {}), symbol_name(symbol))
+        if name:
+            result[instance.UniqueId] = name
+    return result
 
 
 def find_by_name(target_doc, element_class, name):
@@ -841,7 +956,7 @@ def reload_from_backup(backup_doc, family_name):
     return False
 
 
-def run_from_backup():
+def run_from_backup(instance_mode=False):
     path = forms.pick_file(
         file_ext="rvt",
         title="Pick the backup model saved BEFORE the deletion")
@@ -852,13 +967,21 @@ def run_from_backup():
                     title=TITLE)
         return
     try:
-        backup_doc, opened_here = open_backup(path)
+        backup_doc, opened_here = open_backup(path, instance_mode)
     except Exception as error:
         forms.alert("Could not open the backup:\n{}".format(error),
                     title=TITLE, warn_icon=True)
         return
     try:
-        mapping, problems = read_backup_mapping(backup_doc)
+        info = {}
+        mapping, problems = read_backup_mapping(backup_doc, info)
+        element_values = None
+        if instance_mode:
+            element_values = read_backup_elements(backup_doc, mapping, info)
+            for unique_id in element_values:
+                element = backup_doc.GetElement(unique_id)
+                if element is not None:
+                    mapping.setdefault(element.Symbol.Family.Name, {})
         if not mapping:
             forms.alert("No load classifications were found on fixture "
                         "families in the backup that are also loaded in "
@@ -879,10 +1002,24 @@ def run_from_backup():
         csv_path = forms.save_file(
             file_ext="csv", default_name="Load_Classifications_Backup.csv",
             title="Save a copy of these values as CSV (Cancel to skip)")
+        if instance_mode:
+            output.print_md("Elements read from the backup: **{}**".format(
+                len(element_values)))
         if csv_path:
-            write_csv(csv_path, [["Family", "Type", "Load Classification"]]
-                      + rows)
-        apply_mapping(mapping, backup_doc)
+            if instance_mode:
+                element_rows = [["UniqueId", "Family", "Type",
+                                 "Load Classification"]]
+                for unique_id in sorted(element_values):
+                    element = backup_doc.GetElement(unique_id)
+                    element_rows.append([
+                        unique_id, element.Symbol.Family.Name,
+                        symbol_name(element.Symbol),
+                        element_values[unique_id]])
+                write_csv(csv_path, element_rows)
+            else:
+                write_csv(csv_path,
+                          [["Family", "Type", "Load Classification"]] + rows)
+        apply_mapping(mapping, backup_doc, element_values)
     finally:
         if opened_here:
             backup_doc.Close(False)
@@ -894,13 +1031,15 @@ def run_from_backup():
 EXPORT = "1. Export fixture types to CSV"
 APPLY = "2. Apply load classifications from CSV"
 BACKUP = "3. Copy load classifications from a backup model"
+BACKUP_ELEMENTS = ("4. Copy load classifications PER ELEMENT from a backup "
+                   "(instance parameter)")
 
 if doc.IsFamilyDocument:
     forms.alert("Run this tool in a project, not in the family editor.",
                 title=TITLE, exitscript=True)
 
 choice = forms.CommandSwitchWindow.show(
-    [BACKUP, EXPORT, APPLY],
+    [BACKUP_ELEMENTS, BACKUP, EXPORT, APPLY],
     message="Restore load classifications per fixture type:")
 if choice == EXPORT:
     run_export()
@@ -908,3 +1047,5 @@ elif choice == APPLY:
     run_apply()
 elif choice == BACKUP:
     run_from_backup()
+elif choice == BACKUP_ELEMENTS:
+    run_from_backup(instance_mode=True)
