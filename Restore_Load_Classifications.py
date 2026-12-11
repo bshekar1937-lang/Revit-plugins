@@ -27,6 +27,15 @@ __doc__ = (
 #     e. sets the value once more on the project types / instances, so types
 #        that were created inside the project are covered too.
 #
+# Comparison window (options 4, 5, 6) and family list
+#   Before anything changes a window shows every fixture family of the
+#   filter (tick the ones to update, search, counts of elements / changes)
+#   and, per element, the CURRENT value, the NEW value and a status:
+#   CHANGE (orange), ADD - not set now (blue), SAME (green), NOT IN LIST
+#   (grey). Show only differences, search, export the comparison to CSV,
+#   select / zoom to rows in the model, then Apply to ticked families.
+#   "Fixture family list" opens the same window view-only.
+#
 # Filter (every option)
 #   After picking an option you choose the categories to work on - only
 #   Electrical Fixtures is ticked by default - and, optionally, a text the
@@ -440,6 +449,8 @@ def category_filter():
 
 # Filter chosen by the user at start (see choose_filter).
 FAMILY_TEXT = [""]
+# Text shown at the top of the comparison window (where values came from).
+COMPARE_SOURCE = ["New values"]
 
 
 def family_passes(family_name):
@@ -795,6 +806,21 @@ def apply_mapping(mapping, backup_doc=None, element_values=None):
             families[family.Name] = family
     missing = sorted(set(mapping) - set(families))
     instance_mode = element_values is not None
+    if instance_mode:
+        picked = show_comparison(element_values, COMPARE_SOURCE[0])
+        if picked is None:
+            return
+        element_values, ticked = picked
+        if not element_values:
+            forms.alert("Nothing to apply for the ticked families.",
+                        title=TITLE)
+            return
+        mapping = dict((f, mapping.get(f, {})) for f in ticked)
+        families = {}
+        for family in DB.FilteredElementCollector(doc).OfClass(DB.Family):
+            if family.Name in mapping:
+                families[family.Name] = family
+        missing = sorted(set(mapping) - set(families))
     all_names = set(c for m in mapping.values() for c in m.values())
     if instance_mode:
         all_names.update(element_values.values())
@@ -1169,6 +1195,7 @@ def run_from_backup(instance_mode=False):
             else:
                 write_csv(csv_path,
                           [["Family", "Type", "Load Classification"]] + rows)
+        COMPARE_SOURCE[0] = "New values from the backup: {}".format(path)
         apply_mapping(mapping, backup_doc, element_values)
     finally:
         if opened_here:
@@ -1302,6 +1329,8 @@ def run_from_circuits():
                          element_values[unique_id]])
         write_csv(csv_path, rows)
 
+    COMPARE_SOURCE[0] = ("New values read from the circuits / DB "
+                         "schedules")
     per_element = "Per element (instance parameter) - recommended"
     per_type = "Per type (type parameter)"
     choice = forms.CommandSwitchWindow.show(
@@ -1663,10 +1692,532 @@ def run_from_list():
     for (family_name, type_name), counts in votes.items():
         best = sorted(counts.items(), key=lambda kv: -kv[1])[0][0]
         mapping.setdefault(family_name, {})[type_name] = best
+    COMPARE_SOURCE[0] = "New values from your list: {}".format(path)
     summary = sorted(set(element_values.values()))
     output.print_md("Load classifications in the list: **{}**".format(
         ", ".join(summary)))
     apply_mapping(mapping, None, element_values)
+
+
+# -----------------------------------------------------------------------------
+# Comparison window - fixture family list + current vs new values
+# -----------------------------------------------------------------------------
+clr.AddReference("System.Data")
+clr.AddReference("PresentationFramework")
+clr.AddReference("PresentationCore")
+clr.AddReference("WindowsBase")
+from System.Data import DataRowVersion, DataTable
+
+STATUS_CHANGE = "CHANGE"
+STATUS_ADD = "ADD"
+STATUS_SAME = "SAME"
+STATUS_NOT_IN_LIST = "NOT IN LIST"
+STATUS_CURRENT = "CURRENT"
+
+COMPARE_XAML = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Load Classification - fixture families and comparison"
+        Width="1280" Height="760" MinWidth="900" MinHeight="500"
+        WindowStartupLocation="CenterScreen" Background="#FFF7F8FA"
+        FontFamily="Segoe UI" FontSize="12">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Padding" Value="14,5"/>
+      <Setter Property="Margin" Value="6,0,0,0"/>
+      <Setter Property="MinWidth" Value="90"/>
+    </Style>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#FFDDE1E6"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="10"/>
+    </Style>
+  </Window.Resources>
+  <Grid Margin="12">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <StackPanel Grid.Row="0" Margin="2,0,0,8">
+      <TextBlock x:Name="title_text" FontSize="18" FontWeight="SemiBold"
+                 Foreground="#FF1F2937" Text="Load Classification"/>
+      <TextBlock x:Name="source_text" Foreground="#FF6B7280"
+                 TextWrapping="Wrap" Margin="0,2,0,0"/>
+    </StackPanel>
+
+    <!-- summary tiles -->
+    <UniformGrid Grid.Row="1" Rows="1" Margin="0,0,0,10">
+      <Border Style="{StaticResource Card}" Margin="0,0,8,0">
+        <StackPanel>
+          <TextBlock Text="Families" Foreground="#FF6B7280"/>
+          <TextBlock x:Name="tile_families" FontSize="20"
+                     FontWeight="SemiBold" Text="0"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Card}" Margin="0,0,8,0">
+        <StackPanel>
+          <TextBlock Text="Elements" Foreground="#FF6B7280"/>
+          <TextBlock x:Name="tile_elements" FontSize="20"
+                     FontWeight="SemiBold" Text="0"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Card}" Margin="0,0,8,0"
+              Background="#FFFFF4E0">
+        <StackPanel>
+          <TextBlock Text="Will change" Foreground="#FF92400E"/>
+          <TextBlock x:Name="tile_change" FontSize="20"
+                     FontWeight="SemiBold" Foreground="#FF92400E" Text="0"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Card}" Margin="0,0,8,0"
+              Background="#FFE8F1FD">
+        <StackPanel>
+          <TextBlock Text="Will be added (not set now)"
+                     Foreground="#FF1E40AF"/>
+          <TextBlock x:Name="tile_add" FontSize="20" FontWeight="SemiBold"
+                     Foreground="#FF1E40AF" Text="0"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Card}" Margin="0,0,8,0"
+              Background="#FFE9F7EF">
+        <StackPanel>
+          <TextBlock Text="Already the same" Foreground="#FF166534"/>
+          <TextBlock x:Name="tile_same" FontSize="20" FontWeight="SemiBold"
+                     Foreground="#FF166534" Text="0"/>
+        </StackPanel>
+      </Border>
+      <Border Style="{StaticResource Card}" Background="#FFF3F4F6">
+        <StackPanel>
+          <TextBlock Text="Not in the list" Foreground="#FF4B5563"/>
+          <TextBlock x:Name="tile_missing" FontSize="20"
+                     FontWeight="SemiBold" Foreground="#FF4B5563" Text="0"/>
+        </StackPanel>
+      </Border>
+    </UniformGrid>
+
+    <Grid Grid.Row="2">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="430" MinWidth="300"/>
+        <ColumnDefinition Width="6"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+
+      <!-- family list -->
+      <Border Grid.Column="0" Style="{StaticResource Card}">
+        <DockPanel>
+          <TextBlock DockPanel.Dock="Top" Text="Fixture families"
+                     FontWeight="SemiBold" FontSize="14" Margin="0,0,0,6"/>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+            <Button x:Name="none_button" DockPanel.Dock="Right"
+                    Content="None" MinWidth="50"/>
+            <Button x:Name="all_button" DockPanel.Dock="Right"
+                    Content="All" MinWidth="50"/>
+            <TextBox x:Name="family_search" Padding="4,3"
+                     ToolTip="Type to search family names"/>
+          </DockPanel>
+          <TextBlock DockPanel.Dock="Bottom" Foreground="#FF6B7280"
+                     TextWrapping="Wrap" Margin="0,6,0,0"
+                     Text="Tick the families to update. Click a family to see only its elements."/>
+          <DataGrid x:Name="family_grid" AutoGenerateColumns="False"
+                    CanUserAddRows="False" CanUserDeleteRows="False"
+                    HeadersVisibility="Column" SelectionMode="Single"
+                    GridLinesVisibility="Horizontal" RowHeight="24"
+                    HorizontalGridLinesBrush="#FFEEF0F3"
+                    BorderThickness="0" Background="White">
+            <DataGrid.Columns>
+              <DataGridCheckBoxColumn Header="Update" Width="60"
+                  Binding="{Binding Use, UpdateSourceTrigger=PropertyChanged}"/>
+              <DataGridTextColumn Header="Family" Width="*" IsReadOnly="True"
+                  Binding="{Binding Family}"/>
+              <DataGridTextColumn Header="Elements" Width="65"
+                  IsReadOnly="True" Binding="{Binding Elements}"/>
+              <DataGridTextColumn Header="Changes" Width="65"
+                  IsReadOnly="True" Binding="{Binding Changes}"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
+      </Border>
+
+      <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch"
+                    Background="Transparent"/>
+
+      <!-- comparison -->
+      <Border Grid.Column="2" Style="{StaticResource Card}">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+            <TextBlock x:Name="compare_title" Text="Comparison - all families"
+                       FontWeight="SemiBold" FontSize="14"
+                       VerticalAlignment="Center"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+              <CheckBox x:Name="diff_only" Content="Show only differences"
+                        VerticalAlignment="Center" Margin="0,0,12,0"/>
+              <TextBox x:Name="element_search" Width="200" Padding="4,3"
+                       ToolTip="Search type, value or Element ID"/>
+              <Button x:Name="show_all_button" Content="All families"/>
+            </StackPanel>
+          </DockPanel>
+          <DataGrid x:Name="compare_grid" AutoGenerateColumns="False"
+                    IsReadOnly="True" CanUserAddRows="False"
+                    HeadersVisibility="Column" GridLinesVisibility="Horizontal"
+                    HorizontalGridLinesBrush="#FFEEF0F3" RowHeight="24"
+                    BorderThickness="0" Background="White"
+                    EnableRowVirtualization="True">
+            <DataGrid.RowStyle>
+              <Style TargetType="DataGridRow">
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Status}" Value="CHANGE">
+                    <Setter Property="Background" Value="#FFFFF4E0"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding Status}" Value="ADD">
+                    <Setter Property="Background" Value="#FFE8F1FD"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding Status}" Value="SAME">
+                    <Setter Property="Background" Value="#FFE9F7EF"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding Status}" Value="NOT IN LIST">
+                    <Setter Property="Foreground" Value="#FF9CA3AF"/>
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </DataGrid.RowStyle>
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="Status" Width="95"
+                                  Binding="{Binding Status}"/>
+              <DataGridTextColumn Header="Element ID" Width="85"
+                                  Binding="{Binding ElementId}"/>
+              <DataGridTextColumn Header="Family" Width="2*"
+                                  Binding="{Binding Family}"/>
+              <DataGridTextColumn Header="Type" Width="2*"
+                                  Binding="{Binding Type}"/>
+              <DataGridTextColumn Header="Current value" Width="2*"
+                                  Binding="{Binding Current}"/>
+              <DataGridTextColumn Header="From" Width="70"
+                                  Binding="{Binding CurrentSource}"/>
+              <DataGridTextColumn Header="New value" Width="2*"
+                                  Binding="{Binding New}"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
+      </Border>
+    </Grid>
+
+    <DockPanel Grid.Row="3" Margin="0,10,0,0">
+      <TextBlock x:Name="footer_text" VerticalAlignment="Center"
+                 Foreground="#FF374151"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="export_button" Content="Export CSV"/>
+        <Button x:Name="zoom_button" Content="Select in model"/>
+        <Button x:Name="cancel_button" Content="Cancel"/>
+        <Button x:Name="apply_button" Content="Apply to ticked families"
+                FontWeight="SemiBold" Background="#FF2563EB"
+                Foreground="White" BorderBrush="#FF1D4ED8"/>
+      </StackPanel>
+    </DockPanel>
+  </Grid>
+</Window>
+"""
+
+
+def element_id_value(element_id):
+    try:
+        return element_id.Value
+    except AttributeError:
+        return element_id.IntegerValue
+
+
+def circuit_value_map():
+    """{UniqueId: classification text the element's circuit reports}."""
+    result = {}
+    for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
+        try:
+            if circuit.SystemType != ElectricalSystemType.PowerCircuit:
+                continue
+            names = circuit_classifications(circuit)
+            if not names:
+                continue
+            for element in circuit.Elements:
+                result[element.UniqueId] = ", ".join(names)
+        except Exception:
+            continue
+    return result
+
+
+def current_value(instance, circuits):
+    """(value, source) - the element's load classification as it is now."""
+    symbol = instance.Symbol
+    for owner, label in ((instance, "instance"), (symbol, "type")):
+        for name in (INSTANCE_PARAM_NAME, FAMILY_PARAM_NAME):
+            param = owner.LookupParameter(name)
+            if param is None or param.StorageType != DB.StorageType.ElementId:
+                continue
+            element = doc.GetElement(param.AsElementId())
+            if element is not None:
+                return element.Name, label
+    text = circuits.get(instance.UniqueId)
+    if text:
+        return text, "circuit"
+    return "", ""
+
+
+def _filter_text(value):
+    return value.replace("'", "''")
+
+
+def _like_text(value):
+    out = []
+    for char in value:
+        out.append("[{}]".format(char) if char in "[]*%" else char)
+    return "".join(out).replace("'", "''")
+
+
+class CompareWindow(forms.WPFWindow):
+    def __init__(self, element_values, source_label, view_only=False):
+        forms.WPFWindow.__init__(self, COMPARE_XAML, literal_string=True)
+        self.result = None
+        self.view_only = view_only
+        self.element_values = element_values or {}
+        self.source_text.Text = source_label
+        self.title_text.Text = ("Fixture families - current load "
+                                "classifications" if view_only else
+                                "Compare and apply load classifications")
+        self._build_tables()
+        self.family_grid.ItemsSource = self.families.DefaultView
+        self.compare_grid.ItemsSource = self.rows.DefaultView
+        self.selected_family = None
+
+        self.family_search.TextChanged += self._on_family_search
+        self.element_search.TextChanged += self._on_element_filter
+        self.diff_only.Checked += self._on_element_filter
+        self.diff_only.Unchecked += self._on_element_filter
+        self.family_grid.SelectionChanged += self._on_family_selected
+        self.families.ColumnChanged += self._on_use_changed
+        self.all_button.Click += lambda s, e: self._set_all(True)
+        self.none_button.Click += lambda s, e: self._set_all(False)
+        self.show_all_button.Click += self._on_show_all
+        self.export_button.Click += self._on_export
+        self.zoom_button.Click += self._on_zoom
+        self.cancel_button.Click += lambda s, e: self.Close()
+        self.apply_button.Click += self._on_apply
+        if view_only:
+            self.apply_button.Visibility = \
+                System.Windows.Visibility.Collapsed
+        self._update_summary()
+
+    # -- data ---------------------------------------------------------------
+    def _build_tables(self):
+        self.rows = DataTable("rows")
+        for name in ("Status", "ElementId", "Family", "Type", "Current",
+                     "CurrentSource", "New", "UniqueId"):
+            self.rows.Columns.Add(name, System.String)
+        self.families = DataTable("families")
+        self.families.Columns.Add("Use", System.Boolean)
+        self.families.Columns.Add("Family", System.String)
+        self.families.Columns.Add("Elements", System.Int32)
+        self.families.Columns.Add("Changes", System.Int32)
+
+        circuits = circuit_value_map()
+        per_family = {}
+        instances = (DB.FilteredElementCollector(doc)
+                     .WherePasses(category_filter())
+                     .OfClass(DB.FamilyInstance))
+        for instance in instances:
+            symbol = instance.Symbol
+            if symbol is None:
+                continue
+            family = symbol.Family
+            if (family.IsInPlace or not family.IsEditable
+                    or not family_passes(family.Name)):
+                continue
+            current, source = current_value(instance, circuits)
+            new = self.element_values.get(instance.UniqueId, "")
+            if self.view_only:
+                status = STATUS_CURRENT
+            elif not new:
+                status = STATUS_NOT_IN_LIST
+            elif not current:
+                status = STATUS_ADD
+            elif current.strip().lower() == new.strip().lower():
+                status = STATUS_SAME
+            else:
+                status = STATUS_CHANGE
+            row = self.rows.NewRow()
+            row["Status"] = status
+            row["ElementId"] = str(element_id_value(instance.Id))
+            row["Family"] = family.Name
+            row["Type"] = symbol_name(symbol)
+            row["Current"] = current or "(not set)"
+            row["CurrentSource"] = source
+            row["New"] = new
+            row["UniqueId"] = instance.UniqueId
+            self.rows.Rows.Add(row)
+            stats = per_family.setdefault(family.Name, [0, 0, 0])
+            stats[0] += 1
+            if status in (STATUS_CHANGE, STATUS_ADD):
+                stats[1] += 1
+            if new:
+                stats[2] += 1
+        for name in sorted(per_family, key=lambda n: n.lower()):
+            elements, changes, listed = per_family[name]
+            row = self.families.NewRow()
+            row["Use"] = (not self.view_only) and listed > 0
+            row["Family"] = name
+            row["Elements"] = elements
+            row["Changes"] = changes
+            self.families.Rows.Add(row)
+        self.families.DefaultView.Sort = "Changes DESC, Family ASC"
+
+    def _ticked(self):
+        ticked = set()
+        for row in self.families.Rows:
+            # a checkbox being edited holds its value as "Proposed"
+            if row.HasVersion(DataRowVersion.Proposed):
+                value = row["Use", DataRowVersion.Proposed]
+            else:
+                value = row["Use"]
+            if value is True or str(value) == "True":
+                ticked.add(row["Family"])
+        return ticked
+
+    # -- events -------------------------------------------------------------
+    def _on_family_search(self, sender, args):
+        text = self.family_search.Text.strip()
+        self.families.DefaultView.RowFilter = (
+            "Family LIKE '*{}*'".format(_like_text(text)) if text else "")
+
+    def _on_family_selected(self, sender, args):
+        item = self.family_grid.SelectedItem
+        self.selected_family = item["Family"] if item is not None else None
+        self._on_element_filter(None, None)
+
+    def _on_show_all(self, sender, args):
+        self.family_grid.SelectedItem = None
+        self.selected_family = None
+        self._on_element_filter(None, None)
+
+    def _on_element_filter(self, sender, args):
+        parts = []
+        if self.selected_family:
+            parts.append("Family = '{}'".format(
+                _filter_text(self.selected_family)))
+        if self.diff_only.IsChecked:
+            parts.append("Status IN ('{}', '{}')".format(STATUS_CHANGE,
+                                                         STATUS_ADD))
+        text = self.element_search.Text.strip()
+        if text:
+            like = _like_text(text)
+            parts.append("(Type LIKE '*{0}*' OR Current LIKE '*{0}*' OR "
+                         "New LIKE '*{0}*' OR ElementId LIKE '*{0}*')"
+                         .format(like))
+        self.rows.DefaultView.RowFilter = " AND ".join(parts)
+        self.compare_title.Text = "Comparison - {} ({} rows)".format(
+            self.selected_family or "all families",
+            self.rows.DefaultView.Count)
+
+    def _on_use_changed(self, sender, args):
+        if args.Column.ColumnName == "Use":
+            self._update_summary()
+
+    def _set_all(self, value):
+        for row_view in self.families.DefaultView:
+            row_view.Row["Use"] = value
+        self._update_summary()
+
+    def _update_summary(self):
+        ticked = self._ticked()
+        counts = {STATUS_CHANGE: 0, STATUS_ADD: 0, STATUS_SAME: 0,
+                  STATUS_NOT_IN_LIST: 0}
+        elements = 0
+        for row in self.rows.Rows:
+            if not self.view_only and row["Family"] not in ticked:
+                continue
+            elements += 1
+            if row["Status"] in counts:
+                counts[row["Status"]] += 1
+        self.tile_families.Text = "{} / {}".format(
+            len(ticked), self.families.Rows.Count) if not self.view_only \
+            else str(self.families.Rows.Count)
+        self.tile_elements.Text = str(elements)
+        self.tile_change.Text = str(counts[STATUS_CHANGE])
+        self.tile_add.Text = str(counts[STATUS_ADD])
+        self.tile_same.Text = str(counts[STATUS_SAME])
+        self.tile_missing.Text = str(counts[STATUS_NOT_IN_LIST])
+        self.footer_text.Text = (
+            "View only - nothing will be changed." if self.view_only else
+            "{} elements in {} ticked families will get a value ({} change, "
+            "{} added). Elements not in the list are left as they are."
+            .format(counts[STATUS_CHANGE] + counts[STATUS_ADD]
+                    + counts[STATUS_SAME], len(ticked),
+                    counts[STATUS_CHANGE], counts[STATUS_ADD]))
+
+    def _on_export(self, sender, args):
+        path = forms.save_file(file_ext="csv",
+                               default_name="Load_Classification_Compare.csv")
+        if not path:
+            return
+        columns = ["Status", "ElementId", "Family", "Type", "Current",
+                   "CurrentSource", "New", "UniqueId"]
+        data = [["Status", "Element ID", "Family", "Type", "Current value",
+                 "From", "New value", "UniqueId"]]
+        for row in self.rows.DefaultView:
+            data.append([row[c] for c in columns])
+        write_csv(path, data)
+        forms.alert("{} rows exported.".format(len(data) - 1), title=TITLE)
+
+    def _on_zoom(self, sender, args):
+        ids = List[DB.ElementId]()
+        for row in self.compare_grid.SelectedItems:
+            element = doc.GetElement(row["UniqueId"])
+            if element is not None:
+                ids.Add(element.Id)
+        if ids.Count == 0:
+            forms.alert("Select one or more rows in the comparison table "
+                        "first.", title=TITLE)
+            return
+        revit.uidoc.Selection.SetElementIds(ids)
+        try:
+            revit.uidoc.ShowElements(ids)
+        except Exception:
+            pass
+
+    def _on_apply(self, sender, args):
+        self.family_grid.CommitEdit()
+        ticked = self._ticked()
+        if not ticked:
+            forms.alert("Tick at least one family.", title=TITLE)
+            return
+        self.result = ticked
+        self.Close()
+
+
+def show_comparison(element_values, source_label):
+    """Show the window. Returns (element values, ticked families) or None
+    when cancelled."""
+    window = CompareWindow(element_values, source_label)
+    window.ShowDialog()
+    if not window.result:
+        return None
+    ticked = window.result
+    selected = {}
+    for unique_id, name in element_values.items():
+        element = doc.GetElement(unique_id)
+        if element is None or getattr(element, "Symbol", None) is None:
+            continue
+        if element.Symbol.Family.Name in ticked:
+            selected[unique_id] = name
+    return selected, ticked
+
+
+def run_family_list():
+    window = CompareWindow({}, "All placed fixture families in the filter "
+                               "with the load classification they have now "
+                               "(from the instance / type parameter, or "
+                               "from their circuit).", view_only=True)
+    window.ShowDialog()
 
 
 # -----------------------------------------------------------------------------
@@ -1675,6 +2226,7 @@ def run_from_list():
 EXPORT = "1. Export fixture types to CSV"
 APPLY = "2. Apply load classifications from CSV"
 BACKUP = "3. Copy load classifications from a backup model"
+FAMILY_LIST = "Fixture family list - view current load classifications"
 DIAGNOSE = "0. Check families - why is Load Classification missing?"
 FROM_LIST = ("6. Apply from my Excel / CSV list of Element IDs "
              "(per element)")
@@ -1688,7 +2240,7 @@ if doc.IsFamilyDocument:
                 title=TITLE, exitscript=True)
 
 choice = forms.CommandSwitchWindow.show(
-    [FROM_LIST, DIAGNOSE, CIRCUITS, BACKUP_ELEMENTS, BACKUP, EXPORT,
+    [FROM_LIST, FAMILY_LIST, DIAGNOSE, CIRCUITS, BACKUP_ELEMENTS, BACKUP, EXPORT,
      APPLY],
     message="Restore load classifications per fixture type:")
 if choice and not choose_filter():
@@ -1707,3 +2259,5 @@ elif choice == DIAGNOSE:
     run_diagnose()
 elif choice == FROM_LIST:
     run_from_list()
+elif choice == FAMILY_LIST:
+    run_family_list()
