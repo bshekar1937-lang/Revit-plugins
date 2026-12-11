@@ -34,6 +34,13 @@ which family parameter drives the power connector - the classification and
 apparent load the PANEL uses - and whether it is a TYPE or an INSTANCE
 parameter (or fixed in the family).
 
+FAMILIES WITH / WITHOUT JAC_EL (Advanced window): opens each family read
+only and splits them: families WITHOUT the JAC_EL parameter inside (the
+fixtures have no JAC_EL at all, or only from the project parameter),
+families with JAC_EL as TYPE, families with JAC_EL [INSTANCE]. Every family
+is listed under its group - click it to list its fixtures. Excel adds a
+'Families' sheet (one row per family).
+
 JAC_EL DRIVES THE CONNECTOR (Advanced window, top card, button "Make
 JAC_EL drive the connector..."): in every family of the ticked / listed
 fixtures the power connector's Load Classification is linked to the JAC_EL
@@ -58,7 +65,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v24 (2026-12-11)"
+LC_FIX_VERSION = u"v25 (2026-12-11)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -884,11 +891,39 @@ GROUP_HINTS = {
              u"apparent load.  Purple = an INSTANCE parameter that is NOT "
              u"JAC_EL.  'Make JAC_EL drive the connector' (top card) links "
              u"every family's connector to JAC_EL [INSTANCE].",
+    u"fam": u"Is JAC_EL a parameter OF THE FAMILY (opened read only)? Each "
+           u"group is followed by its families - click a family to list its "
+           u"fixtures, or a group for all of them.  'Only from the project "
+           u"parameter' = the fixtures show JAC_EL, but the family itself "
+           u"does not have it (it cannot drive the connector).  Excel adds a "
+           u"'Families' sheet: one row per family.",
     u"load": u"Red = no apparent load. Click a load to list the fixtures "
              u"that have it.",
     u"circuit": u"Red = not on a circuit. Click a panel to list its fixtures.",
 }
 FIX_ORDER = (FIX_ALL, FIX_MISSING, FIX_TYPE, FIX_NOJAC, FIX_LINK, FIX_OK)
+# "FAMILIES with / without JAC_EL" view: is JAC_EL a parameter OF THE FAMILY?
+FAMG_NONE = u"\u2718 Families WITHOUT JAC_EL - the fixtures have NO JAC_EL at all"
+FAMG_PROJECT = (u"\u2718 Families WITHOUT JAC_EL - the fixtures only get it "
+                u"from the project parameter")
+FAMG_TYPE = u"\u25d0 Families with JAC_EL as TYPE"
+FAMG_HAS = u"\u2714 Families WITH JAC_EL  [INSTANCE]"
+FAMG_OPEN = u"? Families that could not be opened (in-place / not editable)"
+FAMG_UNCHECKED = u"(families not checked yet)"
+FAMG_ORDER = (FAMG_NONE, FAMG_PROJECT, FAMG_TYPE, FAMG_HAS, FAMG_OPEN,
+              FAMG_UNCHECKED)
+FAMG_COLORS = {FAMG_NONE: "#B91C1C", FAMG_PROJECT: "#C2410C",
+               FAMG_TYPE: "#B45309", FAMG_HAS: "#15803D",
+               FAMG_OPEN: "#64748B", FAMG_UNCHECKED: "#94A3B8"}
+FAMG_IN_FAMILY = {FAMG_NONE: u"NO", FAMG_PROJECT: u"NO",
+                  FAMG_TYPE: u"YES - TYPE", FAMG_HAS: u"YES - INSTANCE",
+                  FAMG_OPEN: u"could not open the family",
+                  FAMG_UNCHECKED: u"not checked"}
+
+
+def family_key(item):
+    """One family under its group in the left list."""
+    return u"      \u2022 {}".format(item.family)
 NO_CIRCUIT = u"<no circuit>"
 NO_PANEL = u"<circuit without panel>"
 NEW_ALL = u"<NEW circuit - all ticked together>"
@@ -2476,6 +2511,10 @@ XAML = u"""
                                Foreground="#C2410C">
                     <TextBlock TextWrapping="Wrap" Text="TYPE or INSTANCE?  Which family parameter sets the classification and apparent load the PANEL uses"/>
                   </RadioButton>
+                  <RadioButton x:Name="rbFam" GroupName="mode" FontWeight="SemiBold" Margin="0,0,0,4"
+                               Foreground="#7C3AED">
+                    <TextBlock TextWrapping="Wrap" Text="FAMILIES with / without JAC_EL  (is JAC_EL a parameter inside the family?)"/>
+                  </RadioButton>
                   <RadioButton x:Name="rbLoad" GroupName="mode" FontWeight="SemiBold" Margin="0,0,0,4">
                     <TextBlock TextWrapping="Wrap" Text="Apparent load - find fixtures with no load"/>
                   </RadioButton>
@@ -3821,6 +3860,7 @@ class FixWindow(forms.WPFWindow):
         self.rbLoad.Checked += self.on_mode
         self.rbCircuit.Checked += self.on_mode
         self.rbLink.Checked += self.on_mode
+        self.rbFam.Checked += self.on_mode
         self.cbPanel.SelectionChanged += self.on_panel
         self.cbCircuit.SelectionChanged += self.on_circuit_pick
         self.txtLoad.TextChanged += self.on_load_text
@@ -3836,6 +3876,7 @@ class FixWindow(forms.WPFWindow):
         self.filters = HeaderFilter(self.list, lambda: self.group_listed,
                                     self.fill_list_filtered)
         self.group_listed = []
+        self.fam_parent = {}          # family key -> its FAMG_* group
         self.init_fixture_pane()
 
     # ---- basics ---------------------------------------------------------------
@@ -4073,10 +4114,21 @@ class FixWindow(forms.WPFWindow):
                         continue
                     params = self.group_params.setdefault(value, {})
                     params[name] = params.get(name, 0) + 1
+        fam_mode = self.rbFam.IsChecked == True
+        fam_count = {}
+        if fam_mode:
+            for key, group in self.fam_parent.items():
+                if key in counts:
+                    fam_count[group] = fam_count.get(group, 0) + 1
         if self.rbLink.IsChecked == True:
             ordered = sorted(counts, key=lambda v: (
                 not v.startswith(LINK_CLASS), NOT_CHECKED in v,
                 link_group_color(v) == "#64748B", natural_key(v)))
+        elif fam_mode:
+            parent = self.fam_parent
+            ordered = sorted(counts, key=lambda v: (
+                FAMG_ORDER.index(parent.get(v, v)), v in parent,
+                natural_key(v)))
         elif self.rbLoad.IsChecked == True:
             ordered = sorted(counts, key=lambda v: (
                 v != NO_LOAD, v.startswith(u"("), load_from_label(v)))
@@ -4122,6 +4174,13 @@ class FixWindow(forms.WPFWindow):
                 color = link_group_color(value) \
                     if self.rbLink.IsChecked == True \
                     else ("#B91C1C" if bad else "#15803D")
+                if fam_mode:
+                    color = FAMG_COLORS.get(
+                        self.fam_parent.get(value, value), "#64748B")
+                    if value in fam_count:
+                        note = u"{} - click one below to list its " \
+                               u"fixtures".format(
+                                   families_text(fam_count[value]))
                 self.groupList.Items.Add(self.group_item(
                     value, counts[value], color, note))
             index = self.group_values.index(self.group) \
@@ -4137,6 +4196,8 @@ class FixWindow(forms.WPFWindow):
     def mode_key(self):
         if self.rbLink.IsChecked == True:
             return u"link"
+        if self.rbFam.IsChecked == True:
+            return u"fam"
         if self.rbLoad.IsChecked == True:
             return u"load"
         if self.rbCircuit.IsChecked == True:
@@ -4151,6 +4212,11 @@ class FixWindow(forms.WPFWindow):
         """Groups a fixture is listed under (left panel)."""
         if self.rbLink.IsChecked == True:
             return [LINK_CLASS + item.class_from, LINK_LOAD + item.load_from]
+        if self.rbFam.IsChecked == True:
+            group = family_jac_group(item)
+            key = family_key(item)
+            self.fam_parent[key] = group
+            return [group, key]
         if self.rbLoad.IsChecked == True:
             return [item.load_text]
         if self.rbFix.IsChecked == True:
@@ -4192,6 +4258,12 @@ class FixWindow(forms.WPFWindow):
             self.group = None
             self.refresh()
             self.check_links(self.items)
+            return
+        if self.rbFam.IsChecked == True:
+            self.fam_parent = {}
+            self.group = FAMG_NONE
+            self.refresh()
+            self.check_links(self.items, everything=True)
             return
         if load_mode and any(i.load_missing for i in self.filtered):
             self.group = NO_LOAD
@@ -4767,9 +4839,14 @@ class FixWindow(forms.WPFWindow):
                  i.type_name, i.param_kind, i.connector, i.others_text,
                  i.mark, i.id, i.class_from, i.load_from]
                 for i in self.listed]
-        write_xlsx(path, [(u"Fixtures", columns, rows,
-                           [24, 60, 14, 20, 10, 24, 30, 18, 32, 20, 10, 22,
-                            50, 10, 10, 40, 40], 0)])
+        sheets = [(u"Fixtures", columns, rows,
+                   [24, 60, 14, 20, 10, 24, 30, 18, 32, 20, 10, 22,
+                    50, 10, 10, 40, 40], 0)]
+        if any(i.family_id in _FAMILY_LINKS for i in self.filtered):
+            # one row per family: families WITHOUT JAC_EL first
+            sheets.append((u"Families", FAMILY_COLUMNS,
+                           family_rows(self.filtered), FAMILY_WIDTHS, 2))
+        write_xlsx(path, sheets)
         self.status(u"Excel written: {}".format(path))
         try:
             System.Diagnostics.Process.Start(path)
@@ -4778,20 +4855,27 @@ class FixWindow(forms.WPFWindow):
 
 
     # ---- TYPE or INSTANCE? (family check) ------------------------------
-    def check_links(self, items, ask=True):
+    def check_links(self, items, ask=True, everything=False):
         """Opens the families of these fixtures (read only, once each) to
-        see which parameter drives the power connector."""
+        see which parameter drives the power connector and which family
+        parameters there are. everything: also families without a power
+        connector (FAMILIES with / without JAC_EL view)."""
         families = {}
         for item in items:
-            if item.has_connector and item.family_id not in _FAMILY_LINKS:
+            info = _FAMILY_LINKS.get(item.family_id)
+            if everything:
+                need = info is None or u"params" not in info
+            else:
+                need = item.has_connector and info is None
+            if need:
                 families.setdefault(item.family_id, item)
         if not families:
             return
         seconds = max(1, int(len(families) * 0.5))
         if ask and len(families) > 10 and not forms.alert(
-                u"To show TYPE or INSTANCE, LC FIX opens {} families "
-                u"(read only - nothing is changed). About {} seconds. "
-                u"Continue?".format(len(families), seconds),
+                u"To show this view, LC FIX opens {} families (read only - "
+                u"nothing is changed). About {} seconds. Continue?".format(
+                    len(families), seconds),
                 title=TITLE, yes=True, no=True):
             self.status(u"Family check skipped - the groups show "
                         u"'{}'.".format(NOT_CHECKED))
@@ -4806,18 +4890,21 @@ class FixWindow(forms.WPFWindow):
                         family_links(item.element.Symbol.Family)
                     except Exception as error:
                         _FAMILY_LINKS[item.family_id] = {
-                            u"class": None, u"load": None,
+                            u"class": None, u"load": None, u"params": {},
                             u"error": u"{}".format(error)}
                     bar.update_progress(index + 1, len(todo))
             for item in self.items:
                 item.read_links()
+            if self.rbFam.IsChecked == True and self.group is None:
+                self.group = FAMG_NONE
             self.refresh()
             if self.current is not None:
                 self.show_links(self.current)
-            self.status(u"{} families checked - see 'Classification from' "
-                        u"and 'Apparent load from'.".format(len(todo)))
-        self.run_in_revit(work, u"Reading {} families (TYPE or "
-                                u"INSTANCE)...".format(len(families)))
+            self.status(u"{} checked - see the groups on the left and the "
+                        u"'Classification from' column.".format(
+                            families_text(len(todo))))
+        self.run_in_revit(work, u"Reading {} (read only)...".format(
+            families_text(len(families))))
 
     def show_links(self, item):
         if not item.has_connector:
@@ -5407,6 +5494,62 @@ L_COPY = u"COPY"
 L_SKIP = u"SKIP"
 LINK_ACTIONS = (L_RENAME, L_LINK, L_ADD, L_INSTANCE)   # families edited
 OLD_SUFFIX = u" (LC FIX old)"
+
+
+def family_jac_group(item):
+    """FAMG_* group of the fixture's family (from the read-only family
+    check)."""
+    info = _FAMILY_LINKS.get(item.family_id)
+    if info is None or u"params" not in info:
+        return FAMG_UNCHECKED
+    params = info[u"params"]
+    if not params and info.get(u"error"):
+        return FAMG_OPEN
+    jac = sorted(n for n in params if JAC_PARAM_PATTERN.match(n))
+    if jac:
+        return FAMG_HAS if params[jac[0]][u"instance"] else FAMG_TYPE
+    return FAMG_NONE if item.param_kind == u"Missing" else FAMG_PROJECT
+
+
+def family_rows(items):
+    """Excel 'Families' sheet: one row per family, families WITHOUT JAC_EL
+    first."""
+    by_family = {}
+    for item in items:
+        by_family.setdefault(item.family_id, []).append(item)
+    found = []
+    for members in by_family.values():
+        first = members[0]
+        group = family_jac_group(first)
+        info = _FAMILY_LINKS.get(first.family_id) or {}
+        jac = sorted(n for n in (info.get(u"params") or {})
+                     if JAC_PARAM_PATTERN.match(n))
+        if group in (FAMG_HAS, FAMG_TYPE):
+            source = u"the family"
+        elif group == FAMG_PROJECT:
+            source = u"the project parameter only"
+        elif group == FAMG_NONE:
+            source = u"nowhere - no JAC_EL"
+        else:
+            source = u"-"
+        note = info.get(u"error") or u""
+        if not any(i.has_connector for i in members) and \
+                note == u"connector is in a nested family":
+            note = u"no power connector"
+        found.append((FAMG_ORDER.index(group), natural_key(first.family), [
+            first.family, first.category, FAMG_IN_FAMILY[group],
+            jac[0] if jac else u"", source, first.class_from,
+            len(set(i.type_name for i in members)), len(members), note]))
+    found.sort(key=lambda row: (row[0], row[1]))
+    return [row for _order, _name, row in found]
+
+
+FAMILY_COLUMNS = [u"Family", u"Category", u"JAC_EL in the family",
+                  u"JAC_EL parameter name (family)",
+                  u"Fixtures get JAC_EL from",
+                  u"Connector Load Classification from", u"Types",
+                  u"Fixtures", u"Note"]
+FAMILY_WIDTHS = [40, 22, 22, 32, 28, 44, 8, 10, 40]
 
 
 def is_load_class_key(key):
