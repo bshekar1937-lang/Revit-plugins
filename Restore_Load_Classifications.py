@@ -323,6 +323,44 @@ def lookup(type_map, type_name):
     return type_map.get(type_name) or type_map.get("*")
 
 
+class SilentFailures(DB.IFailuresPreprocessor):
+    """Delete warnings; on an error roll back WITHOUT a Revit dialog and
+    keep the message so it can be shown in the report."""
+
+    def __init__(self):
+        self.errors = []
+
+    def PreprocessFailures(self, accessor):
+        has_error = False
+        for failure in accessor.GetFailureMessages():
+            if failure.GetSeverity() == DB.FailureSeverity.Warning:
+                accessor.DeleteWarning(failure)
+            else:
+                self.errors.append(failure.GetDescriptionText())
+                has_error = True
+        if has_error:
+            return DB.FailureProcessingResult.ProceedWithRollBack
+        return DB.FailureProcessingResult.Continue
+
+
+def silent(transaction):
+    """Attach SilentFailures to a transaction (before Start)."""
+    handler = SilentFailures()
+    options = transaction.GetFailureHandlingOptions()
+    options.SetFailuresPreprocessor(handler)
+    options.SetClearAfterRollback(True)
+    transaction.SetFailureHandlingOptions(options)
+    return handler
+
+
+def commit(transaction, handler):
+    """Commit; raise with Revit's message if it was rolled back."""
+    status = transaction.Commit()
+    if status != DB.TransactionStatus.Committed:
+        raise RuntimeError("; ".join(handler.errors)
+                           or "Revit rolled the change back")
+
+
 class FamilyLoadOptions(DB.IFamilyLoadOptions):
     """Always overwrite the project family and its parameter values."""
 
@@ -580,10 +618,13 @@ def process_family(family, type_map, names, instance_mode=False):
         original_type = manager.CurrentType
 
         transaction = DB.Transaction(family_doc, "Load classification")
+        handler = silent(transaction)
         transaction.Start()
         try:
+            # Revit cannot copy between a family and a project, so the
+            # classifications are created by name inside the family.
             class_ids, _, failed = ensure_classifications(
-                family_doc, names, source_docs=(doc,), strict=False)
+                family_doc, names, strict=False)
             if failed:
                 warnings.append(
                     "could not add {} inside the family - set on the "
@@ -636,7 +677,7 @@ def process_family(family, type_map, names, instance_mode=False):
                 types_set += 1
             if original_type is not None:
                 manager.CurrentType = original_type
-            transaction.Commit()
+            commit(transaction, handler)
         except Exception:
             if transaction.GetStatus() == DB.TransactionStatus.Started:
                 transaction.RollBack()
@@ -838,6 +879,7 @@ def apply_mapping(mapping, backup_doc=None, element_values=None):
     project_count = 0
     if processed:
         transaction = DB.Transaction(doc, "Set load classifications")
+        handler = silent(transaction)
         transaction.Start()
         try:
             if instance_mode:
@@ -847,9 +889,10 @@ def apply_mapping(mapping, backup_doc=None, element_values=None):
             else:
                 project_count = set_project_values(processed, mapping,
                                                    class_ids)
-            transaction.Commit()
+            commit(transaction, handler)
         except Exception as error:
-            transaction.RollBack()
+            if transaction.GetStatus() == DB.TransactionStatus.Started:
+                transaction.RollBack()
             report.append(("(project values)", "FAILED", str(error)))
 
     output.print_md("## Load classifications restored")
