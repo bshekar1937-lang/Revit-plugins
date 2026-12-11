@@ -56,6 +56,8 @@ __doc__ = (
 #   - if the direct reload fails or does not bring the parameter in, the
 #     family is saved to %TEMP% and loaded from that file; the placed
 #     fixtures are checked after each reload;
+#   - workshared model: a family / type / fixture BORROWED by another user
+#     makes Revit keep the old family silently - the owner is named;
 #   - Revit errors never block: the family is skipped and the error text is
 #     shown in the report.
 #
@@ -160,14 +162,25 @@ class FamilyLoadOptions(DB.IFamilyLoadOptions):
     values (e.g. type values edited in the project). The new parameter gets
     the family default; stored values are written by the project step."""
 
+    called = False      # set when Revit asks - proves the reload reached
+                        # the project's existing family
+
     def OnFamilyFound(self, familyInUse, overwriteParameterValues):
-        overwriteParameterValues.Value = False
+        FamilyLoadOptions.called = True
+        try:
+            overwriteParameterValues.Value = False
+        except Exception:
+            pass
         return True
 
     def OnSharedFamilyFound(self, sharedFamily, familyInUse, source,
                             overwriteParameterValues):
-        source.Value = DB.FamilySource.Project
-        overwriteParameterValues.Value = False
+        FamilyLoadOptions.called = True
+        try:
+            source.Value = DB.FamilySource.Project
+            overwriteParameterValues.Value = False
+        except Exception:
+            pass
         return True
 
 
@@ -593,7 +606,7 @@ def process_family(family, definition, normal_name, emergency_name,
             if not project_has_parameter(family_id, definition.GUID):
                 raise Exception("reloaded, but the placed fixtures still "
                                 "have no parameter - " +
-                                same_name_report(family_id))
+                                same_name_report(family_id, definition.GUID))
         return "updated", notes
     finally:
         family_doc.Close(False)
@@ -601,6 +614,7 @@ def process_family(family, definition, normal_name, emergency_name,
 
 def reload_family(family_doc, load_options):
     """Load the open family into the project. None = OK, else error text."""
+    FamilyLoadOptions.called = False
     catcher = LoadFailureCatcher()
     handler = catcher.handle       # one reference: added and removed
     app.FailuresProcessing += handler
@@ -631,10 +645,13 @@ def reload_family_from_file(family_doc, load_options):
         family_doc.SaveAs(path, options)
     except Exception as error:
         return "could not save temp file: {}".format(error)
+    FamilyLoadOptions.called = False
     loaded = clr.Reference[DB.Family]()
     transaction, collector = start_quiet_transaction(doc, "Reload family")
     try:
-        doc.LoadFamily(path, load_options, loaded)
+        if not doc.LoadFamily(path, load_options, loaded):
+            transaction.RollBack()
+            return "Revit refused to load the file"
         commit_quiet(transaction, collector)
     except Exception as error:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
@@ -707,18 +724,87 @@ def family_label(family):
                                     element_id_value(family.Id))
 
 
-def same_name_report(family_id):
+def owner_of(element_id):
+    try:
+        return DB.WorksharingUtils.GetWorksharingTooltipInfo(
+            doc, element_id).Owner or "?"
+    except Exception:
+        return "?"
+
+
+def borrowed_report(family_id, with_instances=True):
+    """Workshared model: family / types / fixtures borrowed by OTHER users.
+    Revit then keeps the old family without an error. None = all free."""
+    if not doc.IsWorkshared:
+        return None
+    family = doc.GetElement(family_id)
+    if family is None:
+        return None
+    ids = [family.Id] + list(family.GetFamilySymbolIds())
+    if with_instances:
+        key = element_id_value(family_id)
+        ids += [i.Id for i in DB.FilteredElementCollector(doc)
+                .OfClass(DB.FamilyInstance)
+                if i.Symbol is not None
+                and element_id_value(i.Symbol.Family.Id) == key]
+    owners = {}
+    for element_id in ids:
+        try:
+            status = DB.WorksharingUtils.GetCheckoutStatus(doc, element_id)
+        except Exception:
+            continue
+        if status == DB.CheckoutStatus.OwnedByOtherUser:
+            owner = owner_of(element_id)
+            owners[owner] = owners.get(owner, 0) + 1
+    if not owners:
+        return None
+    return "BORROWED by another user: " + ", ".join(
+        "{} ({} element(s))".format(o, n) for o, n in sorted(owners.items())
+    ) + " - ask them to Synchronize with 'Relinquish all', then run again"
+
+
+def project_family_has_parameter(family_id, guid):
+    """Open the PROJECT's copy of the family and look for the parameter:
+    tells whether the family definition or only the fixtures are stuck."""
+    family = doc.GetElement(family_id)
+    if family is None:
+        return None
+    try:
+        family_doc = doc.EditFamily(family)
+    except Exception:
+        return None
+    try:
+        return find_shared_parameter(family_doc.FamilyManager, guid) \
+            is not None
+    finally:
+        family_doc.Close(False)
+
+
+def same_name_report(family_id, guid=None):
     """Explain a reload that did not reach the placed fixtures."""
     family = doc.GetElement(family_id)
     if family is None:
         return "family is gone"
+    facts = []
     twins = [f for f in DB.FilteredElementCollector(doc).OfClass(DB.Family)
              if f.Name == family.Name and f.Id != family.Id]
     if twins:
-        return "another family with the SAME NAME exists: " + ", ".join(
-            family_label(f) for f in twins)
-    return "family {} reloaded without error; Revit kept the placed " \
-           "fixtures' old definition".format(family_label(family))
+        facts.append("another family with the SAME NAME exists: " +
+                     ", ".join(family_label(f) for f in twins))
+    borrowed = borrowed_report(family_id)
+    if borrowed:
+        facts.append(borrowed)
+    facts.append("Revit {} asked to overwrite the project family".format(
+        "WAS" if FamilyLoadOptions.called else "was NOT"))
+    if guid is not None:
+        has = project_family_has_parameter(family_id, guid)
+        if has is True:
+            facts.append("the project's family HAS the parameter - only the "
+                         "placed fixtures are stuck")
+        elif has is False:
+            facts.append("the project's family still has NO parameter - "
+                         "Revit did not take the new version")
+    return "; ".join(facts)
 
 
 def load_parameter(instance, guid):
@@ -1274,6 +1360,11 @@ with forms.ProgressBar(title="Updating families ({value} of {max_value})",
             family = doc.GetElement(family_id)
             if family is None:
                 raise Exception("family no longer in the project")
+            # family / types borrowed by someone else: Revit cannot take
+            # the new version - say who, instead of failing silently
+            borrowed = borrowed_report(family_id, with_instances=False)
+            if borrowed:
+                raise Exception("skipped - " + borrowed)
             status, notes = process_family(
                 family, definition, normal.Name,
                 emergency.Name if emergency else None, load_options,
