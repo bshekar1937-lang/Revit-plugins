@@ -1,6 +1,16 @@
 # -*- coding: utf-8 -*-
 """LC FIX - JAC_EL Load Classification fixer (pyRevit, Revit 2022-2026).
 
+JAC_EL LEVEL - one value per family TYPE (default) or per INSTANCE: chosen
+in step 1 (simple screen) or card 1 (Advanced window), remembered. TYPE:
+every fixture of a family type has the same classification (e.g. all
+lighting fixtures of a type), so JAC_EL is a TYPE parameter - in the
+project and inside the families - and it drives the connector as TYPE.
+'Add parameter' / 'Fix parameter' turns INSTANCE into TYPE: each family
+type gets the value most of its fixtures had (types with mixed values are
+listed in the output window). INSTANCE: each fixture its own value (as
+before).
+
 Very simple, in three steps:
 
   START  Pick the fixture categories. If the parameter
@@ -49,14 +59,15 @@ is listed under its group - click it to list its fixtures. Excel adds a
 JAC_EL DRIVES THE CONNECTOR (Advanced window, top card, button "Make
 JAC_EL drive the connector..."): in every family of the ticked / listed
 fixtures the power connector's Load Classification is linked to the JAC_EL
-family parameter as INSTANCE:
+family parameter at the chosen level (TYPE or INSTANCE):
   RENAME   the connector uses another parameter (e.g. 'Load Classification'
            [TYPE]) and the family has no JAC_EL: that parameter becomes
            JAC_EL (INSTANCE) - the old name disappears;
   LINK     the family already has JAC_EL: the connector is linked to it
            (the old parameter stays, unlinked);
   ADD      the connector has a fixed value: JAC_EL is added and linked;
-  MAKE INSTANCE   JAC_EL drives the connector but as TYPE.
+  MAKE TYPE / MAKE INSTANCE   JAC_EL drives the connector but as the
+           other kind.
 Values: each fixture keeps its JAC_EL value and the connector takes it; an
 empty JAC_EL gets the connector's current value. The plan is shown first
 (families can be unticked); families that cannot be linked (nested
@@ -74,7 +85,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v27 (2026-12-11)"
+LC_FIX_VERSION = u"v28 (2026-12-11)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -142,15 +153,63 @@ DEVICE_CATEGORIES = ("OST_CommunicationDevices", "OST_DataDevices",
 # Status flags
 S_MISSING = u"PARAMETER MISSING"
 S_TYPE = u"PARAMETER IS TYPE"
+S_INST = u"PARAMETER IS INSTANCE"
 S_EMPTY = u"NO CLASSIFICATION"
 S_NONSTD = u"NOT JAC_EL"
 S_MISMATCH = u"CONNECTOR <> PARAMETER"
 S_OK = u"OK"
-STATUS_ORDER = (S_MISSING, S_TYPE, S_EMPTY, S_NONSTD, S_MISMATCH, S_OK)
-STATUS_COLOR = {S_MISSING: "#B91C1C", S_TYPE: "#C2410C", S_EMPTY: "#B91C1C",
-                S_NONSTD: "#7C3AED", S_MISMATCH: "#0369A1", S_OK: "#15803D"}
+STATUS_ORDER = (S_MISSING, S_TYPE, S_INST, S_EMPTY, S_NONSTD, S_MISMATCH,
+                S_OK)
+STATUS_COLOR = {S_MISSING: "#B91C1C", S_TYPE: "#C2410C", S_INST: "#C2410C",
+                S_EMPTY: "#B91C1C", S_NONSTD: "#7C3AED", S_MISMATCH: "#0369A1",
+                S_OK: "#15803D"}
 ANY_PROBLEM = u"Any problem"
 MAX_CHARS = 60
+
+# JAC_EL level: one value per family TYPE (default - e.g. every lighting
+# fixture of a type has the same classification) or per fixture (INSTANCE).
+LEVEL_TYPE = u"Type"
+LEVEL_INSTANCE = u"Instance"
+_LEVEL = [LEVEL_TYPE]
+
+
+def jac_level():
+    """u'Type' or u'Instance': the kind JAC_EL should have."""
+    return _LEVEL[0]
+
+
+def type_level():
+    return _LEVEL[0] == LEVEL_TYPE
+
+
+def wrong_kind():
+    return LEVEL_INSTANCE if type_level() else LEVEL_TYPE
+
+
+def level_word(kind=None):
+    """'TYPE' / 'INSTANCE'."""
+    return (kind or _LEVEL[0]).upper()
+
+
+def load_level():
+    try:
+        value = script.get_config().get_option("jac_level", LEVEL_TYPE)
+    except Exception:
+        value = LEVEL_TYPE
+    _LEVEL[0] = LEVEL_INSTANCE if value == LEVEL_INSTANCE else LEVEL_TYPE
+
+
+def save_level(level):
+    _LEVEL[0] = LEVEL_INSTANCE if level == LEVEL_INSTANCE else LEVEL_TYPE
+    try:
+        config = script.get_config()
+        config.jac_level = _LEVEL[0]
+        script.save_config()
+    except Exception:
+        pass
+
+
+load_level()
 
 POWER_SYSTEM_TYPES = set()
 for _name in ("PowerCircuit", "PowerBalanced", "PowerUnBalanced"):
@@ -872,17 +931,19 @@ def connector_load(element):
 FIX_ALL = u"Need fixing - all  (any of the problems below)"
 FIX_MISSING = u"1. JAC_EL parameter missing  (Fix parameter / Apply adds it)"
 FIX_TYPE = u"2. JAC_EL parameter is TYPE  (Fix parameter / Apply makes it instance)"
+FIX_INST = (u"2. JAC_EL parameter is INSTANCE  (Fix parameter / Apply makes "
+            u"it TYPE - one value per family type)")
 FIX_NOJAC = u"3. JAC_EL value empty or not a JAC_EL classification"
-FIX_LINK = (u"4. Connector NOT driven by JAC_EL [INSTANCE]  (Make JAC_EL "
-            u"drive the connector)")
+FIX_LINK = (u"4. Connector NOT driven by JAC_EL  (Make JAC_EL drive the "
+            u"connector)")
 FIX_OK = u"OK - JAC_EL classification set"
 GROUP_HINTS = {
     u"fix": u"Click a group to list its fixtures. A fixture can be in two "
             u"groups (e.g. TYPE parameter AND empty value), so the numbers "
             u"do not add up to the total.  Group 4 = families already "
             u"checked whose connector does not get its Load Classification "
-            u"from JAC_EL [INSTANCE]: click 'Make JAC_EL drive the "
-            u"connector' (top card).",
+            u"from JAC_EL (TYPE or INSTANCE as chosen in card 1): click "
+            u"'Make JAC_EL drive the connector' (top card).",
     u"all": u"Each NAME is a load classification text found on the "
             u"fixtures (green = JAC_EL name, red = other name). Under it: "
             u"where it is stored and how many fixtures.  [TYPE] = type "
@@ -894,13 +955,15 @@ GROUP_HINTS = {
             u"classification, red = empty or another name. Click one to "
             u"list its fixtures.",
     u"link": u"Which family parameter drives the power connector (what the "
-             u"PANEL uses).  Green [INSTANCE] = each fixture can have its own "
-             u"value.  Orange [TYPE] = one value for the whole family type.  "
-             u"Red 'fixed in the family' = no parameter, change it in the "
+             u"PANEL uses).  [TYPE] = one value for the whole family type, "
+             u"[INSTANCE] = each fixture its own value.  Classification: "
+             u"green = JAC_EL as chosen in card 1 (TYPE or INSTANCE), purple "
+             u"= another parameter that is NOT JAC_EL, orange = the other "
+             u"kind.  Apparent load: green [INSTANCE], orange [TYPE].  Red "
+             u"'fixed in the family' = no parameter, change it in the "
              u"family.  Each fixture is listed twice: classification and "
-             u"apparent load.  Purple = an INSTANCE parameter that is NOT "
-             u"JAC_EL.  'Make JAC_EL drive the connector' (top card) links "
-             u"every family's connector to JAC_EL [INSTANCE].",
+             u"apparent load.  'Make JAC_EL drive the connector' (top card) "
+             u"links every family's connector to JAC_EL.",
     u"fam": u"Is JAC_EL a parameter OF THE FAMILY (opened read only)? Each "
            u"group is followed by its families - click a family to list its "
            u"fixtures, or a group for all of them.  'Only from the project "
@@ -911,13 +974,14 @@ GROUP_HINTS = {
              u"that have it.",
     u"circuit": u"Red = not on a circuit. Click a panel to list its fixtures.",
 }
-FIX_ORDER = (FIX_ALL, FIX_MISSING, FIX_TYPE, FIX_NOJAC, FIX_LINK, FIX_OK)
+FIX_ORDER = (FIX_ALL, FIX_MISSING, FIX_TYPE, FIX_INST, FIX_NOJAC, FIX_LINK,
+             FIX_OK)
 # "FAMILIES with / without JAC_EL" view: is JAC_EL a parameter OF THE FAMILY?
 FAMG_NONE = u"\u2718 Families WITHOUT JAC_EL - the fixtures have NO JAC_EL at all"
 FAMG_PROJECT = (u"\u2718 Families WITHOUT JAC_EL - the fixtures only get it "
                 u"from the project parameter")
-FAMG_TYPE = u"\u25d0 Families with JAC_EL as TYPE"
-FAMG_HAS = u"\u2714 Families WITH JAC_EL  [INSTANCE]"
+FAMG_TYPE = u"\u25cf Families WITH JAC_EL  [TYPE]"
+FAMG_HAS = u"\u25cf Families WITH JAC_EL  [INSTANCE]"
 FAMG_OPEN = u"? Families that could not be opened (in-place / not editable)"
 FAMG_UNCHECKED = u"(families not checked yet)"
 FAMG_ORDER = (FAMG_NONE, FAMG_PROJECT, FAMG_TYPE, FAMG_HAS, FAMG_OPEN,
@@ -929,6 +993,14 @@ FAMG_IN_FAMILY = {FAMG_NONE: u"NO", FAMG_PROJECT: u"NO",
                   FAMG_TYPE: u"YES - TYPE", FAMG_HAS: u"YES - INSTANCE",
                   FAMG_OPEN: u"could not open the family",
                   FAMG_UNCHECKED: u"not checked"}
+
+
+def famg_color(group):
+    """Green: JAC_EL in the family at the chosen level (TYPE / INSTANCE)."""
+    if group in (FAMG_TYPE, FAMG_HAS):
+        good = FAMG_TYPE if type_level() else FAMG_HAS
+        return "#15803D" if group == good else "#B45309"
+    return FAMG_COLORS.get(group, "#64748B")
 
 
 def family_key(item):
@@ -1177,24 +1249,7 @@ class Item(object):
         self.connector = (u", ".join(names) if names else
                           (u"<None>" if self.has_connector
                            else u"(no power connector)"))
-        issues = []
-        if self.param_kind == u"Missing":
-            issues.append(S_MISSING)
-        elif self.param_kind == u"Type":
-            issues.append(S_TYPE)
-        empty_param = self.param_kind != u"Missing" and not self.value
-        empty_connector = self.has_connector and not names
-        if empty_param or empty_connector:
-            issues.append(S_EMPTY)
-        if (self.value and not is_approved_class(self.value)) or \
-                any(not is_approved_class(n) for n in names):
-            issues.append(S_NONSTD)
-        if self.value and names and \
-                self.value.lower() not in [n.lower() for n in names]:
-            issues.append(S_MISMATCH)
-        self.issues = issues or [S_OK]
-        self.status = u" + ".join(self.issues)
-        self.color = STATUS_COLOR[self.issues[0]]
+        self.flag()
         self.type_label = u"{} : {}".format(self.family, self.type_name)
         self.others = item_other_parameters(element)
         self.other_names = set(n for n, _k, _v in self.others)
@@ -1221,19 +1276,6 @@ class Item(object):
             self.load_text = format_va(self.load_va)
             self.load_color = "#15803D"
             self.load_missing = False
-        self.param_label = (u"MISSING" if self.param_kind == u"Missing"
-                            else self.param_kind)
-        self.param_color = {u"Missing": "#B91C1C", u"Type": "#C2410C"}.get(
-            self.param_kind, "#334155")
-        if self.param_kind == u"Missing":
-            self.value_label = u"<no parameter>"
-        elif self.param_kind == u"Type":
-            self.value_label = u"{}  (TYPE)".format(self.value or u"<empty>")
-        else:
-            self.value_label = self.value or u"<empty>"
-        self.value_color = ("#15803D" if self.value and
-                            self.param_kind == u"Instance" and
-                            is_approved_class(self.value) else "#B91C1C")
         values = set()
         if self.value:
             values.add(self.value)
@@ -1244,6 +1286,44 @@ class Item(object):
             u"{} = {}".format(source_label(n, k), v or u"<empty>")
             for n, k, v in self.others) or u"-"
         self.read_links()
+
+    def flag(self):
+        """Status and colours that depend on the chosen level (TYPE or
+        INSTANCE). No Revit call, so a level change only re-flags."""
+        names = self.connector_names
+        missing = self.param_kind == u"Missing"
+        wrong = not missing and self.param_kind != jac_level()
+        issues = []
+        if missing:
+            issues.append(S_MISSING)
+        elif wrong:
+            issues.append(S_TYPE if self.param_kind == u"Type" else S_INST)
+        empty_param = not missing and not self.value
+        empty_connector = self.has_connector and not names
+        if empty_param or empty_connector:
+            issues.append(S_EMPTY)
+        if (self.value and not is_approved_class(self.value)) or \
+                any(not is_approved_class(n) for n in names):
+            issues.append(S_NONSTD)
+        if self.value and names and \
+                self.value.lower() not in [n.lower() for n in names]:
+            issues.append(S_MISMATCH)
+        self.issues = issues or [S_OK]
+        self.status = u" + ".join(self.issues)
+        self.color = STATUS_COLOR[self.issues[0]]
+        self.param_label = u"MISSING" if missing else self.param_kind
+        self.param_color = ("#B91C1C" if missing else
+                            "#C2410C" if wrong else "#334155")
+        if missing:
+            self.value_label = u"<no parameter>"
+        elif wrong:
+            self.value_label = u"{}  ({})".format(self.value or u"<empty>",
+                                                  level_word(self.param_kind))
+        else:
+            self.value_label = self.value or u"<empty>"
+        self.value_color = ("#15803D" if self.value and not missing and
+                            not wrong and is_approved_class(self.value)
+                            else "#B91C1C")
 
     def read_links(self):
         """'Classification from' / 'Apparent load from' columns: the family
@@ -1512,47 +1592,61 @@ def shared_definition(app):
             pass
 
 
-def ensure_instance_parameter(category_names, results):
-    """The JAC_EL parameter as an INSTANCE project parameter on these
-    categories (a TYPE binding is changed to instance)."""
+def ensure_parameter(category_names, results, convert=False):
+    """The JAC_EL project parameter on these categories. A new one is
+    created at the chosen level (TYPE or INSTANCE); an existing one keeps
+    its kind unless convert=True (values are lost then - the callers keep
+    and write them back)."""
     wanted = category_set(category_names)
     app = doc.Application
+    want_type = type_level()
     definition, binding = project_binding()
     if definition is not None:
         is_type = isinstance(binding, DB.TypeBinding)
+        make_type = want_type if convert else is_type
         categories = app.Create.NewCategorySet()
         for category in binding.Categories:
             categories.Insert(category)
         added = [c for c in wanted if not categories.Contains(c)]
         for category in added:
             categories.Insert(category)
-        if not is_type and not added:
-            results.append(u"OK      '{}' is already an instance parameter "
-                           u"on every chosen category".format(definition.Name))
+        if make_type == is_type and not added:
+            results.append(u"OK      '{}' is already a {} parameter on every "
+                           u"chosen category".format(
+                               definition.Name,
+                               u"TYPE" if is_type else u"INSTANCE"))
             return definition.Name
-        new_binding = app.Create.NewInstanceBinding(categories)
+        new_binding = (app.Create.NewTypeBinding(categories) if make_type
+                       else app.Create.NewInstanceBinding(categories))
         if not insert_binding(definition, new_binding, reinsert=True):
             raise Exception(u"could not change the binding of '{}'".format(
                 definition.Name))
-        if is_type:
-            results.append(u"OK      project parameter '{}' changed TYPE -> "
-                           u"INSTANCE".format(definition.Name))
+        if make_type != is_type:
+            results.append(u"OK      project parameter '{}' changed {} -> "
+                           u"{}".format(definition.Name,
+                                        u"TYPE" if is_type else u"INSTANCE",
+                                        u"TYPE" if make_type
+                                        else u"INSTANCE"))
         if added:
             results.append(u"OK      '{}' added to {}".format(
                 definition.Name, u", ".join(c.Name for c in added)))
         return definition.Name
     definition = shared_definition(app)
-    if not insert_binding(definition, app.Create.NewInstanceBinding(wanted)):
+    new_binding = (app.Create.NewTypeBinding(wanted) if want_type
+                   else app.Create.NewInstanceBinding(wanted))
+    if not insert_binding(definition, new_binding):
         raise Exception(u"could not add the project parameter '{}'".format(
             definition.Name))
-    results.append(u"OK      project parameter '{}' created (instance, "
+    results.append(u"OK      project parameter '{}' created ({}, "
                    u"Electrical group) on {}".format(
-                       definition.Name, u", ".join(c.Name for c in wanted)))
+                       definition.Name, u"type" if want_type else u"instance",
+                       u", ".join(c.Name for c in wanted)))
     return definition.Name
 
 
-def convert_family_parameter(family, results):
-    """Type family parameter JAC_EL... -> instance, family loaded back."""
+def convert_family_parameter(family, results, instance=True):
+    """Family parameter JAC_EL... -> instance (or TYPE when instance=False),
+    family loaded back."""
     family_name = family.Name          # family objects go stale on reload
     if family.IsInPlace:
         results.append(u"FAILED  {}: in-place family".format(family_name))
@@ -1569,12 +1663,16 @@ def convert_family_parameter(family, results):
             results.append(u"FAILED  {}: parameter not found in the family"
                            .format(family_name))
             return False
-        if target.IsInstance:
+        if target.IsInstance == instance:
             return False
-        transaction = DB.Transaction(family_doc, u"Make instance")
+        transaction = DB.Transaction(
+            family_doc, u"Make instance" if instance else u"Make type")
         transaction.Start()
         try:
-            manager.MakeInstance(target)
+            if instance:
+                manager.MakeInstance(target)
+            else:
+                manager.MakeType(target)
             transaction.Commit()
         except Exception as error:
             if transaction.HasStarted() and not transaction.HasEnded():
@@ -1583,8 +1681,9 @@ def convert_family_parameter(family, results):
             return False
         param_name = target.Definition.Name
         family_doc.LoadFamily(doc, KeepValuesLoadOptions())
-        results.append(u"OK      {}: '{}' is now an instance parameter"
-                       .format(family_name, param_name))
+        results.append(u"OK      {}: '{}' is now {} parameter".format(
+            family_name, param_name,
+            u"an instance" if instance else u"a TYPE"))
         return True
     finally:
         family_doc.Close(False)
@@ -1600,7 +1699,7 @@ def convert_type_parameters(items, category_names, results):
     definition, binding = project_binding()
     if definition is not None and isinstance(binding, DB.TypeBinding):
         with Txn(u"LC FIX - parameter type -> instance"):
-            ensure_instance_parameter(category_names, results)
+            ensure_parameter(category_names, results, convert=True)
     families = {}
     for item in type_items:
         parameter, kind = jac_parameter(item.element)
@@ -1793,17 +1892,29 @@ def link_text(info, kind):
     if how == u"FIXED":
         return LINK_FIXED, LINK_COLORS[how]
     color = LINK_COLORS[how]
-    if kind == u"class" and how == u"INSTANCE" and \
-            not JAC_PARAM_PATTERN.match(name or u""):
-        color = LINK_NOT_JAC
+    if kind == u"class":
+        color = class_link_color(name, how)
     return (source_label(name, how) + (u"  = formula" if formula else u""),
             color)
 
 
+def class_link_color(name, how):
+    """Classification column: green = JAC_EL at the chosen level, purple =
+    another parameter at the chosen level, orange = the other kind."""
+    if how == u"FIXED":
+        return LINK_COLORS[how]
+    if how == level_word():
+        return LINK_COLORS[u"INSTANCE"] \
+            if JAC_PARAM_PATTERN.match(name or u"") else LINK_NOT_JAC
+    return LINK_COLORS[u"TYPE"]
+
+
 def link_group_color(value):
-    if value.startswith(LINK_CLASS) and u"[INSTANCE]" in value and \
-            not JAC_PARAM_PATTERN.match(value[len(LINK_CLASS):]):
-        return LINK_NOT_JAC
+    if value.startswith(LINK_CLASS):
+        rest = value[len(LINK_CLASS):]
+        for how in (u"INSTANCE", u"TYPE"):
+            if u"[{}]".format(how) in rest:
+                return class_link_color(rest, how)
     for how in (u"INSTANCE", u"TYPE"):
         if u"[{}]".format(how) in value:
             return LINK_COLORS[how]
@@ -1816,11 +1927,11 @@ def link_class_connector(family):
     return link_connector(family, "class")
 
 
-def link_connector(family, kind):
+def link_connector(family, kind, instance=True):
     """Links the family's power connector Load Classification ("class") or
     Apparent Load ("load") to a family parameter (a new INSTANCE one when not
-    linked yet or linked to a TYPE one). Returns ((name, is_instance),
-    reloaded)."""
+    linked yet or linked to a TYPE one). instance=False: a TYPE parameter is
+    fine (a new one is TYPE). Returns ((name, is_instance), reloaded)."""
     built_in_name, base_name = CONNECTOR_KINDS[kind]
     _FAMILY_LINKS.pop(element_id_value(family.Id), None)   # it changes now
     if family.IsInPlace:
@@ -1844,8 +1955,8 @@ def link_connector(family, kind):
             if linked.Formula:
                 raise Exception(u"'{}' is driven by a formula".format(
                     linked.Definition.Name))
-            if linked.IsInstance:
-                return (linked.Definition.Name, True), False
+            if linked.IsInstance or not instance:
+                return (linked.Definition.Name, linked.IsInstance), False
             # Linked to a TYPE parameter -> moved to an instance one below.
         transaction = DB.Transaction(family_doc, u"Link " + base_name)
         transaction.Start()
@@ -1853,13 +1964,16 @@ def link_connector(family, kind):
             if manager.CurrentType is None:
                 manager.NewType(family.Name)
             target = None
-            for name in (base_name, base_name + u" (Instance)",
+            for name in (base_name, base_name + (u" (Instance)" if instance
+                                                 else u" (Type)"),
                          base_name + u" (LC FIX)"):
                 existing = manager.get_Parameter(name)
                 if existing is None:
-                    target = add_family_parameter(manager, name, kind, True)
+                    target = add_family_parameter(manager, name, kind,
+                                                  instance)
                     break
-                if existing.IsInstance and not existing.Formula and \
+                if existing.IsInstance == instance and \
+                        not existing.Formula and \
                         parameter_matches(existing, element_parameter):
                     target = existing
                     break
@@ -1896,7 +2010,7 @@ def link_connector(family, kind):
             raise
         param_name = target.Definition.Name
         family_doc.LoadFamily(doc, KeepValuesLoadOptions())
-        return (param_name, True), True
+        return (param_name, instance), True
     finally:
         family_doc.Close(False)
 
@@ -1921,37 +2035,70 @@ def family_connector_snapshot(family, kind="class"):
     return found
 
 
-def jac_connector_snapshot(family):
-    """[(element id, classification id)] of every placed instance: its
-    JAC_EL value when set (JAC_EL wins), else the connector's value."""
-    invalid = DB.ElementId.InvalidElementId
-    found = []
+def family_instances(family):
     for symbol_id in family.GetFamilySymbolIds():
         for element in DB.FilteredElementCollector(doc).WherePasses(
                 DB.FamilyInstanceFilter(doc, symbol_id)):
-            value = None
-            try:
-                parameter, _kind = jac_parameter(element)
-                if parameter is not None and \
-                        parameter.StorageType == DB.StorageType.ElementId:
-                    value = parameter.AsElementId()
-                    if value is None or value == invalid or \
-                            doc.GetElement(value) is None:
-                        value = None
-                elif parameter is not None:
-                    text = parameter_text(parameter)
-                    item = find_classification(text) if text else None
-                    value = item.Id if item is not None else None
-            except Exception:
+            yield element
+
+
+def instance_jac_value(element):
+    """Classification id of one fixture: its JAC_EL value when set (JAC_EL
+    wins), else the connector's (one value only), else None."""
+    invalid = DB.ElementId.InvalidElementId
+    value = None
+    try:
+        parameter, _kind = jac_parameter(element)
+        if parameter is not None and \
+                parameter.StorageType == DB.StorageType.ElementId:
+            value = parameter.AsElementId()
+            if value is None or value == invalid or \
+                    doc.GetElement(value) is None:
                 value = None
-            if value is None:
-                _has, names = connector_classes(element)
-                if len(names) == 1:
-                    item = find_classification(names[0])
-                    if item is not None:
-                        value = item.Id
-            if value is not None:
-                found.append((element.Id, value))
+        elif parameter is not None:
+            text = parameter_text(parameter)
+            item = find_classification(text) if text else None
+            value = item.Id if item is not None else None
+    except Exception:
+        value = None
+    if value is None:
+        _has, names = connector_classes(element)
+        if len(names) == 1:
+            item = find_classification(names[0])
+            if item is not None:
+                value = item.Id
+    return value
+
+
+def jac_connector_snapshot(family):
+    """[(element id, classification id)] of every placed instance: its
+    JAC_EL value when set (JAC_EL wins), else the connector's value."""
+    found = []
+    for element in family_instances(family):
+        value = instance_jac_value(element)
+        if value is not None:
+            found.append((element.Id, value))
+    return found
+
+
+def jac_type_snapshot(family):
+    """[(family type id, classification id)]: per family type the value most
+    of its placed fixtures have (JAC_EL wins over the connector)."""
+    per_type = {}
+    for element in family_instances(family):
+        value = instance_jac_value(element)
+        if value is None:
+            continue
+        type_id = element.GetTypeId()
+        entry = per_type.setdefault(element_id_value(type_id), [type_id, {}])
+        counts = entry[1]
+        key = element_id_value(value)
+        counts.setdefault(key, [value, 0])[1] += 1
+    found = []
+    for _key, (type_id, counts) in sorted(per_type.items()):
+        best = sorted(counts.items(), key=lambda pair: (-pair[1][1],
+                                                        pair[0]))[0][1][0]
+        found.append((type_id, best))
     return found
 
 
@@ -1965,9 +2112,13 @@ def jac_connector_problem(target):
                                                           target[u"label"]))
     try:
         _definition, binding = project_binding()
-        if isinstance(binding, DB.TypeBinding):
-            return (u"'{}' is a TYPE project parameter - click 'Fix "
-                    u"parameter' first".format(target[u"name"]))
+        if binding is not None and \
+                isinstance(binding, DB.TypeBinding) != type_level():
+            return (u"'{}' is {} project parameter but JAC_EL is set per {} "
+                    u"- click 'Fix parameter' / 'Add parameter' first".format(
+                        target[u"name"],
+                        u"a TYPE" if isinstance(binding, DB.TypeBinding)
+                        else u"an INSTANCE", level_word()))
     except Exception:
         pass
     return u""
@@ -2004,10 +2155,11 @@ def write_parameter(pairs, category_names, results):
     done = 0
     failed = 0
     type_written = set()
+    conflicts = set()
     with Txn(u"LC FIX - JAC_EL parameter"):
         if any(i.param_kind == u"Missing" for i, _c in pairs):
             try:
-                ensure_instance_parameter(category_names, results)
+                ensure_parameter(category_names, results)
                 doc.Regenerate()
             except Exception as error:
                 results.append(u"FAILED  parameter: {}".format(error))
@@ -2015,6 +2167,7 @@ def write_parameter(pairs, category_names, results):
         for _item, classification in pairs:
             class_names[element_id_value(classification.Id)] = (
                 classification.Id, classification.Name)
+        type_values = {}
         for item, classification in pairs:
             class_id, class_name = class_names[
                 element_id_value(classification.Id)]
@@ -2030,6 +2183,15 @@ def write_parameter(pairs, category_names, results):
             if parameter is None or parameter.IsReadOnly:
                 failed += 1
                 continue
+            if kind == u"Type":
+                # one value for the whole family type
+                first = type_values.setdefault(item.type_label, class_name)
+                if first != class_name:
+                    conflicts.add(item.type_label)
+                    continue
+                if item.type_label in type_written:
+                    done += 1
+                    continue
             try:
                 if parameter.StorageType == DB.StorageType.ElementId:
                     set_checked(parameter, class_id)
@@ -2043,9 +2205,15 @@ def write_parameter(pairs, category_names, results):
                 if failed <= 20:
                     results.append(u"FAILED  Id {}: {}".format(item.id, error))
     if type_written:
-        results.append(u"NOTE    written as TYPE parameter (all instances of "
-                       u"the type): {}".format(u", ".join(
-                           sorted(type_written)[:20])))
+        results.append(u"{}written as TYPE parameter (every fixture of the "
+                       u"type): {}".format(
+                           u"OK      " if type_level() else u"NOTE    ",
+                           u", ".join(sorted(type_written)[:20])))
+    if conflicts:
+        results.append(u"FAILED  JAC_EL is one value per family TYPE, but the "
+                       u"fixtures of these types want different values - the "
+                       u"first value was kept: {}".format(u", ".join(
+                           sorted(conflicts)[:20])))
     if failed:
         results.append(u"FAILED  parameter on {} fixture(s) (missing or "
                        u"read-only)".format(failed))
@@ -2113,17 +2281,21 @@ def write_connector(pairs, results, kind="class"):
                     raise Exception(u"family no longer in the model")
                 link = None
                 if target and not jac_problem:
-                    before = jac_connector_snapshot(family)
+                    on_type = type_level()
+                    # per family type (TYPE level) or per fixture
+                    before = (jac_type_snapshot(family) if on_type
+                              else jac_connector_snapshot(family))
                     info = {}
                     try:
-                        text = link_jac(family, jac_definition, info)
-                        link = (info[u"name"], True)
+                        text = link_jac(family, jac_definition, info,
+                                        not on_type)
+                        link = (info[u"name"], not on_type)
                         if info.get(u"reloaded"):
                             keep[key] = before
-                            results.append(u"OK      {}: {} - '{}' "
-                                           u"[INSTANCE] now drives the "
-                                           u"connector".format(
-                                               family_name, text, link[0]))
+                            results.append(u"OK      {}: {} - '{}' [{}] now "
+                                           u"drives the connector".format(
+                                               family_name, text, link[0],
+                                               level_word()))
                     except Exception as error:
                         results.append(u"NOTE    {}: {} cannot drive the "
                                        u"connector ({}) - set through the "
@@ -2133,7 +2305,8 @@ def write_connector(pairs, results, kind="class"):
                                            error))
                 if link is None:
                     before = family_connector_snapshot(family, kind)
-                    link, reloaded = link_connector(family, kind)
+                    link, reloaded = link_connector(
+                        family, kind, kind == "load" or not type_level())
                     if reloaded:
                         keep[key] = before
                         results.append(u"OK      {}: connector {} now on "
@@ -2145,7 +2318,8 @@ def write_connector(pairs, results, kind="class"):
             bar.update_progress(index + 1, len(by_family))
     done = 0
     with Txn(u"LC FIX - connector " + label):
-        # Fixtures of relinked families keep their previous value.
+        # Fixtures of relinked families keep their previous value (ids of
+        # fixtures, or of family types at the TYPE level).
         for key, before in keep.items():
             name = links[key][0]
             for element_id, value in before:
@@ -2177,9 +2351,12 @@ def write_connector(pairs, results, kind="class"):
                     try:
                         set_checked(parameter, raw(typed[0][1]))
                         done += len(typed)
-                        results.append(u"NOTE    {}: set on the TYPE (all "
-                                       u"its instances)".format(
-                                           typed[0][0].type_label))
+                        results.append(
+                            u"WROTE   {}: set on the TYPE (every fixture of "
+                            u"the type)".format(typed[0][0].type_label)
+                            if type_level() else
+                            u"NOTE    {}: set on the TYPE (all its "
+                            u"instances)".format(typed[0][0].type_label))
                     except Exception as error:
                         results.append(u"FAILED  {}: {}".format(
                             typed[0][0].type_label, error))
@@ -2559,14 +2736,26 @@ XAML = u"""
           </Border>
           <Button x:Name="btnFixParam" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}"
                   Margin="0" Content="Fix parameter"
-                  ToolTip="Adds the parameter where it is missing and changes TYPE to INSTANCE - every fixture keeps its value"/>
+                  ToolTip="Adds the parameter where it is missing and makes it the chosen kind (TYPE: each family type gets the value most of its fixtures had; INSTANCE: every fixture keeps its value)"/>
           <Button x:Name="btnLinkJac" DockPanel.Dock="Right" Style="{StaticResource SecondaryButton}"
                   Margin="0,0,8,0"
-                  ToolTip="Every family of the ticked fixtures (all listed ones when none is ticked): the power connector's Load Classification is linked to JAC_EL as an INSTANCE parameter. Each fixture keeps its JAC_EL value and the connector takes it; an empty JAC_EL gets the connector's value. You see the plan first.">
+                  ToolTip="Every family of the ticked fixtures (all listed ones when none is ticked): the power connector's Load Classification is linked to JAC_EL (TYPE or INSTANCE as chosen in card 1). The JAC_EL value wins and the connector takes it; an empty JAC_EL gets the connector's value. You see the plan first.">
             <TextBlock Text="Make JAC_EL drive the connector..."/>
           </Button>
           <StackPanel VerticalAlignment="Center">
             <TextBlock Text="Parameter check" Style="{StaticResource CardTitle}"/>
+            <WrapPanel Margin="0,4,0,0">
+              <TextBlock Text="JAC_EL value per:" Style="{StaticResource Label}" Margin="0,0,10,0"/>
+              <RadioButton x:Name="rbLvlType" GroupName="jacLevel" VerticalAlignment="Center" Margin="0,0,16,0"
+                           FontWeight="SemiBold"
+                           ToolTip="One value for the whole family type (e.g. all lighting fixtures of a type) - JAC_EL is a TYPE parameter and drives the connector as TYPE">
+                <TextBlock Text="Family TYPE (one value per type)"/>
+              </RadioButton>
+              <RadioButton x:Name="rbLvlInst" GroupName="jacLevel" VerticalAlignment="Center"
+                           ToolTip="Each fixture its own value - JAC_EL is an INSTANCE parameter">
+                <TextBlock Text="INSTANCE (each fixture its own value)"/>
+              </RadioButton>
+            </WrapPanel>
             <TextBlock x:Name="txtParam" TextWrapping="Wrap" Margin="0,2,0,0"/>
           </StackPanel>
         </DockPanel>
@@ -2763,7 +2952,7 @@ XAML = u"""
                              Foreground="#334155"/>
                   <Button x:Name="btnPvJac" Style="{StaticResource MiniButton}" HorizontalAlignment="Left"
                           Margin="0,4,0,0" Visibility="Collapsed"
-                          ToolTip="This fixture's family: the parameter that drives the power connector's Load Classification becomes JAC_EL [INSTANCE] (renamed, or JAC_EL linked / added). JAC_EL and the connector then always show the same value. Every fixture keeps its JAC_EL value; an empty JAC_EL gets the connector's value. You see the plan first.">
+                          ToolTip="This fixture's family: the parameter that drives the power connector's Load Classification becomes JAC_EL (TYPE or INSTANCE as chosen in card 1; renamed, or JAC_EL linked / added). JAC_EL and the connector then always show the same value. You see the plan first.">
                     <TextBlock Text="Make JAC_EL drive this family's connector..."/>
                   </Button>
                 </StackPanel>
@@ -2909,7 +3098,7 @@ XAML = u"""
           <Button x:Name="btnNewClass" Style="{StaticResource SecondaryButton}" Content="New..."/>
           <CheckBox x:Name="chkConn" IsChecked="True" VerticalAlignment="Center" Margin="0,0,18,0"
                     Content="also the Revit connector"
-                    ToolTip="Writes the same classification to the power connector's Load Classification THROUGH JAC_EL: the family parameter that drives the connector becomes JAC_EL [INSTANCE] (renamed, or JAC_EL linked / added) and the family is reloaded - every fixture keeps its values"/>
+                    ToolTip="Writes the same classification to the power connector's Load Classification THROUGH JAC_EL: the family parameter that drives the connector becomes JAC_EL (TYPE or INSTANCE as chosen in card 1; renamed, or JAC_EL linked / added) and the family is reloaded"/>
           <Border Width="1" Background="#E2E8F0" Margin="0,2,18,2"/>
           <CheckBox x:Name="chkLoad" IsChecked="False" VerticalAlignment="Center" Margin="0,0,6,0"/>
           <TextBlock Text="Apparent load" Style="{StaticResource Label}"/>
@@ -3145,18 +3334,22 @@ class PreviewWindow(forms.WPFWindow):
                          u"are NOT moved".format(placed))
         self.txtSummary.Text = u"\n".join(lines)
         need = sum(1 for item, name, _l in entries
-                   if name is not None and item.param_kind != u"Instance")
+                   if name is not None and item.param_kind != jac_level())
         if need:
             lines.insert(0, u"{:>5} fixture(s) get the parameter first (added "
-                            u"/ made INSTANCE)".format(need))
+                            u"/ made {})".format(need, level_word()))
             self.txtSummary.Text = u"\n".join(lines)
         self.txtNote.Text = (u"Nothing is changed until you click Apply. "
-                             u"Connector: families whose connector is not "
+                             u"{}Connector: families whose connector is not "
                              u"driven by JAC_EL yet are opened - the "
                              u"parameter that drives it becomes JAC_EL "
-                             u"[INSTANCE] (renamed, or JAC_EL linked / "
-                             u"added) - and loaded back. Every fixture keeps "
-                             u"its other values.")
+                             u"[{}] (renamed, or JAC_EL linked / added) - and "
+                             u"loaded back. Every fixture keeps its other "
+                             u"values.".format(
+                                 u"JAC_EL is ONE value per family TYPE: it "
+                                 u"changes every fixture of the type, also "
+                                 u"those not listed. " if type_level()
+                                 else u"", level_word()))
         self.rows = rows
         self.filters = HeaderFilter(self.list, lambda: self.rows,
                                     self.show_rows)
@@ -3989,6 +4182,9 @@ class FixWindow(forms.WPFWindow):
         self.list.MouseDoubleClick += self.on_zoom
         self.btnFixParam.Click += self.on_fix_param
         self.btnLinkJac.Click += self.on_link_jac
+        (self.rbLvlType if type_level() else self.rbLvlInst).IsChecked = True
+        self.rbLvlType.Checked += self.on_level
+        self.rbLvlInst.Checked += self.on_level
         self.btnNewClass.Click += self.on_new_class
         self.btnApply.Click += self.on_apply
         self.rbAll.Checked += self.on_mode
@@ -4181,10 +4377,11 @@ class FixWindow(forms.WPFWindow):
 
     # ---- parameter state -------------------------------------------------------
     def fill_param_state(self):
+        level = level_word()
         missing = set(i.type_label for i in self.filtered
                       if i.param_kind == u"Missing")
         typed = set(i.type_label for i in self.filtered
-                    if i.param_kind == u"Type")
+                    if i.param_kind == wrong_kind())
         drives = [jac_drives(i) for i in self.filtered if i.has_connector]
         old = drives.count(False)
         self.btnLinkJac.Visibility = (
@@ -4192,19 +4389,23 @@ class FixWindow(forms.WPFWindow):
             else System.Windows.Visibility.Collapsed)
         if old:
             note = (u"\nConnector: {} fixture(s) do NOT get their Load "
-                    u"Classification from JAC_EL [INSTANCE] - click 'Make "
-                    u"JAC_EL drive the connector'.".format(old))
+                    u"Classification from JAC_EL [{}] - click 'Make JAC_EL "
+                    u"drive the connector'.".format(old, level))
         elif drives.count(None):
             note = (u"\nConnector: not checked yet for {} fixture(s) - 'Make "
                     u"JAC_EL drive the connector' checks the families and "
-                    u"links the connector to JAC_EL [INSTANCE].".format(
-                        drives.count(None)))
+                    u"links the connector to JAC_EL [{}].".format(
+                        drives.count(None), level))
         else:
             note = u""
         if not missing and not typed:
-            self.txtParam.Text = (u"OK - '{}' is an INSTANCE parameter "
-                                  u"on every listed fixture.".format(
-                                      self.param_name()) + note)
+            self.txtParam.Text = (u"OK - '{}' is {} parameter on every "
+                                  u"listed fixture{}.".format(
+                                      self.param_name(),
+                                      u"a TYPE" if type_level()
+                                      else u"an INSTANCE",
+                                      u" (one value per family type)"
+                                      if type_level() else u"") + note)
             self.paramBox.Background = brush("#FFFBEB" if old else "#ECFDF5")
             self.paramBox.BorderBrush = brush("#D97706" if old else "#16A34A")
             self.btnFixParam.Visibility = System.Windows.Visibility.Collapsed
@@ -4214,14 +4415,22 @@ class FixWindow(forms.WPFWindow):
                 parts.append(u"{} family type(s) do NOT have it".format(
                     len(missing)))
             if typed:
-                parts.append(u"{} family type(s) have it as a TYPE parameter "
-                             u"(one value for the whole type)".format(
-                                 len(typed)))
+                parts.append(u"{} family type(s) have it as {}".format(
+                    len(typed),
+                    u"an INSTANCE parameter (each fixture its own value)"
+                    if type_level() else
+                    u"a TYPE parameter (one value for the whole type)"))
+            if type_level():
+                how = (u"it is added as a TYPE parameter and INSTANCE becomes "
+                       u"TYPE - each family type gets the value most of its "
+                       u"fixtures have")
+            else:
+                how = (u"it is added as an INSTANCE parameter and TYPE "
+                       u"becomes INSTANCE - every fixture keeps its value")
             self.txtParam.Text = (
                 u"'{}' is not ready on the listed fixtures:   {}.   Click "
-                u"'Fix parameter': it is added as an INSTANCE parameter and "
-                u"TYPE becomes INSTANCE - every fixture keeps its value."
-                .format(self.param_name(), u"   |   ".join(parts)) + note)
+                u"'Fix parameter': {}.".format(
+                    self.param_name(), u"   |   ".join(parts), how) + note)
             self.paramBox.Background = brush("#FEF2F2")
             self.paramBox.BorderBrush = brush("#DC2626")
             self.btnFixParam.Visibility = System.Windows.Visibility.Visible
@@ -4234,10 +4443,27 @@ class FixWindow(forms.WPFWindow):
     @safe
     def on_fix_param(self, sender, args):
         def work(active_uidoc):
-            need = [i for i in self.filtered if i.param_kind != u"Instance"]
+            need = [i for i in self.filtered if i.param_kind != jac_level()]
             results = fix_parameter(need, item_categories(need))
             self.finish(u"Parameter", u"Parameter fixed.", results)
         self.run_in_revit(work, u"Fixing the parameter...")
+
+    @safe
+    def on_level(self, sender, args):
+        """JAC_EL per family TYPE or per INSTANCE (remembered)."""
+        level = LEVEL_TYPE if self.rbLvlType.IsChecked == True \
+            else LEVEL_INSTANCE
+        if level == jac_level():
+            return
+        save_level(level)
+        for item in self.items:
+            item.flag()
+            item.read_links()
+        self.refresh()
+        self.status(u"JAC_EL is now set per {} - fixtures that have it as {} "
+                    u"are listed under 'Need fixing' (group 2).".format(
+                        u"family TYPE" if type_level() else u"INSTANCE",
+                        level_word(wrong_kind())))
 
     # ---- filtering ------------------------------------------------------------
     @safe
@@ -4346,8 +4572,8 @@ class FixWindow(forms.WPFWindow):
                     if self.rbLink.IsChecked == True \
                     else ("#B91C1C" if bad else "#15803D")
                 if fam_mode:
-                    color = FAMG_COLORS.get(
-                        self.fam_parent.get(value, value), "#64748B")
+                    color = famg_color(
+                        self.fam_parent.get(value, value))
                     if value in fam_count:
                         note = u"{} - click one below to list its " \
                                u"fixtures".format(
@@ -4394,8 +4620,9 @@ class FixWindow(forms.WPFWindow):
             keys = []
             if item.param_kind == u"Missing":
                 keys.append(FIX_MISSING)
-            elif item.param_kind == u"Type":
-                keys.append(FIX_TYPE)
+            elif item.param_kind != jac_level():
+                keys.append(FIX_TYPE if item.param_kind == u"Type"
+                            else FIX_INST)
             if not item.value or not is_approved_class(item.value):
                 keys.append(FIX_NOJAC)
             if jac_drives(item) is False:
@@ -4611,7 +4838,7 @@ class FixWindow(forms.WPFWindow):
             def work(active_uidoc):
                 results = []
                 summary = []
-                need = [i for i in items if i.param_kind != u"Instance"]
+                need = [i for i in items if i.param_kind != jac_level()]
                 if set_class and need:
                     # Final fix in one go: add the parameter where missing and
                     # make TYPE parameters INSTANCE, then write the value.
@@ -4852,12 +5079,19 @@ class FixWindow(forms.WPFWindow):
             families_text(len(families))))
 
     def jac_is_type_binding(self):
+        """True (and a message) when the project parameter is not the chosen
+        kind (TYPE / INSTANCE)."""
         _definition, binding = project_binding()
-        if isinstance(binding, DB.TypeBinding):
-            forms.alert(u"'{}' is a TYPE project parameter. Click 'Fix "
-                        u"parameter' first (it becomes INSTANCE, values are "
-                        u"kept), then run this again.".format(
-                            self.param_name()), title=TITLE)
+        if binding is None:
+            return False
+        is_type = isinstance(binding, DB.TypeBinding)
+        if is_type != type_level():
+            forms.alert(u"'{}' is {} project parameter but JAC_EL is set per "
+                        u"{} (card 1). Click 'Fix parameter' first (values "
+                        u"are kept), then run this again.".format(
+                            self.param_name(),
+                            u"a TYPE" if is_type else u"an INSTANCE",
+                            level_word()), title=TITLE)
             return True
         return False
 
@@ -4914,7 +5148,8 @@ class FixWindow(forms.WPFWindow):
             plans.append(fill_plan_values(plan))
         for item in self.items:
             item.read_links()
-        order = (L_RENAME, L_LINK, L_ADD, L_INSTANCE, L_COPY, L_SKIP, L_OK)
+        order = (L_RENAME, L_LINK, L_ADD, L_INSTANCE, L_TYPE, L_COPY, L_SKIP,
+                 L_OK)
         plans.sort(key=lambda p: (order.index(p.action),
                                   natural_key(p.family_name)))
         todo = [p for p in plans if p.action not in (L_OK, L_SKIP)]
@@ -4930,8 +5165,8 @@ class FixWindow(forms.WPFWindow):
         if not todo:
             self.refresh()
             self.status(u"Nothing to change: {} already OK (JAC_EL "
-                        u"[INSTANCE]){} - see the output window.".format(
-                            families_text(ok),
+                        u"[{}]){} - see the output window.".format(
+                            families_text(ok), level_word(),
                             u", the others cannot be linked" if ok < len(plans)
                             else u""))
             return
@@ -5270,9 +5505,9 @@ class FixWindow(forms.WPFWindow):
             else System.Windows.Visibility.Visible)
         note = u""
         if drives is False:
-            note = (u"\nThe connector is NOT driven by JAC_EL [INSTANCE] - "
-                    u"click the button below: that parameter becomes "
-                    u"JAC_EL.")
+            note = (u"\nThe connector is NOT driven by JAC_EL [{}] - click "
+                    u"the button below: that parameter becomes "
+                    u"JAC_EL.".format(level_word()))
         self.txtPvLinks.Text = (
             u"PANEL uses:  {}\n   classification from  {}\n"
             u"   apparent load {}  from  {}\n"
@@ -5824,13 +6059,172 @@ def item_categories(items):
     return sorted(set(n for n in (bic_name(i.element) for i in items) if n))
 
 
+def type_majority(items):
+    """{type id: (value, {value: count})}: per family type the value most of
+    its fixtures show now (JAC_EL, else the connector's)."""
+    counts = {}
+    for item in items:
+        value = item.value
+        if not value and len(item.connector_names) == 1:
+            value = item.connector_names[0]
+        if not value:
+            continue
+        counts.setdefault(item.type_id, {})
+        counts[item.type_id][value] = counts[item.type_id].get(value, 0) + 1
+    found = {}
+    for type_id, per in counts.items():
+        found[type_id] = (sorted(per.items(), key=lambda pair: (
+            -pair[1], natural_key(pair[0])))[0][0], per)
+    return found
+
+
+def mixed_text(per):
+    return u", ".join(u"{} ({})".format(value, count) for value, count in
+                      sorted(per.items(), key=lambda pair: (
+                          -pair[1], natural_key(pair[0]))))
+
+
+def model_jac_by_type():
+    """Read BEFORE the project parameter becomes TYPE: per family type the
+    JAC_EL instance values of ALL its placed fixtures (every category, also
+    fixtures not listed), so no value is lost. {type id: (value, counts,
+    type ElementId, label)}"""
+    counts = {}
+    symbols = {}
+    labels = {}
+    collector = DB.FilteredElementCollector(doc).OfClass(DB.FamilyInstance)
+    for element in collector:
+        try:
+            value = parameter_text(find_jac(element))
+            if not value:
+                continue
+            symbol = element.Symbol
+            key = element_id_value(symbol.Id)
+            per = counts.setdefault(key, {})
+            per[value] = per.get(value, 0) + 1
+            if key not in symbols:
+                symbols[key] = symbol.Id
+                labels[key] = u"{} : {}".format(
+                    symbol.Family.Name, symbol.get_Parameter(
+                        DB.BuiltInParameter.SYMBOL_NAME_PARAM).AsString()
+                    or u"")
+        except Exception:
+            continue
+    found = {}
+    for key, per in counts.items():
+        best = sorted(per.items(), key=lambda pair: (
+            -pair[1], natural_key(pair[0])))[0][0]
+        found[key] = (best, per, symbols[key], labels[key])
+    return found
+
+
+def write_type_values(majority, symbols, labels, results, optional=()):
+    """Each family type's value -> its JAC_EL TYPE parameter. Types in
+    optional (fixtures not listed) are skipped quietly when they have no
+    JAC_EL TYPE parameter."""
+    done = 0
+    with Txn(u"LC FIX - JAC_EL type values"):
+        for type_id, (value, per) in sorted(
+                majority.items(),
+                key=lambda pair: natural_key(labels.get(pair[0], u""))):
+            label = labels.get(type_id, u"?")
+            try:
+                symbol = doc.GetElement(symbols[type_id])
+                parameter = find_jac(symbol) if symbol is not None else None
+                if parameter is None and type_id in optional:
+                    continue
+                if parameter is None:
+                    raise Exception(u"no JAC_EL TYPE parameter")
+                if parameter.IsReadOnly:
+                    raise Exception(u"JAC_EL is read-only (formula?)")
+                if parameter.StorageType == DB.StorageType.ElementId:
+                    item = find_classification(value)
+                    if item is None:
+                        raise Exception(u"no load classification named "
+                                        u"'{}'".format(value))
+                    set_checked(parameter, item.Id)
+                else:
+                    set_checked(parameter, value)
+                done += 1
+                if len(per) > 1:
+                    results.append(u"NOTE    {}: its fixtures had different "
+                                   u"values ({}) - the type gets '{}'".format(
+                                       label, mixed_text(per), value))
+            except Exception as error:
+                results.append(u"FAILED  {}: {}".format(label, error))
+    results.append(u"OK      {} family type(s): JAC_EL is now one TYPE value "
+                   u"per type".format(done))
+    return done
+
+
+def fix_parameter_type(items, category_names):
+    """JAC_EL as a TYPE parameter on every fixture: the project parameter
+    becomes TYPE, families that have JAC_EL as instance are changed to TYPE,
+    and each family type gets the value most of its fixtures had."""
+    results = []
+    majority = type_majority(items)
+    labels = {}
+    symbols = {}
+    for item in items:
+        labels[item.type_id] = item.type_label
+        try:
+            symbols[item.type_id] = item.element.GetTypeId()
+        except Exception:
+            pass
+    optional = set()
+    _definition, binding = project_binding()
+    if binding is not None and not isinstance(binding, DB.TypeBinding):
+        # The project parameter changes for EVERY fixture: keep the values
+        # of the fixtures that are not listed too.
+        for key, (value, per, symbol_id, label) in \
+                model_jac_by_type().items():
+            if key not in majority:
+                majority[key] = (value, per)
+                symbols[key] = symbol_id
+                labels[key] = label
+                optional.add(key)
+    with Txn(u"LC FIX - parameter"):
+        ensure_parameter(category_names, results, convert=True)
+    families = {}
+    for item in items:
+        try:
+            item.read()
+            if item.param_kind == LEVEL_INSTANCE:
+                # the family itself has JAC_EL as an instance parameter
+                family = item.element.Symbol.Family
+                families[element_id_value(family.Id)] = (family.Id,
+                                                         family.Name)
+        except Exception:
+            pass
+    with progress_bar(TITLE + u" - converting families...") as bar:
+        for index, (family_id, family_name) in enumerate(families.values()):
+            try:
+                family = doc.GetElement(family_id)
+                if family is None:
+                    raise Exception(u"family no longer in the model")
+                convert_family_parameter(family, results, instance=False)
+            except Exception as error:
+                results.append(u"FAILED  {}: {}".format(family_name, error))
+            bar.update_progress(index + 1, len(families))
+    write_type_values(majority, symbols, labels, results, optional)
+    for item in items:
+        try:
+            item.read()
+        except Exception:
+            pass
+    return results
+
+
 def fix_parameter(items, category_names):
-    """Parameter as INSTANCE on every fixture; values are kept."""
+    """Parameter at the chosen level (TYPE or INSTANCE) on every fixture;
+    values are kept."""
+    if type_level():
+        return fix_parameter_type(items, category_names)
     results = []
     typed = [i for i in items if i.param_kind == u"Type"]
     snapshot = [(i.element_id, i.value) for i in typed if i.value]
     with Txn(u"LC FIX - parameter"):
-        ensure_instance_parameter(category_names, results)
+        ensure_parameter(category_names, results, convert=True)
     for item in typed:
         item.read()
     still = [i for i in typed if i.param_kind == u"Type"]
@@ -5850,12 +6244,13 @@ def fix_parameter(items, category_names):
 # =============================================================================
 L_OK = u"OK"
 L_INSTANCE = u"MAKE INSTANCE"
+L_TYPE = u"MAKE TYPE"
 L_LINK = u"LINK"
 L_RENAME = u"RENAME"
 L_ADD = u"ADD"
 L_COPY = u"COPY"
 L_SKIP = u"SKIP"
-LINK_ACTIONS = (L_RENAME, L_LINK, L_ADD, L_INSTANCE)   # families edited
+LINK_ACTIONS = (L_RENAME, L_LINK, L_ADD, L_INSTANCE, L_TYPE)   # families edited
 OLD_SUFFIX = u" (LC FIX old)"
 
 
@@ -5921,9 +6316,10 @@ def is_load_class_key(key):
 
 
 def jac_drives(item):
-    """True: the connector's Load Classification comes from JAC_EL
-    [INSTANCE]; False: from another parameter, a TYPE one or a fixed value;
-    None: not known (family not checked, no power connector)."""
+    """True: the connector's Load Classification comes from JAC_EL at the
+    chosen level (TYPE / INSTANCE); False: from another parameter, the other
+    kind or a fixed value; None: not known (family not checked, no power
+    connector)."""
     if not item.has_connector:
         return None
     info = _FAMILY_LINKS.get(item.family_id)
@@ -5932,7 +6328,7 @@ def jac_drives(item):
         return None
     name, how, _formula = link
     return bool(name and JAC_PARAM_PATTERN.match(name)) and \
-        how == u"INSTANCE"
+        how == level_word()
 
 
 def jac_target():
@@ -6003,15 +6399,17 @@ class FamilyPlan(object):
 
     @property
     def what(self):
+        level = level_word()
         return {
             L_RENAME: u"connector uses {} -> renamed to JAC_EL "
-                      u"[INSTANCE]".format(self.uses),
+                      u"[{}]".format(self.uses, level),
             L_LINK: u"connector uses {} -> linked to the family's "
-                    u"'{}' [INSTANCE]".format(self.uses, self.jac),
-            L_ADD: u"connector uses {} -> JAC_EL [INSTANCE] added and "
-                   u"linked".format(self.uses),
+                    u"'{}' [{}]".format(self.uses, self.jac, level),
+            L_ADD: u"connector uses {} -> JAC_EL [{}] added and "
+                   u"linked".format(self.uses, level),
             L_INSTANCE: u"connector uses JAC_EL [TYPE] -> made INSTANCE",
-            L_OK: u"connector already uses JAC_EL [INSTANCE]",
+            L_TYPE: u"connector uses JAC_EL [INSTANCE] -> made TYPE",
+            L_OK: u"connector already uses JAC_EL [{}]".format(level),
             L_COPY: u"cannot link ({}) - empty JAC_EL filled from the "
                     u"connector".format(self.reason),
             L_SKIP: u"cannot link: {}".format(self.reason),
@@ -6056,8 +6454,10 @@ def decide_plan(plan, info, target):
     elif link[0] and JAC_PARAM_PATTERN.match(link[0]):
         if link[2]:
             plan.reason = u"'{}' is driven by a formula".format(link[0])
+        elif link[1] == level_word():
+            plan.action = L_OK
         else:
-            plan.action = L_OK if link[1] == u"INSTANCE" else L_INSTANCE
+            plan.action = L_TYPE if type_level() else L_INSTANCE
     elif plan.jac:
         found = params[plan.jac]
         if not is_load_class_key(found[u"key"]):
@@ -6109,7 +6509,7 @@ def fill_plan_values(plan):
         rows = plan.everyone
     elif plan.action in (L_SKIP, L_COPY):
         rows = [i for i in plan.members
-                if not i.value and i.param_kind != u"Type"]
+                if not i.value and i.param_kind != wrong_kind()]
     else:
         rows = []
     plan.values = []
@@ -6158,32 +6558,41 @@ def plan_table(plans):
 
 def plan_question(plans, target):
     name = target[u"name"]
+    level = level_word()
     texts = {
         L_RENAME: u"the parameter that drives the connector becomes '{}' "
-                  u"(INSTANCE). Its OLD NAME DISAPPEARS - schedules, tags "
-                  u"and filters that use it show blank until you switch them "
-                  u"to '{}'.".format(name, name),
-        L_LINK: u"the connector is linked to the family's own '{}' "
-                u"(INSTANCE). The old parameter no longer drives the "
-                u"connector (it is removed when nothing else uses "
-                u"it).".format(name),
-        L_ADD: u"'{}' (INSTANCE) is added to the family and drives the "
-               u"connector.".format(name),
+                  u"({}). Its OLD NAME DISAPPEARS - schedules, tags and "
+                  u"filters that use it show blank until you switch them to "
+                  u"'{}'.".format(name, level, name),
+        L_LINK: u"the connector is linked to the family's own '{}' ({}). "
+                u"The old parameter no longer drives the connector (it is "
+                u"removed when nothing else uses it).".format(name, level),
+        L_ADD: u"'{}' ({}) is added to the family and drives the "
+               u"connector.".format(name, level),
         L_INSTANCE: u"'{}' already drives the connector but as TYPE - it "
                     u"becomes INSTANCE.".format(name),
+        L_TYPE: u"'{}' already drives the connector but as INSTANCE - it "
+                u"becomes TYPE (one value per family type).".format(name),
         L_COPY: u"the connector cannot be linked (see the output window) - "
                 u"only empty '{}' values are filled from the "
                 u"connector.".format(name),
     }
     lines = []
-    for action in (L_RENAME, L_LINK, L_ADD, L_INSTANCE, L_COPY):
+    for action in (L_RENAME, L_LINK, L_ADD, L_INSTANCE, L_TYPE, L_COPY):
         count = sum(1 for p in plans if p.action == action)
         if count:
             lines.append(u"{} {}: {}".format(action, families_text(count),
                                              texts[action]))
-    lines.append(u"Values: each fixture keeps its {} value and the connector "
-                 u"takes it. An empty {} gets the connector's current "
-                 u"value.".format(name, name))
+    if type_level():
+        lines.append(u"Values: ONE value per family TYPE - the {} value most "
+                     u"of its fixtures have (an empty {} counts the "
+                     u"connector's value); the connector takes it. Types with "
+                     u"mixed values are listed in the output "
+                     u"window.".format(name, name))
+    else:
+        lines.append(u"Values: each fixture keeps its {} value and the "
+                     u"connector takes it. An empty {} gets the connector's "
+                     u"current value.".format(name, name))
     changes = sum(p.panel_changes for p in plans)
     if changes:
         lines.append(u"{} fixture(s): the connector changes to the JAC_EL "
@@ -6249,9 +6658,10 @@ def seed_empty(manager, target, source, fixed):
             pass
 
 
-def rename_to_jac(family_doc, manager, old, definition):
-    """The old parameter becomes JAC_EL (INSTANCE) - labels, formulas and
-    the connector link stay. None when Revit refuses (nothing changed)."""
+def rename_to_jac(family_doc, manager, old, definition, instance=True):
+    """The old parameter becomes JAC_EL (INSTANCE, or TYPE) - labels,
+    formulas and the connector link stay. None when Revit refuses (nothing
+    changed)."""
     sub = DB.SubTransaction(family_doc)
     sub.Start()
     try:
@@ -6263,7 +6673,7 @@ def rename_to_jac(family_doc, manager, old, definition):
                 old, free_name(manager, old.Definition.Name + OLD_SUFFIX),
                 electrical_group(), old.IsInstance)
         jac = manager.ReplaceParameter(current, definition,
-                                       electrical_group(), True)
+                                       electrical_group(), instance)
         sub.Commit()
         return jac
     except Exception:
@@ -6317,13 +6727,15 @@ def remove_unused(manager, parameters, element_parameter):
     return removed
 
 
-def link_jac(family, definition, info=None):
-    """Opens the family and makes JAC_EL [INSTANCE] drive the power
-    connector's Load Classification, then loads the family back. Returns
-    what was done; raises when it cannot. definition: the JAC_EL shared
-    definition, or a function that returns it (only called when the family
-    has no JAC_EL). info (dict): gets 'name' (JAC_EL in the family) and
-    'reloaded'."""
+def link_jac(family, definition, info=None, instance=None):
+    """Opens the family and makes JAC_EL drive the power connector's Load
+    Classification - as INSTANCE, or TYPE (instance=False; None = the chosen
+    level) - then loads the family back. Returns what was done; raises when
+    it cannot. definition: the JAC_EL shared definition, or a function that
+    returns it (only called when the family has no JAC_EL). info (dict):
+    gets 'name' (JAC_EL in the family) and 'reloaded'."""
+    if instance is None:
+        instance = not type_level()
     if family.IsInPlace:
         raise Exception(u"in-place family")
     if not family.IsEditable:
@@ -6359,14 +6771,14 @@ def link_jac(family, definition, info=None):
                 if linked is not None and not linked.Formula and \
                         parameter_matches(linked, element_parameter):
                     jac = rename_to_jac(family_doc, manager, linked,
-                                        definition)
+                                        definition, instance)
                     if jac is not None:
                         renamed = True
                         done.append(u"'{}' renamed to '{}'".format(
                             old_name, jac.Definition.Name))
                 if jac is None:
                     jac = manager.AddParameter(definition, electrical_group(),
-                                               True)
+                                               instance)
                     done.append(u"'{}' added".format(jac.Definition.Name))
             name = jac.Definition.Name
             if info is not None:
@@ -6376,9 +6788,13 @@ def link_jac(family, definition, info=None):
             if not parameter_matches(jac, element_parameter):
                 raise Exception(u"'{}' in the family is not a Load "
                                 u"Classification parameter".format(name))
-            if not jac.IsInstance:
-                manager.MakeInstance(jac)
-                done.append(u"'{}' made INSTANCE".format(name))
+            if jac.IsInstance != instance:
+                if instance:
+                    manager.MakeInstance(jac)
+                else:
+                    manager.MakeType(jac)
+                done.append(u"'{}' made {}".format(
+                    name, u"INSTANCE" if instance else u"TYPE"))
             now = manager.GetAssociatedFamilyParameter(element_parameter)
             if now is None or now.Definition.Name != name:
                 # (the old parameter object is gone after a rename)
@@ -6424,6 +6840,36 @@ def link_jac(family, definition, info=None):
         family_doc.Close(False)
 
 
+def type_pairs(pairs, results):
+    """TYPE level: one (item, value) per family type - the value most of its
+    fixtures want. Types with mixed values are noted."""
+    groups = {}
+    order = []
+    for item, value in pairs:
+        if item.type_id not in groups:
+            order.append(item.type_id)
+        groups.setdefault(item.type_id, []).append((item, value))
+    found = []
+    for type_id in order:
+        members = groups[type_id]
+        per = {}
+        names = {}
+        for _item, value in members:
+            key = value.strip().lower()
+            names.setdefault(key, value)
+            per[key] = per.get(key, 0) + 1
+        best = sorted(per.items(), key=lambda pair: (-pair[1], pair[0]))[0][0]
+        if len(per) > 1:
+            results.append(u"NOTE    {}: its fixtures had different values "
+                           u"({}) - the type gets '{}'".format(
+                               members[0][0].type_label,
+                               mixed_text(dict((names[k], n)
+                                               for k, n in per.items())),
+                               names[best]))
+        found.append((members[0][0], names[best]))
+    return found
+
+
 def write_jac_values(pairs, results):
     """[(item, classification name)] -> the JAC_EL INSTANCE parameter (and
     so the connector, where JAC_EL drives it)."""
@@ -6432,6 +6878,8 @@ def write_jac_values(pairs, results):
             ElectricalLoadClassification):
         lookup.setdefault(classification.Name.strip().lower(),
                           classification.Id)
+    if type_level():
+        pairs = type_pairs(pairs, results)
     done = 0
     failed = 0
     with Txn(u"LC FIX - JAC_EL values"):
@@ -6444,8 +6892,9 @@ def write_jac_values(pairs, results):
                 parameter, kind = jac_parameter(element)
                 if parameter is None:
                     raise Exception(u"no JAC_EL parameter")
-                if kind != u"Instance":
-                    raise Exception(u"JAC_EL is a TYPE parameter")
+                if kind != jac_level():
+                    raise Exception(u"JAC_EL is {} parameter".format(
+                        u"a TYPE" if kind == u"Type" else u"an INSTANCE"))
                 if parameter.IsReadOnly:
                     raise Exception(u"JAC_EL is read-only")
                 if parameter.StorageType == DB.StorageType.ElementId:
@@ -6464,7 +6913,8 @@ def write_jac_values(pairs, results):
     if failed > 20:
         results.append(u"FAILED  ... and {} more fixture(s)".format(
             failed - 20))
-    results.append(u"OK      {} fixture(s): JAC_EL value written".format(done))
+    results.append(u"OK      {} {}: JAC_EL value written".format(
+        done, u"family type(s)" if type_level() else u"fixture(s)"))
     return done
 
 
@@ -6514,7 +6964,7 @@ def run_links(plans, target, results):
             pass
     if missing:
         with Txn(u"LC FIX - parameter"):
-            ensure_instance_parameter(item_categories(missing), results)
+            ensure_parameter(item_categories(missing), results)
     write_jac_values(pairs, results)
     return changed
 
@@ -6597,7 +7047,19 @@ SIMPLE_XAML = u"""
               <TextBlock Text="1" Style="{StaticResource BadgeText}"/>
             </Border>
             <StackPanel VerticalAlignment="Center">
-              <TextBlock Text="Step 1 - fixtures WITHOUT the instance parameter  JAC_EL_Load Classification" Style="{StaticResource CardTitle}"/>
+              <TextBlock x:Name="txtStep1Title" Text="Step 1 - fixtures WITHOUT the parameter  JAC_EL_Load Classification" Style="{StaticResource CardTitle}"/>
+              <WrapPanel Margin="0,6,0,0">
+                <TextBlock Text="JAC_EL value per:" Style="{StaticResource Label}" Margin="0,0,10,0"/>
+                <RadioButton x:Name="rbLvlType" GroupName="jacLevel" VerticalAlignment="Center" Margin="0,0,18,0"
+                             FontWeight="SemiBold"
+                             ToolTip="One value for the whole family type (e.g. all lighting fixtures of a type) - JAC_EL is a TYPE parameter and drives the connector as TYPE">
+                  <TextBlock Text="Family TYPE (one value per type)"/>
+                </RadioButton>
+                <RadioButton x:Name="rbLvlInst" GroupName="jacLevel" VerticalAlignment="Center"
+                             ToolTip="Each fixture its own value - JAC_EL is an INSTANCE parameter">
+                  <TextBlock Text="INSTANCE (each fixture its own value)"/>
+                </RadioButton>
+              </WrapPanel>
               <WrapPanel Margin="0,6,0,0">
                 <TextBlock Text="Show:" Style="{StaticResource Label}" Margin="0,0,10,0"/>
                 <CheckBox x:Name="chkCatLight" IsChecked="True" Margin="0,0,18,0" VerticalAlignment="Center"
@@ -6925,7 +7387,7 @@ SIMPLE_XAML = u"""
                 ToolTip="Hides LC FIX so you can work in Revit. Click fixtures to tick their types, then FINISH (or Esc) to come back."/>
         <CheckBox x:Name="chkConn" DockPanel.Dock="Left" IsChecked="True" VerticalAlignment="Center" Margin="0,0,18,0"
                   Content="Also write the Revit connector (JAC_EL drives it)"
-                  ToolTip="The family parameter that drives the power connector's Load Classification becomes JAC_EL [INSTANCE] (renamed, or JAC_EL linked / added), so JAC_EL and the connector always show the same value"/>
+                  ToolTip="The family parameter that drives the power connector's Load Classification becomes JAC_EL (TYPE or INSTANCE as chosen in step 1; renamed, or JAC_EL linked / added), so JAC_EL and the connector always show the same value"/>
         <TextBlock x:Name="txtStatus" VerticalAlignment="Center" Style="{StaticResource Hint}" FontSize="12"/>
       </DockPanel>
     </Border>
@@ -7011,8 +7473,9 @@ def item_bic(item):
 
 
 def item_ok(item, target=None):
-    """Instance parameter filled with a JAC_EL value (or with target)."""
-    if item.param_kind != u"Instance" or not item.value:
+    """Parameter of the chosen kind filled with a JAC_EL value (or with
+    target)."""
+    if item.param_kind != jac_level() or not item.value:
         return False
     if target:
         return item.value.strip().lower() == target.strip().lower()
@@ -7032,11 +7495,13 @@ class TypeRow(object):
             if item.param_kind == u"Missing":
                 key = u"<no parameter>"
             elif not item.value:
-                key = u"<empty>" + (u" (TYPE)" if item.param_kind == u"Type"
-                                    else u"")
+                key = u"<empty>" + (u" ({})".format(level_word(
+                    item.param_kind)) if item.param_kind != jac_level()
+                    else u"")
             else:
-                key = item.value + (u" (TYPE)" if item.param_kind == u"Type"
-                                    else u"")
+                key = item.value + (u" ({})".format(level_word(
+                    item.param_kind)) if item.param_kind != jac_level()
+                    else u"")
             counts[key] = counts.get(key, 0) + 1
         self.now = u",  ".join(u"{} ({})".format(k, v) for k, v in sorted(
             counts.items(), key=lambda pair: -pair[1]))
@@ -7052,7 +7517,8 @@ class TypeRow(object):
 
 
 class MissingRow(object):
-    """One family type whose fixtures lack the INSTANCE parameter."""
+    """One family type whose fixtures lack the parameter of the chosen kind
+    (TYPE / INSTANCE)."""
 
     def __init__(self, members):
         first = members[0]
@@ -7063,14 +7529,15 @@ class MissingRow(object):
         self.family = first.family
         self.type_name = first.type_name
         self.count = len(members)
-        typed = sum(1 for i in members if i.param_kind == u"Type")
+        other = wrong_kind()
+        typed = sum(1 for i in members if i.param_kind == other)
         if typed == len(members):
             values = sorted(set(i.value for i in members if i.value))
-            self.problem = u"TYPE parameter" + (
+            self.problem = u"{} parameter".format(level_word(other)) + (
                 u"  (= {})".format(u", ".join(values[:2])) if values else u"")
             self.color = "#C2410C"
         elif typed:
-            self.problem = u"no parameter / TYPE"
+            self.problem = u"no parameter / {}".format(level_word(other))
             self.color = "#B91C1C"
         else:
             self.problem = u"NO parameter"
@@ -7241,6 +7708,9 @@ class SimpleWindow(forms.WPFWindow):
         self.fill_classes()
         self.btnParam.Click += self.on_param
         self.btnNext.Click += self.on_next
+        (self.rbLvlType if type_level() else self.rbLvlInst).IsChecked = True
+        self.rbLvlType.Checked += self.on_level
+        self.rbLvlInst.Checked += self.on_level
         self.btnBack.Click += self.on_back
         for name, _bic in STEP1_CATEGORIES:
             box = getattr(self, name)
@@ -7330,7 +7800,7 @@ class SimpleWindow(forms.WPFWindow):
     def fill_param(self):
         groups = {}
         for item in self.items:
-            if item.param_kind != u"Instance":
+            if item.param_kind != jac_level():
                 groups.setdefault(item.type_id, []).append(item)
         rows = [MissingRow(m) for m in groups.values()]
         rows.sort(key=lambda r: (natural_key(r.category), natural_key(r.family),
@@ -7340,16 +7810,26 @@ class SimpleWindow(forms.WPFWindow):
                                 if r.type_id not in self.skipped)
         self.show_missing()
         count = sum(r.count for r in rows)
+        self.txtStep1Title.Text = (
+            u"Step 1 - fixtures WITHOUT JAC_EL_Load Classification as {} "
+            u"parameter".format(u"a TYPE" if type_level()
+                                else u"an INSTANCE"))
         if not rows:
-            self.txtParam.Text = (u"\u2714  All {} fixtures have it as an "
-                                  u"INSTANCE parameter - go to step 2 + 3."
-                                  .format(len(self.items)))
+            self.txtParam.Text = (u"\u2714  All {} fixtures have it as {} "
+                                  u"parameter - go to step 2 + 3.".format(
+                                      len(self.items),
+                                      u"a TYPE" if type_level()
+                                      else u"an INSTANCE"))
             self.card1.BorderBrush = brush("#16A34A")
         else:
             self.txtParam.Text = (u"\u2718  {} fixture(s) in {} family "
                                   u"type(s) do not have it (or have it as "
-                                  u"TYPE). Values already there are kept."
-                                  .format(count, len(rows)))
+                                  u"{}). {}".format(
+                                      count, len(rows),
+                                      level_word(wrong_kind()),
+                                      u"Each family type gets the value most "
+                                      u"of its fixtures have." if type_level()
+                                      else u"Values already there are kept."))
             self.card1.BorderBrush = brush("#DC2626")
         self.update_param()
 
@@ -7428,7 +7908,24 @@ class SimpleWindow(forms.WPFWindow):
 
     def skipped_item(self, item):
         """Fixture of a type the user decided needs no parameter."""
-        return item.param_kind != u"Instance" and item.type_id in self.skipped
+        return item.param_kind != jac_level() and \
+            item.type_id in self.skipped
+
+    @safe
+    def on_level(self, sender, args):
+        """JAC_EL per family TYPE or per INSTANCE (remembered)."""
+        level = LEVEL_TYPE if self.rbLvlType.IsChecked == True \
+            else LEVEL_INSTANCE
+        if level == jac_level():
+            return
+        save_level(level)
+        for item in self.items:
+            item.flag()
+        self.refresh()
+        self.status(u"JAC_EL is now set per {} - step 1 lists the family "
+                    u"types that have it as {} or not at all.".format(
+                        u"family TYPE" if type_level() else u"INSTANCE",
+                        level_word(wrong_kind())))
 
     def remember_choice(self):
         ticked = self.param_ticked
@@ -7962,13 +8459,22 @@ class SimpleWindow(forms.WPFWindow):
         if not need:
             self.status(u"Tick the family types that need the parameter.")
             return
-        if not forms.alert(
+        if type_level():
+            question = (
+                u"Add 'JAC_EL_Load Classification' as a TYPE parameter to {} "
+                u"fixture(s) in {} family type(s)?\n\nFixtures that have it "
+                u"as INSTANCE are changed to TYPE (families are opened and "
+                u"loaded back). Each family type gets the value most of its "
+                u"fixtures have now (types with mixed values are listed in "
+                u"the output window).".format(len(need), len(rows)))
+        else:
+            question = (
                 u"Add 'JAC_EL_Load Classification' as an INSTANCE parameter "
                 u"to {} fixture(s) in {} family type(s)?\n\nFixtures that "
                 u"have it as TYPE are made instance (families are opened and "
                 u"loaded back). Values already there are kept.".format(
-                    len(need), len(rows)),
-                title=TITLE, yes=True, no=True):
+                    len(need), len(rows)))
+        if not forms.alert(question, title=TITLE, yes=True, no=True):
             return
         self.remember_choice()
 
@@ -8022,7 +8528,7 @@ class SimpleWindow(forms.WPFWindow):
 
             def work(active_uidoc):
                 results = []
-                need = [i for i in items if i.param_kind != u"Instance"]
+                need = [i for i in items if i.param_kind != jac_level()]
                 if need:
                     results += fix_parameter(need, item_categories(need))
                     for item in need:
@@ -8081,12 +8587,12 @@ class SimpleWindow(forms.WPFWindow):
                 text += u"  {} NOT updated - see the output window.".format(
                     len(items) - done)
         else:
-            done = sum(1 for i in items if i.param_kind == u"Instance")
+            done = sum(1 for i in items if i.param_kind == jac_level())
             text = u"Parameter: {} of {} fixture(s) now have it as " \
-                u"instance.".format(done, len(items))
+                u"{}.".format(done, len(items), level_word())
             others = sum(1 for i in self.items
                          if i.type_id in self.skipped and
-                         i.param_kind == u"Instance")
+                         i.param_kind == jac_level())
             if others:
                 text += (u"  Note: a project parameter is added per "
                          u"CATEGORY, so {} fixture(s) of unticked types got "
