@@ -41,6 +41,11 @@ __doc__ = (
 #     parameter cannot be empty");
 #   - the family is reloaded. Before that, empty values of the old
 #     parameter on placed fixtures are filled, for the same reason.
+#   - leftover family parameters with the same name in another spelling
+#     are removed (their links move to the shared parameter);
+#   - a PROJECT parameter with the same name (any spelling) shows as a
+#     duplicate on every fixture: after confirmation its schedule columns
+#     are switched to the shared parameter and it is deleted;
 #   - Revit errors never block: the family is skipped and the error text is
 #     shown in the report.
 #
@@ -321,6 +326,37 @@ def prepare_family_parameter(family_doc, definition, notes):
     return new, True
 
 
+def remove_duplicate_family_parameters(family_doc, family_parameter, notes):
+    """Remove other family parameters with the same name in any spelling
+    (e.g. 'JAC_EL_Load Classsification') once the shared one exists.
+    Returns True if anything was removed."""
+    manager = family_doc.FamilyManager
+    key = normalise_name(family_parameter.Definition.Name)
+    removed = False
+    for other in list(manager.Parameters):
+        if other.Id == family_parameter.Id or \
+                other.Definition.BuiltInParameter != \
+                DB.BuiltInParameter.INVALID or \
+                normalise_name(other.Definition.Name) != key:
+            continue
+        name = other.Definition.Name
+        # Anything linked to the duplicate moves to the shared parameter.
+        for element_parameter in list(other.AssociatedParameters):
+            try:
+                manager.AssociateElementParameterToFamilyParameter(
+                    element_parameter, family_parameter)
+            except Exception:
+                pass
+        try:
+            manager.RemoveParameter(other)
+            notes.append("duplicate '{}' removed".format(name))
+            removed = True
+        except Exception as error:
+            notes.append("duplicate '{}' could NOT be removed ({})".format(
+                name, error))
+    return removed
+
+
 def associate_connectors(family_doc, family_parameter, notes):
     """Link every power connector's Load Classification. Returns the number
     of connectors newly linked."""
@@ -486,6 +522,9 @@ def process_family(family, definition, normal_name, emergency_name,
         try:
             family_parameter, changed = prepare_family_parameter(
                 family_doc, definition, notes)
+            if remove_duplicate_family_parameters(
+                    family_doc, family_parameter, notes):
+                changed = True
             wanted = normal_name
             if emergency_name and family_is_emergency(family_doc,
                                                       family.Name):
@@ -618,6 +657,106 @@ def prefill_old_values(instances, param_key, normal, emergency):
             transaction.RollBack()
         raise
     return count
+
+
+def duplicate_project_parameters(guid, param_key):
+    """Project parameters (Manage > Project Parameters) whose name matches
+    the shared parameter in any spelling but which are NOT it - they show
+    as a 2nd 'JAC_EL_Load Classsification' on every fixture."""
+    found = []
+    iterator = doc.ParameterBindings.ForwardIterator()
+    iterator.Reset()
+    while iterator.MoveNext():
+        definition = iterator.Key
+        if definition is None or \
+                normalise_name(definition.Name) != param_key:
+            continue
+        element = doc.GetElement(definition.Id)
+        if isinstance(element, DB.SharedParameterElement) and \
+                element.GuidValue == guid:
+            continue          # that IS the shared parameter
+        found.append((element, definition))
+    return found
+
+
+def switch_schedule_fields(old_id, new_id, notes):
+    """Every schedule column using the old parameter is replaced by the
+    shared parameter at the same position, same heading; its sorting /
+    grouping / filters are moved over."""
+    for schedule in DB.FilteredElementCollector(doc) \
+            .OfClass(DB.ViewSchedule):
+        try:
+            definition = schedule.Definition
+        except Exception:
+            continue
+        old_fields = [definition.GetField(i)
+                      for i in range(definition.GetFieldCount())
+                      if definition.GetField(i).ParameterId == old_id]
+        for old in old_fields:
+            try:
+                index = definition.GetFieldOrder().IndexOf(old.FieldId)
+                new = definition.InsertField(old.FieldType, new_id, index)
+                new.ColumnHeading = old.ColumnHeading
+                new.IsHidden = old.IsHidden
+                sort_fields = list(definition.GetSortGroupFields())
+                for sort_field in sort_fields:
+                    if sort_field.FieldId == old.FieldId:
+                        sort_field.FieldId = new.FieldId
+                definition.SetSortGroupFields(sort_fields)
+                try:
+                    filters = list(definition.GetFilters())
+                    for schedule_filter in filters:
+                        if schedule_filter.FieldId == old.FieldId:
+                            schedule_filter.FieldId = new.FieldId
+                    definition.SetFilters(filters)
+                except Exception:
+                    notes.append("schedule '{}': re-check its filter on "
+                                 "that column".format(schedule.Name))
+                definition.RemoveField(old.FieldId)
+                notes.append("schedule '{}': column switched".format(
+                    schedule.Name))
+            except Exception as error:
+                notes.append("schedule '{}': column NOT switched ({}) - "
+                             "add '{}' by hand".format(
+                                 schedule.Name, error, PARAM_NAME))
+
+
+def remove_duplicate_project_parameters(duplicates, guid):
+    """Switch schedules to the shared parameter, then delete the duplicate
+    project parameter(s). Returns notes."""
+    notes = []
+    shared = DB.SharedParameterElement.Lookup(doc, guid)
+    if shared is None:
+        return ["shared parameter not found in the project - nothing "
+                "removed"]
+    filters_using = []
+    for element, definition in duplicates:
+        for view_filter in DB.FilteredElementCollector(doc) \
+                .OfClass(DB.ParameterFilterElement):
+            try:
+                used = [element_id_value(i) for i in
+                        view_filter.GetElementFilterParameters()]
+                if element_id_value(definition.Id) in used:
+                    filters_using.append(view_filter.Name)
+            except Exception:
+                pass
+    transaction, collector = start_quiet_transaction(
+        doc, "Remove duplicate load classification")
+    try:
+        for element, definition in duplicates:
+            switch_schedule_fields(definition.Id, shared.Id, notes)
+            name = definition.Name
+            doc.Delete(definition.Id)
+            notes.append("project parameter '{}' deleted".format(name))
+        commit_quiet(transaction, collector)
+    except Exception as error:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        return ["NOT removed: {}".format(error)]
+    for name in sorted(set(filters_using)):
+        notes.append("view filter '{}' used the old parameter - edit its "
+                     "rule to '{}'".format(name, PARAM_NAME))
+    return notes
 
 
 def fill_project_values(instances, guid, normal, emergency):
@@ -844,6 +983,27 @@ try:
                                  emergency)
 except Exception as error:
     fill_error = str(error)
+
+# ---- duplicate project parameter ('JAC_EL_Load Classsification')
+duplicate_notes = []
+duplicates = duplicate_project_parameters(definition.GUID,
+                                          normalise_name(param_name))
+if duplicates and not fill_error and forms.alert(
+        "The project ALSO has project parameter(s):\n\n  {}\n\n"
+        "They show as a duplicate of '{}' on every fixture. The connector "
+        "now follows '{}', and every fixture already has the value there."
+        "\n\nDelete the duplicate project parameter(s)? Schedule columns "
+        "using them are switched to '{}' first (same position and "
+        "heading). Tags and view filters using them are listed.".format(
+            "\n  ".join(d.Name for _, d in duplicates), param_name,
+            param_name, param_name),
+        title=TITLE, yes=True, no=True):
+    duplicate_notes = remove_duplicate_project_parameters(
+        duplicates, definition.GUID)
+elif duplicates:
+    duplicate_notes = ["kept (not deleted): " + ", ".join(
+        d.Name for _, d in duplicates)]
+
 ok_count, problems = verify(instances, definition.GUID, normal, emergency)
 
 # ---- report
@@ -868,6 +1028,14 @@ output.print_md("### Families")
 output.print_table(
     table_data=[[f, s, "; ".join(n)] for f, s, n in results],
     columns=["Family", "Result", "Details"])
+
+if duplicate_notes:
+    output.print_md("### Duplicate parameter")
+    for note in duplicate_notes:
+        output.print_md("- " + note)
+    output.print_md("- Tags: a tag label using the OLD parameter must be "
+                    "re-pointed to '{}' in the tag family.".format(
+                        param_name))
 
 output.print_md("### Placed fixtures")
 if fill_error:
