@@ -33,10 +33,14 @@ __doc__ = (
 #   Collaborate > Restore Backup, or a downloaded cloud version). The backup
 #   is opened in the background (detached, worksets closed, never saved);
 #   for every fixture family also loaded in this model, the classification
-#   of each type is read from the family's power connector. Missing
-#   classifications are copied from the backup WITH their demand factors,
-#   then the values are applied as in step 4 below. A CSV copy of the values
-#   can be saved for your records.
+#   of each type is read from the family's power connector.
+#   Deleted classifications are added back to the PROJECT (copied from the
+#   backup with their demand factors, or created if copying is refused) and
+#   to every FAMILY (created, or copied in from the project), then each
+#   type's value is set and the family reloaded, as in step 4 below.
+#   If a family cannot be updated in place you may let the tool reload that
+#   family exactly as it was in the backup. A CSV copy of the values can be
+#   saved for your records.
 #
 # Without a backup (options 1 and 2)
 #   1. Run the tool -> "Export fixture types to CSV". Every placed fixture
@@ -207,19 +211,62 @@ def classifications_by_name(target_doc):
     return result
 
 
-def ensure_classifications(target_doc, names):
-    """Map every requested name to an ElementId in target_doc, creating the
-    classifications that are missing. Needs an open transaction."""
+def copy_classification(source_doc, target_doc, name):
+    """Copy one classification (with its demand factor) between documents.
+    Returns the new element or None."""
+    if source_doc is None:
+        return None
+    source = None
+    for item in DB.FilteredElementCollector(source_doc).OfClass(
+            ElectricalLoadClassification):
+        if item.Name.strip().lower() == name.strip().lower():
+            source = item
+            break
+    if source is None:
+        return None
+    DB.ElementTransformUtils.CopyElements(
+        source_doc, List[DB.ElementId]([source.Id]), target_doc,
+        DB.Transform.Identity, DB.CopyPasteOptions())
+    return classifications_by_name(target_doc).get(name.strip().lower())
+
+
+def ensure_classifications(target_doc, names, source_docs=(), strict=True):
+    """Map every requested name to an ElementId in target_doc, adding the
+    classifications that are missing: first copied from source_docs (in
+    order, so demand factors come along), else created new.
+    strict=False skips names that cannot be added instead of failing.
+    Returns (ids, added, failed). Needs an open transaction."""
     existing = classifications_by_name(target_doc)
-    ids, created = {}, []
+    ids, added, failed = {}, [], []
     for name in names:
         key = name.strip().lower()
         if key not in existing:
-            existing[key] = ElectricalLoadClassification.Create(
-                target_doc, name.strip())
-            created.append(name.strip())
+            element, errors = None, []
+            for source_doc in source_docs:
+                try:
+                    element = copy_classification(source_doc, target_doc,
+                                                  name)
+                except Exception as error:
+                    errors.append(str(error))
+                if element is not None:
+                    break
+            if element is None:
+                try:
+                    element = ElectricalLoadClassification.Create(
+                        target_doc, name.strip())
+                except Exception as error:
+                    errors.append(str(error))
+            if element is None:
+                if strict:
+                    raise RuntimeError("could not add load classification "
+                                       "'{}': {}".format(name,
+                                                         "; ".join(errors)))
+                failed.append(name.strip())
+                continue
+            existing[key] = element
+            added.append(name.strip())
         ids[key] = existing[key].Id
-    return ids, created
+    return ids, added, failed
 
 
 def lookup(type_map, type_name):
@@ -416,7 +463,12 @@ def process_family(family, type_map, names):
         transaction = DB.Transaction(family_doc, "Load classification")
         transaction.Start()
         try:
-            class_ids, _ = ensure_classifications(family_doc, names)
+            class_ids, _, failed = ensure_classifications(
+                family_doc, names, source_docs=(doc,), strict=False)
+            if failed:
+                warnings.append(
+                    "could not add {} inside the family - set on the "
+                    "project types instead".format(", ".join(failed)))
             targets = {}
             for connector in connectors:
                 param = load_classification_param(connector)
@@ -449,10 +501,12 @@ def process_family(family, type_map, names):
                 classification = lookup(type_map, family_type.Name)
                 if not classification:
                     continue
+                value = class_ids.get(classification.strip().lower())
+                if value is None:
+                    continue
                 manager.CurrentType = family_type
                 for family_param in targets.values():
-                    manager.Set(family_param,
-                                class_ids[classification.strip().lower()])
+                    manager.Set(family_param, value)
                 types_set += 1
             if original_type is not None:
                 manager.CurrentType = original_type
@@ -483,7 +537,9 @@ def set_project_values(processed, mapping, class_ids):
         classification = lookup(mapping[family_name], symbol_name(symbol))
         if not classification:
             continue
-        value = class_ids[classification.strip().lower()]
+        value = class_ids.get(classification.strip().lower())
+        if value is None:
+            continue
         for param_name, is_instance in processed[family_name]:
             if is_instance:
                 by_symbol[symbol.Id.ToString()] = (param_name, value)
@@ -542,21 +598,32 @@ def apply_mapping(mapping, backup_doc=None):
 
     if not forms.alert(
             "{} families will be edited and reloaded, and these load "
-            "classifications used (missing ones are created):\n\n{}\n\n"
+            "classifications used (missing ones are copied from the backup "
+            "if there is one, otherwise created):\n\n{}\n\n"
             "Save or back up the model first - family reloads are separate "
             "undo steps. Continue?".format(len(families),
                                            ", ".join(names_unique)),
             title=TITLE, yes=True, no=True):
         return
+    reload_failed = False
+    if backup_doc is not None:
+        reload_failed = forms.alert(
+            "If a family cannot be updated in place (for example its power "
+            "connector is in a nested family), reload that family exactly "
+            "as it was in the backup?\n\nYes = reload it (changes made to "
+            "that family after the backup date are lost)\nNo = skip it and "
+            "list it in the report",
+            title=TITLE, yes=True, no=True)
 
     transaction = DB.Transaction(doc, "Create load classifications")
     transaction.Start()
     try:
-        copied, demand_notes = [], []
+        demand_notes = []
+        sources = (backup_doc,) if backup_doc is not None else ()
+        class_ids, created, _ = ensure_classifications(
+            doc, names_unique, source_docs=sources)
         if backup_doc is not None:
-            copied, demand_notes = copy_from_backup(backup_doc, names_unique)
-        class_ids, created = ensure_classifications(doc, names_unique)
-        created = copied + created
+            demand_notes = restore_demand_factors(backup_doc, names_unique)
         transaction.Commit()
     except Exception as error:
         transaction.RollBack()
@@ -581,6 +648,19 @@ def apply_mapping(mapping, backup_doc=None):
                                "{} types set".format(types_set),
                                "; ".join(warnings)))
             except Exception as error:
+                if reload_failed and backup_doc is not None:
+                    try:
+                        if reload_from_backup(backup_doc, family_name):
+                            report.append((family_name,
+                                           "reloaded from backup",
+                                           "in-place update failed: "
+                                           "{}".format(error)))
+                            progress.update_progress(index + 1,
+                                                     len(ordered))
+                            continue
+                    except Exception as reload_error:
+                        error = "{} / reload from backup: {}".format(
+                            error, reload_error)
                 report.append((family_name, "FAILED", str(error)))
             progress.update_progress(index + 1, len(ordered))
 
@@ -713,24 +793,16 @@ def find_by_name(target_doc, element_class, name):
     return None
 
 
-def copy_from_backup(backup_doc, names):
-    """Copy missing classifications (with their demand factors) from the
-    backup, and give recreated ones their old demand factor back.
-    Needs an open transaction in doc."""
-    copied, notes = [], []
-    options = DB.CopyPasteOptions()
+def restore_demand_factors(backup_doc, names):
+    """Give classifications that exist in this model the demand factor they
+    had in the backup. Needs an open transaction in doc."""
+    notes = []
     for name in names:
         source = find_by_name(backup_doc, ElectricalLoadClassification, name)
-        if source is None:
-            continue
         target = find_by_name(doc, ElectricalLoadClassification, name)
+        if source is None or target is None:
+            continue
         try:
-            if target is None:
-                ids = List[DB.ElementId]([source.Id])
-                DB.ElementTransformUtils.CopyElements(
-                    backup_doc, ids, doc, DB.Transform.Identity, options)
-                copied.append(name)
-                continue
             source_factor = backup_doc.GetElement(source.DemandFactorId)
             if source_factor is None:
                 continue
@@ -741,9 +813,9 @@ def copy_from_backup(backup_doc, names):
             factor = find_by_name(doc, ElectricalDemandFactorDefinition,
                                   source_factor.Name)
             if factor is None:
-                ids = List[DB.ElementId]([source_factor.Id])
                 DB.ElementTransformUtils.CopyElements(
-                    backup_doc, ids, doc, DB.Transform.Identity, options)
+                    backup_doc, List[DB.ElementId]([source_factor.Id]), doc,
+                    DB.Transform.Identity, DB.CopyPasteOptions())
                 factor = find_by_name(doc, ElectricalDemandFactorDefinition,
                                       source_factor.Name)
             if factor is not None:
@@ -751,9 +823,22 @@ def copy_from_backup(backup_doc, names):
                 notes.append("{}: demand factor '{}' restored".format(
                     name, source_factor.Name))
         except Exception as error:
-            notes.append("{}: could not copy from backup ({})".format(
+            notes.append("{}: demand factor not restored ({})".format(
                 name, error))
-    return copied, notes
+    return notes
+
+
+def reload_from_backup(backup_doc, family_name):
+    """Last resort: load the family exactly as it was in the backup."""
+    for family in DB.FilteredElementCollector(backup_doc).OfClass(DB.Family):
+        if family.Name == family_name:
+            family_doc = backup_doc.EditFamily(family)
+            try:
+                family_doc.LoadFamily(doc, FamilyLoadOptions())
+            finally:
+                family_doc.Close(False)
+            return True
+    return False
 
 
 def run_from_backup():
