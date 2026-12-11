@@ -6,7 +6,9 @@ __doc__ = (
     "that has a power connector to a CSV file (with a suggested "
     "classification). Step 2 reads the edited CSV, recreates any missing "
     "classifications, links each family's power connector to a type "
-    "parameter, sets the value for every type and reloads the family."
+    "parameter, sets the value for every type and reloads the family. "
+    "Option 3 reads the values straight from an older backup of the model "
+    "(before the deletion) and applies them - no CSV editing needed."
 )
 
 # =============================================================================
@@ -25,7 +27,18 @@ __doc__ = (
 #     e. sets the value once more on the project types / instances, so types
 #        that were created inside the project are covered too.
 #
-# How to use
+# Quickest: from a backup (option 3)
+#   Run the tool -> "Copy load classifications from a backup model" and pick
+#   an older .rvt saved BEFORE the deletion (MyProject.0003.rvt, a file from
+#   Collaborate > Restore Backup, or a downloaded cloud version). The backup
+#   is opened in the background (detached, worksets closed, never saved);
+#   for every fixture family also loaded in this model, the classification
+#   of each type is read from the family's power connector. Missing
+#   classifications are copied from the backup WITH their demand factors,
+#   then the values are applied as in step 4 below. A CSV copy of the values
+#   can be saved for your records.
+#
+# Without a backup (options 1 and 2)
 #   1. Run the tool -> "Export fixture types to CSV". Every placed fixture
 #      type that has a power connector is listed (optionally unplaced types
 #      too) with a SUGGESTED classification guessed from the type name,
@@ -41,8 +54,9 @@ __doc__ = (
 # listed families and sets parameter values. Save (or back up) the model
 # first: family reloads are separate undo steps. In a workshared model the
 # families must be editable by you (not borrowed by someone else).
-# Demand factors of recreated classifications are NOT restored - set them
-# afterwards in Manage > MEP Settings > Electrical Settings.
+# Options 1-2: demand factors of recreated classifications are NOT restored
+# - set them in Manage > MEP Settings > Electrical Settings. Option 3 copies
+# them from the backup.
 #
 # Revit versions: 2023 - 2027 (pyRevit, IronPython engine). Uses the
 # ForgeTypeId overload of FamilyManager.AddParameter (Revit 2022+).
@@ -54,7 +68,8 @@ import re
 
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import (
-    ElectricalLoadClassification, ElectricalSystemType
+    ElectricalDemandFactorDefinition, ElectricalLoadClassification,
+    ElectricalSystemType
 )
 from pyrevit import forms, revit, script
 
@@ -505,7 +520,13 @@ def run_apply():
         forms.alert("No row in the CSV has a Load Classification filled in.",
                     title=TITLE)
         return
+    apply_mapping(mapping)
 
+
+def apply_mapping(mapping, backup_doc=None):
+    """Create the classifications and set them per family type.
+    With backup_doc, missing classifications and demand factors are copied
+    from the backup model first."""
     families = {}
     for family in DB.FilteredElementCollector(doc).OfClass(DB.Family):
         if family.Name in mapping:
@@ -531,7 +552,11 @@ def run_apply():
     transaction = DB.Transaction(doc, "Create load classifications")
     transaction.Start()
     try:
+        copied, demand_notes = [], []
+        if backup_doc is not None:
+            copied, demand_notes = copy_from_backup(backup_doc, names_unique)
         class_ids, created = ensure_classifications(doc, names_unique)
+        created = copied + created
         transaction.Commit()
     except Exception as error:
         transaction.RollBack()
@@ -576,6 +601,9 @@ def run_apply():
     output.print_md("## Load classifications restored")
     if created:
         output.print_md("Created: **{}**".format(", ".join(created)))
+    if backup_doc is not None:
+        for note in demand_notes:
+            output.print_md("- {}".format(note))
     output.print_table(
         table_data=[list(r) for r in report],
         columns=["Family", "Result", "Notes"])
@@ -590,19 +618,208 @@ def run_apply():
 
 
 # -----------------------------------------------------------------------------
+# Step 3 - read the values from an older backup of the model
+# -----------------------------------------------------------------------------
+def open_backup(path):
+    """Open the backup in the background. Returns (document, opened_here)."""
+    app = doc.Application
+    for open_doc in app.Documents:
+        if (open_doc.PathName or "").lower() == path.lower():
+            return open_doc, False
+    model_path = DB.ModelPathUtils.ConvertUserVisiblePathToModelPath(path)
+    options = DB.OpenOptions()
+    options.Audit = False
+    try:
+        if DB.BasicFileInfo.Extract(path).IsWorkshared:
+            options.DetachFromCentralOption = (
+                DB.DetachFromCentralOption.DetachAndPreserveWorksets)
+            options.SetOpenWorksetsConfiguration(DB.WorksetConfiguration(
+                DB.WorksetConfigurationOption.CloseAllWorksets))
+    except Exception:
+        pass
+    return app.OpenDocumentFile(model_path, options), True
+
+
+def read_family_classifications(backup_doc, family):
+    """Return {type name or '*': classification name} from the backup."""
+    family_doc = backup_doc.EditFamily(family)
+    try:
+        names = {}
+        for item in DB.FilteredElementCollector(family_doc).OfClass(
+                ElectricalLoadClassification):
+            names[item.Id.ToString()] = item.Name
+        for connector in DB.FilteredElementCollector(family_doc).OfClass(
+                DB.ConnectorElement):
+            if not is_power_connector_element(connector):
+                continue
+            param = load_classification_param(connector)
+            if param is None:
+                continue
+            manager = family_doc.FamilyManager
+            family_param = manager.GetAssociatedFamilyParameter(param)
+            if family_param is None:
+                name = names.get(param.AsElementId().ToString())
+                return {"*": name} if name else {}
+            result = {}
+            for family_type in manager.Types:
+                value = family_type.AsElementId(family_param)
+                name = names.get(value.ToString()) if value else None
+                if name:
+                    result[family_type.Name] = name
+            return result
+        return {}
+    finally:
+        family_doc.Close(False)
+
+
+def read_backup_mapping(backup_doc):
+    """Read classifications of every fixture family that is also loaded in
+    the current model. Returns (mapping, problems)."""
+    current = set()
+    for symbol in (DB.FilteredElementCollector(doc)
+                   .WherePasses(category_filter()).OfClass(DB.FamilySymbol)):
+        current.add(symbol.Family.Name)
+    families = {}
+    for symbol in (DB.FilteredElementCollector(backup_doc)
+                   .WherePasses(category_filter()).OfClass(DB.FamilySymbol)):
+        family = symbol.Family
+        if (family is None or family.IsInPlace or not family.IsEditable
+                or family.Name not in current):
+            continue
+        families[family.Name] = family
+    mapping, problems = {}, []
+    with forms.ProgressBar(title="Reading backup ({value} of {max_value})",
+                           cancellable=True) as progress:
+        ordered = sorted(families)
+        for index, name in enumerate(ordered):
+            if progress.cancelled:
+                break
+            try:
+                values = read_family_classifications(backup_doc,
+                                                     families[name])
+                if values:
+                    mapping[name] = values
+            except Exception as error:
+                problems.append((name, str(error)))
+            progress.update_progress(index + 1, len(ordered))
+    return mapping, problems
+
+
+def find_by_name(target_doc, element_class, name):
+    for item in DB.FilteredElementCollector(target_doc).OfClass(
+            element_class):
+        if item.Name.strip().lower() == name.strip().lower():
+            return item
+    return None
+
+
+def copy_from_backup(backup_doc, names):
+    """Copy missing classifications (with their demand factors) from the
+    backup, and give recreated ones their old demand factor back.
+    Needs an open transaction in doc."""
+    copied, notes = [], []
+    options = DB.CopyPasteOptions()
+    for name in names:
+        source = find_by_name(backup_doc, ElectricalLoadClassification, name)
+        if source is None:
+            continue
+        target = find_by_name(doc, ElectricalLoadClassification, name)
+        try:
+            if target is None:
+                ids = List[DB.ElementId]([source.Id])
+                DB.ElementTransformUtils.CopyElements(
+                    backup_doc, ids, doc, DB.Transform.Identity, options)
+                copied.append(name)
+                continue
+            source_factor = backup_doc.GetElement(source.DemandFactorId)
+            if source_factor is None:
+                continue
+            current_factor = doc.GetElement(target.DemandFactorId)
+            if (current_factor is not None
+                    and current_factor.Name == source_factor.Name):
+                continue
+            factor = find_by_name(doc, ElectricalDemandFactorDefinition,
+                                  source_factor.Name)
+            if factor is None:
+                ids = List[DB.ElementId]([source_factor.Id])
+                DB.ElementTransformUtils.CopyElements(
+                    backup_doc, ids, doc, DB.Transform.Identity, options)
+                factor = find_by_name(doc, ElectricalDemandFactorDefinition,
+                                      source_factor.Name)
+            if factor is not None:
+                target.DemandFactorId = factor.Id
+                notes.append("{}: demand factor '{}' restored".format(
+                    name, source_factor.Name))
+        except Exception as error:
+            notes.append("{}: could not copy from backup ({})".format(
+                name, error))
+    return copied, notes
+
+
+def run_from_backup():
+    path = forms.pick_file(
+        file_ext="rvt",
+        title="Pick the backup model saved BEFORE the deletion")
+    if not path:
+        return
+    if path.lower() == (doc.PathName or "").lower():
+        forms.alert("Pick the older backup file, not the current model.",
+                    title=TITLE)
+        return
+    try:
+        backup_doc, opened_here = open_backup(path)
+    except Exception as error:
+        forms.alert("Could not open the backup:\n{}".format(error),
+                    title=TITLE, warn_icon=True)
+        return
+    try:
+        mapping, problems = read_backup_mapping(backup_doc)
+        if not mapping:
+            forms.alert("No load classifications were found on fixture "
+                        "families in the backup that are also loaded in "
+                        "this model.", title=TITLE)
+            return
+        output.print_md("## Values read from backup")
+        output.print_md("`{}`".format(path))
+        rows = []
+        for family in sorted(mapping):
+            for type_name in sorted(mapping[family]):
+                rows.append([family, type_name, mapping[family][type_name]])
+        output.print_table(table_data=rows,
+                           columns=["Family", "Type", "Load Classification"])
+        for family, error in problems:
+            output.print_md("- Could not read **{}**: {}".format(
+                family, error))
+
+        csv_path = forms.save_file(
+            file_ext="csv", default_name="Load_Classifications_Backup.csv",
+            title="Save a copy of these values as CSV (Cancel to skip)")
+        if csv_path:
+            write_csv(csv_path, [["Family", "Type", "Load Classification"]]
+                      + rows)
+        apply_mapping(mapping, backup_doc)
+    finally:
+        if opened_here:
+            backup_doc.Close(False)
+
+
+# -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
 EXPORT = "1. Export fixture types to CSV"
 APPLY = "2. Apply load classifications from CSV"
+BACKUP = "3. Copy load classifications from a backup model"
 
 if doc.IsFamilyDocument:
     forms.alert("Run this tool in a project, not in the family editor.",
                 title=TITLE, exitscript=True)
 
 choice = forms.CommandSwitchWindow.show(
-    [EXPORT, APPLY],
+    [BACKUP, EXPORT, APPLY],
     message="Restore load classifications per fixture type:")
 if choice == EXPORT:
     run_export()
 elif choice == APPLY:
     run_apply()
+elif choice == BACKUP:
+    run_from_backup()
