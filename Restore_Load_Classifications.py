@@ -27,6 +27,12 @@ __doc__ = (
 #     e. sets the value once more on the project types / instances, so types
 #        that were created inside the project are covered too.
 #
+# Filter (every option)
+#   After picking an option you choose the categories to work on - only
+#   Electrical Fixtures is ticked by default - and, optionally, a text the
+#   family name must contain (e.g. JAC_EL). Elements outside the filter are
+#   never changed; option 6 lists them as "filtered out".
+#
 # From your own list (option 6)
 #   Pick an .xlsx (read directly, Excel need not be installed) or .csv,
 #   the sheet, the Element ID column and the Load Classification column.
@@ -394,6 +400,70 @@ def category_filter():
     return DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](CATEGORIES))
 
 
+# Filter chosen by the user at start (see choose_filter).
+FAMILY_TEXT = [""]
+
+
+def family_passes(family_name):
+    text = FAMILY_TEXT[0].strip().lower()
+    return not text or text in (family_name or "").lower()
+
+
+def element_filter_problem(element):
+    """None if the element passes the category / family filter, else the
+    reason it is skipped."""
+    category = element.Category
+    if category is None or not any(
+            category.Id == DB.ElementId(bic) for bic in CATEGORIES):
+        return "filtered out - category {}".format(
+            category.Name if category is not None else "?")
+    symbol = getattr(element, "Symbol", None)
+    if symbol is not None and not family_passes(symbol.Family.Name):
+        return "filtered out - family name"
+    return None
+
+
+class CategoryOption(forms.TemplateListItem):
+    label = ""
+
+    @property
+    def name(self):
+        return self.label
+
+
+def choose_filter():
+    """Ask which categories (default Electrical Fixtures only) and an
+    optional family-name text. Returns False if cancelled."""
+    items = []
+    for bic in list(CATEGORIES):
+        try:
+            name = DB.Category.GetCategory(doc, bic).Name
+        except Exception:
+            name = str(bic).replace("OST_", "")
+        item = CategoryOption(
+            bic, checked=(str(bic) == "OST_ElectricalFixtures"))
+        item.label = name
+        items.append(item)
+    items.sort(key=lambda i: (not i.checked, i.name))
+    picked = forms.SelectFromList.show(
+        items, title="Filter - categories to update", multiselect=True,
+        button_name="Use these categories", width=450)
+    if not picked:
+        return False
+    CATEGORIES[:] = picked
+    text = forms.ask_for_string(
+        default="", prompt="Optional: only families whose NAME contains "
+                           "this text (e.g. JAC_EL). Leave empty for all.",
+        title="Filter - family name")
+    if text is None:
+        return False
+    FAMILY_TEXT[0] = text
+    output.print_md("**Filter:** {}{}".format(
+        ", ".join(i.name for i in items if i.item in picked),
+        "; family name contains '{}'".format(text) if text.strip() else ""))
+    return True
+
+
 def collect_symbols(include_unplaced):
     """Return {symbol id int: (symbol, placed count)}."""
     found = {}
@@ -423,7 +493,8 @@ def collect_symbols(include_unplaced):
     result = []
     for symbol, count in found.values():
         family = symbol.Family
-        if family is None or family.IsInPlace or not family.IsEditable:
+        if (family is None or family.IsInPlace or not family.IsEditable
+                or not family_passes(family.Name)):
             continue
         result.append((symbol, count))
     result.sort(key=lambda sc: (category_name(sc[0]), sc[0].Family.Name,
@@ -875,7 +946,8 @@ def read_backup_mapping(backup_doc, info=None):
     current = set()
     for symbol in (DB.FilteredElementCollector(doc)
                    .WherePasses(category_filter()).OfClass(DB.FamilySymbol)):
-        current.add(symbol.Family.Name)
+        if family_passes(symbol.Family.Name):
+            current.add(symbol.Family.Name)
     families = {}
     for symbol in (DB.FilteredElementCollector(backup_doc)
                    .WherePasses(category_filter()).OfClass(DB.FamilySymbol)):
@@ -910,7 +982,8 @@ def read_backup_elements(backup_doc, mapping, info):
     current = set()
     for symbol in (DB.FilteredElementCollector(doc)
                    .WherePasses(category_filter()).OfClass(DB.FamilySymbol)):
-        current.add(symbol.Family.Name)
+        if family_passes(symbol.Family.Name):
+            current.add(symbol.Family.Name)
     instances = (DB.FilteredElementCollector(backup_doc)
                  .WherePasses(category_filter())
                  .OfClass(DB.FamilyInstance))
@@ -1103,7 +1176,8 @@ def read_circuit_values():
                 continue
             symbol = element.Symbol
             if (symbol is None or symbol.Family.IsInPlace
-                    or not symbol.Family.IsEditable):
+                    or not symbol.Family.IsEditable
+                    or element_filter_problem(element)):
                 continue
             members.append(element)
             element_info[element.UniqueId] = (symbol.Family.Name,
@@ -1282,7 +1356,8 @@ def run_diagnose():
         if symbol is None:
             continue
         family = symbol.Family
-        if family.IsInPlace or not family.IsEditable:
+        if (family.IsInPlace or not family.IsEditable
+                or not family_passes(family.Name)):
             continue
         families[family.Name] = (family, category_name(symbol))
     if not families:
@@ -1489,7 +1564,7 @@ def run_from_list():
         return
 
     element_values, element_info, problems = {}, {}, []
-    blank = 0
+    blank = filtered = 0
     for number, row in enumerate(rows[1:], start=2):
         id_text = row[id_col] if id_col < len(row) else u""
         value = clean_classification(
@@ -1509,6 +1584,11 @@ def run_from_list():
             problems.append([number, id_text, value,
                              "not a family instance"])
             continue
+        reason = element_filter_problem(element)
+        if reason:
+            filtered += 1
+            problems.append([number, id_text, value, reason])
+            continue
         family = element.Symbol.Family
         if family.IsInPlace or not family.IsEditable:
             problems.append([number, id_text, value,
@@ -1520,8 +1600,9 @@ def run_from_list():
 
     output.print_md("## Values read from `{}`".format(path))
     output.print_md("**{}** elements found, **{}** rows without a value "
-                    "skipped, **{}** problems.".format(
-                        len(element_values), blank, len(problems)))
+                    "skipped, **{}** outside the filter, **{}** other "
+                    "problems.".format(len(element_values), blank, filtered,
+                                       len(problems) - filtered))
     if problems:
         output.print_table(table_data=problems,
                            columns=["Row", "Element ID", "Value", "Problem"])
@@ -1567,6 +1648,8 @@ choice = forms.CommandSwitchWindow.show(
     [FROM_LIST, DIAGNOSE, CIRCUITS, BACKUP_ELEMENTS, BACKUP, EXPORT,
      APPLY],
     message="Restore load classifications per fixture type:")
+if choice and not choose_filter():
+    choice = None
 if choice == EXPORT:
     run_export()
 elif choice == APPLY:
