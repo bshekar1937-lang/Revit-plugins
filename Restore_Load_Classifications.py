@@ -694,7 +694,11 @@ def process_family(family, type_map, names, instance_mode=False):
                 transaction.RollBack()
             raise
 
-        family_doc.LoadFamily(doc, FamilyLoadOptions())
+        loaded = family_doc.LoadFamily(doc, FamilyLoadOptions())
+        if loaded is None:
+            raise RuntimeError(
+                "Revit did not reload the family into the project (it may "
+                "be borrowed by another user, or the model is read-only)")
         params = [(p.Definition.Name, p.IsInstance) for p in targets.values()]
     finally:
         family_doc.Close(False)
@@ -741,11 +745,47 @@ def set_project_values(processed, mapping, class_ids):
     return count
 
 
+def family_owner_problem(family):
+    """Text if another user has borrowed the family, else None."""
+    if not doc.IsWorkshared:
+        return None
+    try:
+        status = DB.WorksharingUtils.GetCheckoutStatus(doc, family.Id)
+        if status == DB.CheckoutStatus.OwnedByOtherUser:
+            owner = DB.WorksharingUtils.GetWorksharingTooltipInfo(
+                doc, family.Id).Owner
+            return ("family is borrowed by {} - ask them to Synchronize "
+                    "with Central and Relinquish All".format(owner))
+    except Exception:
+        pass
+    return None
+
+
+def parameter_in_project(family_name, params):
+    """'yes' / 'NO' - does the linked parameter show on a project element
+    (instance params) or type (type params) of the family?"""
+    instances = (DB.FilteredElementCollector(doc)
+                 .WherePasses(category_filter())
+                 .OfClass(DB.FamilyInstance))
+    for instance in instances:
+        symbol = instance.Symbol
+        if symbol is None or symbol.Family.Name != family_name:
+            continue
+        for name, is_instance in params:
+            owner = instance if is_instance else symbol
+            if owner.LookupParameter(name) is not None:
+                return "yes"
+        return "NO"
+    return "-"
+
+
 def set_instance_values(processed, mapping, element_values, class_ids):
     """Set the instance parameter of every element: the value the SAME
     element (same UniqueId) had in the backup, else its type's value.
     Returns (counts dict, list of skipped element notes)."""
-    counts = {"element": 0, "type": 0, "none": 0, "owned": 0}
+    counts = {"element": 0, "type": 0, "none": 0, "owned": 0,
+              "no_param": 0, "refused": 0}
+    per_family = {}
     workshared = doc.IsWorkshared
     instances = (DB.FilteredElementCollector(doc)
                  .WherePasses(category_filter())
@@ -770,13 +810,27 @@ def set_instance_values(processed, mapping, element_values, class_ids):
                 doc, instance.Id) == DB.CheckoutStatus.OwnedByOtherUser):
             counts["owned"] += 1
             continue
+        written = found = False
         for param_name, is_instance in processed[family_name]:
             if not is_instance:
                 continue
             param = instance.LookupParameter(param_name)
-            if param is not None and not param.IsReadOnly:
-                param.Set(value)
-        counts[source] += 1
+            if param is None:
+                continue
+            found = True
+            try:
+                if not param.IsReadOnly and param.Set(value):
+                    written = True
+            except Exception:
+                pass
+        if written:
+            counts[source] += 1
+            per_family[family_name] = per_family.get(family_name, 0) + 1
+        elif found:
+            counts["refused"] += 1
+        else:
+            counts["no_param"] += 1
+    counts["per_family"] = per_family
     return counts
 
 
@@ -874,6 +928,11 @@ def apply_mapping(mapping, backup_doc=None, element_values=None):
             if progress.cancelled:
                 report.append((family_name, "skipped (cancelled)", ""))
                 continue
+            owner_problem = family_owner_problem(families[family_name])
+            if owner_problem:
+                report.append((family_name, "FAILED", owner_problem))
+                progress.update_progress(index + 1, len(ordered))
+                continue
             try:
                 params, warnings, types_set = process_family(
                     families[family_name], mapping[family_name],
@@ -927,16 +986,32 @@ def apply_mapping(mapping, backup_doc=None, element_values=None):
     if backup_doc is not None:
         for note in demand_notes:
             output.print_md("- {}".format(note))
+    per_family = (counts.get("per_family", {})
+                  if instance_mode and "counts" in locals() else {})
+    table = []
+    for family_name, result, notes in report:
+        params = processed.get(family_name)
+        shown = parameter_in_project(family_name, params) if params else "-"
+        table.append([family_name, result,
+                      per_family.get(family_name, "-") if instance_mode
+                      else "-", shown, notes])
+    failed = [r for r in table if r[1] == "FAILED" or r[3] == "NO"]
+    if failed:
+        output.print_md("### {} families NOT updated - see Notes".format(
+            len(failed)))
     output.print_table(
-        table_data=[list(r) for r in report],
-        columns=["Family", "Result", "Notes"])
+        table_data=table,
+        columns=["Family", "Result", "Elements set",
+                 "Parameter in Properties", "Notes"])
     output.print_md("Project values written: **{}**".format(project_count))
     if instance_mode and processed and "counts" in locals():
         output.print_md(
             "Per element: **{element}** matched the same element in the "
             "backup, **{type}** took their type's value (new since the "
             "backup), **{none}** had no value, **{owned}** skipped "
-            "(borrowed by another user).".format(**counts))
+            "(borrowed by another user), **{no_param}** without the "
+            "parameter (family not updated), **{refused}** refused by "
+            "Revit.".format(**counts))
     if missing:
         output.print_md("Not found in the project (check spelling): "
                         "{}".format(", ".join(missing)))
