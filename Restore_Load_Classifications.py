@@ -27,6 +27,14 @@ __doc__ = (
 #     e. sets the value once more on the project types / instances, so types
 #        that were created inside the project are covered too.
 #
+# From your own list (option 6)
+#   Pick an .xlsx (read directly, Excel need not be installed) or .csv,
+#   the sheet, the Element ID column and the Load Classification column.
+#   Values are cleaned: "X (TYPE)" -> "X", "Revit connector [..] = X" -> "X";
+#   "<no parameter>", "-" and blanks are skipped. Each element found by its
+#   Element ID (or UniqueId) gets its value through the instance parameter
+#   "Fixture Load Classification (Instance)", as in option 4.
+#
 # Check first (option 0)
 #   Opens every placed fixture family (read only, nothing is saved) and
 #   reports why "Load Classification" is or is not visible:
@@ -109,6 +117,8 @@ from pyrevit import forms, revit, script
 
 import clr
 clr.AddReference("System")
+clr.AddReference("System.Xml")
+import System
 from System.Collections.Generic import List
 
 TITLE = "Restore Load Classifications"
@@ -1306,12 +1316,244 @@ def run_diagnose():
 
 
 # -----------------------------------------------------------------------------
+# Step 7 - apply from your own Excel / CSV list of Element IDs
+# -----------------------------------------------------------------------------
+XLSX_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+REL_NS = ("http://schemas.openxmlformats.org/officeDocument/2006/"
+          "relationships")
+
+
+def _zip_text(archive, name):
+    entry = archive.GetEntry(name)
+    if entry is None:
+        return None
+    reader = System.IO.StreamReader(entry.Open())
+    try:
+        return reader.ReadToEnd()
+    finally:
+        reader.Close()
+
+
+def _xml(text):
+    document = System.Xml.XmlDocument()
+    document.LoadXml(text)
+    manager = System.Xml.XmlNamespaceManager(document.NameTable)
+    manager.AddNamespace("m", XLSX_NS)
+    manager.AddNamespace("r", REL_NS)
+    manager.AddNamespace(
+        "p", "http://schemas.openxmlformats.org/package/2006/relationships")
+    return document, manager
+
+
+def _column_index(reference):
+    letters = re.match(r"[A-Z]+", reference).group(0)
+    index = 0
+    for letter in letters:
+        index = index * 26 + (ord(letter) - 64)
+    return index - 1
+
+
+def read_xlsx(path):
+    """Return {sheet name: rows} using .NET only (no Excel needed)."""
+    try:
+        clr.AddReference("System.IO.Compression")
+    except Exception:
+        pass
+    from System.IO.Compression import ZipArchive, ZipArchiveMode
+    stream = System.IO.File.Open(path, System.IO.FileMode.Open,
+                                 System.IO.FileAccess.Read,
+                                 System.IO.FileShare.ReadWrite)
+    try:
+        archive = ZipArchive(stream, ZipArchiveMode.Read)
+        shared = []
+        text = _zip_text(archive, "xl/sharedStrings.xml")
+        if text:
+            document, ns = _xml(text)
+            for item in document.SelectNodes("//m:si", ns):
+                shared.append(u"".join(
+                    t.InnerText for t in item.SelectNodes(".//m:t", ns)))
+        workbook, ns = _xml(_zip_text(archive, "xl/workbook.xml"))
+        rels, rns = _xml(_zip_text(archive, "xl/_rels/workbook.xml.rels"))
+        targets = {}
+        for rel in rels.SelectNodes("//p:Relationship", rns):
+            targets[rel.GetAttribute("Id")] = rel.GetAttribute("Target")
+        sheets = {}
+        for sheet in workbook.SelectNodes("//m:sheets/m:sheet", ns):
+            target = targets.get(sheet.GetAttribute("id", REL_NS), "")
+            target = target.lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            sheet_text = _zip_text(archive, target)
+            if sheet_text is None:
+                continue
+            document, sns = _xml(sheet_text)
+            rows = []
+            for row in document.SelectNodes("//m:sheetData/m:row", sns):
+                values = []
+                for cell in row.SelectNodes("m:c", sns):
+                    index = _column_index(cell.GetAttribute("r"))
+                    kind = cell.GetAttribute("t")
+                    if kind == "inlineStr":
+                        value = u"".join(t.InnerText for t in
+                                         cell.SelectNodes(".//m:t", sns))
+                    else:
+                        node = cell.SelectSingleNode("m:v", sns)
+                        value = node.InnerText if node is not None else u""
+                        if kind == "s" and value:
+                            value = shared[int(value)]
+                    while len(values) < index:
+                        values.append(u"")
+                    values.append(value)
+                rows.append(values)
+            sheets[sheet.GetAttribute("name")] = rows
+        return sheets
+    finally:
+        stream.Close()
+
+
+def clean_classification(text):
+    """'JAC_EL_Small Power - General (TYPE)' -> 'JAC_EL_Small Power -
+    General'; 'Revit connector [...] = X' -> 'X'; blanks / '<no parameter>'
+    / '-' -> ''."""
+    text = (text or u"").strip()
+    if "=" in text:
+        text = text.split("=")[-1].strip()
+    text = re.sub(r"\s*\((type|instance)\)\s*$", "", text,
+                  flags=re.IGNORECASE).strip()
+    if text in ("-", "--") or text.startswith("<"):
+        return ""
+    return text
+
+
+def element_from_id(text):
+    text = (text or u"").strip()
+    if not text:
+        return None
+    if re.match(r"^-?\d+(\.0+)?$", text):
+        number = int(float(text))
+        try:
+            element_id = DB.ElementId(System.Int64(number))
+        except Exception:
+            element_id = DB.ElementId(int(number))
+        return doc.GetElement(element_id)
+    return doc.GetElement(text)        # UniqueId
+
+
+def pick_column(headers, keywords, title):
+    labels = [u"{}: {}".format(i + 1, h) for i, h in enumerate(headers)]
+    guesses = [l for l, h in zip(labels, headers)
+               if any(k in h.lower().replace(" ", "") for k in keywords)]
+    ordered = guesses + [l for l in labels if l not in guesses]
+    choice = forms.SelectFromList.show(ordered, title=title,
+                                       multiselect=False, width=600)
+    if not choice:
+        return None
+    return int(choice.split(":")[0]) - 1
+
+
+def run_from_list():
+    path = forms.pick_file(files_filter="Excel or CSV (*.xlsx;*.csv)|"
+                                        "*.xlsx;*.csv")
+    if not path:
+        return
+    try:
+        if path.lower().endswith(".xlsx"):
+            sheets = read_xlsx(path)
+            if not sheets:
+                raise ValueError("No sheet found in the workbook.")
+            names = sorted(sheets)
+            sheet = names[0] if len(names) == 1 else \
+                forms.SelectFromList.show(names, title="Pick the sheet",
+                                          multiselect=False)
+            if not sheet:
+                return
+            rows = sheets[sheet]
+        else:
+            rows = read_csv(path)
+    except Exception as error:
+        forms.alert("Could not read the file (close it in Excel and try "
+                    "again):\n{}".format(error), title=TITLE, warn_icon=True)
+        return
+    rows = [r for r in rows if any((c or u"").strip() for c in r)]
+    if len(rows) < 2:
+        forms.alert("The sheet has no data rows.", title=TITLE)
+        return
+    headers = [(h or u"").strip() for h in rows[0]]
+    id_col = pick_column(headers, ["elementid", "id"],
+                         "Which column has the ELEMENT ID?")
+    if id_col is None:
+        return
+    class_col = pick_column(headers, ["loadclassification", "classification"],
+                            "Which column has the LOAD CLASSIFICATION?")
+    if class_col is None:
+        return
+
+    element_values, element_info, problems = {}, {}, []
+    blank = 0
+    for number, row in enumerate(rows[1:], start=2):
+        id_text = row[id_col] if id_col < len(row) else u""
+        value = clean_classification(
+            row[class_col] if class_col < len(row) else u"")
+        if not value:
+            blank += 1
+            continue
+        try:
+            element = element_from_id(id_text)
+        except Exception:
+            element = None
+        if element is None:
+            problems.append([number, id_text, value, "element not found"])
+            continue
+        if not isinstance(element, DB.FamilyInstance) or \
+                element.Symbol is None:
+            problems.append([number, id_text, value,
+                             "not a family instance"])
+            continue
+        family = element.Symbol.Family
+        if family.IsInPlace or not family.IsEditable:
+            problems.append([number, id_text, value,
+                             "in-place / not editable family"])
+            continue
+        element_values[element.UniqueId] = value
+        element_info[element.UniqueId] = (family.Name,
+                                          symbol_name(element.Symbol))
+
+    output.print_md("## Values read from `{}`".format(path))
+    output.print_md("**{}** elements found, **{}** rows without a value "
+                    "skipped, **{}** problems.".format(
+                        len(element_values), blank, len(problems)))
+    if problems:
+        output.print_table(table_data=problems,
+                           columns=["Row", "Element ID", "Value", "Problem"])
+    if not element_values:
+        forms.alert("No element in the list could be matched.", title=TITLE)
+        return
+
+    # Type defaults (for new elements): most common value per type.
+    votes = {}
+    for unique_id, name in element_values.items():
+        key = element_info[unique_id]
+        votes.setdefault(key, {})
+        votes[key][name] = votes[key].get(name, 0) + 1
+    mapping = {}
+    for (family_name, type_name), counts in votes.items():
+        best = sorted(counts.items(), key=lambda kv: -kv[1])[0][0]
+        mapping.setdefault(family_name, {})[type_name] = best
+    summary = sorted(set(element_values.values()))
+    output.print_md("Load classifications in the list: **{}**".format(
+        ", ".join(summary)))
+    apply_mapping(mapping, None, element_values)
+
+
+# -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
 EXPORT = "1. Export fixture types to CSV"
 APPLY = "2. Apply load classifications from CSV"
 BACKUP = "3. Copy load classifications from a backup model"
 DIAGNOSE = "0. Check families - why is Load Classification missing?"
+FROM_LIST = ("6. Apply from my Excel / CSV list of Element IDs "
+             "(per element)")
 CIRCUITS = ("5. Read load classifications from circuits / DB schedules "
             "(no backup needed)")
 BACKUP_ELEMENTS = ("4. Copy load classifications PER ELEMENT from a backup "
@@ -1322,7 +1564,8 @@ if doc.IsFamilyDocument:
                 title=TITLE, exitscript=True)
 
 choice = forms.CommandSwitchWindow.show(
-    [DIAGNOSE, CIRCUITS, BACKUP_ELEMENTS, BACKUP, EXPORT, APPLY],
+    [FROM_LIST, DIAGNOSE, CIRCUITS, BACKUP_ELEMENTS, BACKUP, EXPORT,
+     APPLY],
     message="Restore load classifications per fixture type:")
 if choice == EXPORT:
     run_export()
@@ -1336,3 +1579,5 @@ elif choice == CIRCUITS:
     run_from_circuits()
 elif choice == DIAGNOSE:
     run_diagnose()
+elif choice == FROM_LIST:
+    run_from_list()
