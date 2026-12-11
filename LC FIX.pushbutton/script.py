@@ -21,8 +21,11 @@ Very simple, in three steps:
          never moved.
   3      Pick the JAC_EL classification and "Apply to ALL listed" (or to
          the selected rows). "Also set the Revit connector" writes the same
-         classification to the power connector. "Fill from other
-         parameter..." copies values from another classification parameter.
+         classification to the power connector THROUGH JAC_EL: the family
+         parameter that drives the connector (e.g. 'Load Classification')
+         becomes JAC_EL [INSTANCE], so JAC_EL and the connector always show
+         the same value. "Fill from other parameter..." copies values from
+         another classification parameter.
 
 FIXTURE PANEL (right side of the Advanced window): click a row and the
 fixture is shown in 3D (turn / tilt / view presets, visual style, detail
@@ -58,6 +61,10 @@ Values: each fixture keeps its JAC_EL value and the connector takes it; an
 empty JAC_EL gets the connector's current value. The plan is shown first
 (families can be unticked); families that cannot be linked (nested
 connector, in-place, formula...) are only filled where JAC_EL is empty.
+Old Load Classification parameters that nothing uses any more after the
+change (not shared, no formula, nothing linked) are removed from the family.
+The same is done by "also the Revit connector" (Apply) and by the fixture
+panel button "Make JAC_EL drive this family's connector...".
 
 The window floats: Revit keeps working while it is open.
 
@@ -67,7 +74,7 @@ INSTALL:  <extension>.extension/<tab>.tab/<panel>.panel/LC FIX.pushbutton/
 Restart Revit after copying.
 """
 __title__ = "LC FIX"
-LC_FIX_VERSION = u"v26 (2026-12-11)"
+LC_FIX_VERSION = u"v27 (2026-12-11)"
 __author__ = "JRTools"
 __persistentengine__ = True
 
@@ -1914,6 +1921,84 @@ def family_connector_snapshot(family, kind="class"):
     return found
 
 
+def jac_connector_snapshot(family):
+    """[(element id, classification id)] of every placed instance: its
+    JAC_EL value when set (JAC_EL wins), else the connector's value."""
+    invalid = DB.ElementId.InvalidElementId
+    found = []
+    for symbol_id in family.GetFamilySymbolIds():
+        for element in DB.FilteredElementCollector(doc).WherePasses(
+                DB.FamilyInstanceFilter(doc, symbol_id)):
+            value = None
+            try:
+                parameter, _kind = jac_parameter(element)
+                if parameter is not None and \
+                        parameter.StorageType == DB.StorageType.ElementId:
+                    value = parameter.AsElementId()
+                    if value is None or value == invalid or \
+                            doc.GetElement(value) is None:
+                        value = None
+                elif parameter is not None:
+                    text = parameter_text(parameter)
+                    item = find_classification(text) if text else None
+                    value = item.Id if item is not None else None
+            except Exception:
+                value = None
+            if value is None:
+                _has, names = connector_classes(element)
+                if len(names) == 1:
+                    item = find_classification(names[0])
+                    if item is not None:
+                        value = item.Id
+            if value is not None:
+                found.append((element.Id, value))
+    return found
+
+
+def jac_connector_problem(target):
+    """Why JAC_EL cannot drive connectors at all ('' = it can)."""
+    if target[u"problem"]:
+        return target[u"problem"]
+    if not is_load_class_key(target[u"key"]):
+        return (u"'{}' is a {} parameter - Revit links the connector only to "
+                u"a Load Classification parameter".format(target[u"name"],
+                                                          target[u"label"]))
+    try:
+        _definition, binding = project_binding()
+        if isinstance(binding, DB.TypeBinding):
+            return (u"'{}' is a TYPE project parameter - click 'Fix "
+                    u"parameter' first".format(target[u"name"]))
+    except Exception:
+        pass
+    return u""
+
+
+def lazy_jac_definition(target):
+    """A function that returns the JAC_EL shared definition (read once, only
+    when a family really needs it)."""
+    cache = {}
+
+    def get():
+        if u"definition" not in cache:
+            try:
+                definition = shared_definition(doc.Application)
+                key, label = spec_info(definition)
+                if key != target[u"key"]:
+                    raise Exception(u"the shared parameter file has '{}' as "
+                                    u"{}, the model as {}".format(
+                                        definition.Name, label,
+                                        target[u"label"]))
+                cache[u"definition"] = definition
+            except Exception as error:
+                cache[u"definition"] = None
+                cache[u"error"] = u"{}".format(error)
+        if cache[u"definition"] is None:
+            raise Exception(u"JAC_EL shared parameter: {}".format(
+                cache[u"error"]))
+        return cache[u"definition"]
+    return get
+
+
 def write_parameter(pairs, category_names, results):
     """pairs: [(item, classification)] -> JAC_EL parameter."""
     done = 0
@@ -1970,7 +2055,9 @@ def write_parameter(pairs, category_names, results):
 def write_connector(pairs, results, kind="class"):
     """pairs: [(item, value)] -> the power connector's Load Classification
     (value = classification element) or Apparent Load (value = VA), through
-    the linked family parameter."""
+    the linked family parameter. Load Classification: the family is changed
+    first so that JAC_EL [INSTANCE] drives the connector (link_jac); its own
+    parameter (link_connector) only when JAC_EL cannot."""
     label = u"Load Classification" if kind == "class" else u"Apparent Load"
     if kind == "class":
         # ids only: element objects can go stale when families reload
@@ -2009,6 +2096,14 @@ def write_connector(pairs, results, kind="class"):
                        u"loads - set them in the family".format(unbalanced))
     links = {}
     keep = {}
+    target = jac_target() if kind == "class" and by_family else None
+    jac_problem = jac_connector_problem(target) if target else u""
+    if target and jac_problem:
+        results.append(u"NOTE    {} cannot drive the connector: {}. The "
+                       u"connector is set through the family's own "
+                       u"parameter instead.".format(target[u"name"],
+                                                    jac_problem))
+    jac_definition = lazy_jac_definition(target) if target else None
     with progress_bar(TITLE + u" - linking families...") as bar:
         for index, (key, (fam, members)) in enumerate(by_family.items()):
             family_id, family_name = fam
@@ -2016,14 +2111,35 @@ def write_connector(pairs, results, kind="class"):
                 family = doc.GetElement(family_id)
                 if family is None:
                     raise Exception(u"family no longer in the model")
-                before = family_connector_snapshot(family, kind)
-                link, reloaded = link_connector(family, kind)
+                link = None
+                if target and not jac_problem:
+                    before = jac_connector_snapshot(family)
+                    info = {}
+                    try:
+                        text = link_jac(family, jac_definition, info)
+                        link = (info[u"name"], True)
+                        if info.get(u"reloaded"):
+                            keep[key] = before
+                            results.append(u"OK      {}: {} - '{}' "
+                                           u"[INSTANCE] now drives the "
+                                           u"connector".format(
+                                               family_name, text, link[0]))
+                    except Exception as error:
+                        results.append(u"NOTE    {}: {} cannot drive the "
+                                       u"connector ({}) - set through the "
+                                       u"family's own parameter "
+                                       u"instead".format(
+                                           family_name, target[u"name"],
+                                           error))
+                if link is None:
+                    before = family_connector_snapshot(family, kind)
+                    link, reloaded = link_connector(family, kind)
+                    if reloaded:
+                        keep[key] = before
+                        results.append(u"OK      {}: connector {} now on "
+                                       u"INSTANCE parameter '{}'".format(
+                                           family_name, label, link[0]))
                 links[key] = link
-                if reloaded:
-                    keep[key] = before
-                    results.append(u"OK      {}: connector {} now on "
-                                   u"INSTANCE parameter '{}'".format(
-                                       family_name, label, link[0]))
             except Exception as error:
                 results.append(u"FAILED  {}: {}".format(family_name, error))
             bar.update_progress(index + 1, len(by_family))
@@ -2645,6 +2761,11 @@ XAML = u"""
                              Text="Click a row in the list: the fixture is shown here in 3D, with all its properties below."/>
                   <TextBlock x:Name="txtPvLinks" TextWrapping="Wrap" FontSize="11" Margin="0,4,0,0"
                              Foreground="#334155"/>
+                  <Button x:Name="btnPvJac" Style="{StaticResource MiniButton}" HorizontalAlignment="Left"
+                          Margin="0,4,0,0" Visibility="Collapsed"
+                          ToolTip="This fixture's family: the parameter that drives the power connector's Load Classification becomes JAC_EL [INSTANCE] (renamed, or JAC_EL linked / added). JAC_EL and the connector then always show the same value. Every fixture keeps its JAC_EL value; an empty JAC_EL gets the connector's value. You see the plan first.">
+                    <TextBlock Text="Make JAC_EL drive this family's connector..."/>
+                  </Button>
                 </StackPanel>
                 <DockPanel Grid.Row="1">
                   <StackPanel DockPanel.Dock="Bottom" Margin="0,6,0,0">
@@ -2788,7 +2909,7 @@ XAML = u"""
           <Button x:Name="btnNewClass" Style="{StaticResource SecondaryButton}" Content="New..."/>
           <CheckBox x:Name="chkConn" IsChecked="True" VerticalAlignment="Center" Margin="0,0,18,0"
                     Content="also the Revit connector"
-                    ToolTip="Writes the same classification to the power connector's Load Classification (families are linked + reloaded when needed)"/>
+                    ToolTip="Writes the same classification to the power connector's Load Classification THROUGH JAC_EL: the family parameter that drives the connector becomes JAC_EL [INSTANCE] (renamed, or JAC_EL linked / added) and the family is reloaded - every fixture keeps its values"/>
           <Border Width="1" Background="#E2E8F0" Margin="0,2,18,2"/>
           <CheckBox x:Name="chkLoad" IsChecked="False" VerticalAlignment="Center" Margin="0,0,6,0"/>
           <TextBlock Text="Apparent load" Style="{StaticResource Label}"/>
@@ -3030,10 +3151,12 @@ class PreviewWindow(forms.WPFWindow):
                             u"/ made INSTANCE)".format(need))
             self.txtSummary.Text = u"\n".join(lines)
         self.txtNote.Text = (u"Nothing is changed until you click Apply. "
-                             u"Families whose connector is not linked yet are "
-                             u"opened, linked to an INSTANCE parameter and "
-                             u"loaded back - every fixture keeps its other "
-                             u"values.")
+                             u"Connector: families whose connector is not "
+                             u"driven by JAC_EL yet are opened - the "
+                             u"parameter that drives it becomes JAC_EL "
+                             u"[INSTANCE] (renamed, or JAC_EL linked / "
+                             u"added) - and loaded back. Every fixture keeps "
+                             u"its other values.")
         self.rows = rows
         self.filters = HeaderFilter(self.list, lambda: self.rows,
                                     self.show_rows)
@@ -4707,12 +4830,7 @@ class FixWindow(forms.WPFWindow):
         if not families:
             self.status(u"No {} fixture has a power connector.".format(where))
             return
-        _definition, binding = project_binding()
-        if isinstance(binding, DB.TypeBinding):
-            forms.alert(u"'{}' is a TYPE project parameter. Click 'Fix "
-                        u"parameter' first (it becomes INSTANCE, values are "
-                        u"kept), then run this again.".format(
-                            self.param_name()), title=TITLE)
+        if self.jac_is_type_binding():
             return
         unchecked = [f for f in families
                      if u"params" not in (_FAMILY_LINKS.get(f) or {})]
@@ -4732,6 +4850,35 @@ class FixWindow(forms.WPFWindow):
             self.link_jac_families(families)
         self.run_in_revit(work, u"Reading {}...".format(
             families_text(len(families))))
+
+    def jac_is_type_binding(self):
+        _definition, binding = project_binding()
+        if isinstance(binding, DB.TypeBinding):
+            forms.alert(u"'{}' is a TYPE project parameter. Click 'Fix "
+                        u"parameter' first (it becomes INSTANCE, values are "
+                        u"kept), then run this again.".format(
+                            self.param_name()), title=TITLE)
+            return True
+        return False
+
+    @safe
+    def on_pv_jac(self, sender, args):
+        """Fixture panel: JAC_EL drives the connector of the shown fixture's
+        family (plan + confirmation first)."""
+        item = self.current
+        if item is None or not item.has_connector:
+            self.status(u"Click a fixture with a power connector first.")
+            return
+        if self.jac_is_type_binding():
+            return
+        members = [i for i in self.items
+                   if i.family_id == item.family_id and i.has_connector]
+        families = {item.family_id: members or [item]}
+
+        def work(active_uidoc):
+            self.link_jac_families(families)
+        self.run_in_revit(work, u"Reading family '{}'...".format(
+            item.family))
 
     def link_jac_families(self, families):
         """(Revit API context) reads the families, shows the plan, then edits
@@ -4788,24 +4935,39 @@ class FixWindow(forms.WPFWindow):
                             u", the others cannot be linked" if ok < len(plans)
                             else u""))
             return
-        chosen = forms.SelectFromList.show(
-            [PlanItem(p, checked=True) for p in todo],
-            title=u"{} drives the connector:  {} to change, {} already OK  -  "
-                  u"untick families to leave them out (details in the "
-                  u"output window)".format(target[u"name"],
-                                           families_text(len(todo)), ok),
-            button_name=u"Next", multiselect=True, width=1200, height=640)
+        if len(todo) == 1:
+            chosen = todo      # one family: straight to the confirmation
+        else:
+            chosen = forms.SelectFromList.show(
+                [PlanItem(p, checked=True) for p in todo],
+                title=u"{} drives the connector:  {} to change, {} already "
+                      u"OK  -  untick families to leave them out (details in "
+                      u"the output window)".format(
+                          target[u"name"], families_text(len(todo)), ok),
+                button_name=u"Next", multiselect=True, width=1200,
+                height=640)
         if not chosen:
             self.refresh()
             self.status(u"Cancelled - nothing changed.")
             return
-        if not forms.alert(plan_question(chosen, target), title=TITLE,
-                           yes=True, no=True):
+        question = plan_question(chosen, target)
+        if len(chosen) == 1:
+            question = u"{}\n{}\n\n{}".format(
+                chosen[0].family_name, chosen[0].what, question)
+        if not forms.alert(question, title=TITLE, yes=True, no=True):
             self.refresh()
             self.status(u"Cancelled - nothing changed.")
             return
         results = []
         changed = run_links(chosen, target, results)
+        if len(chosen) <= 5:
+            # Re-read the edited families so the columns / fixture panel
+            # show what drives the connector now.
+            for plan in chosen:
+                try:
+                    family_links(plan.members[0].element.Symbol.Family)
+                except Exception:
+                    pass
         self.finish(
             u"{} drives the connector".format(target[u"name"]),
             u"{} edited - {} fixture(s) written into JAC_EL.".format(
@@ -5098,16 +5260,26 @@ class FixWindow(forms.WPFWindow):
 
     def show_links(self, item):
         if not item.has_connector:
+            self.btnPvJac.Visibility = System.Windows.Visibility.Collapsed
             self.txtPvLinks.Text = u"No power connector - the panel gets " \
                                    u"nothing from this fixture."
             return
+        drives = jac_drives(item)
+        self.btnPvJac.Visibility = (
+            System.Windows.Visibility.Collapsed if drives
+            else System.Windows.Visibility.Visible)
+        note = u""
+        if drives is False:
+            note = (u"\nThe connector is NOT driven by JAC_EL [INSTANCE] - "
+                    u"click the button below: that parameter becomes "
+                    u"JAC_EL.")
         self.txtPvLinks.Text = (
             u"PANEL uses:  {}\n   classification from  {}\n"
             u"   apparent load {}  from  {}\n"
             u"[TYPE] = one value for the whole family type,  [INSTANCE] = "
-            u"each fixture its own value.".format(
+            u"each fixture its own value.{}".format(
                 item.connector, item.class_from, item.load_text,
-                item.load_from))
+                item.load_from, note))
 
     # ---- fixture panel: 3D preview, rotate / flip, all properties --------
     def init_fixture_pane(self):
@@ -5135,6 +5307,7 @@ class FixWindow(forms.WPFWindow):
                 ("btnPvCcw", self.on_pv_ccw), ("btnPvCw", self.on_pv_cw),
                 ("btnPvUp", self.on_pv_up), ("btnPvDown", self.on_pv_down),
                 ("btnPvFit", self.on_pv_fit), ("btnPvRevit", self.on_pv_revit),
+                ("btnPvJac", self.on_pv_jac),
                 ("btnRotCcw", self.on_rot_ccw), ("btnRotCw", self.on_rot_cw),
                 ("btnRot180", self.on_rot_180),
                 ("btnRotAngle", self.on_rot_angle),
@@ -5991,8 +6164,9 @@ def plan_question(plans, target):
                   u"and filters that use it show blank until you switch them "
                   u"to '{}'.".format(name, name),
         L_LINK: u"the connector is linked to the family's own '{}' "
-                u"(INSTANCE). The old parameter stays but no longer drives "
-                u"the connector.".format(name),
+                u"(INSTANCE). The old parameter no longer drives the "
+                u"connector (it is removed when nothing else uses "
+                u"it).".format(name),
         L_ADD: u"'{}' (INSTANCE) is added to the family and drives the "
                u"connector.".format(name),
         L_INSTANCE: u"'{}' already drives the connector but as TYPE - it "
@@ -6098,10 +6272,58 @@ def rename_to_jac(family_doc, manager, old, definition):
         return None
 
 
-def link_jac(family, definition):
+OLD_CLASS_NAMES = (u"Load Classification", u"Load Classification (Instance)",
+                   u"Load Classification (LC FIX)")
+
+
+def unused_parameter(manager, parameter):
+    """A family parameter (not shared) that nothing uses: no formula,
+    nothing linked to it, in no other parameter's formula."""
+    try:
+        if parameter is None or parameter.IsShared or parameter.Formula:
+            return False
+        associated = parameter.AssociatedParameters
+        if associated is None or not associated.IsEmpty:
+            return False
+        name = parameter.Definition.Name
+        for other in manager.Parameters:
+            formula = other.Formula
+            if formula and name in formula:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def remove_unused(manager, parameters, element_parameter):
+    """Removes old Load Classification parameters that nothing uses after
+    JAC_EL took over the connector. Returns their names."""
+    removed = []
+    for parameter in parameters:
+        try:
+            name = parameter.Definition.Name
+        except Exception:
+            continue
+        if name in removed or JAC_PARAM_PATTERN.match(name or u""):
+            continue
+        if not parameter_matches(parameter, element_parameter) or \
+                not unused_parameter(manager, parameter):
+            continue
+        try:
+            manager.RemoveParameter(parameter)
+            removed.append(name)
+        except Exception:
+            pass
+    return removed
+
+
+def link_jac(family, definition, info=None):
     """Opens the family and makes JAC_EL [INSTANCE] drive the power
     connector's Load Classification, then loads the family back. Returns
-    what was done; raises when it cannot."""
+    what was done; raises when it cannot. definition: the JAC_EL shared
+    definition, or a function that returns it (only called when the family
+    has no JAC_EL). info (dict): gets 'name' (JAC_EL in the family) and
+    'reloaded'."""
     if family.IsInPlace:
         raise Exception(u"in-place family")
     if not family.IsEditable:
@@ -6121,6 +6343,8 @@ def link_jac(family, definition):
         linked = manager.GetAssociatedFamilyParameter(element_parameter)
         old_name = linked.Definition.Name if linked is not None else None
         jac = family_jac(manager)
+        if jac is None and callable(definition):
+            definition = definition()
         renamed = False
         done = []
         transaction = DB.Transaction(family_doc,
@@ -6145,6 +6369,8 @@ def link_jac(family, definition):
                                                True)
                     done.append(u"'{}' added".format(jac.Definition.Name))
             name = jac.Definition.Name
+            if info is not None:
+                info[u"name"] = name
             if jac.Formula:
                 raise Exception(u"'{}' is driven by a formula".format(name))
             if not parameter_matches(jac, element_parameter):
@@ -6170,6 +6396,16 @@ def link_jac(family, definition):
                     done.append(u"connector linked to '{}' (was {})".format(
                         name, u"'{}'".format(old_name) if old_name
                         else u"a fixed value"))
+            # Old Load Classification parameters nothing uses any more.
+            old_ones = [] if renamed or linked is None else [linked]
+            for old_class in OLD_CLASS_NAMES:
+                found = manager.get_Parameter(old_class)
+                if found is not None:
+                    old_ones.append(found)
+            removed = remove_unused(manager, old_ones, element_parameter)
+            if removed:
+                done.append(u"unused {} removed".format(u", ".join(
+                    u"'{}'".format(n) for n in removed)))
             status = transaction.Commit()
         except Exception:
             if transaction.HasStarted() and not transaction.HasEnded():
@@ -6181,6 +6417,8 @@ def link_jac(family, definition):
         if not done:
             return u"nothing to change"
         family_doc.LoadFamily(doc, KeepValuesLoadOptions())
+        if info is not None:
+            info[u"reloaded"] = True
         return u", ".join(done)
     finally:
         family_doc.Close(False)
@@ -6686,7 +6924,8 @@ SIMPLE_XAML = u"""
                 Content="Go to Revit (pan / zoom / select)..."
                 ToolTip="Hides LC FIX so you can work in Revit. Click fixtures to tick their types, then FINISH (or Esc) to come back."/>
         <CheckBox x:Name="chkConn" DockPanel.Dock="Left" IsChecked="True" VerticalAlignment="Center" Margin="0,0,18,0"
-                  Content="Also write the Revit connector's Load Classification"/>
+                  Content="Also write the Revit connector (JAC_EL drives it)"
+                  ToolTip="The family parameter that drives the power connector's Load Classification becomes JAC_EL [INSTANCE] (renamed, or JAC_EL linked / added), so JAC_EL and the connector always show the same value"/>
         <TextBlock x:Name="txtStatus" VerticalAlignment="Center" Style="{StaticResource Hint}" FontSize="12"/>
       </DockPanel>
     </Border>

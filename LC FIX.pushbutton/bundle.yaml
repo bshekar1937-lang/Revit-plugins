@@ -2,11 +2,13 @@ title: LC FIX
 tooltip: >-
   JAC_EL Load Classification fixer - makes 'JAC_EL_Load Classification' an
   instance parameter on every fixture, then lists the current values so you
-  can set the right JAC_EL classification in a few clicks. Advanced window:
-  fixture panel with 3D preview, rotate / flip and all properties, and a
-  TYPE or INSTANCE check of what drives the connector, and 'Make JAC_EL
-  drive the connector' (every family's connector Load Classification is
-  linked to JAC_EL as an instance parameter, values kept). FAMILIES view:
-  splits the families with / without JAC_EL inside the family.
+  can set the right JAC_EL classification in a few clicks. The Revit
+  connector is always written THROUGH JAC_EL: the family parameter that
+  drives the connector (e.g. 'Load Classification') becomes JAC_EL
+  [INSTANCE], so JAC_EL and the connector show the same value. Advanced
+  window: fixture panel with 3D preview, rotate / flip, all properties and
+  'Make JAC_EL drive this family's connector', a TYPE or INSTANCE check of
+  what drives the connector, 'Make JAC_EL drive the connector' for every
+  family, and a FAMILIES view (families with / without JAC_EL inside).
 engine:
   persistent: true
