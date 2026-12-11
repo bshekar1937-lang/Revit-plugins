@@ -27,6 +27,17 @@ __doc__ = (
 #     e. sets the value once more on the project types / instances, so types
 #        that were created inside the project are covered too.
 #
+# No backup: from the circuits / DB schedules (option 5)
+#   Every power circuit still reports the load classification(s) of its
+#   elements (ElectricalSystem.LoadClassifications - what the panel / DB
+#   schedules show). The values are READ AND SAVED TO CSV FIRST, before
+#   anything changes, because Revit may drop them when it recalculates.
+#     - circuit with one classification -> every element on it gets it
+#     - circuit with several (mixed)    -> each element gets the value its
+#       type has on single-classification circuits, if the circuit lists
+#       it; otherwise it is reported as unresolved and left as it is
+#   Then apply per element (instance parameter, as option 4) or per type.
+#
 # Per element: from a backup (option 4)
 #   Like option 3, but the connector is linked to an INSTANCE parameter
 #   "Fixture Load Classification (Instance)", so every element carries its
@@ -82,7 +93,7 @@ import re
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import (
     ElectricalDemandFactorDefinition, ElectricalLoadClassification,
-    ElectricalSystemType
+    ElectricalSystem, ElectricalSystemType
 )
 from pyrevit import forms, revit, script
 
@@ -1026,11 +1037,151 @@ def run_from_backup(instance_mode=False):
 
 
 # -----------------------------------------------------------------------------
+# Step 5 - read the values from the circuits (what the DB schedules show)
+# -----------------------------------------------------------------------------
+def circuit_classifications(circuit):
+    """Names of the load classifications a circuit still reports."""
+    text = ""
+    try:
+        text = circuit.LoadClassifications or ""
+    except Exception:
+        pass
+    if not text:
+        param = circuit.LookupParameter("Load Classification")
+        if param is not None:
+            text = param.AsString() or param.AsValueString() or ""
+    names = []
+    for part in re.split(r"[,;]", text):
+        part = part.strip()
+        if part and part.lower() not in [n.lower() for n in names]:
+            names.append(part)
+    return names
+
+
+def read_circuit_values():
+    """Return (element values {UniqueId: name}, type mapping, report rows,
+    unresolved rows)."""
+    element_values, element_info = {}, {}
+    mixed = []          # (circuit label, names, [instances])
+    report = []
+    circuits = DB.FilteredElementCollector(doc).OfClass(ElectricalSystem)
+    for circuit in circuits:
+        try:
+            if circuit.SystemType != ElectricalSystemType.PowerCircuit:
+                continue
+        except Exception:
+            continue
+        names = circuit_classifications(circuit)
+        panel = circuit.PanelName or ""
+        label = "{} / {}".format(panel, circuit.CircuitNumber or "")
+        members = []
+        for element in circuit.Elements:
+            if not isinstance(element, DB.FamilyInstance):
+                continue
+            symbol = element.Symbol
+            if (symbol is None or symbol.Family.IsInPlace
+                    or not symbol.Family.IsEditable):
+                continue
+            members.append(element)
+            element_info[element.UniqueId] = (symbol.Family.Name,
+                                              symbol_name(symbol))
+        report.append([label, ", ".join(names) or "(none)", len(members)])
+        if len(names) == 1:
+            for element in members:
+                element_values[element.UniqueId] = names[0]
+        elif len(names) > 1:
+            mixed.append((label, names, members))
+
+    # Per type: the most common value found on single-classification
+    # circuits.
+    votes = {}
+    for unique_id, name in element_values.items():
+        key = element_info[unique_id]
+        votes.setdefault(key, {})
+        votes[key][name] = votes[key].get(name, 0) + 1
+    type_values = {}
+    for key, counts in votes.items():
+        type_values[key] = sorted(counts.items(),
+                                  key=lambda kv: -kv[1])[0][0]
+
+    # Mixed circuits: use the type value when it is one of the circuit's.
+    unresolved = []
+    for label, names, members in mixed:
+        lowered = [n.lower() for n in names]
+        for element in members:
+            key = element_info[element.UniqueId]
+            guess = type_values.get(key)
+            if guess and guess.lower() in lowered:
+                element_values[element.UniqueId] = guess
+            else:
+                unresolved.append([label, key[0], key[1], ", ".join(names),
+                                   element.UniqueId])
+
+    mapping = {}
+    for (family_name, type_name), name in type_values.items():
+        mapping.setdefault(family_name, {})[type_name] = name
+    for unique_id in element_values:
+        mapping.setdefault(element_info[unique_id][0], {})
+    return element_values, element_info, mapping, report, unresolved
+
+
+def run_from_circuits():
+    element_values, element_info, mapping, report, unresolved = \
+        read_circuit_values()
+    if not element_values:
+        forms.alert(
+            "The circuits report no load classifications any more, so they "
+            "cannot be read from the DB schedules. Use a backup model "
+            "(option 3 or 4) or fill in the CSV (options 1 and 2).",
+            title=TITLE)
+        return
+
+    output.print_md("## Values read from circuits / DB schedules")
+    output.print_table(table_data=sorted(report),
+                       columns=["Panel / Circuit", "Load Classification",
+                                "Elements"])
+    if unresolved:
+        output.print_md(
+            "### Not resolved - mixed circuits ({} elements)".format(
+                len(unresolved)))
+        output.print_md("These keep their current value; set them by hand "
+                        "or with options 1 and 2.")
+        output.print_table(table_data=unresolved,
+                           columns=["Panel / Circuit", "Family", "Type",
+                                    "Circuit shows", "UniqueId"])
+
+    # Save first: the schedules may lose the names once Revit recalculates.
+    csv_path = forms.save_file(
+        file_ext="csv", default_name="Load_Classifications_From_DB.csv",
+        title="Save the values read from the circuits (recommended)")
+    if csv_path:
+        rows = [["UniqueId", "Family", "Type", "Load Classification"]]
+        for unique_id in sorted(element_values):
+            family_name, type_name = element_info[unique_id]
+            rows.append([unique_id, family_name, type_name,
+                         element_values[unique_id]])
+        write_csv(csv_path, rows)
+
+    per_element = "Per element (instance parameter) - recommended"
+    per_type = "Per type (type parameter)"
+    choice = forms.CommandSwitchWindow.show(
+        [per_element, per_type],
+        message="{} elements read. Assign the values:".format(
+            len(element_values)))
+    if choice == per_element:
+        apply_mapping(mapping, None, element_values)
+    elif choice == per_type:
+        apply_mapping(dict((k, v) for k, v in mapping.items() if v))
+
+
+# -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
 EXPORT = "1. Export fixture types to CSV"
 APPLY = "2. Apply load classifications from CSV"
 BACKUP = "3. Copy load classifications from a backup model"
+CIRCUITS = ("5. Read load classifications from circuits / DB schedules "
+            "(no backup needed)")
 BACKUP_ELEMENTS = ("4. Copy load classifications PER ELEMENT from a backup "
                    "(instance parameter)")
 
@@ -1039,7 +1190,7 @@ if doc.IsFamilyDocument:
                 title=TITLE, exitscript=True)
 
 choice = forms.CommandSwitchWindow.show(
-    [BACKUP_ELEMENTS, BACKUP, EXPORT, APPLY],
+    [CIRCUITS, BACKUP_ELEMENTS, BACKUP, EXPORT, APPLY],
     message="Restore load classifications per fixture type:")
 if choice == EXPORT:
     run_export()
@@ -1049,3 +1200,5 @@ elif choice == BACKUP:
     run_from_backup()
 elif choice == BACKUP_ELEMENTS:
     run_from_backup(instance_mode=True)
+elif choice == CIRCUITS:
+    run_from_circuits()
