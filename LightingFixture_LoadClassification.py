@@ -1,50 +1,49 @@
 # -*- coding: utf-8 -*-
-__title__ = "Lighting / Emergency\nLoad Classification"
+__title__ = "Lighting Load\nClassification"
 __doc__ = (
-    "For every lighting fixture and emergency light family (any of the "
-    "categories you tick): adds (or converts) the shared parameter "
-    "JAC_EL_Load Classification, links the electrical connector's Load "
-    "Classification to it, reloads the family, then fills the parameter on "
-    "every placed fixture - emergency fittings get their own load "
-    "classification."
+    "One click: every lighting fixture family gets the shared parameter "
+    "JAC_EL_Load Classification = EL_Lighting, its electrical connector's "
+    "Load Classification is linked to it, the family is reloaded, every "
+    "placed fixture is filled and the result is verified fixture by fixture."
 )
 
 # =============================================================================
-# LIGHTING FIXTURE LOAD CLASSIFICATION
+# LIGHTING FIXTURE LOAD CLASSIFICATION  -  one click
 # -----------------------------------------------------------------------------
-# What it does
-#   1. You tick the categories (Lighting Fixtures by default; add Lighting
-#      Devices / Electrical Fixtures / Fire Alarm Devices... if your emergency
-#      lights and exit signs live there), then the families (all ticked;
-#      emergency ones are marked [EM]), the shared
-#      parameter name and the load classification to write into the project.
-#   2. The shared parameter is found in - or created in - the active shared
-#      parameter file (group "Electrical", data type Load Classification).
-#   3. FAMILY STEP - each family is opened in the background and:
-#        a. if it already has the shared parameter (same GUID) it is used;
-#        b. otherwise an existing family parameter with the same name, or a
-#           close misspelling such as "JAC_EL_Load Classsification", of type
-#           Load Classification is CONVERTED to the shared parameter with
-#           FamilyManager.ReplaceParameter - its values, formulas and
-#           connector link are kept;
-#        c. otherwise the shared parameter is added (instance parameter).
-#        d. the Load Classification of every electrical (power) connector is
-#           associated to the shared parameter - the same as clicking the
-#           small "Associate Family Parameter" button in the connector's
-#           Properties.
-#      The family is then loaded back into the project. Project values of
-#      existing parameters are KEPT (overwriteParameterValues = False).
-#   4. PROJECT STEP - every placed fixture of those families gets the chosen
-#      load classification in the shared parameter (only empty values, or
-#      all values - your choice). Type parameters are set on the type.
-#      EMERGENCY: fixtures whose "Emergency Luminaire" Yes/No parameter is
-#      ticked (instance or type) can get a different classification, e.g.
-#      "EL_Emergency Lighting". It can be picked or created in the dialog.
-#   5. A report lists what was done for every family.
+# Result, for EVERY lighting fixture (as in the Family Types / connector /
+# Properties screenshots):
+#   Family Types      JAC_EL_Load Classification (default) = EL_Lighting
+#   Connector         Load Classification  -> linked to that parameter
+#   Project fixture   JAC_EL_Load Classification            = EL_Lighting
+#                     Electrical - Loads > Load Classification = EL_Lighting
 #
-# MODIFIES THE MODEL - every family is reloaded separately (Revit does not
-# allow family loading inside one transaction), so Undo works per family.
-# Save / sync the project first.
+# Why this is the most reliable way - the value is put in THREE places:
+#   1. FAMILY DEFAULT: set in the family for every type. Fixtures placed
+#      LATER (and families loaded into other projects) are right
+#      automatically.
+#   2. CONNECTOR LINK: the connector's Load Classification follows the
+#      parameter, so panel schedules / circuits / demand factors use it.
+#   3. PROJECT VALUES: every fixture already placed is written, because an
+#      instance value already stored in the project is NOT replaced by a
+#      family reload.
+#   4. VERIFY: every fixture is read back - parameter AND connector - and
+#      anything that is not right is listed with a clickable id.
+#
+# Steps per family (opened in the background, never shown):
+#   - shared parameter present (same GUID)  -> used as is;
+#   - "JAC_EL_Load Classsification" (any spelling, type Load Classification)
+#     -> CONVERTED to the shared parameter (ReplaceParameter keeps values,
+#     formulas and the connector link);
+#   - otherwise the shared parameter is ADDED as an instance parameter;
+#   - every power connector's Load Classification is associated to it;
+#   - the value is set for every family type; then the family is reloaded.
+#
+# Settings: edit the SETTINGS block below. Run = one confirmation. The
+# "Change settings..." button picks other categories / families /
+# classifications for this run only.
+#
+# MODIFIES THE MODEL - each family reload is its own undo step (Revit cannot
+# load families inside one transaction). Save / sync the project first.
 #
 # Revit versions: 2023 - 2027 (pyRevit, IronPython engine).
 # =============================================================================
@@ -59,29 +58,30 @@ doc = revit.doc
 app = doc.Application
 output = script.get_output()
 
-TITLE = "Lighting Fixture Load Classification"
-DEFAULT_PARAM_NAME = "JAC_EL_Load Classification"
-SHARED_GROUP_NAME = "Electrical"
-NEW_PARAM_IS_INSTANCE = True
-# Categories offered in the dialog. Emergency lights / exit signs are often
-# modelled as Lighting Devices, Electrical Fixtures or Fire Alarm Devices -
-# tick them to treat them exactly like the lighting fixtures.
-CANDIDATE_CATEGORIES = [
-    DB.BuiltInCategory.OST_LightingFixtures,
+# ----------------------------------------------------------------- SETTINGS
+PARAM_NAME = "JAC_EL_Load Classification"
+LOAD_CLASSIFICATION = "EL_Lighting"
+# Emergency fittings: None = same as LOAD_CLASSIFICATION (all lights the
+# same). Put a name, e.g. "EL_Emergency Lighting", to give them their own.
+EMERGENCY_LOAD_CLASSIFICATION = None
+CATEGORIES = [DB.BuiltInCategory.OST_LightingFixtures]
+# Extra categories offered under "Change settings..." (emergency lights /
+# exit signs are sometimes modelled in these).
+OPTIONAL_CATEGORIES = [
     DB.BuiltInCategory.OST_LightingDevices,
     DB.BuiltInCategory.OST_ElectricalFixtures,
     DB.BuiltInCategory.OST_FireAlarmDevices,
     DB.BuiltInCategory.OST_SecurityDevices,
-    DB.BuiltInCategory.OST_CommunicationDevices,
 ]
-DEFAULT_CATEGORY = DB.BuiltInCategory.OST_LightingFixtures
-# Yes/No parameter(s) that mark an emergency luminaire (first one found).
+# Yes/No parameter(s) marking an emergency fitting; if a family has none,
+# its family / type name is checked for these words (case ignored).
 EMERGENCY_PARAM_NAMES = ["Emergency Luminaire"]
-# Used only when a fixture has none of the Yes/No parameters above: an
-# emergency fixture is recognised by its family or type name (case ignored),
-# e.g. "EL-LG-LTF-EmExSignPendant..." matches "emex".
 EMERGENCY_NAME_KEYWORDS = ["emergency", "emex", "exit", "escape"]
-DEFAULT_EMERGENCY_CLASSIFICATION = "EL_Emergency Lighting"
+SHARED_GROUP_NAME = "Electrical"
+NEW_PARAM_IS_INSTANCE = True
+# --------------------------------------------------------------------------
+
+TITLE = "Lighting Fixture Load Classification"
 
 
 # =============================================================================
@@ -117,8 +117,23 @@ def is_load_classification(definition):
         return False
 
 
+def name_has_emergency_word(text):
+    text = (text or "").lower()
+    return any(k in text for k in EMERGENCY_NAME_KEYWORDS)
+
+
+def find_classification(document, name):
+    for c in DB.FilteredElementCollector(document) \
+            .OfClass(ElectricalLoadClassification):
+        if c.Name.lower() == name.lower():
+            return c
+    return None
+
+
 class FamilyLoadOptions(DB.IFamilyLoadOptions):
-    """Reload over the project copy, keep the project's parameter values."""
+    """Reload over the project copy, KEEPING the project's existing parameter
+    values (e.g. type values edited in the project). The new parameter gets
+    the family default; stored values are written by the project step."""
 
     def OnFamilyFound(self, familyInUse, overwriteParameterValues):
         overwriteParameterValues.Value = False
@@ -131,10 +146,24 @@ class FamilyLoadOptions(DB.IFamilyLoadOptions):
         return True
 
 
-class ClassificationItem(forms.TemplateListItem):
+class NamedItem(forms.TemplateListItem):
     @property
     def name(self):
         return self.item.Name
+
+
+class CategoryItem(forms.TemplateListItem):
+    @property
+    def name(self):
+        return "{}  ({} families)".format(self.item[1], len(self.item[2]))
+
+
+class FamilyListItem(forms.TemplateListItem):
+    @property
+    def name(self):
+        mark = "  [EM]" if name_has_emergency_word(self.item.Name) else ""
+        return "{}  -  {}{}".format(self.item.FamilyCategory.Name,
+                                    self.item.Name, mark)
 
 
 # =============================================================================
@@ -319,7 +348,62 @@ def associate_connectors(family_doc, family_parameter, notes):
     return linked
 
 
-def process_family(family, definition, load_options):
+def family_is_emergency(family_doc, family_name):
+    """Emergency Luminaire Yes/No of the family's current type, else name."""
+    manager = family_doc.FamilyManager
+    current = manager.CurrentType
+    for name in EMERGENCY_PARAM_NAMES:
+        parameter = manager.get_Parameter(name)
+        if parameter is not None and current is not None and \
+                parameter.StorageType == DB.StorageType.Integer:
+            value = current.AsInteger(parameter)
+            if value is not None:
+                return value == 1
+    return name_has_emergency_word(family_name)
+
+
+def set_family_default(family_doc, family_parameter, classification_name,
+                       notes):
+    """Write the classification into the parameter for every family type.
+    Returns True if anything changed."""
+    manager = family_doc.FamilyManager
+    if family_parameter.Formula:
+        notes.append("value driven by formula '{}' - left as is".format(
+            family_parameter.Formula))
+        return False
+    target = find_classification(family_doc, classification_name)
+    created = False
+    if target is None:
+        try:
+            target = ElectricalLoadClassification.Create(
+                family_doc, classification_name)
+            created = True
+        except Exception as error:
+            notes.append("could not create '{}' in family ({}) - default "
+                         "not set".format(classification_name, error))
+            return False
+    types = list(manager.Types)
+    if not types:
+        notes.append("family has no types - default not set")
+        return created
+    original = manager.CurrentType
+    changed = 0
+    for family_type in types:
+        if family_type.AsElementId(family_parameter) == target.Id:
+            continue
+        manager.CurrentType = family_type
+        manager.Set(family_parameter, target.Id)
+        changed += 1
+    if original is not None:
+        manager.CurrentType = original
+    if changed:
+        notes.append("default '{}' set on {} type(s)".format(
+            classification_name, changed))
+    return bool(changed) or created
+
+
+def process_family(family, definition, normal_name, emergency_name,
+                   load_options):
     """Open, update and reload one family. Returns (status, notes)."""
     notes = []
     family_doc = doc.EditFamily(family)
@@ -331,6 +415,14 @@ def process_family(family, definition, load_options):
                 family_doc, definition, notes)
             if associate_connectors(family_doc, family_parameter, notes):
                 changed = True
+            wanted = normal_name
+            if emergency_name and family_is_emergency(family_doc,
+                                                      family.Name):
+                wanted = emergency_name
+                notes.append("emergency fitting")
+            if set_family_default(family_doc, family_parameter, wanted,
+                                  notes):
+                changed = True
             if changed:
                 transaction.Commit()
             else:
@@ -340,7 +432,7 @@ def process_family(family, definition, load_options):
                 transaction.RollBack()
             raise
         if not changed:
-            return "unchanged", notes
+            return "already OK", notes
         family_doc.LoadFamily(doc, load_options)
         return "updated", notes
     finally:
@@ -348,10 +440,9 @@ def process_family(family, definition, load_options):
 
 
 # =============================================================================
-# Project step
+# Project step + verification
 # =============================================================================
 def yes_no_value(element, names):
-    """True / False from the first Yes/No parameter found, else None."""
     for name in names:
         parameter = element.LookupParameter(name)
         if parameter is not None and parameter.HasValue and \
@@ -360,77 +451,111 @@ def yes_no_value(element, names):
     return None
 
 
-def name_says_emergency(symbol):
-    text = "{} {}".format(symbol.Family.Name,
-                          DB.Element.Name.GetValue(symbol)).lower()
-    return any(k in text for k in EMERGENCY_NAME_KEYWORDS)
+def instance_is_emergency(instance):
+    value = yes_no_value(instance, EMERGENCY_PARAM_NAMES)
+    if value is None:
+        value = yes_no_value(instance.Symbol, EMERGENCY_PARAM_NAMES)
+    if value is None:
+        value = name_has_emergency_word("{} {}".format(
+            instance.Symbol.Family.Name,
+            DB.Element.Name.GetValue(instance.Symbol)))
+    return value
 
 
-def is_emergency(instance, load_on_type):
-    """Emergency Luminaire Yes/No on the instance first (unless the load
-    parameter is a type parameter, which can only follow the type), then on
-    the type; with no such parameter, the family / type name decides."""
-    if not load_on_type:
-        value = yes_no_value(instance, EMERGENCY_PARAM_NAMES)
-        if value is not None:
-            return value
-    value = yes_no_value(instance.Symbol, EMERGENCY_PARAM_NAMES)
-    if value is not None:
-        return value
-    return name_says_emergency(instance.Symbol)
-
-
-def fill_project_values(families, guid, classification_id, only_empty,
-                        emergency_id=None):
+def placed_instances(families):
     family_ids = set(element_id_value(f.Id) for f in families)
-    instances = [
-        i for i in DB.FilteredElementCollector(doc)
-        .OfClass(DB.FamilyInstance)
-        if element_id_value(i.Symbol.Family.Id) in family_ids
-    ]
-    counts = {"set": 0, "set emergency": 0, "kept": 0, "missing": 0,
-              "read only": 0}
-    done_types = set()
+    return [i for i in DB.FilteredElementCollector(doc)
+            .OfClass(DB.FamilyInstance)
+            if i.Symbol is not None
+            and element_id_value(i.Symbol.Family.Id) in family_ids]
 
+
+def load_parameter(instance, guid):
+    """(parameter, owner) - instance parameter, else type parameter."""
+    parameter = instance.get_Parameter(guid)
+    if parameter is not None:
+        return parameter, instance
+    return instance.Symbol.get_Parameter(guid), instance.Symbol
+
+
+def expected_classification(instance, normal, emergency):
+    if emergency is not None and instance_is_emergency(instance):
+        return emergency
+    return normal
+
+
+def fill_project_values(instances, guid, normal, emergency):
+    counts = {"set": 0, "already": 0, "missing": 0, "locked": 0}
+    done = set()
     transaction = DB.Transaction(doc, "Fill load classification")
     transaction.Start()
     try:
         for instance in instances:
-            owner = instance
-            parameter = instance.get_Parameter(guid)
-            if parameter is None:
-                owner = instance.Symbol
-                parameter = owner.get_Parameter(guid)
+            parameter, owner = load_parameter(instance, guid)
             if parameter is None:
                 counts["missing"] += 1
                 continue
-            if owner is not instance:
-                key = element_id_value(owner.Id)
-                if key in done_types:
-                    continue
-                done_types.add(key)
-            if parameter.IsReadOnly or \
-                    parameter.StorageType != DB.StorageType.ElementId:
-                counts["read only"] += 1
+            key = element_id_value(owner.Id)
+            if key in done:
                 continue
-            emergency = emergency_id is not None and \
-                is_emergency(instance, owner is not instance)
-            wanted = emergency_id if emergency else classification_id
-            current = parameter.AsElementId()
-            if only_empty and current != DB.ElementId.InvalidElementId:
-                counts["kept"] += 1
+            done.add(key)
+            wanted = expected_classification(instance, normal, emergency)
+            if parameter.AsElementId() == wanted.Id:
+                counts["already"] += 1
                 continue
-            if current == wanted:
-                counts["kept"] += 1
+            if parameter.IsReadOnly:
+                counts["locked"] += 1
                 continue
-            parameter.Set(wanted)
-            counts["set emergency" if emergency else "set"] += 1
+            parameter.Set(wanted.Id)
+            counts["set"] += 1
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
             transaction.RollBack()
         raise
-    return len(instances), counts
+    return counts
+
+
+def classification_name_of(parameter):
+    if parameter is None or not parameter.HasValue:
+        return None
+    if parameter.StorageType == DB.StorageType.ElementId:
+        element = doc.GetElement(parameter.AsElementId())
+        return element.Name if element is not None else None
+    return parameter.AsString() or parameter.AsValueString()
+
+
+def connector_classification(instance):
+    """The fixture's Electrical - Loads > Load Classification (connector)."""
+    parameter = instance.get_Parameter(
+        DB.BuiltInParameter.RBS_ELEC_LOAD_CLASSIFICATION)
+    if parameter is None:
+        parameter = instance.LookupParameter("Load Classification")
+    return classification_name_of(parameter)
+
+
+def verify(instances, guid, normal, emergency):
+    """Read every fixture back. Returns (ok_count, problem rows)."""
+    ok = 0
+    problems = []
+    for instance in instances:
+        wanted = expected_classification(instance, normal, emergency).Name
+        parameter, _ = load_parameter(instance, guid)
+        value = classification_name_of(parameter)
+        connector = connector_classification(instance)
+        issue = None
+        if parameter is None:
+            issue = "parameter missing (family not updated)"
+        elif value != wanted:
+            issue = "parameter = '{}'".format(value or "<empty>")
+        elif connector is not None and connector != wanted:
+            issue = "connector = '{}' (not linked?)".format(connector)
+        if issue:
+            problems.append([output.linkify(instance.Id),
+                             instance.Symbol.Family.Name, wanted, issue])
+        else:
+            ok += 1
+    return ok, problems
 
 
 # =============================================================================
@@ -440,240 +565,172 @@ if doc.IsFamilyDocument:
     forms.alert("Run this tool in a project, not in the Family Editor.",
                 title=TITLE, exitscript=True)
 
-all_families = [
-    f for f in DB.FilteredElementCollector(doc).OfClass(DB.Family)
-    if f.FamilyCategory is not None and f.IsEditable and not f.IsInPlace
-]
 by_category = {}
-for f in all_families:
-    by_category.setdefault(element_id_value(f.FamilyCategory.Id), []).append(f)
+for f in DB.FilteredElementCollector(doc).OfClass(DB.Family):
+    if f.FamilyCategory is not None and f.IsEditable and not f.IsInPlace:
+        by_category.setdefault(element_id_value(f.FamilyCategory.Id),
+                               []).append(f)
 
 
-class CategoryItem(forms.TemplateListItem):
-    @property
-    def name(self):
-        cat_id, label, count = self.item
-        return "{}  ({} famil{})".format(label, count,
-                                         "y" if count == 1 else "ies")
+def families_of(category_ids):
+    return sorted([f for c in category_ids for f in by_category.get(c, [])],
+                  key=lambda f: (f.FamilyCategory.Name, f.Name.lower()))
 
 
-category_items = []
-for bic in CANDIDATE_CATEGORIES:
-    fams = by_category.get(int(bic), [])
-    if fams:
-        category_items.append(CategoryItem(
-            (int(bic), fams[0].FamilyCategory.Name, len(fams)),
-            checked=(bic == DEFAULT_CATEGORY)))
-if not category_items:
-    forms.alert("No editable lighting / emergency families are loaded.",
-                title=TITLE, exitscript=True)
+param_name = PARAM_NAME
+normal_name = LOAD_CLASSIFICATION
+emergency_name = EMERGENCY_LOAD_CLASSIFICATION
+selected = families_of([int(c) for c in CATEGORIES])
 
-chosen_categories = forms.SelectFromList.show(
-    category_items,
-    title="Categories to process (tick the one(s) your emergency "
-          "fittings use)",
-    multiselect=True, button_name="Next", width=550, height=400,
-)
-if not chosen_categories:
-    script.exit()
-
-families = sorted(
-    [f for cat_id, _, _ in chosen_categories for f in by_category[cat_id]],
-    key=lambda f: (f.FamilyCategory.Name, f.Name.lower()),
-)
-
-
-class FamilyListItem(forms.TemplateListItem):
-    @property
-    def name(self):
-        mark = "  [EM]" if any(k in self.item.Name.lower()
-                               for k in EMERGENCY_NAME_KEYWORDS) else ""
-        return "{}  -  {}{}".format(self.item.FamilyCategory.Name,
-                                    self.item.Name, mark)
-
-
-selected = forms.SelectFromList.show(
-    [FamilyListItem(f, checked=True) for f in families],
-    title="Families to update ({})  -  [EM] = emergency by name".format(
-        len(families)),
-    multiselect=True, button_name="Next", width=700, height=650,
-)
-if not selected:
-    script.exit()
-
-param_name = forms.ask_for_string(
-    default=DEFAULT_PARAM_NAME,
-    prompt="Shared parameter name (data type Load Classification):",
-    title=TITLE,
-)
-if not param_name or not param_name.strip():
-    script.exit()
-param_name = param_name.strip()
-
-classifications = sorted(
-    DB.FilteredElementCollector(doc).OfClass(ElectricalLoadClassification),
-    key=lambda c: (0 if "light" in c.Name.lower() else 1, c.Name.lower()),
-)
-classification = None
-only_empty = True
-if classifications:
-    classification = forms.SelectFromList.show(
-        [ClassificationItem(c) for c in classifications],
-        title="Load classification to write into the project fixtures",
-        multiselect=False, button_name="Next", width=500, height=500,
-    )
-if classification is None:
-    if not forms.alert(
-            "No load classification chosen - the families will be updated "
-            "but no project values will be filled.\n\nContinue?",
-            title=TITLE, yes=True, no=True):
-        script.exit()
-else:
-    mode = forms.alert(
-        "Write '{}' into which fixtures?".format(classification.Name),
+while True:
+    choice = forms.alert(
+        "{} famil{} will be updated:\n\n"
+        "  Shared parameter:   {}\n"
+        "  Lighting:           {}\n"
+        "  Emergency fittings: {}\n\n"
+        "Family default, connector link and every placed fixture are set, "
+        "then each fixture is verified.\n\n"
+        "Save / sync the project first.".format(
+            len(selected), "y" if len(selected) == 1 else "ies",
+            param_name, normal_name,
+            emergency_name or "same ({})".format(normal_name)),
         title=TITLE,
-        options=["Only fixtures with an empty value",
-                 "All fixtures (overwrite)", "Cancel"],
+        options=["Run", "Change settings...", "Cancel"],
     )
-    if mode not in ("Only fixtures with an empty value",
-                    "All fixtures (overwrite)"):
+    if choice == "Run":
+        if selected:
+            break
+        forms.alert("No families selected.", title=TITLE)
+        continue
+    if choice != "Change settings...":
         script.exit()
-    only_empty = mode.startswith("Only")
 
-# Emergency luminaires: own classification, existing or new.
-emergency_classification = None     # ElectricalLoadClassification
-emergency_new_name = None           # created after the confirmation
-if classification is not None:
-    emergency_choice = forms.alert(
-        "EMERGENCY fixtures - '{}' ticked (instance or type), or, where "
-        "that parameter is missing, a family / type name containing {} - "
-        "which load classification?".format(
-            " / ".join(EMERGENCY_PARAM_NAMES),
-            ", ".join("'{}'".format(k) for k in EMERGENCY_NAME_KEYWORDS)),
-        title=TITLE,
-        options=["Same as the others ('{}')".format(classification.Name),
-                 "Pick an existing classification",
-                 "Create a new classification"],
-    )
-    if not emergency_choice:
-        script.exit()
-    if emergency_choice.startswith("Pick"):
-        emergency_classification = forms.SelectFromList.show(
-            [ClassificationItem(c) for c in sorted(
-                classifications,
-                key=lambda c: (0 if "emerg" in c.Name.lower() else 1,
-                               c.Name.lower()))],
-            title="Load classification for EMERGENCY luminaires",
-            multiselect=False, button_name="Next", width=500, height=500,
-        )
-        if emergency_classification is None:
-            script.exit()
-    elif emergency_choice.startswith("Create"):
-        emergency_new_name = forms.ask_for_string(
-            default=DEFAULT_EMERGENCY_CLASSIFICATION,
-            prompt="Name of the new load classification for emergency "
-                   "luminaires:",
-            title=TITLE,
-        )
-        if not emergency_new_name or not emergency_new_name.strip():
-            script.exit()
-        emergency_new_name = emergency_new_name.strip()
-        for c in classifications:     # already there - just use it
-            if c.Name.lower() == emergency_new_name.lower():
-                emergency_classification = c
-                emergency_new_name = None
-                break
-
-if emergency_classification is not None:
-    emergency_text = "'{}'".format(emergency_classification.Name)
-elif emergency_new_name:
-    emergency_text = "'{}' (new)".format(emergency_new_name)
-else:
-    emergency_text = "same as the others"
+    # ---- categories
+    items = []
+    for bic in CATEGORIES + OPTIONAL_CATEGORIES:
+        fams = by_category.get(int(bic), [])
+        if fams:
+            items.append(CategoryItem(
+                (int(bic), fams[0].FamilyCategory.Name, fams),
+                checked=any(element_id_value(f.FamilyCategory.Id) == int(bic)
+                            for f in selected)))
+    picked = forms.SelectFromList.show(
+        items, title="Categories", multiselect=True, button_name="Next",
+        width=500, height=380)
+    if not picked:
+        continue
+    # ---- families
+    picked = forms.SelectFromList.show(
+        [FamilyListItem(f, checked=True)
+         for f in families_of([c[0] for c in picked])],
+        title="Families  ([EM] = emergency by name)", multiselect=True,
+        button_name="Next", width=700, height=650)
+    if not picked:
+        continue
+    selected = picked
+    # ---- classifications
+    names = sorted(c.Name for c in DB.FilteredElementCollector(doc)
+                   .OfClass(ElectricalLoadClassification))
+    value = forms.ask_for_one_item(
+        names, default=normal_name if normal_name in names else None,
+        prompt="Load classification for LIGHTING:",
+        title=TITLE)
+    if value:
+        normal_name = value
+    value = forms.ask_for_one_item(
+        ["(same as lighting)"] + names,
+        default=emergency_name if emergency_name in names
+        else "(same as lighting)",
+        prompt="Load classification for EMERGENCY fittings:", title=TITLE)
+    if value:
+        emergency_name = None if value.startswith("(same") else value
 
 definition_file = open_shared_parameter_file()
 definition, created = get_or_create_definition(definition_file, param_name)
 
-if not forms.alert(
-        "{} famil{} will be opened, updated and reloaded.\n\n"
-        "Shared parameter: {}{}\nFile: {}\n\n"
-        "Project values: {}\nEmergency luminaires: {}\n\n"
-        "Save or sync the project first. Continue?".format(
-            len(selected), "y" if len(selected) == 1 else "ies",
-            param_name, " (new)" if created else "",
-            app.SharedParametersFilename,
-            "not filled" if classification is None else "'{}' -> {}".format(
-                classification.Name,
-                "empty values only" if only_empty else "all fixtures"),
-            emergency_text if classification is not None else "-"),
-        title=TITLE, yes=True, no=True):
-    script.exit()
+# ---- project classifications (created if missing)
+transaction = DB.Transaction(doc, "Load classifications")
+transaction.Start()
+created_names = []
+normal = find_classification(doc, normal_name)
+if normal is None:
+    normal = ElectricalLoadClassification.Create(doc, normal_name)
+    created_names.append(normal_name)
+emergency = None
+if emergency_name and emergency_name.lower() != normal_name.lower():
+    emergency = find_classification(doc, emergency_name)
+    if emergency is None:
+        emergency = ElectricalLoadClassification.Create(doc, emergency_name)
+        created_names.append(emergency_name)
+transaction.Commit()
 
+# ---- families
 load_options = FamilyLoadOptions()
 results = []
 with forms.ProgressBar(title="Updating families ({value} of {max_value})",
                        cancellable=True) as progress:
     for index, family in enumerate(selected):
         if progress.cancelled:
-            results.append((family.Name, "cancelled", []))
+            results.append((family, "cancelled", []))
             continue
         try:
-            status, notes = process_family(family, definition, load_options)
+            status, notes = process_family(
+                family, definition, normal.Name,
+                emergency.Name if emergency else None, load_options)
         except Exception as error:
             status, notes = "FAILED", [str(error)]
-        results.append((family.Name, status, notes))
+        results.append((family, status, notes))
         progress.update_progress(index + 1, len(selected))
 
-output.print_md("## {}".format(TITLE))
-output.print_md("Shared parameter **{}**  `{}`".format(
-    param_name, definition.GUID))
-output.print_table(
-    table_data=[[n, s, "; ".join(notes)] for n, s, notes in results],
-    columns=["Family", "Result", "Details"],
-)
+# ---- project values + verification
+instances = placed_instances(selected)
+fill_error = None
+counts = None
+try:
+    counts = fill_project_values(instances, definition.GUID, normal,
+                                 emergency)
+except Exception as error:
+    fill_error = str(error)
+ok_count, problems = verify(instances, definition.GUID, normal, emergency)
 
-if classification is not None:
-    # Fill every selected family that now carries the parameter.
-    ok_names = set(n for n, s, _ in results if s in ("updated", "unchanged"))
-    ok_families = [f for f in selected if f.Name in ok_names]
-    try:
-        if emergency_new_name:
-            create = DB.Transaction(doc, "Create load classification")
-            create.Start()
-            try:
-                emergency_classification = ElectricalLoadClassification \
-                    .Create(doc, emergency_new_name)
-                create.Commit()
-            except Exception:
-                if create.GetStatus() == DB.TransactionStatus.Started:
-                    create.RollBack()
-                raise
-            output.print_md("Created load classification **{}**.".format(
-                emergency_new_name))
-        emergency_id = None
-        if emergency_classification is not None:
-            emergency_id = emergency_classification.Id
-        total, counts = fill_project_values(
-            ok_families, definition.GUID, classification.Id, only_empty,
-            emergency_id)
-        output.print_md(
-            "### Project fixtures\n"
-            "{} fixture(s) checked - **{}** set to '{}', **{}** emergency "
-            "set to '{}', {} kept, {} without the parameter, "
-            "{} read-only / formula driven."
-            .format(total, counts["set"], classification.Name,
-                    counts["set emergency"],
-                    emergency_classification.Name
-                    if emergency_classification is not None else "-",
-                    counts["kept"], counts["missing"], counts["read only"]))
-    except Exception as error:
-        output.print_md("### Project fixtures\n**FAILED:** {}".format(error))
+# ---- report
+output.print_md("## {}".format(TITLE))
+output.print_md(
+    "Shared parameter **{}**{}  `{}`  \nLighting **{}**, emergency **{}**"
+    .format(param_name, " (new in shared parameter file)" if created else "",
+            definition.GUID, normal.Name,
+            emergency.Name if emergency else "same"))
+if created_names:
+    output.print_md("Created load classification(s): **{}**".format(
+        ", ".join(created_names)))
+
+output.print_md("### Families")
+output.print_table(
+    table_data=[[f.Name, s, "; ".join(n)] for f, s, n in results],
+    columns=["Family", "Result", "Details"])
+
+output.print_md("### Placed fixtures")
+if fill_error:
+    output.print_md("**Filling FAILED:** {}".format(fill_error))
+elif counts:
+    output.print_md(
+        "{} written, {} already correct, {} without the parameter, "
+        "{} read-only.".format(counts["set"], counts["already"],
+                               counts["missing"], counts["locked"]))
+if problems:
+    output.print_md("**{} of {} fixtures are NOT correct:**".format(
+        len(problems), len(instances)))
+    output.print_table(table_data=problems,
+                       columns=["Fixture", "Family", "Expected", "Problem"])
+else:
+    output.print_md("**All {} fixtures verified OK** - parameter and "
+                    "connector = expected classification.".format(ok_count))
 
 failed = [r for r in results if r[1] == "FAILED"]
 forms.alert(
-    "Done.\n{} famil(ies) updated, {} unchanged, {} failed.\n"
-    "See the output window for details.".format(
-        sum(1 for r in results if r[1] == "updated"),
-        sum(1 for r in results if r[1] == "unchanged"),
-        len(failed)),
-    title=TITLE, warn_icon=bool(failed))
+    "{} famil(ies) updated, {} already OK, {} failed.\n"
+    "{} of {} fixtures verified OK.\n\nSee the output window for details."
+    .format(sum(1 for r in results if r[1] == "updated"),
+            sum(1 for r in results if r[1] == "already OK"),
+            len(failed), ok_count, len(instances)),
+    title=TITLE, warn_icon=bool(failed or problems))
