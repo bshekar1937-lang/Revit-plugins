@@ -106,13 +106,17 @@ __doc__ = (
 #      Tag text size follows the host view scale; keep the host view at the
 #      linked plan's scale so copied tags sit exactly as in the link.
 #
-#   QUICK PROCESS (default) - fast, nothing is opened from the links:
+#   QUICK PROCESS (default) - fast, the links are never switched to
+#   By linked view:
 #      1. ticked links (and any other link still 'By linked view') ->
 #         By host view; hidden ticked links (drainage, water supply...)
 #         turned on
 #      2. pipes, ducts, trays, conduits, light fixtures, sockets, devices,
 #         sprinklers... turned off in the BMS template (equipment on)
-#      3. the equipment is tagged with the tag types chosen in step 4
+#      3. the linked plan's tags (same level) are copied - read straight
+#         from the link - with the link's exact tag families; equipment
+#         the link left untagged (or a link with no matching plan) gets
+#         the link's tag for that family / the step 4 type at its centre
 #      4. only clashing tags are arranged
 #   FULL PROCESS ('Linked view first, then off'):
 #      pass 1  links By linked view (plan of the same level)
@@ -264,7 +268,7 @@ DEFAULT_SETTINGS = {
     "containment_keyword": "BMS",
     "clear_tags": "0",
     "preview": "0",
-    "tag_mode": "copy",
+    "tag_mode2": "copy",
     "tag_rest": "1",
     "load_tag_types": "1",
     "link_config": "",          # "<link>=discipline~cat;cat~keywords|..."
@@ -917,7 +921,7 @@ FORM_XAML = """
                   Content="Full: copy the tags from the linked plans (slow)"/>
               </ComboBox>
               <TextBlock Style="{StaticResource Hint}"
-                         Text="Quick: the links go straight to By host view, pipes / ducts / trays / conduits / light fixtures / sockets / devices are turned off in the BMS template, then the equipment is tagged with the tag types in step 4. No linked plans or families are opened."/>
+                         Text="Quick: the links go straight to By host view, pipes / ducts / trays / conduits / light fixtures / sockets / devices are turned off in the BMS template, then the equipment is tagged: the linked plan's tags are copied (same family and position, read straight from the link - the view is not switched to By linked view), and equipment the link left untagged gets the link's own tag at its centre."/>
               <TextBlock Style="{StaticResource Label}" Text="Linked views"/>
               <CheckBox x:Name="cbDoLinks"
                         Content="Show each link from its plan of the same level"/>
@@ -1187,7 +1191,7 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbPreview.IsChecked = settings["preview"] == "1"
         self.cbTagRest.IsChecked = settings["tag_rest"] == "1"
         self.cbLoadTagTypes.IsChecked = settings["load_tag_types"] == "1"
-        self.cbTagMode.SelectedIndex = 1 if settings["tag_mode"] == \
+        self.cbTagMode.SelectedIndex = 1 if settings["tag_mode2"] == \
             "centre" else 0
         self.tbTolerance.Text = settings["tolerance_mm"]
         self.tbOffsetX.Text = settings["offset_x"]
@@ -1492,8 +1496,6 @@ class LinkedViewsForm(forms.WPFWindow):
             categories.append((category, symbol))
         tag_mode = str(self.cbTagMode.SelectedItem.Tag)
         process = str(self.cbProcess.SelectedItem.Tag)
-        if process == "quick":
-            tag_mode = "centre"
         if do_tags and not categories:
             raise ValueError("Tick at least one equipment category on a "
                              "link (step 3).")
@@ -1509,10 +1511,8 @@ class LinkedViewsForm(forms.WPFWindow):
             "process": process,
             "all_links": [row["link"] for row in self.link_rows],
             "arrange_scope": str(self.cbArrangeScope.SelectedItem.Tag),
-            "exact_tags": bool(self.cbExactTags.IsChecked) and
-            process != "quick",
-            "all_sources": bool(self.cbAllSources.IsChecked) and
-            process != "quick",
+            "exact_tags": bool(self.cbExactTags.IsChecked),
+            "all_sources": bool(self.cbAllSources.IsChecked),
             "scope_words": scope,
             "links": links,
             "categories": categories,
@@ -1573,7 +1573,7 @@ class LinkedViewsForm(forms.WPFWindow):
                 "clear_halftone":
                     "1" if self.cbClearHalftone.IsChecked else "0",
                 "preview": "1" if self.cbPreview.IsChecked else "0",
-                "tag_mode": tag_mode,
+                "tag_mode2": tag_mode,
                 "tag_rest": "1" if self.cbTagRest.IsChecked else "0",
                 "load_tag_types":
                     "1" if self.cbLoadTagTypes.IsChecked else "0",
@@ -2714,7 +2714,8 @@ def tag_view(view, values, report, tag_map):
                     except Exception as error:
                         fail(category, str(error))
 
-        if not copy_mode or values["tag_rest"]:
+        if not copy_mode or values["tag_rest"] or \
+                (visible and not source_name):
             for element_key, (element, category, tag_symbol) in \
                     visible.items():
                 if (link_key, element_key) in already:
