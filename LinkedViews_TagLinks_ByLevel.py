@@ -3657,6 +3657,40 @@ def linked_annotation_obstacles(view, frame, links):
     return obstacles
 
 
+def leader_segments(item, u, v, elbow):
+    """Leader path from the equipment to the tag box at (u, v):
+    elbow=True: straight up / down, then across to the tag's near side;
+    elbow=False: one straight line to the nearest point of the tag."""
+    w, h = item["w"], item["h"]
+    eu, ev = item["eu"], item["ev"]
+    if elbow:
+        edge = u - w / 2.0 if eu <= u else u + w / 2.0
+        return [(eu, ev, eu, v), (eu, v, edge, v)]
+    nu = min(max(eu, u - w / 2.0), u + w / 2.0)
+    nv = min(max(ev, v - h / 2.0), v + h / 2.0)
+    return [(eu, ev, nu, nv)]
+
+
+def leader_crossings(grid, item, segments):
+    """Other equipment and tags a leader runs over (its own equipment and
+    tag do not count)."""
+    hits = 0
+    own = (item["owner"], item.get("tag_owner"))
+    for x0, y0, x1, y1 in segments:
+        span = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        seen = set()
+        for obstacle in grid.query(span):
+            if obstacle.kind not in ("equipment", "tag") or \
+                    id(obstacle) in seen:
+                continue
+            if obstacle.owner is not None and obstacle.owner in own:
+                continue
+            seen.add(id(obstacle))
+            if segment_hits_rect(x0, y0, x1, y1, obstacle.bounds):
+                hits += 1
+    return hits
+
+
 def near_box(rect, box, reach):
     """The tag touches (or nearly touches) the equipment box."""
     return rects_overlap(inflate(rect, reach), box)
@@ -3819,7 +3853,11 @@ def arrange_beside(view, values, new_tag_ids, links_by_id):
 
     for members in ordered:
         if len(members) > 1:
-            score, layout = best_group_layout(members, clashes, gap, leader)
+            def group_cost(m, u, v):
+                return clashes(m, u, v) + leader_crossings(
+                    grid, m, leader_segments(m, u, v, True))
+            score, layout = best_group_layout(members, group_cost, gap,
+                                              leader)
             for member, u, v in layout:
                 place(member, u, v, True, (member["eu"], v))
             summary["groups"] += 1
@@ -3847,6 +3885,9 @@ def arrange_beside(view, values, new_tag_ids, links_by_id):
             if rects_overlap(rect_at(u, v, w, h), item["box"]):
                 continue                 # not on top of its own equipment
             count = clashes(item, u, v)
+            if not near_box(rect_at(u, v, w, h), item["box"], gap * 1.5):
+                count += leader_crossings(           # leader over others
+                    grid, item, leader_segments(item, u, v, False))
             distance = math.hypot(u - item["eu"], v - item["ev"]) * weight
             score = (count, distance)
             if best is None or score < best[0]:
