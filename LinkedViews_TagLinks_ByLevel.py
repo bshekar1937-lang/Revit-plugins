@@ -258,6 +258,7 @@ DEFAULT_SETTINGS = {
     "clear_halftone": "1",
     "hide_unneeded": "1",
     "switch_all": "1",
+    "hide_grids": "1",
     "process": "quick",
     "unhide_links": "1",
     "containment_keyword": "BMS",
@@ -969,11 +970,14 @@ FORM_XAML = """
                   <ColumnDefinition Width="Auto"/>
                   <ColumnDefinition Width="90"/>
                 </Grid.ColumnDefinitions>
-                <TextBlock Text="Keep only containment named  "
+                <TextBlock Text="Also keep containment named  "
                            VerticalAlignment="Center"
-                           ToolTip="Linked cable trays / conduits are hidden with a view filter unless their Type Name or Service Type contains this word. Your own BMS containment must contain it too, otherwise that category is left out of the filter. Empty = no filter."/>
+                           ToolTip="Linked cable trays / conduits are hidden with a view filter. Trays of the types THIS model uses are always kept (no naming needed); trays whose type name, service type, comments or mark contain this word are kept too. Empty = only this model's types."/>
                 <TextBox Grid.Column="1" x:Name="tbContainment"/>
               </Grid>
+              <CheckBox x:Name="cbHideGrids"
+                        Content="Turn off the grids coming from the links"
+                        ToolTip="Switches off the Grids category in the BMS template / view when this model has no grids of its own there (with By host view the links' grids follow it). If this model has grids, it is reported instead."/>
               <CheckBox x:Name="cbClearHalftone"
                         Content="Remove link halftone (grey equipment)"/>
 
@@ -1174,6 +1178,7 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbClearHalftone.IsChecked = settings["clear_halftone"] == "1"
         self.cbHideUnneeded.IsChecked = settings["hide_unneeded"] == "1"
         self.cbSwitchAll.IsChecked = settings["switch_all"] == "1"
+        self.cbHideGrids.IsChecked = settings["hide_grids"] == "1"
         self.cbProcess.SelectedIndex = 1 if settings["process"] == "full" \
             else 0
         self.cbUnhideLinks.IsChecked = settings["unhide_links"] == "1"
@@ -1531,6 +1536,7 @@ class LinkedViewsForm(forms.WPFWindow):
             "clear_halftone": bool(self.cbClearHalftone.IsChecked),
             "hide_unneeded": bool(self.cbHideUnneeded.IsChecked),
             "switch_all": bool(self.cbSwitchAll.IsChecked),
+            "hide_grids": bool(self.cbHideGrids.IsChecked),
             "unhide_links": bool(self.cbUnhideLinks.IsChecked),
             "containment_keyword": self.tbContainment.Text.strip().upper(),
             "clear_tags": bool(self.cbClearTags.IsChecked),
@@ -1560,6 +1566,7 @@ class LinkedViewsForm(forms.WPFWindow):
                 "containment_keyword": self.tbContainment.Text.strip(),
                 "clear_tags": "1" if self.cbClearTags.IsChecked else "0",
                 "switch_all": "1" if self.cbSwitchAll.IsChecked else "0",
+                "hide_grids": "1" if self.cbHideGrids.IsChecked else "0",
                 "unhide_links": "1" if self.cbUnhideLinks.IsChecked else "0",
                 "hide_unneeded":
                     "1" if self.cbHideUnneeded.IsChecked else "0",
@@ -2122,12 +2129,15 @@ def template_controls(template, parameter_id):
 
 
 def keep_by_keyword(element, keyword):
+    """True if this model's element would be kept by the containment
+    filter's keyword (type name, service type, comments or mark)."""
     texts = []
     type_element = doc.GetElement(element.GetTypeId())
     if type_element is not None:
         texts.append(element_name(type_element))
-    for built_in in ("RBS_CTC_SERVICE_TYPE",):
-        parameter_id = getattr(DB.BuiltInParameter, built_in, None)
+    for name in ("RBS_CTC_SERVICE_TYPE", "ALL_MODEL_INSTANCE_COMMENTS",
+                 "ALL_MODEL_MARK"):
+        parameter_id = getattr(DB.BuiltInParameter, name, None)
         parameter = element.get_Parameter(parameter_id) \
             if parameter_id is not None else None
         if parameter is not None and parameter.AsString():
@@ -2139,74 +2149,105 @@ def string_contains_rule(parameter_id, keyword):
     try:
         return DB.ParameterFilterRuleFactory.CreateContainsRule(
             parameter_id, keyword)
-    except TypeError:       # Revit 2024: case-sensitivity argument
+    except TypeError:       # older signature: case-sensitivity argument
         return DB.ParameterFilterRuleFactory.CreateContainsRule(
             parameter_id, keyword, False)
 
 
-def hide_linked_containment(view, values, done_holders, report):
-    keyword = values["containment_keyword"]
-    if not keyword:
-        return
-    holder = view
+def string_equals_rule(parameter_id, value):
+    try:
+        return DB.ParameterFilterRuleFactory.CreateEqualsRule(
+            parameter_id, value)
+    except TypeError:
+        return DB.ParameterFilterRuleFactory.CreateEqualsRule(
+            parameter_id, value, False)
+
+
+def holder_for(view, parameter_id, label, values):
+    """Element that holds a V/G setting for the view: its template when the
+    template controls it and only BMS views use the template; for a shared
+    template the setting is released (other views keep their look) and the
+    view itself is used. -> (holder, note)"""
     template = doc.GetElement(view.ViewTemplateId)
-    note = ""
-    if template is not None and \
-            template_controls(template, filters_parameter_id()):
-        if outside_users(template, values["scope_words"]):
-            ids = list(template.GetNonControlledTemplateParameterIds())
-            ids.append(filters_parameter_id())
-            template.SetNonControlledTemplateParameterIds(
-                List[DB.ElementId](ids))
-            note = "'V/G Overrides Filters' unchecked in shared template"
-        else:
-            holder = template
+    if template is None or not template_controls(template, parameter_id):
+        return view, ""
+    if outside_users(template, values["scope_words"]):
+        ids = list(template.GetNonControlledTemplateParameterIds())
+        ids.append(parameter_id)
+        template.SetNonControlledTemplateParameterIds(
+            List[DB.ElementId](ids))
+        return view, "'{}' unchecked in shared template '{}'".format(
+            label, element_name(template))
+    return template, ""
+
+
+def hide_linked_containment(view, values, done_holders, report):
+    """Linked cable trays / conduits off, this model's own containment on.
+    A view filter hides every tray, conduit and fitting that is NOT of a
+    type this model uses itself, and whose type name / service type /
+    comments / mark do not contain the keyword (e.g. BMS). This model's
+    own elements always pass (their types are on the list), so no naming
+    is needed; the keyword only adds more to keep."""
+    holder, note = holder_for(view, filters_parameter_id(),
+                              "V/G Overrides Filters", values)
     key = element_id_value(holder.Id)
     if key in done_holders:
         return
     done_holders.add(key)
+    keyword = values["containment_keyword"]
 
-    categories, spared = [], []
+    categories = []
+    host_types = set()
     for name in CONTAINMENT_CATEGORIES:
         built_in = bic(name)
         if built_in is None or not category_exists(built_in):
             continue
-        host_hit = False
-        for element in DB.FilteredElementCollector(doc, view.Id) \
+        categories.append(DB.ElementId(built_in))
+        for element in DB.FilteredElementCollector(doc) \
                 .OfCategory(built_in).WhereElementIsNotElementType():
-            if not keep_by_keyword(element, keyword):
-                host_hit = True
-                break
-        label = DB.Category.GetCategory(doc, built_in).Name
-        if host_hit:
-            spared.append(label)
-        else:
-            categories.append(DB.ElementId(built_in))
+            type_element = doc.GetElement(element.GetTypeId())
+            if type_element is not None:
+                host_types.add(element_name(type_element))
     if not categories:
-        report.append(("filter", "-", "-", "-",
-                       "containment filter skipped: this model's own "
-                       "containment would be hidden ({})".format(
-                           ", ".join(spared))))
         return
+    category_list = List[DB.ElementId](categories)
+    try:
+        usable = set(element_id_value(i) for i in
+                     DB.ParameterFilterUtilities
+                     .GetFilterableParametersInCommon(doc, category_list))
+    except Exception:
+        usable = None
+
+    def ok(parameter_id):
+        return usable is None or element_id_value(parameter_id) in usable
 
     rules = []
     type_name = DB.ElementId(DB.BuiltInParameter.ALL_MODEL_TYPE_NAME)
-    rules.append(DB.ElementParameterFilter(
-        string_contains_rule(type_name, keyword), True))
-    service = getattr(DB.BuiltInParameter, "RBS_CTC_SERVICE_TYPE", None)
-    if service is not None:
-        rules.append(DB.ElementParameterFilter(
-            string_contains_rule(DB.ElementId(service), keyword), True))
-    element_filter = DB.LogicalAndFilter(
-        List[DB.ElementFilter](rules)) if len(rules) > 1 else rules[0]
-    name = FILTER_NAME.format(keyword)
+    if ok(type_name):
+        for name in sorted(host_types):
+            rules.append(DB.ElementParameterFilter(
+                string_equals_rule(type_name, name), True))
+    if keyword:
+        for name in ("ALL_MODEL_TYPE_NAME", "RBS_CTC_SERVICE_TYPE",
+                     "ALL_MODEL_INSTANCE_COMMENTS", "ALL_MODEL_MARK"):
+            built_in = getattr(DB.BuiltInParameter, name, None)
+            if built_in is None or not ok(DB.ElementId(built_in)):
+                continue
+            rules.append(DB.ElementParameterFilter(
+                string_contains_rule(DB.ElementId(built_in), keyword), True))
+    if not rules:
+        report.append(("filter", "-", "-", "-", "containment filter "
+                       "skipped: no filterable parameter"))
+        return
+    element_filter = DB.LogicalAndFilter(List[DB.ElementFilter](rules)) \
+        if len(rules) > 1 else rules[0]
+    name = "LVT - hide linked containment"
     existing = None
     for f in DB.FilteredElementCollector(doc) \
             .OfClass(DB.ParameterFilterElement):
-        if f.Name == name:
+        if f.Name in (name, FILTER_NAME.format(keyword)):
             existing = f
             break
-    category_list = List[DB.ElementId](categories)
     try:
         if existing is None:
             existing = DB.ParameterFilterElement.Create(
@@ -2219,15 +2260,62 @@ def hide_linked_containment(view, values, done_holders, report):
         holder.SetFilterVisibility(existing.Id, False)
         where = "template '{}'".format(element_name(holder)) \
             if holder.IsTemplate else "view '{}'".format(holder.Name)
-        text = "filter '{}' hides linked containment".format(name)
-        if spared:
-            text += " (not applied to {} - this model has non-{} ones)" \
-                .format(", ".join(spared), keyword)
-        report.append((where, "Linked containment (view filter)", "-",
-                       "-", (note + "; " if note else "") + text))
+        text = ("filter '{}' hides linked trays / conduits; kept: this "
+                "model's types ({}){}").format(
+                    existing.Name,
+                    ", ".join(sorted(host_types)[:6]) or "none",
+                    " and names with '{}'".format(keyword) if keyword else "")
+        report.append((where, "Linked containment (view filter)", "-", "-",
+                       (note + "; " if note else "") + text))
     except Exception as error:
         report.append(("filter", "-", "-", "-",
                        "containment filter failed: {}".format(error)))
+
+
+def hide_linked_grids(view, values, done_holders, report):
+    """Grids of the links off. With By host view the links' grids follow
+    this view's Grids category. If THIS model has no grids of its own in
+    the BMS views, the Grids category is switched off (template or view).
+    If it has, switching it off would hide them too - reported instead."""
+    grids = DB.ElementId(DB.BuiltInCategory.OST_Grids)
+    holder, note = holder_for(
+        view, DB.ElementId(DB.BuiltInParameter.VIS_GRAPHICS_ANNOTATION),
+        "V/G Overrides Annotation", values)
+    key = element_id_value(holder.Id)
+    if key in done_holders:
+        return
+    done_holders.add(key)
+    views = template_users(holder) if holder.IsTemplate else [view]
+    where = "template '{}'".format(element_name(holder)) \
+        if holder.IsTemplate else "view '{}'".format(holder.Name)
+    try:
+        if holder.GetCategoryHidden(grids):
+            return
+    except Exception:
+        return
+    own = False
+    for v in views:
+        try:
+            if DB.FilteredElementCollector(doc, v.Id).OfCategoryId(grids) \
+                    .WhereElementIsNotElementType().FirstElement():
+                own = True
+                break
+        except Exception:
+            pass
+    if own:
+        report.append((where, "-", "Grids", "-", (note + "; " if note else "")
+                       + "NOT turned off: this model has its own grids in "
+                       "the view. To hide only the links' grids: V/G > Revit "
+                       "Links > link > Custom > Annotation Categories: "
+                       "Custom > untick Grids."))
+        return
+    try:
+        holder.SetCategoryHidden(grids, True)
+        report.append((where, "Grids (links' grids - this model has none)",
+                       "-", "-", note))
+    except Exception as error:
+        report.append((where, "-", "-", "-",
+                       "grids could not be turned off: {}".format(error)))
 
 
 # =============================================================================
@@ -3427,6 +3515,10 @@ def run(values):
                 for view in processed:
                     hide_linked_containment(view, values, done,
                                             hidden_report)
+                if values["hide_grids"]:
+                    done = set()
+                    for view in processed:
+                        hide_linked_grids(view, values, done, hidden_report)
             t.Commit()
 
         # TAGS - copied from the linked plan / placed at the equipment
