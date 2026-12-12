@@ -108,7 +108,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v14 (2026-12-12)"
+VERSION = "v15 (2026-12-12)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -125,8 +125,6 @@ LEVEL_TOLERANCE = 1.0
 # lighting view series, looking above and below (any offset up to half a
 # storey). Levels closer together than this (mm) count as ONE floor.
 SAME_FLOOR_GAP = 2000 / 304.8                 # feet
-# Items further than this (mm) from the view's level are not looked at.
-COARSE_RANGE = 6000 / 304.8                   # feet
 # Items without any level: their own height may be up to this far (mm)
 # above the view's level (ceiling lights).
 NO_LEVEL_RANGE = 4500 / 304.8                 # feet
@@ -414,15 +412,35 @@ class RoomIndex(object):
 
 
 def build_room_sources():
-    """RoomIndex for the host and for every loaded link that has rooms."""
+    """RoomIndex for the host and every loaded link that has rooms -
+    including links NESTED inside links (e.g. a tower model linked into the
+    architectural model)."""
     sources = [RoomIndex(doc, None, "Host")]
-    for li in FilteredElementCollector(doc).OfClass(RevitLinkInstance):
-        ldoc = li.GetLinkDocument()
-        if ldoc is None:
-            continue
-        idx = RoomIndex(ldoc, li.GetTotalTransform().Inverse, ldoc.Title)
-        if idx.count:
-            sources.append(idx)
+    seen = set()
+
+    def add_links(parent_doc, parent_tf, depth):
+        for li in FilteredElementCollector(parent_doc) \
+                .OfClass(RevitLinkInstance):
+            ldoc = li.GetLinkDocument()
+            if ldoc is None:
+                continue
+            tf = li.GetTotalTransform()
+            if parent_tf is not None:
+                tf = parent_tf.Multiply(tf)
+            o = tf.Origin
+            key = (ldoc.Title, round(o.X, 2), round(o.Y, 2), round(o.Z, 2))
+            if key in seen:
+                continue
+            seen.add(key)
+            label = ldoc.Title if depth == 0 else \
+                "{} (in {})".format(ldoc.Title, parent_doc.Title)
+            idx = RoomIndex(ldoc, tf.Inverse, label)
+            if idx.count:
+                sources.append(idx)
+            if depth < 2:
+                add_links(ldoc, tf, depth + 1)
+
+    add_links(doc, None, 0)
     return sources
 
 
@@ -546,16 +564,6 @@ def room_level_name(room):
         return ""
 
 
-def near_view_level(z, has_level, view_z):
-    """Quick pre-filter: within about one storey of the view's level."""
-    if view_z is None or z is None:
-        return True
-    d = z - view_z
-    if has_level:
-        return abs(d) <= COARSE_RANGE
-    return -COARSE_RANGE <= d <= COARSE_RANGE + NO_LEVEL_RANGE
-
-
 def matches_view_level(z, has_level, view_z):
     """Does an item at height z belong to the view whose level is at view_z?
     Items with a level: their level's NEAREST floor (above or below, any
@@ -666,8 +674,9 @@ def pick_links():
         forms.alert("No loaded Revit links found in this model.",
                     exitscript=True)
     chosen = forms.SelectFromList.show(
-        [LinkItem(li) for li in all_links],
-        title="Linked model(s) holding the lighting",
+        [LinkItem(li, checked=True) for li in all_links],
+        title="Linked model(s) holding the lighting (all ticked - untick "
+              "the ones without lighting)",
         multiselect=True, button_name="Next")
     if not chosen:
         script.exit()
@@ -707,67 +716,103 @@ def pick_views():
 # -----------------------------------------------------------------------------
 # items for one level
 # -----------------------------------------------------------------------------
+ALL_ITEMS = []      # every lighting item of the chosen links, worked out once
+
+
+def collect_items(links, sources):
+    """Room, short name and floor of every lighting item - once per run."""
+    out = []
+    with forms.ProgressBar(title="Finding rooms of linked lighting...",
+                           cancellable=True) as pb:
+        elements = []
+        for link in links:
+            ldoc = link.GetLinkDocument()
+            if ldoc is None:
+                continue
+            tf = link.GetTotalTransform()
+            for el in (FilteredElementCollector(ldoc)
+                       .WherePasses(lighting_filter())
+                       .WhereElementIsNotElementType()):
+                elements.append((link, ldoc, tf, el))
+        n = max(len(elements), 1)
+        for i, (link, ldoc, tf, el) in enumerate(elements):
+            if pb.cancelled:
+                script.exit()
+            if i % 50 == 0:
+                pb.update_progress(i, n)
+            grp = top_group(el, ldoc)
+            z, lname = item_height(el, ldoc, tf, grp)
+            has_level = lname != "<no level>"
+            rm, short, src, any_room = find_short_name_room(el, ldoc, tf,
+                                                            sources)
+            rlvl = room_level_name(rm) if rm is not None else ""
+            key = floor_key(rlvl) or (floor_key(lname) if has_level
+                                      else None)
+            pt = element_point(el)
+            row = None
+            if rm is not None:
+                sym = getattr(el, "Symbol", None)
+                row = [ldoc.Title, lname,
+                       el.Category.Name if el.Category is not None else "",
+                       str(element_id_value(el.Id)),
+                       sym.Family.Name if sym is not None else "",
+                       grp.Name if grp is not None else "",
+                       room_number(rm), room_name(rm), short, src]
+            out.append({"link": link, "ldoc": ldoc, "el": el, "grp": grp,
+                        "z": z, "has_level": has_level, "lname": lname,
+                        "rm": rm, "any_room": any_room, "rlvl": rlvl,
+                        "key": key, "row": row,
+                        "hpt": tf.OfPoint(pt) if pt is not None else None})
+    return out
+
+
+def on_view_floor(it, view_key, view_z):
+    """Same floor as the view: by the floor NUMBER of the architectural
+    room level (or the item's own level), OR by HEIGHT (nearest floor,
+    above or below). Either is enough, so towers that differ in height or
+    in numbering are both caught."""
+    if view_z is None:
+        return True                       # 3D / section: every floor
+    if view_key is not None and it["key"] is not None and \
+            it["key"] == view_key:
+        return True
+    return matches_view_level(it["z"], it["has_level"], view_z)
+
+
 def items_for_view(target, links, sources):
-    """List of (Reference, row, host point) to hide on the target's level."""
+    """List of (Reference, row, host point) to hide on the target's floor."""
+    if not ALL_ITEMS:
+        ALL_ITEMS.extend(collect_items(links, sources))
     view_z = view_level_height(target)
     view_key = floor_key(target.GenLevel.Name) \
         if target.GenLevel is not None else None
     result = []
     stats = {"checked": 0, "no_room": 0, "no_short": 0, "groups": 0,
-             "link_levels": set(), "room_levels": set()}
+             "link_levels": set(), "room_levels": set(), "per_link": {}}
     group_info = {}   # key -> [link, group, total, matched, point]
-    for link in links:
-        ldoc = link.GetLinkDocument()
-        if ldoc is None:
+    for it in ALL_ITEMS:
+        if not on_view_floor(it, view_key, view_z):
             continue
-        tf = link.GetTotalTransform()
-        for el in (FilteredElementCollector(ldoc)
-                   .WherePasses(lighting_filter())
-                   .WhereElementIsNotElementType()):
-            grp = top_group(el, ldoc)
-            z, lname = item_height(el, ldoc, tf, grp)
-            has_level = lname != "<no level>"
-            if not near_view_level(z, has_level, view_z):
-                continue          # clearly another floor - skip quickly
-            rm, short, src, any_room = find_short_name_room(el, ldoc, tf,
-                                                            sources)
-            # FLOOR: from the ARCHITECTURAL level of the room the item is in
-            # (e.g. "T2-L05" -> floor 5); else the item's own level name;
-            # else by height (nearest floor, above or below)
-            rlvl = room_level_name(rm) if rm is not None else ""
-            key = floor_key(rlvl) or (floor_key(lname) if has_level
-                                      else None)
-            if view_key is not None and key is not None:
-                same_floor = key == view_key
-            else:
-                same_floor = matches_view_level(z, has_level, view_z)
-            if not same_floor:
-                continue
-            stats["checked"] += 1
-            stats["link_levels"].add(lname)
-            if rlvl:
-                stats["room_levels"].add(rlvl)
-            if grp is not None:
-                gkey = (element_id_value(link.Id), element_id_value(grp.Id))
-                gi = group_info.setdefault(gkey, [link, grp, 0, 0, None])
-                gi[2] += 1
-            if rm is None:
-                stats["no_short" if any_room else "no_room"] += 1
-                continue
-            pt = element_point(el)
-            hpt = tf.OfPoint(pt) if pt is not None else None
-            sym = getattr(el, "Symbol", None)
-            row = [ldoc.Title, lname,
-                   el.Category.Name if el.Category is not None else "",
-                   str(element_id_value(el.Id)),
-                   sym.Family.Name if sym is not None else "",
-                   grp.Name if grp is not None else "",
-                   room_number(rm), room_name(rm), short, src]
-            result.append((Reference(el).CreateLinkReference(link), row, hpt))
-            if grp is not None:
-                gi[3] += 1
-                if gi[4] is None:
-                    gi[4] = hpt
+        link, grp = it["link"], it["grp"]
+        stats["checked"] += 1
+        stats["link_levels"].add(it["lname"])
+        if it["rlvl"]:
+            stats["room_levels"].add(it["rlvl"])
+        if grp is not None:
+            gkey = (element_id_value(link.Id), element_id_value(grp.Id))
+            gi = group_info.setdefault(gkey, [link, grp, 0, 0, None])
+            gi[2] += 1
+        if it["rm"] is None:
+            stats["no_short" if it["any_room"] else "no_room"] += 1
+            continue
+        title = it["ldoc"].Title
+        stats["per_link"][title] = stats["per_link"].get(title, 0) + 1
+        result.append((Reference(it["el"]).CreateLinkReference(link),
+                       it["row"], it["hpt"]))
+        if grp is not None:
+            gi[3] += 1
+            if gi[4] is None:
+                gi[4] = it["hpt"]
     # model groups whose lighting is ALL in short-name rooms: hide the whole
     # group as well (in case Revit does not hide single group members)
     for link, grp, total, matched, gpt in group_info.values():
@@ -1035,6 +1080,8 @@ links = pick_links()
 views = pick_views()
 set_floors()
 sources = build_room_sources()
+output.print_md("Rooms / spaces searched in: " + ", ".join(
+    "{} ({})".format(idx.label, idx.count) for idx in sources))
 
 # items per level (parent and dependents of a level share them)
 level_items = {}
@@ -1050,11 +1097,14 @@ for v in views:
             "**{}**: items on this level {checked} | no room found "
             "{no_room} | room has no Short Name value {no_short} | to hide "
             "**{n}** (whole groups {groups}) | architectural room levels: "
-            "{rl} | lighting link levels: {lv}".format(
+            "{rl} | lighting link levels: {lv} | to hide per link: {pl}"
+            .format(
                 v.GenLevel.Name if v.GenLevel is not None else v.Name,
                 n=len(items),
                 rl=", ".join(sorted(stats["room_levels"])) or "-",
                 lv=", ".join(sorted(stats["link_levels"])) or "-",
+                pl=", ".join("{} {}".format(k, c) for k, c in
+                             sorted(stats["per_link"].items())) or "-",
                 **stats))
     items, stats = level_items[key]
     refs = List[Reference]()
