@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-12 v27 (ELS rating: DB / LDB / PDB / EDB choice)"
+VERSION = u"2026-12-13 v28 (ELS rating fix: panel names)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -175,10 +175,29 @@ def id_value(element_id):
 
 
 def element_name(element):
+    """Name of any element as text. FamilyInstance.Name (panels) can only
+    be set, so IronPython gives a descriptor - read it the other way."""
+    if element is None:
+        return u""
     try:
-        return element.Name
+        name = element.Name
+        if isinstance(name, basestring_types):
+            return name
     except Exception:
-        return DB.Element.Name.GetValue(element)
+        pass
+    try:
+        name = DB.Element.Name.GetValue(element)
+        if isinstance(name, basestring_types):
+            return name
+    except Exception:
+        pass
+    return u""
+
+
+try:
+    basestring_types = (basestring,)      # IronPython 2.7
+except NameError:
+    basestring_types = (str,)             # CPython 3
 
 
 def rows(section):
@@ -2346,6 +2365,8 @@ ELS_KIND_NAMES = {u"DB": u"DB", u"LDB": u"LDB (lighting)",
 def els_kind(name):
     """'DB' / 'LDB' / 'PDB' / 'EDB' / 'ELDB' / 'EPDB' from a panel name,
     else None. MDB, SMDB, ESMDB ... are never a match."""
+    if not isinstance(name, basestring_types):
+        return None
     for token in re.split(r"[^A-Za-z0-9]+", (name or u"").upper()):
         found = ELS_KIND_RE.match(token)
         if found:
@@ -2360,20 +2381,43 @@ def els_panel(view):
         return None
 
 
+def els_panel_name(panel):
+    """The panel's Panel Name (what the schedule shows), else its name."""
+    if panel is None:
+        return u""
+    try:
+        param = panel.get_Parameter(DB.BuiltInParameter.RBS_ELEC_PANEL_NAME)
+        if param is not None and param.AsString():
+            return param.AsString()
+    except Exception:
+        pass
+    return element_name(panel)
+
+
 def els_item_kind(item, kinds=None):
+    """Safe wrapper - a schedule that cannot be read is simply not a
+    DB / LDB / PDB / EDB board."""
+    try:
+        return _els_item_kind(item, kinds)
+    except Exception:
+        return None
+
+
+def _els_item_kind(item, kinds=None):
     """DB / LDB / PDB / EDB ... kind of a schedule item (panel name, then
     schedule name, then template name) - None for templates, other boards
     and kinds not in kinds (None = all kinds)."""
     if item.is_template:
         return None
     view = item.element
-    names = [element_name(els_panel(view)) if els_panel(view) else u"",
-             element_name(view)]
+    names = [els_panel_name(els_panel(view)), element_name(view)]
     try:
         names.append(element_name(doc.GetElement(view.GetTemplate())))
     except Exception:
         pass
     for name in names:
+        if not isinstance(name, basestring_types):
+            continue
         kind = els_kind(name)
         if kind:
             return kind if kinds is None or kind in kinds else None
