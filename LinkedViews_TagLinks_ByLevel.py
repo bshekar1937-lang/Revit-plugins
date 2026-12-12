@@ -106,7 +106,15 @@ __doc__ = (
 #      Tag text size follows the host view scale; keep the host view at the
 #      linked plan's scale so copied tags sit exactly as in the link.
 #
-#   ORDER OF A RUN (default 'Linked view first, then off'):
+#   QUICK PROCESS (default) - fast, nothing is opened from the links:
+#      1. ticked links (and any other link still 'By linked view') ->
+#         By host view; hidden ticked links (drainage, water supply...)
+#         turned on
+#      2. pipes, ducts, trays, conduits, light fixtures, sockets, devices,
+#         sprinklers... turned off in the BMS template (equipment on)
+#      3. the equipment is tagged with the tag types chosen in step 4
+#      4. only clashing tags are arranged
+#   FULL PROCESS ('Linked view first, then off'):
 #      pass 1  links By linked view (plan of the same level)
 #      tags    copied from that linked plan into this model
 #      pass 2  linked view off (By host view): the linked model's own tags
@@ -250,6 +258,7 @@ DEFAULT_SETTINGS = {
     "clear_halftone": "1",
     "hide_unneeded": "1",
     "switch_all": "1",
+    "process": "quick",
     "unhide_links": "1",
     "containment_keyword": "BMS",
     "clear_tags": "0",
@@ -899,6 +908,15 @@ FORM_XAML = """
           </StackPanel>
           <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel Margin="0,0,6,0">
+              <TextBlock Style="{StaticResource Label}" Text="Process"/>
+              <ComboBox x:Name="cbProcess">
+                <ComboBoxItem Tag="quick"
+                  Content="Quick: host view - turn off unwanted - tag (recommended)"/>
+                <ComboBoxItem Tag="full"
+                  Content="Full: copy the tags from the linked plans (slow)"/>
+              </ComboBox>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Quick: the links go straight to By host view, pipes / ducts / trays / conduits / light fixtures / sockets / devices are turned off in the BMS template, then the equipment is tagged with the tag types in step 4. No linked plans or families are opened."/>
               <TextBlock Style="{StaticResource Label}" Text="Linked views"/>
               <CheckBox x:Name="cbDoLinks"
                         Content="Show each link from its plan of the same level"/>
@@ -1156,6 +1174,8 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbClearHalftone.IsChecked = settings["clear_halftone"] == "1"
         self.cbHideUnneeded.IsChecked = settings["hide_unneeded"] == "1"
         self.cbSwitchAll.IsChecked = settings["switch_all"] == "1"
+        self.cbProcess.SelectedIndex = 1 if settings["process"] == "full" \
+            else 0
         self.cbUnhideLinks.IsChecked = settings["unhide_links"] == "1"
         self.tbContainment.Text = settings["containment_keyword"]
         self.cbClearTags.IsChecked = settings["clear_tags"] == "1"
@@ -1466,6 +1486,9 @@ class LinkedViewsForm(forms.WPFWindow):
                 symbol = category.tag_types[combo.SelectedIndex][1]
             categories.append((category, symbol))
         tag_mode = str(self.cbTagMode.SelectedItem.Tag)
+        process = str(self.cbProcess.SelectedItem.Tag)
+        if process == "quick":
+            tag_mode = "centre"
         if do_tags and not categories:
             raise ValueError("Tick at least one equipment category on a "
                              "link (step 3).")
@@ -1478,17 +1501,21 @@ class LinkedViewsForm(forms.WPFWindow):
                              allow_negative=False)
         return {
             "views": views,
+            "process": process,
             "all_links": [row["link"] for row in self.link_rows],
             "arrange_scope": str(self.cbArrangeScope.SelectedItem.Tag),
-            "exact_tags": bool(self.cbExactTags.IsChecked),
-            "all_sources": bool(self.cbAllSources.IsChecked),
+            "exact_tags": bool(self.cbExactTags.IsChecked) and
+            process != "quick",
+            "all_sources": bool(self.cbAllSources.IsChecked) and
+            process != "quick",
             "scope_words": scope,
             "links": links,
             "categories": categories,
             "do_links": do_links,
             "do_tags": do_tags,
             "template_mode": str(self.cbTemplateMode.SelectedItem.Tag),
-            "link_display": str(self.cbLinkDisplay.SelectedItem.Tag),
+            "link_display": "by_host_direct" if process == "quick" else
+            str(self.cbLinkDisplay.SelectedItem.Tag),
             "tolerance": mm_to_internal(tolerance),
             "tolerance_mm": tolerance,
             "offset_x": mm_to_internal(parse_mm(self.tbOffsetX.Text,
@@ -1515,6 +1542,7 @@ class LinkedViewsForm(forms.WPFWindow):
             "_settings": {
                 "scope_words": self.tbScope.Text.strip(),
                 "link_display_v2": str(self.cbLinkDisplay.SelectedItem.Tag),
+                "process": process,
                 "template_mode": str(self.cbTemplateMode.SelectedItem.Tag),
                 "tolerance_mm": self.tbTolerance.Text.strip(),
                 "ignore_words": self.tbIgnore.Text.strip(),
@@ -1716,6 +1744,10 @@ def apply_links_to_view(view, how, template, values, report, created):
             if is_new:
                 created.append(name)
             view.ViewTemplateId = target.Id
+
+    if values["process"] == "quick":
+        set_links_by_host_view(view, target, values, report)
+        return True
 
     for link, keywords in values["links"]:
         linked_view, note, others = link.match_view(
@@ -1930,6 +1962,47 @@ def link_state(holder, link_id):
         return "Custom (linked view)" if uses_linked_view(settings) \
             else "Custom"
     return "By host view"
+
+
+def set_links_by_host_view(view, holder, values, report):
+    """QUICK process: every ticked link - and every other link still drawn
+    By linked view - straight to By host view (file row and instance
+    row). No linked plans are opened, so it is fast. The linked models'
+    own tags and text are never drawn in By host view."""
+    where = "template '{}'".format(element_name(holder)) \
+        if holder.IsTemplate else "view"
+    links = [link for link, _ in values["links"]]
+    if values["switch_all"]:
+        ticked = set(element_id_value(l.instance.Id) for l in links)
+        for link in values["all_links"]:
+            if element_id_value(link.instance.Id) not in ticked and any(
+                    link_state(holder, i) == "By linked view"
+                    for i in link_ids(link)):
+                links.append(link)
+    for link in links:
+        states = []
+        for link_id in link_ids(link):
+            try:
+                holder.RemoveLinkOverrides(link_id)
+            except Exception:
+                pass
+            if link_state(holder, link_id) != "By host view":
+                try:
+                    holder.SetLinkOverrides(
+                        link_id, link_settings_for(None, "by_host")[0])
+                except Exception:
+                    pass
+            states.append(link_state(holder, link_id))
+        text = "By host view on {}".format(where) if all(
+            st == "By host view" for st in states) else \
+            "FAILED on {} - instance: {}, file row: {}".format(
+                where, states[0], states[1] if len(states) > 1 else "-")
+        if values["clear_halftone"]:
+            cleared = clear_link_halftone(
+                [view] + ([holder] if holder.IsTemplate else []), link)
+            if cleared:
+                text += "  | halftone removed"
+        report.append((view.Name, link.name, text))
 
 
 def turn_on_links(view, values, done_holders, report):
@@ -3334,13 +3407,26 @@ def run(values):
             processed = [view for view, how, _ in plans]
 
         # Links switched OFF in the view / template (e.g. drainage, water
-        # supply) are turned on before tagging
-        if values["unhide_links"]:
-            t = DB.Transaction(doc, "Turn on hidden links")
+        # supply) are turned on, and the unwanted categories (pipes, trays,
+        # light fixtures, sockets...) turned off in the template - BEFORE
+        # tagging, so exactly the equipment is visible and tagged
+        if values["unhide_links"] or (values["do_links"] and
+                                      values["hide_unneeded"]):
+            t = DB.Transaction(doc, "Links on, unwanted elements off")
             t.Start()
-            done = set()
-            for view in processed:
-                turn_on_links(view, values, done, link_report)
+            if values["unhide_links"]:
+                done = set()
+                for view in processed:
+                    turn_on_links(view, values, done, link_report)
+            if values["do_links"] and values["hide_unneeded"]:
+                done = set()
+                for view in processed:
+                    hide_unneeded_categories(view, values, done,
+                                             hidden_report)
+                done = set()
+                for view in processed:
+                    hide_linked_containment(view, values, done,
+                                            hidden_report)
             t.Commit()
 
         # TAGS - copied from the linked plan / placed at the equipment
@@ -3356,23 +3442,14 @@ def run(values):
                 new_ids[element_id_value(view.Id)] = ids
                 t.Commit()
 
-        # PASS 2 - linked view off (By host view), unwanted elements off
-        if values["do_links"]:
+        # PASS 2 (full process) - linked view off (By host view)
+        if values["do_links"] and values["link_display"] == "by_host":
             t = DB.Transaction(doc, "Linked tags and unwanted elements off")
             t.Start()
             if values["link_display"] == "by_host":
                 done = set()
                 for view in processed:
                     switch_links_to_host_view(view, values, done, link_report)
-            if values["hide_unneeded"]:
-                done = set()
-                for view in processed:
-                    hide_unneeded_categories(view, values, done,
-                                             hidden_report)
-                done = set()
-                for view in processed:
-                    hide_linked_containment(view, values, done,
-                                            hidden_report)
             t.Commit()
 
         # ARRANGE - every tag clear of the others and of this model
