@@ -97,12 +97,17 @@ __doc__ = (
 #      Tag text size follows the host view scale; keep the host view at the
 #      linked plan's scale so copied tags sit exactly as in the link.
 #
-#      ARRANGE (option): tags never pile up - tags of equipment close
-#      together are stacked in one column beside the group with leaders
-#      (all horizontal, leaders never cross); a tag clashing with host model
-#      elements, annotations or other tags is moved a little away. Copied
-#      tags keep the designer's layout and are only nudged off host
-#      elements. Clearance is in mm on the sheet (scaled by the view).
+#   ORDER OF A RUN (default 'Linked view first, then off'):
+#      pass 1  links By linked view (plan of the same level)
+#      tags    copied from that linked plan into this model
+#      pass 2  linked view off (By host view): the linked model's own tags
+#              and text disappear; unwanted categories switched off
+#      arrange ALL tags on linked equipment (also earlier runs'): tags of
+#              equipment close together are stacked in one column beside
+#              the group with leaders (all horizontal, leaders never
+#              cross); a tag clashing with this model's elements,
+#              annotations or other tags moves a little away. Clearance is
+#              in mm on the sheet (scaled by the view).
 #   3. GREY CHECK - linked equipment drawn grey is explained per view and
 #      link: halftone ticked for the link (V/G > Revit Links; removed by
 #      the tool when 'Remove link halftone' is ticked - BMS views and
@@ -223,6 +228,7 @@ DEFAULT_SETTINGS = {
     "do_tags": "1",
     "leader": "0",
     "arrange": "1",
+    "arrange_scope": "linked",
     "tag_gap": "2",
     "offset_x": "0",
     "offset_y": "0",
@@ -880,14 +886,14 @@ FORM_XAML = """
                         Content="Show each link from its plan of the same level"/>
               <ComboBox x:Name="cbLinkDisplay" Margin="0,4,0,0">
                 <ComboBoxItem Tag="by_host"
-                  Content="By host view: linked tags NEVER shown (recommended)"/>
+                  Content="Linked view first, then off: linked tags hidden (recommended)"/>
                 <ComboBoxItem Tag="custom_hide"
                   Content="Custom with linked plan (linked tags may still show)"/>
                 <ComboBoxItem Tag="by_link_view"
                   Content="By linked view (linked model's tags shown)"/>
               </ComboBox>
               <TextBlock Style="{StaticResource Hint}"
-                         Text="By host view: the linked equipment is drawn with this BMS view's own settings and the linked model's tags and text are never drawn - only the tags placed in this model show. The linked plan of the same level is still found and used as the source to copy the tags from."/>
+                         Text="Pass 1: each link is shown By linked view (its plan of the same level) and the equipment tags are copied from it. Pass 2: the linked view is switched off (By host view) so the linked model's tags and text disappear, and the unwanted elements are turned off. Then all tags are arranged."/>
               <TextBlock Margin="0,4,0,4" Foreground="#334155"
                          Text="View template:"/>
               <ComboBox x:Name="cbTemplateMode">
@@ -932,8 +938,16 @@ FORM_XAML = """
                         Content="Also tag equipment the link left untagged"/>
               <CheckBox x:Name="cbLoadTagTypes"
                         Content="Load missing tag families from the link"/>
-              <CheckBox x:Name="cbArrange"
-                        Content="Arrange: stack close equipment, avoid host elements"/>
+              <CheckBox x:Name="cbArrange" FontWeight="SemiBold"
+                        Content="Arrange tags: no clashes with each other or this model"/>
+              <ComboBox x:Name="cbArrangeScope" Margin="22,2,0,2">
+                <ComboBoxItem Tag="linked"
+                  Content="All tags on linked equipment (also earlier ones)"/>
+                <ComboBoxItem Tag="new"
+                  Content="Only the tags placed in this run"/>
+                <ComboBoxItem Tag="all"
+                  Content="Every tag in the view (also tags of this model)"/>
+              </ComboBox>
               <Grid Margin="22,2,0,2">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="Auto"/>
@@ -1087,6 +1101,11 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbDoTags.IsChecked = settings["do_tags"] == "1"
         self.cbLeader.IsChecked = settings["leader"] == "1"
         self.cbArrange.IsChecked = settings["arrange"] == "1"
+        self.cbArrangeScope.SelectedIndex = 0
+        for i in range(self.cbArrangeScope.Items.Count):
+            if str(self.cbArrangeScope.Items[i].Tag) == \
+                    settings["arrange_scope"]:
+                self.cbArrangeScope.SelectedIndex = i
         self.tbTagGap.Text = settings["tag_gap"]
         self.cbSkipNested.IsChecked = settings["skip_nested"] == "1"
         self.cbClearHalftone.IsChecked = settings["clear_halftone"] == "1"
@@ -1383,9 +1402,9 @@ class LinkedViewsForm(forms.WPFWindow):
             raise ValueError("Tick at least one link (step 3).")
         do_links = bool(self.cbDoLinks.IsChecked)
         do_tags = bool(self.cbDoTags.IsChecked)
-        if not (do_links or do_tags):
-            raise ValueError("Tick 'Set links' and / or 'Tag linked "
-                             "elements' in the options.")
+        if not (do_links or do_tags or self.cbArrange.IsChecked):
+            raise ValueError("Tick at least one of: linked views, tag the "
+                             "linked equipment, arrange tags (options).")
         categories = []
         wanted = set()
         for link, _ in links:
@@ -1410,6 +1429,8 @@ class LinkedViewsForm(forms.WPFWindow):
                              allow_negative=False)
         return {
             "views": views,
+            "all_links": [row["link"] for row in self.link_rows],
+            "arrange_scope": str(self.cbArrangeScope.SelectedItem.Tag),
             "scope_words": scope,
             "links": links,
             "categories": categories,
@@ -1446,6 +1467,7 @@ class LinkedViewsForm(forms.WPFWindow):
                 "do_tags": "1" if do_tags else "0",
                 "leader": "1" if self.cbLeader.IsChecked else "0",
                 "arrange": "1" if self.cbArrange.IsChecked else "0",
+                "arrange_scope": str(self.cbArrangeScope.SelectedItem.Tag),
                 "tag_gap": self.tbTagGap.Text.strip(),
                 "offset_x": self.tbOffsetX.Text.strip(),
                 "offset_y": self.tbOffsetY.Text.strip(),
@@ -1651,9 +1673,15 @@ def apply_links_to_view(view, how, template, values, report, created):
         if linked_view is None:
             report.append((view.Name, link.name, "NOT SET: " + note))
             continue
+        first_pass = "by_link_view" if values["link_display"] == "by_host" \
+            else values["link_display"]
         try:
             link_graphics, display_note = link_settings_for(
-                linked_view, values["link_display"])
+                linked_view, first_pass)
+            if values["link_display"] == "by_host":
+                display_note = ("pass 1: By linked view (tags copied from "
+                                "it) -> pass 2: By host view, linked tags "
+                                "and unwanted elements off")
             target.SetLinkOverrides(link.instance.Id, link_graphics)
         except Exception as error:
             report.append((view.Name, link.name,
@@ -1806,6 +1834,25 @@ def hide_unneeded_categories(view, values, done_holders, report):
     report.append((where, ", ".join(hidden) or "-",
                    ", ".join(kept_for_host) or "-",
                    ", ".join(shown) or "-", note))
+
+
+def switch_links_to_host_view(view, values, done_holders, report):
+    """Pass 2 (inside an open transaction): the tags are copied, so the
+    linked view is no longer needed - By host view hides the linked
+    model's own tags and text."""
+    holder = link_settings_holder(view)
+    key = element_id_value(holder.Id)
+    if key in done_holders:
+        return
+    done_holders.add(key)
+    for link, _ in values["links"]:
+        try:
+            holder.SetLinkOverrides(link.instance.Id,
+                                    link_settings_for(None, "by_host")[0])
+        except Exception as error:
+            report.append((view.Name, link.name,
+                           "pass 2 FAILED (still By linked view): {}".format(
+                               error)))
 
 
 # =============================================================================
@@ -1970,10 +2017,7 @@ def tag_view(view, values, report, tag_map):
         view.UpDirection.Multiply(values["offset_y"])
     copy_mode = values["tag_mode"] == "copy"
     arrange = values["arrange"]
-    frame = Frame(view)
-    new_items = []          # centre tags to arrange
-    copied_tags = []        # copied tags (nudged only)
-    equipment_boxes = []    # linked equipment outlines (obstacles)
+    new_ids = set()         # tags created in this run (for arranging)
     total = 0
     for link, keywords in values["links"]:
         link_key = element_id_value(link.instance.Id)
@@ -2005,14 +2049,6 @@ def tag_view(view, values, report, tag_map):
                     continue
                 element_key = element_id_value(element.Id)
                 visible[element_key] = (element, category, tag_symbol)
-                if arrange:
-                    try:
-                        equipment_boxes.append((
-                            (link_key, element_key),
-                            frame.box_rect(element.get_BoundingBox(None),
-                                           link.transform)))
-                    except Exception:
-                        pass
                 if (link_key, element_key) in already:
                     stat(category)[2] += 1
 
@@ -2047,7 +2083,7 @@ def tag_view(view, values, report, tag_map):
                     try:
                         new_tag, note = copy_tag(link_tag, link, view, symbol,
                                                  targets)
-                        copied_tags.append(new_tag)
+                        new_ids.add(element_id_value(new_tag.Id))
                         for i in targets:
                             already.add((link_key, i))
                         stat(category)[0] += 1
@@ -2078,9 +2114,7 @@ def tag_view(view, values, report, tag_map):
                         doc, tag_symbol.Id, view.Id, reference,
                         values["leader"] and not arrange,
                         DB.TagOrientation.Horizontal, point + offset)
-                    if arrange:
-                        new_items.append({"tag": new_tag, "centre": point,
-                                          "owner": (link_key, element_key)})
+                    new_ids.add(element_id_value(new_tag.Id))
                     already.add((link_key, element_key))
                     stat(category)[1] += 1
                     total += 1
@@ -2099,26 +2133,7 @@ def tag_view(view, values, report, tag_map):
             report.append((view.Name, link.name, label, copied, centre, had,
                            "; ".join(notes)))
 
-    if arrange and (new_items or copied_tags):
-        boxes = dict((owner, rect) for owner, rect in equipment_boxes
-                     if rect is not None)
-        for item in new_items:
-            item["equipment_rect"] = boxes.get(item["owner"])
-        try:
-            summary = arrange_tags(view, new_items, copied_tags,
-                                   [(o, r) for o, r in boxes.items()],
-                                   values)
-            text = ("{groups} group(s) of close equipment stacked "
-                    "({grouped} tags), {moved} single tag(s) moved clear, "
-                    "{nudged} copied tag(s) nudged off host elements"
-                    ).format(**summary)
-            if summary["unresolved"]:
-                text += "; {} place(s) still tight - check by eye".format(
-                    summary["unresolved"])
-        except Exception as error:
-            text = "arrangement failed: {}".format(error)
-        report.append((view.Name, "-", "Tag arrangement", "", "", "", text))
-    return total
+    return total, new_ids
 
 
 # =============================================================================
@@ -2136,8 +2151,11 @@ def tag_view(view, values, report, tag_map):
 #     other tags or other equipment is moved to the nearest clear spot
 #     (rings around the equipment); a leader is added when it no longer
 #     sits on its equipment.
-#   - Copied tags keep the designer's layout; they are only nudged when
-#     they clash with HOST model elements / annotations or other tags.
+#   - Every tag in scope is arranged: copied tags, centre tags and (scope
+#     'linked', default) the tags placed on linked equipment in earlier
+#     runs; scope 'all' also takes the tags of this model. Leaders are
+#     taken off first so only the tag text is measured, then put back
+#     where a tag no longer sits on its equipment.
 # =============================================================================
 HOST_SKIP_CATEGORIES = [
     "OST_Rooms", "OST_Areas", "OST_MEPSpaces", "OST_Levels", "OST_Grids",
@@ -2335,7 +2353,8 @@ def host_obstacles(view, frame, exclude_ids):
             bounds = (min(u0, u1) - half, min(v0, v1) - half,
                       max(u0, u1) + half, max(v0, v1) + half)
             obstacles.append(Obstacle("host", bounds,
-                                      (u0, v0, u1, v1, half)))
+                                      (u0, v0, u1, v1, half),
+                                      ("host", element_id_value(element.Id))))
             continue
         try:
             rect = frame.box_rect(element.get_BoundingBox(view))
@@ -2346,7 +2365,8 @@ def host_obstacles(view, frame, exclude_ids):
         if rect[2] - rect[0] > large and rect[3] - rect[1] > large:
             continue
         kind = "tag" if isinstance(element, DB.IndependentTag) else "host"
-        obstacles.append(Obstacle(kind, rect))
+        obstacles.append(Obstacle(kind, rect, owner=(
+            None if kind == "tag" else ("host", element_id_value(element.Id)))))
     return obstacles
 
 
@@ -2425,44 +2445,89 @@ def column_layout(members, side, vertical, gap, leader, push):
     return result
 
 
-def arrange_tags(view, new_items, copied_tags, equipment_boxes, values):
-    """new_items: [{'tag', 'centre' (XYZ), 'owner'}]. Returns a summary."""
+def tag_target(tag, links_by_id):
+    """-> (element, transform, owner) of the first element the tag tags,
+    linked or local; None if it cannot be resolved."""
+    try:
+        tagged = list(tag.GetTaggedElementIds())
+    except Exception:
+        return None
+    for link_element_id in tagged:
+        if link_element_id.LinkInstanceId != DB.ElementId.InvalidElementId:
+            key = element_id_value(link_element_id.LinkInstanceId)
+            link = links_by_id.get(key)
+            if link is None:
+                continue
+            element = link.link_doc.GetElement(link_element_id.LinkedElementId)
+            if element is not None:
+                return (element, link.transform,
+                        (key, element_id_value(element.Id)))
+        else:
+            element = doc.GetElement(link_element_id.HostElementId)
+            if element is not None:
+                return (element, DB.Transform.Identity,
+                        ("host", element_id_value(element.Id)))
+    return None
+
+
+def arrange_view(view, values, new_tag_ids, links_by_id):
+    """Arrange the tags of one view (inside an open transaction).
+    Scope 'linked': every tag on linked equipment (+ this run's tags);
+    'new': only this run's tags; 'all': every tag in the view.
+    Returns a summary dict or None when there is nothing to arrange."""
+    scope = values["arrange_scope"]
     frame = Frame(view)
     gap = mm_to_internal(values["tag_gap_mm"]) * max(view.Scale, 1)
     leader = gap * 4
-    exclude = set(element_id_value(i["tag"].Id) for i in new_items)
-    exclude.update(element_id_value(t.Id) for t in copied_tags)
+
+    targets = []
+    for tag in DB.FilteredElementCollector(doc, view.Id) \
+            .OfClass(DB.IndependentTag):
+        tag_id = element_id_value(tag.Id)
+        if scope == "new" and tag_id not in new_tag_ids:
+            continue
+        target = tag_target(tag, links_by_id)
+        if target is None:
+            continue
+        element, transform, owner = target
+        if scope == "linked" and owner[0] == "host" and \
+                tag_id not in new_tag_ids:
+            continue
+        centre = element_centre(element, transform)
+        if centre is None:
+            continue
+        try:
+            outline = frame.box_rect(element.get_BoundingBox(None), transform)
+        except Exception:
+            outline = None
+        targets.append({"tag": tag, "centre": centre, "owner": owner,
+                        "equipment_rect": outline})
+    if not targets:
+        return None
+
+    # leaders off first: the measured box must be the tag text only
+    for item in targets:
+        try:
+            if item["tag"].HasLeader:
+                item["tag"].HasLeader = False
+        except Exception:
+            pass
     doc.Regenerate()
 
+    exclude = set(element_id_value(i["tag"].Id) for i in targets)
     grid = SpatialGrid(max(gap * 60, mm_to_internal(1500)))
     for obstacle in host_obstacles(view, frame, exclude):
         grid.add(obstacle)
-    for owner, rect in equipment_boxes:
-        grid.add(Obstacle("equipment", rect, owner=owner))
+    for item in targets:
+        if item["equipment_rect"] is not None:
+            grid.add(Obstacle("equipment", item["equipment_rect"],
+                              owner=item["owner"]))
 
-    summary = {"groups": 0, "grouped": 0, "moved": 0, "nudged": 0,
-               "unresolved": 0}
+    summary = {"tags": len(targets), "groups": 0, "grouped": 0,
+               "moved": 0, "unresolved": 0}
 
-    # 1. copied tags: keep the designer's layout, nudge only on host clash
-    for tag in copied_tags:
-        rect, offset = measure_tag(tag, view, frame)
-        if rect is None:
-            continue
-        if clash_count(grid, rect, gap, ("host", "tag")):
-            w, h = rect[2] - rect[0], rect[3] - rect[1]
-            u, v, left = best_ring_spot(
-                grid, (rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0,
-                w, h, gap, ("host", "tag"), None)
-            move_tag(tag, frame, u, v, offset, tag.TagHeadPosition)
-            rect = rect_at(u, v, w, h)
-            summary["nudged"] += 1
-            if left:
-                summary["unresolved"] += 1
-        grid.add(Obstacle("tag", rect))
-
-    # 2. measure new tags
     items = []
-    for item in new_items:
+    for item in targets:
         rect, offset = measure_tag(item["tag"], view, frame)
         if rect is None:
             continue
@@ -2710,6 +2775,7 @@ def run(values):
     tag_report = []
     grey_report = []
     hidden_report = []
+    arrange_report = []
     created_templates = []
     total_tags = 0
     plans = plan_targets(values, link_report)
@@ -2719,8 +2785,11 @@ def run(values):
     group = DB.TransactionGroup(doc, "Linked Views & Tags")
     group.Start()
     try:
-        # Templates are shared, so link overrides go in one transaction
-        # first; tags follow view by view.
+        links_by_id = dict((element_id_value(l.instance.Id), l)
+                           for l in values["all_links"])
+        new_ids = {}                     # view id -> tags made this run
+
+        # PASS 1 - links By linked view (the linked plan of the level)
         processed = []
         if values["do_links"]:
             t = DB.Transaction(doc, "Set linked views by level")
@@ -2729,23 +2798,64 @@ def run(values):
                 if apply_links_to_view(view, how, template, values,
                                        link_report, created_templates):
                     processed.append(view)
-            if values["hide_unneeded"]:
-                done_holders = set()
-                for view in processed:
-                    hide_unneeded_categories(view, values, done_holders,
-                                             hidden_report)
             t.Commit()
         else:
             processed = [view for view, how, _ in plans]
 
+        # TAGS - copied from the linked plan / placed at the equipment
         if values["do_tags"]:
             for view in processed:
                 t = DB.Transaction(doc, "Tag linked elements - " + view.Name)
                 t.Start()
                 doc.Regenerate()
-                total_tags += tag_view(view, values, tag_report,
-                                       tag_map)
+                made, ids = tag_view(view, values, tag_report, tag_map)
+                total_tags += made
+                new_ids[element_id_value(view.Id)] = ids
                 t.Commit()
+
+        # PASS 2 - linked view off (By host view), unwanted elements off
+        if values["do_links"] and (values["link_display"] == "by_host" or
+                                   values["hide_unneeded"]):
+            t = DB.Transaction(doc, "Linked tags and unwanted elements off")
+            t.Start()
+            if values["link_display"] == "by_host":
+                done = set()
+                for view in processed:
+                    switch_links_to_host_view(view, values, done, link_report)
+            if values["hide_unneeded"]:
+                done = set()
+                for view in processed:
+                    hide_unneeded_categories(view, values, done,
+                                             hidden_report)
+            t.Commit()
+
+        # ARRANGE - every tag clear of the others and of this model
+        if values["arrange"]:
+            for view in processed:
+                t = DB.Transaction(doc, "Arrange tags - " + view.Name)
+                t.Start()
+                try:
+                    doc.Regenerate()
+                    summary = arrange_view(
+                        view, values,
+                        new_ids.get(element_id_value(view.Id), set()),
+                        links_by_id)
+                    t.Commit()
+                except Exception as error:
+                    t.RollBack()
+                    summary = {"error": str(error)}
+                if summary is None:
+                    continue
+                if "error" in summary:
+                    text = "arrangement failed: " + summary["error"]
+                else:
+                    text = ("{tags} tag(s) checked: {groups} group(s) of "
+                            "close equipment stacked ({grouped} tags), "
+                            "{moved} tag(s) moved clear").format(**summary)
+                    if summary["unresolved"]:
+                        text += "; {} place(s) still tight - check by " \
+                                "eye".format(summary["unresolved"])
+                arrange_report.append((view.Name, text))
 
         # Read-only: why would linked elements still look grey?
         for view in processed:
@@ -2780,6 +2890,10 @@ def run(values):
         if tag_map.loaded:
             output.print_md("**Tag types loaded from links:** " +
                             ", ".join(sorted(set(tag_map.loaded))))
+    if arrange_report:
+        output.print_md("## Tag arrangement")
+        output.print_table(table_data=[list(r) for r in arrange_report],
+                           columns=["Host view", "Result"])
     if hidden_report:
         output.print_md("## Categories turned off")
         output.print_table(
