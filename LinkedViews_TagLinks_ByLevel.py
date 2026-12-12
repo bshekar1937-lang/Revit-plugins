@@ -62,6 +62,15 @@ __doc__ = (
 #      Tag text size follows the host view scale; keep the host view at the
 #      linked plan's scale so copied tags sit exactly as in the link.
 #
+#   3. GREY CHECK - linked equipment drawn grey is explained per view and
+#      link: halftone ticked for the link (V/G > Revit Links; removed by
+#      the tool when 'Remove link halftone' is ticked - BMS views and
+#      BMS-only templates only), and, for 'By linked view', the linked
+#      plan's own settings (Display Model 'As underlay', halftone
+#      categories / filters, equipment EXISTING or DEMOLISHED in the
+#      linked view's phase). Linked models are read-only, so those are
+#      reported with the fix.
+#
 # "Preview only" runs everything inside transactions that are ROLLED BACK
 # and prints what would happen - nothing is changed.
 #
@@ -143,6 +152,7 @@ DEFAULT_SETTINGS = {
     "offset_x": "0",
     "offset_y": "0",
     "skip_nested": "1",
+    "clear_halftone": "1",
     "preview": "0",
     "tag_mode": "copy",
     "tag_rest": "1",
@@ -642,6 +652,9 @@ FORM_XAML = """
                     Content="Copy mode: load missing tag families from the link"/>
           <CheckBox x:Name="cbLeader" Margin="0,2"
                     Content="Centre tags: add leader"/>
+          <CheckBox x:Name="cbClearHalftone" Margin="0,2"
+                    Content="Remove link halftone (V/G &gt; Revit Links &gt; Halftone)"
+                    ToolTip="Grey linked equipment is often the link's Halftone tick in the BMS view / template. Only BMS views are touched."/>
           <CheckBox x:Name="cbSkipNested" Margin="0,2"
                     Content="Skip nested sub-components"/>
           <CheckBox x:Name="cbPreview" Margin="0,2" FontWeight="SemiBold"
@@ -788,6 +801,7 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbDoTags.IsChecked = settings["do_tags"] == "1"
         self.cbLeader.IsChecked = settings["leader"] == "1"
         self.cbSkipNested.IsChecked = settings["skip_nested"] == "1"
+        self.cbClearHalftone.IsChecked = settings["clear_halftone"] == "1"
         self.cbPreview.IsChecked = settings["preview"] == "1"
         self.cbTagRest.IsChecked = settings["tag_rest"] == "1"
         self.cbLoadTagTypes.IsChecked = settings["load_tag_types"] == "1"
@@ -910,6 +924,7 @@ class LinkedViewsForm(forms.WPFWindow):
             "ignore_words": split_words(self.tbIgnore.Text),
             "leader": bool(self.cbLeader.IsChecked),
             "skip_nested": bool(self.cbSkipNested.IsChecked),
+            "clear_halftone": bool(self.cbClearHalftone.IsChecked),
             "preview": bool(self.cbPreview.IsChecked),
             "tag_mode": tag_mode,
             "tag_rest": bool(self.cbTagRest.IsChecked),
@@ -926,6 +941,8 @@ class LinkedViewsForm(forms.WPFWindow):
                 "offset_x": self.tbOffsetX.Text.strip(),
                 "offset_y": self.tbOffsetY.Text.strip(),
                 "skip_nested": "1" if self.cbSkipNested.IsChecked else "0",
+                "clear_halftone":
+                    "1" if self.cbClearHalftone.IsChecked else "0",
                 "preview": "1" if self.cbPreview.IsChecked else "0",
                 "tag_mode": tag_mode,
                 "tag_rest": "1" if self.cbTagRest.IsChecked else "0",
@@ -1071,6 +1088,13 @@ def apply_links_to_view(view, how, template, values, report, created):
         text = "{}  ({}, on {})".format(linked_view.Name, note, where)
         if others:
             text += "  | other matches: " + ", ".join(others[:4])
+        if values["clear_halftone"]:
+            holders = [view]
+            if target.IsTemplate:
+                holders.append(target)    # only BMS-only templates get here
+            cleared = clear_link_halftone(holders, link)
+            if cleared:
+                text += "  | halftone removed on " + " + ".join(cleared)
         report.append((view.Name, link.name, text))
     return True
 
@@ -1355,11 +1379,163 @@ def tag_view(view, values, report, tag_map):
 
 
 # =============================================================================
+# Step 3 - why are the linked elements grey?
+# =============================================================================
+def clear_link_halftone(holders, link):
+    """Untick 'Halftone' for the link (V/G > Revit Links) on the view and,
+    where Revit allows it, its template. -> list of where it was cleared."""
+    cleared = []
+    for holder in holders:
+        if holder is None:
+            continue
+        try:
+            overrides = holder.GetElementOverrides(link.instance.Id)
+            if overrides.Halftone:
+                overrides.SetHalftone(False)
+                holder.SetElementOverrides(link.instance.Id, overrides)
+                cleared.append("template" if holder.IsTemplate else "view")
+        except Exception:
+            pass
+    return cleared
+
+
+def model_display_is_underlay(view):
+    parameter = view.get_Parameter(DB.BuiltInParameter.VIEW_MODEL_DISPLAY_MODE)
+    try:
+        return parameter is not None and parameter.AsInteger() != 0
+    except Exception:
+        return False
+
+
+def view_phase(view, owner_doc):
+    parameter = view.get_Parameter(DB.BuiltInParameter.VIEW_PHASE)
+    if parameter is None:
+        return None
+    return owner_doc.GetElement(parameter.AsElementId())
+
+
+def grey_reasons(view, link, values):
+    """Read-only check of everything that draws linked elements grey.
+    Returns [(reason, fix)]."""
+    reasons = []
+    holders = [view, doc.GetElement(view.ViewTemplateId)]
+
+    # 1. Host: link halftone (V/G > Revit Links > Halftone)
+    for holder in holders:
+        if holder is None:
+            continue
+        try:
+            if holder.GetElementOverrides(link.instance.Id).Halftone:
+                reasons.append((
+                    "Halftone ticked for this link on the host {}".format(
+                        "template '" + element_name(holder) + "'"
+                        if holder.IsTemplate else "view"),
+                    "Tick 'Remove link halftone' and run again, or untick "
+                    "V/G > Revit Links > Halftone"))
+        except Exception:
+            pass
+
+    # Which linked view is really used?
+    linked_view = None
+    mode = None
+    for holder in holders:
+        if holder is None:
+            continue
+        try:
+            settings = holder.GetLinkOverrides(link.instance.Id)
+        except Exception:
+            settings = None
+        if settings is not None:
+            mode = settings.LinkVisibilityType
+            if mode == DB.LinkVisibility.ByLinkView:
+                linked_view = link.link_doc.GetElement(settings.LinkedViewId)
+            break
+
+    categories = [c for c, _ in values["categories"]]
+    if linked_view is None:
+        # By host view: the HOST view's category / filter settings apply.
+        for category in categories:
+            try:
+                overrides = view.GetCategoryOverrides(
+                    DB.ElementId(category.element_bic))
+                if overrides.Halftone:
+                    reasons.append((
+                        "'{}' is halftone in the host view (link is "
+                        "'By host view')".format(category.label),
+                        "Untick Halftone for the category in V/G"))
+            except Exception:
+                pass
+        return reasons
+
+    # 2. Linked view settings (By linked view uses ALL of them)
+    name = "linked view '{}'".format(linked_view.Name)
+    if model_display_is_underlay(linked_view):
+        reasons.append((
+            "{}: 'Display Model' is set to 'As underlay'".format(name),
+            "Pick another linked view (name keyword) or ask the MEP team"))
+    for category in categories:
+        try:
+            if linked_view.GetCategoryOverrides(
+                    DB.ElementId(category.element_bic)).Halftone:
+                reasons.append((
+                    "{}: '{}' is halftone".format(name, category.label),
+                    "Pick another linked view or ask the MEP team; or use "
+                    "'Copy template per level' + set the link to "
+                    "'By host view' / 'Custom'"))
+        except Exception:
+            pass
+    try:
+        for filter_id in linked_view.GetFilters():
+            if linked_view.GetFilterVisibility(filter_id) and \
+                    linked_view.GetFilterOverrides(filter_id).Halftone:
+                filter_element = link.link_doc.GetElement(filter_id)
+                reasons.append((
+                    "{}: filter '{}' makes elements halftone".format(
+                        name, element_name(filter_element)),
+                    "Pick another linked view or ask the MEP team"))
+    except Exception:
+        pass
+
+    # 3. Phase: existing / demolished elements are drawn grey by the
+    #    phase filter of the linked view.
+    phase = view_phase(linked_view, link.link_doc)
+    if phase is not None:
+        existing = 0
+        checked = 0
+        for category in categories:
+            try:
+                elements = DB.FilteredElementCollector(
+                    link.link_doc, linked_view.Id) \
+                    .OfCategory(category.element_bic) \
+                    .WhereElementIsNotElementType().ToElements()
+            except Exception:
+                continue
+            for element in elements:
+                checked += 1
+                try:
+                    status = element.GetPhaseStatus(phase.Id)
+                except Exception:
+                    continue
+                if status in (DB.ElementOnPhaseStatus.Existing,
+                              DB.ElementOnPhaseStatus.Demolished):
+                    existing += 1
+        if existing:
+            reasons.append((
+                "{}: {} of {} elements are EXISTING / DEMOLISHED in phase "
+                "'{}' - the phase filter draws them grey".format(
+                    name, existing, checked, element_name(phase)),
+                "Ask the MEP team to put the equipment in the right phase, "
+                "or pick a linked view whose phase filter shows them as new"))
+    return reasons
+
+
+# =============================================================================
 # Run
 # =============================================================================
 def run(values):
     link_report = []
     tag_report = []
+    grey_report = []
     created_templates = []
     total_tags = 0
     plans = plan_targets(values, link_report)
@@ -1391,6 +1567,12 @@ def run(values):
                 total_tags += tag_view(view, values, tag_report,
                                        tag_map)
                 t.Commit()
+
+        # Read-only: why would linked elements still look grey?
+        for view in processed:
+            for link, _ in values["links"]:
+                for reason, fix in grey_reasons(view, link, values):
+                    grey_report.append((view.Name, link.name, reason, fix))
     except Exception:
         group.RollBack()
         raise
@@ -1419,6 +1601,14 @@ def run(values):
         if tag_map.loaded:
             output.print_md("**Tag types loaded from links:** " +
                             ", ".join(sorted(set(tag_map.loaded))))
+    output.print_md("## Grey / halftone check")
+    if grey_report:
+        output.print_table(table_data=[list(r) for r in grey_report],
+                           columns=["Host view", "Link", "Why it is grey",
+                                    "Fix"])
+    else:
+        output.print_md("Nothing found that draws the linked elements "
+                        "grey.")
     output.print_md("**{} tag(s) {}.**".format(
         total_tags, "would be placed" if preview else "placed"))
 
@@ -1433,6 +1623,10 @@ def run(values):
     if problems:
         message += "\n{} link(s) could not be set - see the report.".format(
             problems)
+    if grey_report:
+        message += ("\n{} reason(s) why linked elements look grey - see "
+                    "'Grey / halftone check' in the report.").format(
+                        len(grey_report))
     if preview:
         message += "\n\nPREVIEW ONLY - nothing was changed."
     forms.alert(message, title=TITLE)
