@@ -2520,6 +2520,25 @@ def prepare_tag_families(views, values, tag_map):
     use, so they can be loaded exactly as the link has them."""
     if not tag_map.exact:
         return
+    for link, _ in values["links"]:          # category fallbacks
+        for category, _ in values["categories"]:
+            if category.label not in link.tag_categories or \
+                    category.tag_bic is None:
+                continue
+            try:
+                link_id = link.link_doc.GetDefaultFamilyTypeId(
+                    DB.ElementId(category.tag_bic))
+                symbol = link.link_doc.GetElement(link_id)
+            except Exception:
+                symbol = None
+            if symbol is None:
+                symbol = DB.FilteredElementCollector(link.link_doc) \
+                    .OfClass(DB.FamilySymbol) \
+                    .OfCategory(category.tag_bic).FirstElement()
+            if symbol is not None:
+                tag_map.prepare(link, symbol)
+    if values["tag_mode"] != "copy":
+        return
     for view in views:
         for link, keywords in values["links"]:
             for source in tag_source_views(view, link, keywords, values):
@@ -2592,6 +2611,39 @@ def copy_tag(link_tag, link, view, symbol, target_ids):
             pass
     new_tag.TagHeadPosition = head          # Create may nudge the head
     return new_tag, note
+
+
+def link_category_tag(link, category, tag_map):
+    """Last resort when no tag type is chosen / loaded for a category (e.g.
+    Mechanical Equipment Tags missing in this model): the tag family the
+    LINK has loaded for that category - its default type first."""
+    if category.tag_bic is None:
+        return None
+    try:
+        symbols = list(DB.FilteredElementCollector(link.link_doc)
+                       .OfClass(DB.FamilySymbol).OfCategory(category.tag_bic))
+    except Exception:
+        return None
+    if not symbols:
+        return None
+    try:
+        default_id = element_id_value(link.link_doc.GetDefaultFamilyTypeId(
+            DB.ElementId(category.tag_bic)))
+        symbols.sort(key=lambda s: element_id_value(s.Id) != default_id)
+    except Exception:
+        pass
+    for symbol in symbols:
+        try:
+            tag_map.prepare(link, symbol)        # exports when allowed
+        except Exception:
+            pass
+        try:
+            found = tag_map.host_symbol(link, symbol)
+        except Exception:
+            found = None
+        if found is not None:
+            return found
+    return None
 
 
 def tag_view(view, values, report, tag_map):
@@ -2733,6 +2785,8 @@ def tag_view(view, values, report, tag_map):
                     tag_symbol = tag_map.host_symbol(link, link_symbol) \
                         or tag_symbol
                 if tag_symbol is None:
+                    tag_symbol = link_category_tag(link, category, tag_map)
+                if tag_symbol is None:
                     fail(category, "no tag type loaded for the category")
                     continue
                 if not tag_symbol.IsActive:
@@ -2755,6 +2809,15 @@ def tag_view(view, values, report, tag_map):
                 except Exception as error:
                     fail(category, str(error))
 
+        if not visible:
+            wanted = [c.label for c, _ in values["categories"]
+                      if c.label in link.tag_categories]
+            report.append((view.Name, link.name, ", ".join(wanted) or "-",
+                           0, 0, 0,
+                           "none of this link's equipment is visible in the "
+                           "view (link hidden, category off, or plan "
+                           "range / phase)" if wanted else
+                           "no equipment category ticked for this link"))
         for label in sorted(stats):
             copied, centre, had, failed, note = stats[label]
             notes = []
@@ -3531,7 +3594,7 @@ def run(values):
             t.Commit()
 
         # TAGS - copied from the linked plan / placed at the equipment
-        if values["do_tags"] and values["tag_mode"] == "copy":
+        if values["do_tags"]:
             prepare_tag_families(processed, values, tag_map)
         if values["do_tags"]:
             for view in processed:
