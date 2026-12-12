@@ -40,10 +40,21 @@ __doc__ = (
 #                       (the copy is reused on later runs);
 #         - RELEASE   : untick "RVT Links" in the template and set the links
 #                       on each view.
-#   2. TAGS - every element of the ticked categories that is visible in the
-#      view from the ticked links gets a tag of the chosen tag type, placed at
-#      the element's centre (+ optional offset / leader). Elements already
-#      tagged in that view are skipped. Nested sub-components are skipped.
+#   2. TAGS - for the elements of the ticked categories that are visible in
+#      the view from the ticked links (elements already tagged in the view
+#      and nested sub-components are skipped):
+#         COPY mode (default) - the tags the MEP designers already placed in
+#            the linked plan (the one shown 'By linked view', else the plan
+#            of the same level) are recreated in the host view: same tag
+#            family & type, same head position, leader end condition, elbow,
+#            free end and rotation, all moved by the link's position.
+#            Missing tag families are copied in from the link (optional;
+#            same-named types already in the model are kept). Optionally the
+#            elements nobody tagged in the link get a tag at their centre.
+#         CENTRE mode - every element gets a tag of the chosen type at its
+#            centre (+ optional offset / leader).
+#      Tag text size follows the host view scale; keep the host view at the
+#      linked plan's scale so copied tags sit exactly as in the link.
 #
 # "Preview only" runs everything inside transactions that are ROLLED BACK
 # and prints what would happen - nothing is changed.
@@ -126,6 +137,9 @@ DEFAULT_SETTINGS = {
     "offset_y": "0",
     "skip_nested": "1",
     "preview": "0",
+    "tag_mode": "copy",
+    "tag_rest": "1",
+    "load_tag_types": "1",
     "link_keywords": "",        # "<link name>=kw1,kw2|<link name>=kw..."
     "categories": "",           # "label|label|..." ticked last time
     "tag_types": "",            # "label=tag name|..." chosen last time
@@ -415,7 +429,7 @@ def collect_categories():
 FORM_XAML = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Linked Views &amp; Tags by Level" Width="1060" Height="760"
+        Title="Linked Views &amp; Tags by Level" Width="1080" Height="820"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
         Foreground="#1E293B" UseLayoutRounding="True">
@@ -570,8 +584,19 @@ FORM_XAML = """
                      x:Name="tbIgnore" Margin="0,2"
                      ToolTip="e.g. WORKING, COORD, OLD"/>
           </Grid>
-          <CheckBox x:Name="cbLeader" Margin="0,4,0,2"
-                    Content="Add leader to tags"/>
+          <TextBlock Margin="0,8,0,2" Text="How to tag:"/>
+          <ComboBox x:Name="cbTagMode">
+            <ComboBoxItem Tag="copy"
+              Content="Copy tags from the linked view (same type &amp; position)"/>
+            <ComboBoxItem Tag="centre"
+              Content="New tags at element centre (tag types above)"/>
+          </ComboBox>
+          <CheckBox x:Name="cbTagRest" Margin="0,4,0,2"
+                    Content="Copy mode: also tag elements untagged in the link (at centre)"/>
+          <CheckBox x:Name="cbLoadTagTypes" Margin="0,2"
+                    Content="Copy mode: load missing tag families from the link"/>
+          <CheckBox x:Name="cbLeader" Margin="0,2"
+                    Content="Centre tags: add leader"/>
           <CheckBox x:Name="cbSkipNested" Margin="0,2"
                     Content="Skip nested sub-components"/>
           <CheckBox x:Name="cbPreview" Margin="0,2" FontWeight="SemiBold"
@@ -703,11 +728,11 @@ class LinkedViewsForm(forms.WPFWindow):
                 box.IsChecked = (category.label in ticked) if ticked \
                     else category.default_on
             else:
-                combo.Items.Add("(no tag family loaded)")
+                combo.Items.Add("(none loaded - copy mode only)")
                 combo.SelectedIndex = 0
                 combo.IsEnabled = False
-                box.IsChecked = False
-                box.IsEnabled = False
+                box.IsChecked = (category.label in ticked) if ticked \
+                    else category.default_on
             row.Children.Add(box)
             row.Children.Add(combo)
             self.spCategories.Children.Add(row)
@@ -719,6 +744,10 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbLeader.IsChecked = settings["leader"] == "1"
         self.cbSkipNested.IsChecked = settings["skip_nested"] == "1"
         self.cbPreview.IsChecked = settings["preview"] == "1"
+        self.cbTagRest.IsChecked = settings["tag_rest"] == "1"
+        self.cbLoadTagTypes.IsChecked = settings["load_tag_types"] == "1"
+        self.cbTagMode.SelectedIndex = 1 if settings["tag_mode"] == \
+            "centre" else 0
         self.tbTolerance.Text = settings["tolerance_mm"]
         self.tbOffsetX.Text = settings["offset_x"]
         self.tbOffsetY.Text = settings["offset_y"]
@@ -797,12 +826,20 @@ class LinkedViewsForm(forms.WPFWindow):
                              "elements' in the options.")
         categories = []
         for category, box, combo in self.category_rows:
-            if box.IsChecked and category.tag_types \
-                    and combo.SelectedIndex >= 0:
-                categories.append(
-                    (category, category.tag_types[combo.SelectedIndex][1]))
+            if not box.IsChecked:
+                continue
+            symbol = None
+            if category.tag_types and combo.SelectedIndex >= 0:
+                symbol = category.tag_types[combo.SelectedIndex][1]
+            categories.append((category, symbol))
+        tag_mode = str(self.cbTagMode.SelectedItem.Tag)
         if do_tags and not categories:
             raise ValueError("Tick at least one category to tag (step 4).")
+        if do_tags and tag_mode == "centre" and \
+                not [c for c, s in categories if s is not None]:
+            raise ValueError("No tag family is loaded for the ticked "
+                             "categories - load one, or use 'Copy tags "
+                             "from the linked view'.")
         tolerance = parse_mm(self.tbTolerance.Text, "Level tolerance",
                              allow_negative=False)
         return {
@@ -822,6 +859,9 @@ class LinkedViewsForm(forms.WPFWindow):
             "leader": bool(self.cbLeader.IsChecked),
             "skip_nested": bool(self.cbSkipNested.IsChecked),
             "preview": bool(self.cbPreview.IsChecked),
+            "tag_mode": tag_mode,
+            "tag_rest": bool(self.cbTagRest.IsChecked),
+            "load_tag_types": bool(self.cbLoadTagTypes.IsChecked),
             # for remembering
             "_settings": {
                 "template_mode": str(self.cbTemplateMode.SelectedItem.Tag),
@@ -834,6 +874,10 @@ class LinkedViewsForm(forms.WPFWindow):
                 "offset_y": self.tbOffsetY.Text.strip(),
                 "skip_nested": "1" if self.cbSkipNested.IsChecked else "0",
                 "preview": "1" if self.cbPreview.IsChecked else "0",
+                "tag_mode": tag_mode,
+                "tag_rest": "1" if self.cbTagRest.IsChecked else "0",
+                "load_tag_types":
+                    "1" if self.cbLoadTagTypes.IsChecked else "0",
                 "link_keywords": encode_pairs(dict(
                     (link.name, text.Text.strip())
                     for link, _, text in self.link_rows)),
@@ -1004,39 +1048,216 @@ def is_nested(element):
         return False
 
 
-def tag_view(view, values, report):
+class UseDestinationTypes(DB.IDuplicateTypeNamesHandler):
+    """Copying a tag family from a link: where a type of the same name
+    already exists in this model, keep this model's type."""
+
+    def OnDuplicateTypeNamesFound(self, args):
+        return DB.DuplicateTypeAction.UseDestinationTypes
+
+
+class TagTypeMap(object):
+    """Linked tag type -> tag type in this model (same category, family
+    name and type name). Missing ones are copied from the link if allowed."""
+
+    def __init__(self, load_missing):
+        self.load_missing = load_missing
+        self.cache = {}
+        self.loaded = []
+
+    def find(self, category_id, family, name):
+        for symbol in DB.FilteredElementCollector(doc) \
+                .OfClass(DB.FamilySymbol).OfCategoryId(category_id):
+            if symbol.FamilyName == family and element_name(symbol) == name:
+                return symbol
+        return None
+
+    def host_symbol(self, link, link_symbol):
+        if link_symbol is None or link_symbol.Category is None:
+            return None
+        key = (link.name, element_id_value(link_symbol.Id))
+        if key in self.cache:
+            return self.cache[key]
+        # Built-in (tag) category ids are the same in every document.
+        category_id = DB.ElementId(
+            element_id_value(link_symbol.Category.Id))
+        family = link_symbol.FamilyName
+        name = element_name(link_symbol)
+        found = self.find(category_id, family, name)
+        if found is None and self.load_missing:
+            try:
+                options = DB.CopyPasteOptions()
+                options.SetDuplicateTypeNamesHandler(UseDestinationTypes())
+                DB.ElementTransformUtils.CopyElements(
+                    link.link_doc, List[DB.ElementId]([link_symbol.Id]),
+                    doc, DB.Transform.Identity, options)
+                found = self.find(category_id, family, name)
+                if found is not None:
+                    self.loaded.append("{} : {}".format(family, name))
+            except Exception:
+                found = None
+        if found is not None and not found.IsActive:
+            found.Activate()
+        self.cache[key] = found
+        return found
+
+
+def linked_view_for(view, link, keywords, values):
+    """The linked plan shown in this view (its 'By linked view' setting on
+    the view or its template), else the matching plan of the same level."""
+    holders = [view]
+    template = doc.GetElement(view.ViewTemplateId)
+    if template is not None:
+        holders.insert(0, template)
+    for holder in holders:
+        try:
+            settings = holder.GetLinkOverrides(link.instance.Id)
+        except Exception:
+            settings = None
+        if settings is not None and \
+                settings.LinkVisibilityType == DB.LinkVisibility.ByLinkView \
+                and settings.LinkedViewId != DB.ElementId.InvalidElementId:
+            linked_view = link.link_doc.GetElement(settings.LinkedViewId)
+            if linked_view is not None:
+                return linked_view
+    linked_view, _, _ = link.match_view(
+        view, values["tolerance"], keywords, values["ignore_words"])
+    return linked_view
+
+
+def copy_tag(link_tag, link, view, symbol, target_ids):
+    """Recreate one tag of the linked view in the host view: same type,
+    head position, leader (end condition, elbow, free end) and rotation."""
+    transform = link.transform
+    references = [
+        DB.Reference(link.link_doc.GetElement(DB.ElementId(i)))
+        .CreateLinkReference(link.instance) for i in target_ids
+    ]
+    head = transform.OfPoint(link_tag.TagHeadPosition)
+    new_tag = DB.IndependentTag.Create(
+        doc, symbol.Id, view.Id, references[0], link_tag.HasLeader,
+        link_tag.TagOrientation, head)
+    if len(references) > 1:
+        new_tag.AddReferences(List[DB.Reference](references[1:]))
+    note = ""
+    try:
+        if link_tag.HasLeader:
+            new_tag.LeaderEndCondition = link_tag.LeaderEndCondition
+            source = {}
+            for reference in link_tag.GetTaggedReferences():
+                source[element_id_value(reference.ElementId)] = reference
+            for reference in new_tag.GetTaggedReferences():
+                original = source.get(
+                    element_id_value(reference.LinkedElementId))
+                if original is None:
+                    continue
+                if link_tag.LeaderEndCondition == DB.LeaderEndCondition.Free:
+                    new_tag.SetLeaderEnd(reference, transform.OfPoint(
+                        link_tag.GetLeaderEnd(original)))
+                if link_tag.HasLeaderElbow(original):
+                    new_tag.SetLeaderElbow(reference, transform.OfPoint(
+                        link_tag.GetLeaderElbow(original)))
+    except Exception:
+        note = "leader not copied"
+    if link_tag.TagOrientation == DB.TagOrientation.AnyModelDirection:
+        try:
+            new_tag.RotationAngle = link_tag.RotationAngle
+        except Exception:
+            pass
+    new_tag.TagHeadPosition = head          # Create may nudge the head
+    return note
+
+
+def tag_view(view, values, report, tag_map):
     """Inside an open transaction (links already regenerated)."""
     already = tagged_link_elements(view)
-    right = view.RightDirection.Multiply(values["offset_x"])
-    up = view.UpDirection.Multiply(values["offset_y"])
-    offset = right + up
+    offset = view.RightDirection.Multiply(values["offset_x"]) + \
+        view.UpDirection.Multiply(values["offset_y"])
+    copy_mode = values["tag_mode"] == "copy"
     total = 0
-    for link, _ in values["links"]:
+    for link, keywords in values["links"]:
         link_key = element_id_value(link.instance.Id)
+        visible = {}                       # linked id -> (element, cat, sym)
+        stats = {}                         # label -> [copied, centre, had, failed, note]
+
+        def stat(category):
+            return stats.setdefault(category.label, [0, 0, 0, 0, ""])
+
+        def fail(category, message):
+            row = stat(category)
+            row[3] += 1
+            if not row[4]:
+                row[4] = message
+
         for category, tag_symbol in values["categories"]:
-            if not tag_symbol.IsActive:
-                tag_symbol.Activate()
             try:
                 elements = DB.FilteredElementCollector(
                     doc, view.Id, link.instance.Id) \
                     .OfCategory(category.element_bic) \
                     .WhereElementIsNotElementType().ToElements()
             except Exception as error:
-                report.append((view.Name, link.name, category.label,
-                               0, 0, "collector failed: {}".format(error)))
+                fail(category, "collector failed: {}".format(error))
                 continue
-            made = skipped = failed = 0
-            first_error = ""
             for element in elements:
-                key = (link_key, element_id_value(element.Id))
-                if key in already:
-                    skipped += 1
-                    continue
                 if values["skip_nested"] and is_nested(element):
                     continue
+                element_key = element_id_value(element.Id)
+                visible[element_key] = (element, category, tag_symbol)
+                if (link_key, element_key) in already:
+                    stat(category)[2] += 1
+
+        source_name = ""
+        if copy_mode and visible:
+            linked_view = linked_view_for(view, link, keywords, values)
+            if linked_view is None:
+                report.append((view.Name, link.name, "-", 0, 0, 0,
+                               "no linked view found to copy tags from"))
+            else:
+                source_name = linked_view.Name
+                for link_tag in DB.FilteredElementCollector(
+                        link.link_doc, linked_view.Id) \
+                        .OfClass(DB.IndependentTag):
+                    try:
+                        local = [element_id_value(i) for i in
+                                 link_tag.GetTaggedLocalElementIds()]
+                    except Exception:
+                        continue
+                    targets = [i for i in local if i in visible
+                               and (link_key, i) not in already]
+                    if not targets:
+                        continue
+                    _, category, fallback = visible[targets[0]]
+                    symbol = tag_map.host_symbol(
+                        link, link.link_doc.GetElement(link_tag.GetTypeId()))
+                    if symbol is None:
+                        symbol = fallback
+                    if symbol is None:
+                        fail(category, "tag type not in this model")
+                        continue
+                    try:
+                        note = copy_tag(link_tag, link, view, symbol, targets)
+                        for i in targets:
+                            already.add((link_key, i))
+                        stat(category)[0] += 1
+                        total += 1
+                        if note and not stat(category)[4]:
+                            stat(category)[4] = note
+                    except Exception as error:
+                        fail(category, str(error))
+
+        if not copy_mode or values["tag_rest"]:
+            for element_key, (element, category, tag_symbol) in \
+                    visible.items():
+                if (link_key, element_key) in already:
+                    continue
+                if tag_symbol is None:
+                    fail(category, "no tag type loaded for the category")
+                    continue
+                if not tag_symbol.IsActive:
+                    tag_symbol.Activate()
                 point = element_centre(element, link.transform)
                 if point is None:
-                    failed += 1
+                    fail(category, "no location")
                     continue
                 try:
                     reference = DB.Reference(element) \
@@ -1045,18 +1266,23 @@ def tag_view(view, values, report):
                         doc, tag_symbol.Id, view.Id, reference,
                         values["leader"], DB.TagOrientation.Horizontal,
                         point + offset)
-                    already.add(key)
-                    made += 1
+                    already.add((link_key, element_key))
+                    stat(category)[1] += 1
+                    total += 1
                 except Exception as error:
-                    failed += 1
-                    if not first_error:
-                        first_error = str(error)
-            if elements.Count or made or failed:
-                note = "{} failed ({})".format(failed, first_error) \
-                    if failed else ""
-                report.append((view.Name, link.name, category.label,
-                               made, skipped, note))
-            total += made
+                    fail(category, str(error))
+
+        for label in sorted(stats):
+            copied, centre, had, failed, note = stats[label]
+            notes = []
+            if source_name:
+                notes.append("from '{}'".format(source_name))
+            if failed:
+                notes.append("{} failed ({})".format(failed, note))
+            elif note:
+                notes.append(note)
+            report.append((view.Name, link.name, label, copied, centre, had,
+                           "; ".join(notes)))
     return total
 
 
@@ -1070,6 +1296,7 @@ def run(values):
     total_tags = 0
     plans = plan_targets(values, link_report)
     preview = values["preview"]
+    tag_map = TagTypeMap(values["load_tag_types"])
 
     group = DB.TransactionGroup(doc, "Linked Views & Tags")
     group.Start()
@@ -1093,7 +1320,8 @@ def run(values):
                 t = DB.Transaction(doc, "Tag linked elements - " + view.Name)
                 t.Start()
                 doc.Regenerate()
-                total_tags += tag_view(view, values, tag_report)
+                total_tags += tag_view(view, values, tag_report,
+                                       tag_map)
                 t.Commit()
     except Exception:
         group.RollBack()
@@ -1118,8 +1346,11 @@ def run(values):
         output.print_md("## Tags")
         output.print_table(
             table_data=[list(r) for r in tag_report],
-            columns=["Host view", "Link", "Category", "New tags",
-                     "Already tagged", "Notes"])
+            columns=["Host view", "Link", "Category", "Copied from link",
+                     "New at centre", "Already tagged", "Notes"])
+        if tag_map.loaded:
+            output.print_md("**Tag types loaded from links:** " +
+                            ", ".join(sorted(set(tag_map.loaded))))
     output.print_md("**{} tag(s) {}.**".format(
         total_tags, "would be placed" if preview else "placed"))
 
