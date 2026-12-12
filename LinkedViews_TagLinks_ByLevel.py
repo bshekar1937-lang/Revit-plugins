@@ -69,7 +69,9 @@ __doc__ = (
 #         Fire alarm       -> Electrical Equipment (FA panels; tick Fire
 #                             Alarm Devices if panels are modelled so)
 #         Fire protection  -> Mechanical + Plumbing Equipment (pumps, tanks)
-#         Drainage         -> Plumbing + Mechanical Equipment
+#         Drainage / water -> Plumbing + Mechanical Equipment (a ticked
+#                             link switched off in the view / template is
+#                             turned on first, so it is shown and tagged)
 #         Other            -> not used (architecture, structure, ...)
 #      Fixtures, devices, pipes, ducts etc. are never tagged.
 #   1b. TURN OFF UNNEEDED (option, default on) - with 'By host view' the
@@ -195,10 +197,11 @@ DISCIPLINES = [
      ["FIRE PROTECTION", "FIREPROTECTION", "FIRE FIGHTING",
       "FIREFIGHTING", "SPRINKLER", "FIRE SUPPRESSION"],
      ["FP", "FF", "FPS", "SPK"], [ME, PE]),
-    ("dr", "Drainage / plumbing",
-     ["DRAINAGE", "PLUMBING", "SANITARY", "WATER SUPPLY", "STORM",
-      "SOIL", "WASTE"],
-     ["DR", "PL", "PLU", "PHE", "PH", "WS", "SD", "SW"], [PE, ME]),
+    ("dr", "Drainage / water supply",
+     ["DRAINAGE", "PLUMBING", "SANITARY", "WATER SUPPLY", "WATERSUPPLY",
+      "WATER", "DOMESTIC", "STORM", "SOIL", "WASTE", "IRRIGATION"],
+     ["DR", "PL", "PLU", "PHE", "PH", "WS", "SD", "SW", "DWS", "CWS", "HWS",
+      "CW", "HW", "DW", "WT", "PD"], [PE, ME]),
     ("mech", "Mechanical", ["MECHANICAL", "MECH", "HVAC"],
      ["M", "ME", "AC", "MEC"], [ME]),
     ("elec", "Electrical", ["ELECTRICAL", "ELEC", "POWER", "LIGHTING"],
@@ -247,6 +250,7 @@ DEFAULT_SETTINGS = {
     "clear_halftone": "1",
     "hide_unneeded": "1",
     "switch_all": "1",
+    "unhide_links": "1",
     "containment_keyword": "BMS",
     "clear_tags": "0",
     "preview": "0",
@@ -855,7 +859,7 @@ FORM_XAML = """
                        Text="Loaded links  /  equipment to tag"/>
           </StackPanel>
           <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}"
-                     Text="Only links loaded in this model are listed. The discipline is read from the file name and picks that link's own equipment: Mechanical - Mechanical Equip.; Electrical / Fire alarm - Electrical Equip.; Fire protection and Drainage - Plumbing + Mechanical Equip. Change it if a name is not recognised. 'Other' links (architecture, structure...) are not used."/>
+                     Text="Only links loaded in this model are listed. The discipline is read from the file name and picks that link's own equipment: Mechanical - Mechanical Equip.; Electrical / Fire alarm - Electrical Equip.; Fire protection and Drainage / water supply - Plumbing + Mechanical Equip. Change it if a name is not recognised. 'Other' links (architecture, structure...) are not used."/>
           <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="spLinks"/>
           </ScrollViewer>
@@ -933,6 +937,9 @@ FORM_XAML = """
                 <TextBox Grid.Column="3" x:Name="tbIgnore"
                          ToolTip="e.g. WORKING, COORD, OLD"/>
               </Grid>
+              <CheckBox x:Name="cbUnhideLinks"
+                        Content="Turn on ticked links that are switched off (e.g. drainage, water supply)"
+                        ToolTip="Before tagging, a ticked link hidden in the BMS view / template (V/G > Revit Links visibility, or the whole RVT Links category) is turned on, so its equipment shows and is tagged."/>
               <CheckBox x:Name="cbSwitchAll"
                         Content="Also switch every other 'By linked view' link to By host view"
                         ToolTip="After the tags are copied, any loaded link still drawn By linked view (also links not ticked above, e.g. an electrical or ELV file) is set to By host view - its equipment stays visible, its tags and other elements go. Links set to Custom (architecture underlay...) are not touched."/>
@@ -1149,6 +1156,7 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbClearHalftone.IsChecked = settings["clear_halftone"] == "1"
         self.cbHideUnneeded.IsChecked = settings["hide_unneeded"] == "1"
         self.cbSwitchAll.IsChecked = settings["switch_all"] == "1"
+        self.cbUnhideLinks.IsChecked = settings["unhide_links"] == "1"
         self.tbContainment.Text = settings["containment_keyword"]
         self.cbClearTags.IsChecked = settings["clear_tags"] == "1"
         self.cbPreview.IsChecked = settings["preview"] == "1"
@@ -1496,6 +1504,7 @@ class LinkedViewsForm(forms.WPFWindow):
             "clear_halftone": bool(self.cbClearHalftone.IsChecked),
             "hide_unneeded": bool(self.cbHideUnneeded.IsChecked),
             "switch_all": bool(self.cbSwitchAll.IsChecked),
+            "unhide_links": bool(self.cbUnhideLinks.IsChecked),
             "containment_keyword": self.tbContainment.Text.strip().upper(),
             "clear_tags": bool(self.cbClearTags.IsChecked),
             "preview": bool(self.cbPreview.IsChecked),
@@ -1523,6 +1532,7 @@ class LinkedViewsForm(forms.WPFWindow):
                 "containment_keyword": self.tbContainment.Text.strip(),
                 "clear_tags": "1" if self.cbClearTags.IsChecked else "0",
                 "switch_all": "1" if self.cbSwitchAll.IsChecked else "0",
+                "unhide_links": "1" if self.cbUnhideLinks.IsChecked else "0",
                 "hide_unneeded":
                     "1" if self.cbHideUnneeded.IsChecked else "0",
                 "clear_halftone":
@@ -1920,6 +1930,48 @@ def link_state(holder, link_id):
         return "Custom (linked view)" if uses_linked_view(settings) \
             else "Custom"
     return "By host view"
+
+
+def turn_on_links(view, values, done_holders, report):
+    """Inside an open transaction, BEFORE tagging: a ticked link that is
+    switched off in the BMS view (V/G > Revit Links > Visibility, or the
+    whole 'RVT Links' category) is switched back on - otherwise nothing
+    of it can be seen or tagged."""
+    holder = link_settings_holder(view)
+    key = element_id_value(holder.Id)
+    if key in done_holders:
+        return
+    done_holders.add(key)
+    where = "template '{}'".format(element_name(holder)) \
+        if holder.IsTemplate else "view"
+    links_category = DB.ElementId(DB.BuiltInCategory.OST_RvtLinks)
+    try:
+        if holder.GetCategoryHidden(links_category):
+            holder.SetCategoryHidden(links_category, False)
+            report.append((view.Name, "-", "'RVT Links' category was off - "
+                           "turned on ({})".format(where)))
+    except Exception:
+        pass
+    for link, _ in values["links"]:
+        hidden = []
+        for link_id in link_ids(link):
+            element = doc.GetElement(link_id)
+            try:
+                if element is not None and element.IsHidden(holder):
+                    hidden.append(link_id)
+            except Exception:
+                pass
+        if not hidden:
+            continue
+        try:
+            holder.UnhideElements(List[DB.ElementId](hidden))
+            report.append((view.Name, link.name, "link was OFF - turned on "
+                           "({}) so its equipment shows and gets "
+                           "tagged".format(where)))
+        except Exception as error:
+            report.append((view.Name, link.name, "link is OFF and could not "
+                           "be turned on ({}): {} - tick it in V/G > Revit "
+                           "Links".format(where, error)))
 
 
 def switch_links_to_host_view(view, values, done_holders, report):
@@ -3280,6 +3332,16 @@ def run(values):
             t.Commit()
         else:
             processed = [view for view, how, _ in plans]
+
+        # Links switched OFF in the view / template (e.g. drainage, water
+        # supply) are turned on before tagging
+        if values["unhide_links"]:
+            t = DB.Transaction(doc, "Turn on hidden links")
+            t.Start()
+            done = set()
+            for view in processed:
+                turn_on_links(view, values, done, link_report)
+            t.Commit()
 
         # TAGS - copied from the linked plan / placed at the equipment
         if values["do_tags"] and values["tag_mode"] == "copy":
