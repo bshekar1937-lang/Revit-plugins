@@ -3301,6 +3301,7 @@ def column_layout(members, side, vertical, gap, leader, push):
     vmin = min(m["box"][1] for m in members)
     vmax = max(m["box"][3] for m in members)
     row = max(m["h"] for m in members) + gap
+    widest = max(m["w"] for m in members)
     reverse = side == "left"
     # farthest equipment from the column -> outer row: leaders never cross
     ordered = sorted(members, key=lambda m: m["eu"], reverse=reverse)
@@ -3312,12 +3313,57 @@ def column_layout(members, side, vertical, gap, leader, push):
             v = vmax + 2 * gap + row / 2.0 + level * row
         else:
             v = vmin - 2 * gap - row / 2.0 - level * row
+        # text left-aligned in the column, like a hand-made stack
         if side == "right":
             u = umax + leader + push + member["w"] / 2.0
         else:
-            u = umin - leader - push - member["w"] / 2.0
+            u = umin - leader - push - widest + member["w"] / 2.0
         result.append((member, u, v))
     return result
+
+
+def leader_length(layout):
+    total = 0.0
+    for member, u, v in layout:
+        total += max(abs(u - member["eu"]) - member["w"] / 2.0, 0.0) + \
+            abs(v - member["ev"])
+    return total
+
+
+def best_group_layout(members, clashes, gap, leader):
+    """Equipment close together -> the best of:
+      - SPLIT (a row, as drawn by hand): left half's tags stacked left of
+        the row, right half's right of it, each below or above, leaders
+        straight down / up then across - never crossing;
+      - one column on one side.
+    Fewest clashes first, then the shortest leaders.
+    -> (clash count, layout [(member, u, v)])"""
+    by_u = sorted(members, key=lambda m: m["eu"])
+    half = (len(by_u) + 1) // 2
+    left_half, right_half = by_u[:half], by_u[half:]
+    best = None
+    for push in (0.0, leader, 2 * leader, 4 * leader, 8 * leader):
+        options = []
+        for vertical in ("below", "above"):
+            for side in ("right", "left"):
+                options.append(column_layout(members, side, vertical, gap,
+                                             leader, push))
+        if right_half:
+            for v_left in ("below", "above"):
+                for v_right in ("below", "above"):
+                    options.append(
+                        column_layout(left_half, "left", v_left, gap,
+                                      leader, push) +
+                        column_layout(right_half, "right", v_right, gap,
+                                      leader, push))
+        for layout in options:
+            score = (sum(clashes(m, u, v) for m, u, v in layout),
+                     leader_length(layout))
+            if best is None or score < best[0]:
+                best = (score, layout)
+        if best[0][0] == 0:
+            break
+    return best[0][0], best[1]
 
 
 def tag_target(tag, links_by_id):
@@ -3501,7 +3547,26 @@ def arrange_beside(view, values, new_tag_ids, links_by_id):
     for item in fixed:
         u, v = next(beside_spots(item["box"], item["w"], item["h"], gap))
         place(item, u, v, False)
-    waiting = []
+    # a row / cluster of 3+ close equipment: arranged together (split
+    # stacks with leaders) - tags beside each would only fight
+    parent0 = list(range(len(free)))
+
+    def root0(i):
+        while parent0[i] != i:
+            parent0[i] = parent0[parent0[i]]
+            i = parent0[i]
+        return i
+
+    for i in range(len(free)):
+        reach = inflate(free[i]["box"], free[i]["w"] / 2.0 + gap)
+        for j in range(i + 1, len(free)):
+            if rects_overlap(reach, free[j]["box"]):
+                parent0[root0(i)] = root0(j)
+    sizes = {}
+    for i in range(len(free)):
+        sizes[root0(i)] = sizes.get(root0(i), 0) + 1
+    waiting = [free[i] for i in range(len(free)) if sizes[root0(i)] >= 3]
+    free = [free[i] for i in range(len(free)) if sizes[root0(i)] < 3]
     for item in free:
         spot = None
         for u, v in beside_spots(item["box"], item["w"], item["h"], gap,
@@ -3541,18 +3606,7 @@ def arrange_beside(view, values, new_tag_ids, links_by_id):
 
     for members in ordered:
         if len(members) > 1:
-            best = None
-            for push in (0.0, leader, 2 * leader, 4 * leader, 8 * leader):
-                for vertical in ("above", "below"):
-                    for side in ("right", "left"):
-                        layout = column_layout(members, side, vertical, gap,
-                                               leader, push)
-                        score = sum(clashes(m, u, v) for m, u, v in layout)
-                        if best is None or score < best[0]:
-                            best = (score, layout)
-                if best[0] == 0:
-                    break
-            score, layout = best
+            score, layout = best_group_layout(members, clashes, gap, leader)
             for member, u, v in layout:
                 place(member, u, v, True, (member["eu"], v))
             summary["groups"] += 1
@@ -3753,22 +3807,10 @@ def arrange_view(view, values, new_tag_ids, links_by_id):
             grid.add(Obstacle("tag", rect))
             continue
 
-        best = None
-        for push in (0.0, leader, 2 * leader, 4 * leader):
-            for vertical in ("above", "below"):
-                for side in ("right", "left"):
-                    layout = column_layout(members, side, vertical, gap,
-                                           leader, push)
-                    score = 0
-                    for member, u, v in layout:
-                        score += clash_count(
-                            grid, rect_at(u, v, member["w"], member["h"]),
-                            gap, None, None)
-                    if best is None or score < best[0]:
-                        best = (score, layout, vertical)
-            if best[0] == 0:
-                break
-        score, layout, vertical = best
+        score, layout = best_group_layout(
+            members, lambda m, u, v: clash_count(
+                grid, rect_at(u, v, m["w"], m["h"]), gap, None, None),
+            gap, leader)
         for member, u, v in layout:
             move_tag(member["tag"], frame, u, v, member["offset"],
                      member["centre"])
