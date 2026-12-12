@@ -31,6 +31,12 @@ __doc__ = (
 #         d) of what is left, the shortest name wins (alternatives are listed
 #            in the report).
 #      The link is then set to Display = "By linked view" with that view.
+#      SCOPE: only plan views whose name or view template contains the scope
+#      words (default "BMS") are listed and changed, so fire alarm, PAVA and
+#      other layouts are not disturbed. A template that is ALSO used by any
+#      view outside the scope is never written to or released: the BMS view
+#      gets its own per-level copy instead ("BMS - <template> - <level>" if
+#      the template name has no scope word).
 #      Where the view's template controls "RVT Links", you choose:
 #         - TEMPLATE  : write it into the template (skipped when the same
 #                       template is used by views of different levels, as a
@@ -127,6 +133,7 @@ CATEGORY_SPECS = [
 ]
 
 DEFAULT_SETTINGS = {
+    "scope_words": "BMS",
     "template_mode": "per_level",
     "tolerance_mm": "300",
     "ignore_words": "",
@@ -223,6 +230,39 @@ def template_controls_links(template):
         if element_id_value(pid) == target:
             return False
     return True
+
+
+def in_scope(view, scope_words):
+    """A view belongs to the scope (e.g. BMS) when its name or its view
+    template's name contains one of the scope words. No words = all."""
+    if not scope_words:
+        return True
+    names = [view.Name.upper()]
+    template = doc.GetElement(view.ViewTemplateId)
+    if template is not None:
+        names.append(element_name(template).upper())
+    return any(w in n for w in scope_words for n in names)
+
+
+_TEMPLATE_USERS = {}
+
+
+def template_users(template):
+    """Every (non-template) view in the model that uses this template."""
+    key = element_id_value(template.Id)
+    if key not in _TEMPLATE_USERS:
+        _TEMPLATE_USERS[key] = [
+            v for v in DB.FilteredElementCollector(doc).OfClass(DB.View)
+            if not v.IsTemplate and v.ViewTemplateId == template.Id
+        ]
+    return _TEMPLATE_USERS[key]
+
+
+def outside_users(template, scope_words):
+    """Views using the template that are NOT in scope (fire alarm, PAVA...).
+    Such a template must never be changed."""
+    return [v for v in template_users(template)
+            if not in_scope(v, scope_words)]
 
 
 # =============================================================================
@@ -497,6 +537,11 @@ FORM_XAML = """
         <DockPanel>
           <TextBlock DockPanel.Dock="Top" Style="{StaticResource Head}"
                      Text="2. Plan views to update"/>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+            <TextBlock Text="Only views / templates named " FontWeight="SemiBold"
+                       VerticalAlignment="Center"/>
+            <TextBox x:Name="tbScope" ToolTip="Comma separated, e.g. BMS. Only views whose name or view template contains one of these words are listed and changed. Templates also used by other views (fire alarm, PAVA...) are never modified. Empty = all plan views."/>
+          </DockPanel>
           <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
             <TextBlock Text="Filter " VerticalAlignment="Center"/>
             <TextBox x:Name="tbViewFilter"/>
@@ -752,6 +797,7 @@ class LinkedViewsForm(forms.WPFWindow):
         self.tbOffsetX.Text = settings["offset_x"]
         self.tbOffsetY.Text = settings["offset_y"]
         self.tbIgnore.Text = settings["ignore_words"]
+        self.tbScope.Text = settings["scope_words"]
         self.cbTemplateMode.SelectedIndex = 0
         for i in range(self.cbTemplateMode.Items.Count):
             if str(self.cbTemplateMode.Items[i].Tag) == \
@@ -763,6 +809,7 @@ class LinkedViewsForm(forms.WPFWindow):
         self.btnViewsAll.Click += lambda s, e: self.set_views(True)
         self.btnViewsNone.Click += lambda s, e: self.set_views(False)
         self.tbViewFilter.TextChanged += self.refresh_views
+        self.tbScope.TextChanged += self.refresh_views
         self.btnRun.Click += self.on_run
         self.btnCancel.Click += lambda s, e: self.Close()
         self.refresh_views(None, None)
@@ -785,9 +832,11 @@ class LinkedViewsForm(forms.WPFWindow):
     def refresh_views(self, sender, args):
         levels = set(b.Tag for b in self.level_boxes if b.IsChecked)
         words = split_words(self.tbViewFilter.Text)
+        scope = split_words(self.tbScope.Text)
         for box in self.view_boxes:
             view = box.Tag
-            show = element_id_value(view.GenLevel.Id) in levels
+            show = element_id_value(view.GenLevel.Id) in levels \
+                and in_scope(view, scope)
             if show and words:
                 text = str(box.Content).upper()
                 show = all(w in text for w in words)
@@ -812,7 +861,9 @@ class LinkedViewsForm(forms.WPFWindow):
         self.Close()
 
     def read_values(self):
-        views = [b.Tag for b in self.view_boxes if b.IsChecked]
+        scope = split_words(self.tbScope.Text)
+        views = [b.Tag for b in self.view_boxes
+                 if b.IsChecked and in_scope(b.Tag, scope)]
         if not views:
             raise ValueError("Tick at least one plan view (step 2).")
         links = [(link, split_words(text.Text))
@@ -844,6 +895,7 @@ class LinkedViewsForm(forms.WPFWindow):
                              allow_negative=False)
         return {
             "views": views,
+            "scope_words": scope,
             "links": links,
             "categories": categories,
             "do_links": do_links,
@@ -864,6 +916,7 @@ class LinkedViewsForm(forms.WPFWindow):
             "load_tag_types": bool(self.cbLoadTagTypes.IsChecked),
             # for remembering
             "_settings": {
+                "scope_words": self.tbScope.Text.strip(),
                 "template_mode": str(self.cbTemplateMode.SelectedItem.Tag),
                 "tolerance_mm": self.tbTolerance.Text.strip(),
                 "ignore_words": self.tbIgnore.Text.strip(),
@@ -909,10 +962,17 @@ def find_template_by_name(name):
     return None
 
 
-def copy_template(template, new_name):
+def copy_template(template, new_name, scope_words):
+    """Reuse '<name>' if it exists and only scope views use it; otherwise
+    make a fresh copy (name suffixed (2), (3)... if taken)."""
     existing = find_template_by_name(new_name)
-    if existing is not None:
+    if existing is not None and not outside_users(existing, scope_words):
         return existing, False
+    if existing is not None:
+        number = 2
+        while find_template_by_name("{} ({})".format(new_name, number)):
+            number += 1
+        new_name = "{} ({})".format(new_name, number)
     new_id = None
     try:
         new_id = template.Duplicate(DB.ViewDuplicateOption.Duplicate)
@@ -929,35 +989,38 @@ def copy_template(template, new_name):
 def plan_targets(values, log):
     """Decide, for every ticked view, which element receives the link
     overrides (the view itself or a template). Returns
-    [(view, target element, how)] and changes nothing yet."""
+    [(view, how, template)] and changes nothing yet.
+    SAFETY: a template that is also used by views outside the scope
+    (fire alarm, PAVA...) is never written to or released - those BMS
+    views get their own per-level copy instead."""
     mode = values["template_mode"]
-    by_template = {}
-    for view in values["views"]:
-        template = doc.GetElement(view.ViewTemplateId)
-        if template is not None and template_controls_links(template):
-            by_template.setdefault(element_id_value(template.Id),
-                                   (template, []))[1].append(view)
+    scope = values["scope_words"]
     plans = []
     for view in values["views"]:
         template = doc.GetElement(view.ViewTemplateId)
         if template is None or not template_controls_links(template):
             plans.append((view, "view", None))
             continue
-        if mode == "release":
-            plans.append((view, "release", template))
-        elif mode == "per_level":
-            plans.append((view, "per_level", template))
-        else:
-            group = by_template[element_id_value(template.Id)][1]
-            levels = set(element_id_value(v.GenLevel.Id) for v in group)
+        how = mode
+        others = outside_users(template, scope)
+        if mode in ("template", "release") and others:
+            how = "per_level"
+            log.append((view.Name, "-", "Template '{}' is also used by {} "
+                        "non-{} view(s) (e.g. '{}') - left untouched; a "
+                        "per-level copy is used for this view".format(
+                            element_name(template), len(others),
+                            "/".join(scope) or "scope", others[0].Name)))
+        elif mode == "template":
+            levels = set(element_id_value(v.GenLevel.Id)
+                         for v in template_users(template)
+                         if v.GenLevel is not None)
             if len(levels) > 1:
-                log.append((view.Name, "-", "SKIPPED: template '{}' is used "
-                            "on {} levels - choose 'Copy template per level' "
-                            "or 'Release'".format(element_name(template),
-                                                  len(levels))))
-                plans.append((view, "skip", template))
-            else:
-                plans.append((view, "template", template))
+                how = "per_level"
+                log.append((view.Name, "-", "Template '{}' is used on {} "
+                            "levels - a per-level copy is used for this "
+                            "view".format(element_name(template),
+                                          len(levels))))
+        plans.append((view, how, template))
     return plans
 
 
@@ -974,11 +1037,16 @@ def apply_links_to_view(view, how, template, values, report, created):
         template.SetNonControlledTemplateParameterIds(
             List[DB.ElementId](ids))
     elif how == "per_level":
-        name = "{} - {}".format(element_name(template), view.GenLevel.Name)
-        if element_name(template).endswith(" - " + view.GenLevel.Name):
-            target = template            # already a per-level copy
+        scope = values["scope_words"]
+        base = element_name(template)
+        if scope and not any(w in base.upper() for w in scope):
+            base = "{} - {}".format(scope[0], base)   # e.g. "BMS - MEP Plan"
+        name = "{} - {}".format(base, view.GenLevel.Name)
+        if element_name(template).endswith(" - " + view.GenLevel.Name) \
+                and not outside_users(template, scope):
+            target = template            # already this level's own copy
         else:
-            target, is_new = copy_template(template, name)
+            target, is_new = copy_template(template, name, scope)
             if is_new:
                 created.append(name)
             view.ViewTemplateId = target.Id
