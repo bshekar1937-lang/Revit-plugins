@@ -269,6 +269,7 @@ DEFAULT_SETTINGS = {
     "offset_y": "0",
     "skip_nested": "1",
     "clear_halftone": "1",
+    "hide_words": "SHAFT",
     "hide_unneeded": "1",
     "switch_all": "1",
     "hide_grids": "1",
@@ -1000,6 +1001,16 @@ FORM_XAML = """
                          Text="Set up once by hand: V/G &gt; Revit Links &gt; each link &gt; Custom &gt; Basics: By host view, Annotation Categories: Custom &gt; untick Grids. Then pick that view / template here."/>
               <CheckBox x:Name="cbClearHalftone"
                         Content="Remove link halftone (grey equipment)"/>
+              <Grid Margin="0,4,0,4">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Hide tags / text containing  "
+                           VerticalAlignment="Center"
+                           ToolTip="Room tags, space tags, other tags and text notes in the BMS views whose text contains one of these words (comma separated) are hidden in the view (not deleted - Reveal Hidden Elements brings them back). Empty = off."/>
+                <TextBox Grid.Column="1" x:Name="tbHideWords"/>
+              </Grid>
 
               <TextBlock Style="{StaticResource Label}" Text="Tags"/>
               <CheckBox x:Name="cbDoTags"
@@ -1217,6 +1228,7 @@ class LinkedViewsForm(forms.WPFWindow):
         self.tbTagGap.Text = settings["tag_gap"]
         self.cbSkipNested.IsChecked = settings["skip_nested"] == "1"
         self.cbClearHalftone.IsChecked = settings["clear_halftone"] == "1"
+        self.tbHideWords.Text = settings["hide_words"]
         self.cbHideUnneeded.IsChecked = settings["hide_unneeded"] == "1"
         self.cbSwitchAll.IsChecked = settings["switch_all"] == "1"
         self.cbHideGrids.IsChecked = settings["hide_grids"] == "1"
@@ -1582,6 +1594,7 @@ class LinkedViewsForm(forms.WPFWindow):
                                    allow_negative=False),
             "skip_nested": bool(self.cbSkipNested.IsChecked),
             "clear_halftone": bool(self.cbClearHalftone.IsChecked),
+            "hide_words": split_words(self.tbHideWords.Text),
             "hide_unneeded": bool(self.cbHideUnneeded.IsChecked),
             "switch_all": bool(self.cbSwitchAll.IsChecked),
             "hide_grids": bool(self.cbHideGrids.IsChecked),
@@ -1627,6 +1640,7 @@ class LinkedViewsForm(forms.WPFWindow):
                 "unhide_links": "1" if self.cbUnhideLinks.IsChecked else "0",
                 "hide_unneeded":
                     "1" if self.cbHideUnneeded.IsChecked else "0",
+                "hide_words": self.tbHideWords.Text.strip(),
                 "clear_halftone":
                     "1" if self.cbClearHalftone.IsChecked else "0",
                 "preview": "1" if self.cbPreview.IsChecked else "0",
@@ -2503,6 +2517,93 @@ def hide_linked_grids(view, values, done_holders, report):
     except Exception as error:
         report.append((where, "-", "-", "-",
                        "grids could not be turned off: {}".format(error)))
+
+
+def annotation_text(element):
+    """Text shown by a tag / room tag / space tag / text note ('' if not
+    readable)."""
+    if isinstance(element, DB.TextNote):
+        return element.Text or ""
+    for attribute in ("TagText",):
+        try:
+            text = getattr(element, attribute)
+            if text:
+                return text
+        except Exception:
+            pass
+    for attribute in ("Room", "Space"):          # room / space tags
+        try:
+            spatial = getattr(element, attribute)
+            if spatial is not None:
+                return element_name(spatial) or ""
+        except Exception:
+            pass
+    return ""
+
+
+def hide_annotations_with_words(view, values, report):
+    """Tags / room tags / space tags / text notes of THIS model in the view
+    whose text contains a word (e.g. SHAFT) are hidden in the view.
+    Linked models' room tags shown from a linked plan cannot be hidden one
+    by one - reported with the fix."""
+    words = [w.upper() for w in values["hide_words"]]
+    if not words:
+        return
+    doomed = []
+    for cls in (DB.SpatialElementTag, DB.IndependentTag, DB.TextNote):
+        for element in DB.FilteredElementCollector(doc, view.Id) \
+                .OfClass(cls):
+            text = annotation_text(element).upper()
+            if text and any(w in text for w in words):
+                try:
+                    if not element.IsHidden(view) and \
+                            element.CanBeHidden(view):
+                        doomed.append(element.Id)
+                except Exception:
+                    pass
+    if doomed:
+        try:
+            view.HideElements(List[DB.ElementId](doomed))
+            report.append(("view '{}'".format(view.Name),
+                           "Tags / text with {}".format(", ".join(words)),
+                           "-", "-", "{} hidden in the view".format(
+                               len(doomed))))
+        except Exception as error:
+            report.append(("view '{}'".format(view.Name), "-", "-", "-",
+                           "tags with {} could not be hidden: {}".format(
+                               ", ".join(words), error)))
+    # links drawn from a linked plan show their own room tags
+    holder = link_settings_holder(view)
+    for link in values["all_links"]:
+        linked_view = None
+        for link_id in link_ids(link):
+            try:
+                settings = holder.GetLinkOverrides(link_id)
+            except Exception:
+                settings = None
+            if uses_linked_view(settings):
+                linked_view = link.link_doc.GetElement(settings.LinkedViewId)
+                break
+        if linked_view is None:
+            continue
+        found = 0
+        for cls in (DB.SpatialElementTag, DB.IndependentTag, DB.TextNote):
+            try:
+                for element in DB.FilteredElementCollector(
+                        link.link_doc, linked_view.Id).OfClass(cls):
+                    text = annotation_text(element).upper()
+                    if text and any(w in text for w in words):
+                        found += 1
+            except Exception:
+                pass
+        if found:
+            report.append(("view '{}'".format(view.Name), link.name, "-",
+                           "-", "{} tag(s) with {} come from the link's "
+                           "plan '{}' and cannot be hidden one by one - set "
+                           "this link to By host view, or Custom > "
+                           "Annotation Categories: Custom > untick Room "
+                           "Tags".format(found, ", ".join(words),
+                                         linked_view.Name)))
 
 
 def link_master_candidates():
@@ -4163,8 +4264,8 @@ def run(values):
         # supply) are turned on, and the unwanted categories (pipes, trays,
         # light fixtures, sockets...) turned off in the template - BEFORE
         # tagging, so exactly the equipment is visible and tagged
-        if values["unhide_links"] or (values["do_links"] and
-                                      values["hide_unneeded"]):
+        if values["unhide_links"] or values["hide_words"] or (
+                values["do_links"] and values["hide_unneeded"]):
             t = DB.Transaction(doc, "Links on, unwanted elements off")
             t.Start()
             if values["unhide_links"]:
@@ -4184,6 +4285,9 @@ def run(values):
                     done = set()
                     for view in processed:
                         hide_linked_grids(view, values, done, hidden_report)
+            if values["hide_words"]:
+                for view in processed:
+                    hide_annotations_with_words(view, values, hidden_report)
             t.Commit()
 
         # TAGS - copied from the linked plan / placed at the equipment
