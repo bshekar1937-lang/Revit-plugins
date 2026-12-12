@@ -260,6 +260,7 @@ DEFAULT_SETTINGS = {
     "arrange": "1",
     "beside": "1",
     "arrange_ee_only2": "0",
+    "tag_colour": "grey",
     "arrange_scope2": "clashing",
     "exact_tags": "1",
     "all_sources": "1",
@@ -1022,6 +1023,15 @@ FORM_XAML = """
                         Content="Load missing tag families from the link"/>
               <CheckBox x:Name="cbArrange" FontWeight="SemiBold"
                         Content="Arrange tags: no clashes with each other or this model"/>
+              <TextBlock Margin="0,4,0,2" Foreground="#334155"
+                         Text="Colour of the tags on linked equipment:"/>
+              <ComboBox x:Name="cbTagColour" Margin="0,0,0,4"
+                        ToolTip="Set in this view only (V/G of the tag element), so your own BMS tags stay black. Applies to every tag on linked equipment in the view, also earlier ones.">
+                <ComboBoxItem Tag="grey" Content="Grey (linked services read as background)"/>
+                <ComboBoxItem Tag="halftone" Content="Halftone"/>
+                <ComboBoxItem Tag="black" Content="Normal / black (remove grey)"/>
+                <ComboBoxItem Tag="keep" Content="Do not change"/>
+              </ComboBox>
               <CheckBox x:Name="cbBeside" FontWeight="SemiBold"
                         Content="Tags right next to the equipment, leaders only where needed"
                         ToolTip="Each tag sits just beside its equipment without a leader. Where that clashes (other tags, this model's door / room tags, the arch link's tags and text, walls, trays...), it goes to the nearest open spot - close equipment as one aligned column - with a leader."/>
@@ -1192,6 +1202,10 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbLeader.IsChecked = settings["leader"] == "1"
         self.cbArrange.IsChecked = settings["arrange"] == "1"
         self.cbBeside.IsChecked = settings["beside"] == "1"
+        self.cbTagColour.SelectedIndex = max(0, [
+            "grey", "halftone", "black", "keep"].index(settings["tag_colour"])
+            if settings["tag_colour"] in ("grey", "halftone", "black",
+                                          "keep") else 0)
         self.cbArrangeEEOnly.IsChecked = settings["arrange_ee_only2"] == "1"
         self.cbArrangeScope.SelectedIndex = 0
         self.cbExactTags.IsChecked = settings["exact_tags"] == "1"
@@ -1562,6 +1576,7 @@ class LinkedViewsForm(forms.WPFWindow):
             "leader": bool(self.cbLeader.IsChecked),
             "arrange": bool(self.cbArrange.IsChecked),
             "beside": bool(self.cbBeside.IsChecked),
+            "tag_colour": str(self.cbTagColour.SelectedItem.Tag),
             "arrange_ee_only": bool(self.cbArrangeEEOnly.IsChecked),
             "tag_gap_mm": parse_mm(self.tbTagGap.Text, "Tag clearance",
                                    allow_negative=False),
@@ -1593,6 +1608,7 @@ class LinkedViewsForm(forms.WPFWindow):
                 "leader": "1" if self.cbLeader.IsChecked else "0",
                 "arrange": "1" if self.cbArrange.IsChecked else "0",
                 "beside": "1" if self.cbBeside.IsChecked else "0",
+                "tag_colour": str(self.cbTagColour.SelectedItem.Tag),
                 "arrange_ee_only2":
                     "1" if self.cbArrangeEEOnly.IsChecked else "0",
                 "arrange_scope2": str(self.cbArrangeScope.SelectedItem.Tag),
@@ -3771,6 +3787,35 @@ def arrange_view(view, values, new_tag_ids, links_by_id):
 # =============================================================================
 # Step 3 - why are the linked elements grey?
 # =============================================================================
+def colour_linked_tags(view, mode, links_by_id):
+    """Every tag on linked equipment in the view: grey / halftone / back to
+    normal - an element override in this view only. -> count"""
+    if mode == "keep":
+        return 0
+    count = 0
+    for tag in DB.FilteredElementCollector(doc, view.Id) \
+            .OfClass(DB.IndependentTag):
+        target = tag_target(tag, links_by_id)
+        if target is None or target[2][0] == "host":
+            continue
+        settings = view.GetElementOverrides(tag.Id)
+        if mode == "grey":
+            settings.SetProjectionLineColor(DB.Color(128, 128, 128))
+            settings.SetHalftone(False)
+        elif mode == "halftone":
+            settings.SetProjectionLineColor(DB.Color.InvalidColorValue)
+            settings.SetHalftone(True)
+        else:
+            settings.SetProjectionLineColor(DB.Color.InvalidColorValue)
+            settings.SetHalftone(False)
+        try:
+            view.SetElementOverrides(tag.Id, settings)
+            count += 1
+        except Exception:
+            pass
+    return count
+
+
 def clear_link_halftone(holders, link):
     """Untick 'Halftone' for the link (V/G > Revit Links) on the view and,
     where Revit allows it, its template. -> list of where it was cleared."""
@@ -4063,6 +4108,19 @@ def run(values):
                         text += "; {} place(s) still tight - check by " \
                                 "eye".format(summary["unresolved"])
                 arrange_report.append((view.Name, text))
+
+        # COLOUR - tags on linked equipment grey (or halftone / normal)
+        if values["tag_colour"] != "keep":
+            t = DB.Transaction(doc, "Linked equipment tags colour")
+            t.Start()
+            for view in processed:
+                count = colour_linked_tags(view, values["tag_colour"],
+                                           links_by_id)
+                if count:
+                    arrange_report.append((view.Name, "{} tag(s) on linked "
+                                           "equipment set to {}".format(
+                                               count, values["tag_colour"])))
+            t.Commit()
 
         # Read-only: why would linked elements still look grey?
         for view in processed:
