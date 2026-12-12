@@ -30,11 +30,20 @@ __doc__ = (
 #            containing" words remove working / coordination copies;
 #         d) of what is left, the shortest name wins (alternatives are listed
 #            in the report).
-#      The link is then set to Display = "By linked view" with that view.
+#      The link is then set, as chosen, to:
+#         - CUSTOM (default): V/G Custom with that linked plan; filters,
+#           object styles, colour fill, nested links, discipline, phase,
+#           phase filter, detail level and view range come from the linked
+#           plan, annotation categories do not - so the LINKED MODEL'S OWN
+#           TAGS ARE HIDDEN and only the tags placed in this model show.
+#           (The Revit API cannot set annotation categories; Custom leaves
+#           them at their default, 'By host view'.)
+#         - BY LINKED VIEW: everything from the linked plan, its tags too.
 #      SCOPE: only plan views whose name or view template contains the scope
 #      words (default "BMS") are listed and changed, so fire alarm, PAVA and
 #      other layouts are not disturbed. A template that is ALSO used by any
-#      view outside the scope is never written to or released: the BMS view
+#      view outside the scope is never written to (only 'RVT Links' may be
+#      unchecked, which leaves those views as they are): the BMS view
 #      gets its own per-level copy instead ("BMS - <template> - <level>" if
 #      the template name has no scope word).
 #      Where the view's template controls "RVT Links", you choose:
@@ -44,8 +53,11 @@ __doc__ = (
 #         - PER LEVEL : copy the template as "<template> - <level>", set the
 #                       links there and assign it to that level's views
 #                       (the copy is reused on later runs);
-#         - RELEASE   : untick "RVT Links" in the template and set the links
-#                       on each view.
+#         - RELEASE (default): uncheck "RVT Links" in the template and set
+#                       the links on each view. Other views using the
+#                       template keep their current link display (it only
+#                       becomes editable per view), so this is allowed on
+#                       shared templates and reported.
 #   2. TAGS - for the elements of the ticked categories that are visible in
 #      the view from the ticked links (elements already tagged in the view
 #      and nested sub-components are skipped):
@@ -99,10 +111,21 @@ clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 from System.Collections.Generic import List
 from System.Windows import GridLength, GridUnitType, SystemParameters, Thickness
-from System.Windows import VerticalAlignment, Visibility
-from System.Windows.Controls import (
-    CheckBox, ColumnDefinition, ComboBox, Grid, TextBlock, TextBox
+from System.Windows import (
+    CornerRadius, FontWeights, VerticalAlignment, Visibility
 )
+from System.Windows.Controls import (
+    Border, CheckBox, ColumnDefinition, ComboBox, Grid, StackPanel,
+    TextBlock, TextBox
+)
+from System.Windows.Input import Cursors
+from System.Windows.Media import BrushConverter
+
+_BRUSHES = BrushConverter()
+
+
+def brush(hex_colour):
+    return _BRUSHES.ConvertFromString(hex_colour)
 
 doc = revit.doc
 uidoc = revit.uidoc
@@ -150,7 +173,8 @@ CATEGORY_SPECS = [
 
 DEFAULT_SETTINGS = {
     "scope_words": "BMS",
-    "template_mode": "per_level",
+    "template_mode": "release",
+    "link_display": "custom_hide",
     "tolerance_mm": "300",
     "ignore_words": "",
     "do_links": "1",
@@ -241,6 +265,15 @@ def level_of_view(view):
 
 def rvt_links_parameter_id():
     return DB.ElementId(DB.BuiltInParameter.VIS_GRAPHICS_RVT_LINKS)
+
+
+def link_settings_holder(view):
+    """The element whose link settings the view really shows: its template
+    when the template controls 'RVT Links', otherwise the view itself."""
+    template = doc.GetElement(view.ViewTemplateId)
+    if template is not None and template_controls_links(template):
+        return template
+    return view
 
 
 def template_controls_links(template):
@@ -488,7 +521,8 @@ def collect_categories():
 FORM_XAML = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Linked Views &amp; Tags by Level" Width="1080" Height="820"
+        Title="Linked Views &amp; Tags by Level" Width="1220" Height="880"
+        MinWidth="1000" MinHeight="640"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
         Foreground="#1E293B" UseLayoutRounding="True">
@@ -497,81 +531,251 @@ FORM_XAML = """
       <Setter Property="Background" Value="White"/>
       <Setter Property="BorderBrush" Value="#E2E8F0"/>
       <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="8"/>
-      <Setter Property="Padding" Value="12,10"/>
-      <Setter Property="Margin" Value="0,0,10,10"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="16,14"/>
+      <Setter Property="Margin" Value="0,0,12,12"/>
     </Style>
-    <Style x:Key="Head" TargetType="TextBlock">
-      <Setter Property="FontSize" Value="13"/>
+    <Style x:Key="Badge" TargetType="Border">
+      <Setter Property="Width" Value="24"/>
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="Background" Value="#DBEAFE"/>
+      <Setter Property="Margin" Value="0,0,10,0"/>
+    </Style>
+    <Style x:Key="BadgeText" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#1D4ED8"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="CardTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="14"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Margin" Value="0,0,0,6"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Label" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,8,0,4"/>
     </Style>
     <Style x:Key="Hint" TargetType="TextBlock">
       <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="11"/>
       <Setter Property="TextWrapping" Value="Wrap"/>
-      <Setter Property="Margin" Value="0,0,0,6"/>
+      <Setter Property="Margin" Value="0,2,0,6"/>
     </Style>
-    <Style TargetType="Button">
-      <Setter Property="Padding" Value="10,3"/>
-      <Setter Property="Margin" Value="0,0,6,0"/>
+    <Style TargetType="CheckBox">
+      <Setter Property="Margin" Value="0,3"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="1" CornerRadius="6">
+              <ScrollViewer x:Name="PART_ContentHost"
+                            Margin="{TemplateBinding Padding}"
+                            VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="PrimaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="#2563EB"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="22,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1D4ED8"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1E40AF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SecondaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="20,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="#CBD5E1" BorderThickness="1"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Chip" TargetType="Button">
+      <Setter Property="Foreground" Value="#1D4ED8"/>
+      <Setter Property="Background" Value="#EFF6FF"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="26"/>
+      <Setter Property="Padding" Value="10,0"/>
+      <Setter Property="Margin" Value="0,0,6,6"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="#BFDBFE" BorderThickness="1"
+                    CornerRadius="13" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#DBEAFE"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
   </Window.Resources>
-  <Grid Margin="14">
+
+  <Grid Margin="18,16,6,16">
     <Grid.RowDefinitions>
-      <RowDefinition Height="*"/>
       <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="200"/>
+      <ColumnDefinition Width="290"/>
       <ColumnDefinition Width="*"/>
       <ColumnDefinition Width="*"/>
     </Grid.ColumnDefinitions>
 
-    <!-- 1. Levels -->
-    <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource Card}">
+    <!-- header -->
+    <StackPanel Grid.Row="0" Grid.ColumnSpan="3" Margin="0,0,12,14">
+      <TextBlock Text="Linked Views &amp; Tags by Level" FontSize="20"
+                 FontWeight="SemiBold" Foreground="#0F172A"/>
+      <TextBlock Foreground="#64748B" Margin="0,2,0,0"
+                 Text="Pick the levels, then the BMS views. Links are shown from the linked plan of the same level, the linked model's own tags are hidden and its equipment is tagged in this model."/>
+    </StackPanel>
+
+    <!-- 1. LEVELS -->
+    <Border Grid.Row="1" Grid.Column="0" Style="{StaticResource Card}">
       <DockPanel>
-        <TextBlock DockPanel.Dock="Top" Style="{StaticResource Head}"
-                   Text="1. Levels"/>
-        <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}"
-                   Text="Tick one level (or more) to list its plan views."/>
-        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal"
-                    Margin="0,6,0,0">
-          <Button x:Name="btnLevelsAll" Content="All"/>
-          <Button x:Name="btnLevelsNone" Content="None"/>
+        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal"
+                    Margin="0,0,0,8">
+          <Border Style="{StaticResource Badge}">
+            <TextBlock Style="{StaticResource BadgeText}" Text="1"/>
+          </Border>
+          <TextBlock Style="{StaticResource CardTitle}" Text="Levels"/>
+          <TextBlock x:Name="lblLevelCount" Foreground="#64748B"
+                     VerticalAlignment="Center" Margin="10,0,0,0"/>
         </StackPanel>
+        <TextBox DockPanel.Dock="Top" x:Name="tbLevelFilter"
+                 ToolTip="Type to find a level, e.g. B2 or L01"
+                 Margin="0,0,0,8"/>
+        <WrapPanel DockPanel.Dock="Top">
+          <Button x:Name="btnLevelsAll" Style="{StaticResource Chip}"
+                  Content="All"/>
+          <Button x:Name="btnLevelsNone" Style="{StaticResource Chip}"
+                  Content="None"/>
+          <Button x:Name="btnLevelsBelow" Style="{StaticResource Chip}"
+                  Content="Basements"/>
+          <Button x:Name="btnLevelsAbove" Style="{StaticResource Chip}"
+                  Content="Above ground"/>
+          <Button x:Name="btnLevelsActive" Style="{StaticResource Chip}"
+                  Content="Active view's level"/>
+        </WrapPanel>
+        <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}"
+                   Text="Click a level card to tick it. The badge shows how many BMS views it has; levels without any are dimmed."/>
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel x:Name="spLevels"/>
         </ScrollViewer>
       </DockPanel>
     </Border>
 
-    <!-- 2. Views + links -->
-    <Grid Grid.Row="0" Grid.Column="1">
+    <!-- 2 + 3. VIEWS / LINKS -->
+    <Grid Grid.Row="1" Grid.Column="1">
       <Grid.RowDefinitions>
-        <RowDefinition Height="*"/>
-        <RowDefinition Height="*"/>
+        <RowDefinition Height="3*"/>
+        <RowDefinition Height="2*"/>
       </Grid.RowDefinitions>
       <Border Grid.Row="0" Style="{StaticResource Card}">
         <DockPanel>
-          <TextBlock DockPanel.Dock="Top" Style="{StaticResource Head}"
-                     Text="2. Plan views to update"/>
-          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
-            <TextBlock Text="Only views / templates named " FontWeight="SemiBold"
-                       VerticalAlignment="Center"/>
-            <TextBox x:Name="tbScope" ToolTip="Comma separated, e.g. BMS. Only views whose name or view template contains one of these words are listed and changed. Templates also used by other views (fire alarm, PAVA...) are never modified. Empty = all plan views."/>
-          </DockPanel>
-          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
-            <TextBlock Text="Filter " VerticalAlignment="Center"/>
-            <TextBox x:Name="tbViewFilter"/>
-          </DockPanel>
-          <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal"
-                      Margin="0,6,0,0">
-            <Button x:Name="btnViewsAll" Content="All shown"/>
-            <Button x:Name="btnViewsNone" Content="None"/>
-            <TextBlock x:Name="lblViewCount" VerticalAlignment="Center"
-                       Foreground="#64748B"/>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal"
+                      Margin="0,0,0,8">
+            <Border Style="{StaticResource Badge}">
+              <TextBlock Style="{StaticResource BadgeText}" Text="2"/>
+            </Border>
+            <TextBlock Style="{StaticResource CardTitle}" Text="BMS views"/>
+            <TextBlock x:Name="lblViewCount" Foreground="#64748B"
+                       VerticalAlignment="Center" Margin="10,0,0,0"/>
           </StackPanel>
+          <Grid DockPanel.Dock="Top" Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="110"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="Only named " VerticalAlignment="Center"
+                       FontWeight="SemiBold" Foreground="#334155"/>
+            <TextBox Grid.Column="1" x:Name="tbScope"
+                     ToolTip="Only views whose name or view template contains one of these words (comma separated) are listed and changed - fire alarm, PAVA and other plans are not touched. Empty = all plan views."/>
+            <TextBlock Grid.Column="2" Text="   Find " VerticalAlignment="Center"
+                       Foreground="#334155"/>
+            <TextBox Grid.Column="3" x:Name="tbViewFilter"/>
+          </Grid>
+          <WrapPanel DockPanel.Dock="Top">
+            <Button x:Name="btnViewsAll" Style="{StaticResource Chip}"
+                    Content="Tick all shown"/>
+            <Button x:Name="btnViewsNone" Style="{StaticResource Chip}"
+                    Content="Untick all"/>
+          </WrapPanel>
           <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="spViews"/>
           </ScrollViewer>
@@ -579,10 +783,15 @@ FORM_XAML = """
       </Border>
       <Border Grid.Row="1" Style="{StaticResource Card}">
         <DockPanel>
-          <TextBlock DockPanel.Dock="Top" Style="{StaticResource Head}"
-                     Text="3. Links  (linked view name contains...)"/>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal"
+                      Margin="0,0,0,4">
+            <Border Style="{StaticResource Badge}">
+              <TextBlock Style="{StaticResource BadgeText}" Text="3"/>
+            </Border>
+            <TextBlock Style="{StaticResource CardTitle}" Text="Links"/>
+          </StackPanel>
           <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}"
-                     Text="Optional keywords, comma separated, to pick the right plan in each link, e.g. MECH or HVAC. Leave empty to take the plan of the same level with the shortest name."/>
+                     Text="Optional: words the linked plan's name must contain (e.g. MECH, HVAC). Empty = the plan of the same level with the shortest name."/>
           <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="spLinks"/>
           </ScrollViewer>
@@ -590,105 +799,139 @@ FORM_XAML = """
       </Border>
     </Grid>
 
-    <!-- 3. Categories + options -->
-    <Grid Grid.Row="0" Grid.Column="2">
+    <!-- 4 + 5. CATEGORIES / OPTIONS -->
+    <Grid Grid.Row="1" Grid.Column="2">
       <Grid.RowDefinitions>
-        <RowDefinition Height="*"/>
-        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="2*"/>
+        <RowDefinition Height="3*"/>
       </Grid.RowDefinitions>
       <Border Grid.Row="0" Style="{StaticResource Card}">
         <DockPanel>
-          <TextBlock DockPanel.Dock="Top" Style="{StaticResource Head}"
-                     Text="4. Linked elements to tag  /  tag type"/>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal"
+                      Margin="0,0,0,8">
+            <Border Style="{StaticResource Badge}">
+              <TextBlock Style="{StaticResource BadgeText}" Text="4"/>
+            </Border>
+            <TextBlock Style="{StaticResource CardTitle}"
+                       Text="Equipment to tag  /  tag type"/>
+          </StackPanel>
           <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="spCategories"/>
           </ScrollViewer>
         </DockPanel>
       </Border>
       <Border Grid.Row="1" Style="{StaticResource Card}">
-        <StackPanel>
-          <TextBlock Style="{StaticResource Head}" Text="5. Options"/>
-          <CheckBox x:Name="cbDoLinks" Margin="0,2"
-                    Content="Set links to 'By linked view' (same level)"/>
-          <CheckBox x:Name="cbDoTags" Margin="0,2"
-                    Content="Tag linked elements (skip already tagged)"/>
-          <TextBlock Margin="0,8,0,2"
-                     Text="When the view template controls RVT Links:"/>
-          <ComboBox x:Name="cbTemplateMode">
-            <ComboBoxItem Tag="per_level"
-              Content="Copy template per level  ('Template - Level')"/>
-            <ComboBoxItem Tag="template"
-              Content="Write into the existing template"/>
-            <ComboBoxItem Tag="release"
-              Content="Release 'RVT Links' from template, set on view"/>
-          </ComboBox>
-          <Grid Margin="0,8,0,0">
-            <Grid.ColumnDefinitions>
-              <ColumnDefinition Width="Auto"/>
-              <ColumnDefinition Width="70"/>
-              <ColumnDefinition Width="Auto"/>
-              <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <Grid.RowDefinitions>
-              <RowDefinition/><RowDefinition/><RowDefinition/>
-            </Grid.RowDefinitions>
-            <TextBlock Grid.Row="0" Text="Level tolerance (mm) "
-                       VerticalAlignment="Center"/>
-            <TextBox Grid.Row="0" Grid.Column="1" x:Name="tbTolerance"
-                     Margin="0,2"/>
-            <TextBlock Grid.Row="1" Text="Tag offset X / Y (mm) "
-                       VerticalAlignment="Center"/>
-            <TextBox Grid.Row="1" Grid.Column="1" x:Name="tbOffsetX"
-                     Margin="0,2"/>
-            <TextBox Grid.Row="1" Grid.Column="2" x:Name="tbOffsetY"
-                     Margin="4,2,0,2" Width="70"/>
-            <TextBlock Grid.Row="2" Text="Ignore views containing "
-                       VerticalAlignment="Center"/>
-            <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3"
-                     x:Name="tbIgnore" Margin="0,2"
-                     ToolTip="e.g. WORKING, COORD, OLD"/>
-          </Grid>
-          <TextBlock Margin="0,8,0,2" Text="How to tag:"/>
-          <ComboBox x:Name="cbTagMode">
-            <ComboBoxItem Tag="copy"
-              Content="Copy tags from the linked view (same type &amp; position)"/>
-            <ComboBoxItem Tag="centre"
-              Content="New tags at element centre (tag types above)"/>
-          </ComboBox>
-          <CheckBox x:Name="cbTagRest" Margin="0,4,0,2"
-                    Content="Copy mode: also tag elements untagged in the link (at centre)"/>
-          <CheckBox x:Name="cbLoadTagTypes" Margin="0,2"
-                    Content="Copy mode: load missing tag families from the link"/>
-          <CheckBox x:Name="cbArrange" Margin="0,2"
-                    Content="Arrange tags: stack close equipment, avoid host elements"
-                    ToolTip="Close equipment: tags stacked in a column with leaders (all horizontal). Tags clashing with host model elements, annotations or other tags are moved a little away. Copied tags keep their layout and are only nudged off host elements."/>
-          <StackPanel Orientation="Horizontal" Margin="20,0,0,2">
-            <TextBlock Text="Tag clearance (mm on sheet) "
-                       VerticalAlignment="Center"/>
-            <TextBox x:Name="tbTagGap" Width="50"/>
+        <DockPanel>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal"
+                      Margin="0,0,0,4">
+            <Border Style="{StaticResource Badge}">
+              <TextBlock Style="{StaticResource BadgeText}" Text="5"/>
+            </Border>
+            <TextBlock Style="{StaticResource CardTitle}" Text="Options"/>
           </StackPanel>
-          <CheckBox x:Name="cbLeader" Margin="0,2"
-                    Content="Centre tags: always add leader"/>
-          <CheckBox x:Name="cbClearHalftone" Margin="0,2"
-                    Content="Remove link halftone (V/G &gt; Revit Links &gt; Halftone)"
-                    ToolTip="Grey linked equipment is often the link's Halftone tick in the BMS view / template. Only BMS views are touched."/>
-          <CheckBox x:Name="cbSkipNested" Margin="0,2"
-                    Content="Skip nested sub-components"/>
-          <CheckBox x:Name="cbPreview" Margin="0,2" FontWeight="SemiBold"
-                    Content="Preview only (roll back, just report)"/>
-        </StackPanel>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel Margin="0,0,6,0">
+              <TextBlock Style="{StaticResource Label}" Text="Linked views"/>
+              <CheckBox x:Name="cbDoLinks"
+                        Content="Show each link from its plan of the same level"/>
+              <ComboBox x:Name="cbLinkDisplay" Margin="0,4,0,0">
+                <ComboBoxItem Tag="custom_hide"
+                  Content="Custom: linked plan, linked model's tags HIDDEN"/>
+                <ComboBoxItem Tag="by_link_view"
+                  Content="By linked view (linked model's tags shown)"/>
+              </ComboBox>
+              <TextBlock Style="{StaticResource Hint}"
+                         Text="Custom keeps the linked plan's view filters, object styles, phase, detail level and view range, but not its annotations - so only the tags placed in this model show."/>
+              <TextBlock Margin="0,4,0,4" Foreground="#334155"
+                         Text="View template:"/>
+              <ComboBox x:Name="cbTemplateMode">
+                <ComboBoxItem Tag="release"
+                  Content="Uncheck 'RVT Links' in the template, set on each view"/>
+                <ComboBoxItem Tag="per_level"
+                  Content="Copy the template per level ('Template - Level')"/>
+                <ComboBoxItem Tag="template"
+                  Content="Write into the existing template"/>
+              </ComboBox>
+              <Grid Margin="0,6,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="80"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Level tolerance (mm)  "
+                           VerticalAlignment="Center"/>
+                <TextBox Grid.Column="1" x:Name="tbTolerance"/>
+                <TextBlock Grid.Column="2" Text="   Ignore plans named  "
+                           VerticalAlignment="Center"/>
+                <TextBox Grid.Column="3" x:Name="tbIgnore"
+                         ToolTip="e.g. WORKING, COORD, OLD"/>
+              </Grid>
+              <CheckBox x:Name="cbClearHalftone"
+                        Content="Remove link halftone (grey equipment)"/>
+
+              <TextBlock Style="{StaticResource Label}" Text="Tags"/>
+              <CheckBox x:Name="cbDoTags"
+                        Content="Tag the linked equipment in this model"/>
+              <ComboBox x:Name="cbTagMode" Margin="0,4,0,4">
+                <ComboBoxItem Tag="copy"
+                  Content="Copy the linked plan's tags (same type &amp; position)"/>
+                <ComboBoxItem Tag="centre"
+                  Content="New tags at equipment centre (tag types above)"/>
+              </ComboBox>
+              <CheckBox x:Name="cbTagRest"
+                        Content="Also tag equipment the link left untagged"/>
+              <CheckBox x:Name="cbLoadTagTypes"
+                        Content="Load missing tag families from the link"/>
+              <CheckBox x:Name="cbArrange"
+                        Content="Arrange: stack close equipment, avoid host elements"/>
+              <Grid Margin="22,2,0,2">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="60"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="60"/>
+                  <ColumnDefinition Width="60"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Clearance (mm on sheet) "
+                           VerticalAlignment="Center"/>
+                <TextBox Grid.Column="1" x:Name="tbTagGap"/>
+                <TextBlock Grid.Column="2" Text="   Offset X / Y (mm) "
+                           VerticalAlignment="Center"/>
+                <TextBox Grid.Column="3" x:Name="tbOffsetX"/>
+                <TextBox Grid.Column="4" x:Name="tbOffsetY"
+                         Margin="4,0,0,0"/>
+              </Grid>
+              <CheckBox x:Name="cbLeader"
+                        Content="Always add a leader to new tags"/>
+              <CheckBox x:Name="cbSkipNested"
+                        Content="Skip nested sub-components"/>
+            </StackPanel>
+          </ScrollViewer>
+        </DockPanel>
       </Border>
     </Grid>
 
-    <TextBlock Grid.Row="1" Grid.ColumnSpan="3" x:Name="lblStatus"
-               Foreground="#B91C1C" TextWrapping="Wrap" Margin="0,0,0,6"/>
-    <StackPanel Grid.Row="2" Grid.ColumnSpan="3" Orientation="Horizontal"
-                HorizontalAlignment="Right">
-      <Button x:Name="btnRun" Content="Run" Width="110" IsDefault="True"
-              Background="#2563EB" Foreground="White" FontWeight="SemiBold"/>
-      <Button x:Name="btnCancel" Content="Cancel" Width="90"
-              IsCancel="True"/>
-    </StackPanel>
+    <!-- footer -->
+    <Grid Grid.Row="2" Grid.ColumnSpan="3" Margin="0,2,12,0">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <CheckBox x:Name="cbPreview" FontWeight="SemiBold"
+                VerticalAlignment="Center"
+                Content="Preview only (everything is rolled back, report only)"/>
+      <TextBlock Grid.Column="1" x:Name="lblStatus" Foreground="#B91C1C"
+                 TextWrapping="Wrap" VerticalAlignment="Center"
+                 Margin="16,0"/>
+      <StackPanel Grid.Column="2" Orientation="Horizontal">
+        <Button x:Name="btnCancel" Style="{StaticResource SecondaryButton}"
+                Content="Cancel" IsCancel="True" Margin="0,0,10,0"/>
+        <Button x:Name="btnRun" Style="{StaticResource PrimaryButton}"
+                Content="Run" IsDefault="True"/>
+      </StackPanel>
+    </Grid>
   </Grid>
 </Window>
 """
@@ -707,8 +950,8 @@ class LinkedViewsForm(forms.WPFWindow):
         except Exception:
             pass
 
-        # --- levels -------------------------------------------------------
-        self.level_boxes = []
+        # --- levels: one card per level, sorted by elevation -----------
+        self.level_rows = []          # dicts: id, level, box, card, badge
         seen = {}
         for view in views:
             level = view.GenLevel
@@ -716,13 +959,11 @@ class LinkedViewsForm(forms.WPFWindow):
             if key in seen:
                 continue
             seen[key] = True
-            box = CheckBox()
-            box.Content = level.Name
-            box.Tag = key
-            box.Margin = Thickness(0, 2, 0, 2)
-            box.Click += self.refresh_views
-            self.level_boxes.append(box)
-            self.spLevels.Children.Add(box)
+            self.level_rows.append(self.make_level_card(level, key))
+        active = doc.ActiveView
+        self.active_level = element_id_value(active.GenLevel.Id) \
+            if active is not None and getattr(active, "GenLevel", None) \
+            else None
 
         # --- views (all built once, shown / hidden by the filters) --------
         self.view_boxes = []
@@ -738,9 +979,9 @@ class LinkedViewsForm(forms.WPFWindow):
             box.Click += self.update_count
             if element_id_value(view.Id) in preselect_ids:
                 box.IsChecked = True
-                for level_box in self.level_boxes:
-                    if level_box.Tag == element_id_value(view.GenLevel.Id):
-                        level_box.IsChecked = True
+                for row in self.level_rows:
+                    if row["id"] == element_id_value(view.GenLevel.Id):
+                        row["box"].IsChecked = True
             self.view_boxes.append(box)
             self.spViews.Children.Add(box)
 
@@ -832,13 +1073,24 @@ class LinkedViewsForm(forms.WPFWindow):
         self.tbIgnore.Text = settings["ignore_words"]
         self.tbScope.Text = settings["scope_words"]
         self.cbTemplateMode.SelectedIndex = 0
+        self.cbLinkDisplay.SelectedIndex = 1 if \
+            settings["link_display"] == "by_link_view" else 0
         for i in range(self.cbTemplateMode.Items.Count):
             if str(self.cbTemplateMode.Items[i].Tag) == \
                     settings["template_mode"]:
                 self.cbTemplateMode.SelectedIndex = i
 
-        self.btnLevelsAll.Click += lambda s, e: self.set_levels(True)
-        self.btnLevelsNone.Click += lambda s, e: self.set_levels(False)
+        self.btnLevelsAll.Click += lambda s, e: self.set_levels(
+            lambda row: True)
+        self.btnLevelsNone.Click += lambda s, e: self.set_levels(
+            lambda row: False)
+        self.btnLevelsBelow.Click += lambda s, e: self.set_levels(
+            lambda row: row["level"].ProjectElevation < -1e-6)
+        self.btnLevelsAbove.Click += lambda s, e: self.set_levels(
+            lambda row: row["level"].ProjectElevation >= -1e-6)
+        self.btnLevelsActive.Click += lambda s, e: self.set_levels(
+            lambda row: row["id"] == self.active_level)
+        self.tbLevelFilter.TextChanged += self.filter_levels
         self.btnViewsAll.Click += lambda s, e: self.set_views(True)
         self.btnViewsNone.Click += lambda s, e: self.set_views(False)
         self.tbViewFilter.TextChanged += self.refresh_views
@@ -848,9 +1100,93 @@ class LinkedViewsForm(forms.WPFWindow):
         self.refresh_views(None, None)
 
     # ----------------------------------------------------------------------
-    def set_levels(self, state):
-        for box in self.level_boxes:
-            box.IsChecked = state
+    def make_level_card(self, level, key):
+        card = Border()
+        card.CornerRadius = CornerRadius(8)
+        card.BorderThickness = Thickness(1)
+        card.Padding = Thickness(10, 7, 10, 7)
+        card.Margin = Thickness(0, 0, 0, 6)
+        card.Cursor = Cursors.Hand
+        grid = Grid()
+        for width in (GridLength.Auto, GridLength(1, GridUnitType.Star),
+                      GridLength.Auto):
+            column = ColumnDefinition()
+            column.Width = width
+            grid.ColumnDefinitions.Add(column)
+        box = CheckBox()
+        box.VerticalAlignment = VerticalAlignment.Center
+        box.Margin = Thickness(0, 0, 10, 0)
+        text = StackPanel()
+        name = TextBlock()
+        name.Text = level.Name
+        name.FontWeight = FontWeights.SemiBold
+        name.Foreground = brush("#0F172A")
+        elevation = TextBlock()
+        elevation.Text = "EL {:+.3f} m".format(
+            internal_to_mm(level.ProjectElevation) / 1000.0)
+        elevation.FontSize = 11
+        elevation.Foreground = brush("#64748B")
+        text.Children.Add(name)
+        text.Children.Add(elevation)
+        Grid.SetColumn(text, 1)
+        badge = Border()
+        badge.CornerRadius = CornerRadius(10)
+        badge.Padding = Thickness(8, 1, 8, 1)
+        badge.VerticalAlignment = VerticalAlignment.Center
+        badge_text = TextBlock()
+        badge_text.FontSize = 11
+        badge_text.FontWeight = FontWeights.SemiBold
+        badge.Child = badge_text
+        Grid.SetColumn(badge, 2)
+        grid.Children.Add(box)
+        grid.Children.Add(text)
+        grid.Children.Add(badge)
+        card.Child = grid
+        row = {"id": key, "level": level, "box": box, "card": card,
+               "badge": badge, "badge_text": badge_text}
+
+        def on_card(sender, args):
+            if args.OriginalSource is not box and \
+                    not isinstance(args.OriginalSource, CheckBox):
+                box.IsChecked = not box.IsChecked
+            self.refresh_views(None, None)
+
+        card.MouseLeftButtonUp += on_card
+        box.Click += lambda s, e: self.refresh_views(None, None)
+        self.spLevels.Children.Add(card)
+        return row
+
+    def style_level_cards(self, scope):
+        ticked = 0
+        for row in self.level_rows:
+            count = len([v for v in self.views
+                         if element_id_value(v.GenLevel.Id) == row["id"]
+                         and in_scope(v, scope)])
+            row["badge_text"].Text = "{} view{}".format(
+                count, "" if count == 1 else "s")
+            on = bool(row["box"].IsChecked)
+            ticked += 1 if on else 0
+            row["card"].Background = brush("#EFF6FF" if on else "#F8FAFC")
+            row["card"].BorderBrush = brush("#2563EB" if on else "#E2E8F0")
+            row["badge"].Background = brush("#DBEAFE" if count else "#F1F5F9")
+            row["badge_text"].Foreground = brush("#1D4ED8" if count
+                                                 else "#94A3B8")
+            row["card"].Opacity = 1.0 if count else 0.55
+        self.lblLevelCount.Text = "{} of {} ticked".format(
+            ticked, len(self.level_rows))
+
+    def filter_levels(self, sender, args):
+        words = split_words(self.tbLevelFilter.Text)
+        for row in self.level_rows:
+            show = not words or all(w in row["level"].Name.upper()
+                                    for w in words)
+            row["card"].Visibility = Visibility.Visible if show else \
+                Visibility.Collapsed
+
+    def set_levels(self, rule):
+        for row in self.level_rows:
+            if row["card"].Visibility == Visibility.Visible:
+                row["box"].IsChecked = bool(rule(row))
         self.refresh_views(None, None)
 
     def visible_view_boxes(self):
@@ -863,9 +1199,10 @@ class LinkedViewsForm(forms.WPFWindow):
         self.update_count(None, None)
 
     def refresh_views(self, sender, args):
-        levels = set(b.Tag for b in self.level_boxes if b.IsChecked)
+        levels = set(r["id"] for r in self.level_rows if r["box"].IsChecked)
         words = split_words(self.tbViewFilter.Text)
         scope = split_words(self.tbScope.Text)
+        self.style_level_cards(scope)
         for box in self.view_boxes:
             view = box.Tag
             show = element_id_value(view.GenLevel.Id) in levels \
@@ -882,7 +1219,7 @@ class LinkedViewsForm(forms.WPFWindow):
     def update_count(self, sender, args):
         shown = len(self.visible_view_boxes())
         ticked = len([b for b in self.view_boxes if b.IsChecked])
-        self.lblViewCount.Text = "{} ticked / {} shown".format(ticked, shown)
+        self.lblViewCount.Text = "{} ticked of {} shown".format(ticked, shown)
 
     # ----------------------------------------------------------------------
     def on_run(self, sender, args):
@@ -934,6 +1271,7 @@ class LinkedViewsForm(forms.WPFWindow):
             "do_links": do_links,
             "do_tags": do_tags,
             "template_mode": str(self.cbTemplateMode.SelectedItem.Tag),
+            "link_display": str(self.cbLinkDisplay.SelectedItem.Tag),
             "tolerance": mm_to_internal(tolerance),
             "tolerance_mm": tolerance,
             "offset_x": mm_to_internal(parse_mm(self.tbOffsetX.Text,
@@ -954,6 +1292,7 @@ class LinkedViewsForm(forms.WPFWindow):
             # for remembering
             "_settings": {
                 "scope_words": self.tbScope.Text.strip(),
+                "link_display": str(self.cbLinkDisplay.SelectedItem.Tag),
                 "template_mode": str(self.cbTemplateMode.SelectedItem.Tag),
                 "tolerance_mm": self.tbTolerance.Text.strip(),
                 "ignore_words": self.tbIgnore.Text.strip(),
@@ -989,11 +1328,54 @@ class LinkedViewsForm(forms.WPFWindow):
 # =============================================================================
 # Step 1 - linked views
 # =============================================================================
-def link_settings_for(linked_view):
+CUSTOM_FROM_LINKED_VIEW = ["ViewFilterType", "ObjectStyles", "ColorFill",
+                           "NestedLinks", "Discipline", "Phase",
+                           "PhaseFilter", "DetailLevel", "ViewRange"]
+
+
+def link_settings_for(linked_view, display):
+    """display 'by_link_view': V/G 'By linked view' (the linked plan's tags
+    and text show too).
+    display 'custom_hide': V/G 'Custom' with the same linked plan and every
+    setting the API offers taken 'By linked view' (filters, object styles,
+    colour fill, nested links, discipline, phase, phase filter, detail
+    level, view range). Annotation categories are NOT among them, so they
+    stay at Custom's default ('By host view') - the linked plan's own tags
+    are no longer drawn. Returns (settings, note)."""
     settings = DB.RevitLinkGraphicsSettings()
-    settings.LinkVisibilityType = DB.LinkVisibility.ByLinkView
+    if display != "custom_hide":
+        settings.LinkVisibilityType = DB.LinkVisibility.ByLinkView
+        settings.LinkedViewId = linked_view.Id
+        return settings, ""
+    settings.LinkVisibilityType = DB.LinkVisibility.Custom
     settings.LinkedViewId = linked_view.Id
-    return settings
+    missed = []
+    for name in CUSTOM_FROM_LINKED_VIEW:
+        if name == "ViewRange":
+            try:
+                if not DB.LinkVisibility.IsViewRangeSupported(linked_view):
+                    continue
+            except Exception:
+                pass
+        try:
+            setattr(settings, name, DB.LinkVisibility.ByLinkView)
+        except Exception:
+            missed.append(name)
+    note = "Custom, linked tags hidden"
+    if missed:
+        note += " (by host: {})".format(", ".join(missed))
+    return settings, note
+
+
+def uses_linked_view(settings):
+    """True when a link setting draws from a linked view (By linked view or
+    Custom with a linked view)."""
+    if settings is None:
+        return False
+    if settings.LinkVisibilityType not in (DB.LinkVisibility.ByLinkView,
+                                           DB.LinkVisibility.Custom):
+        return False
+    return settings.LinkedViewId != DB.ElementId.InvalidElementId
 
 
 def find_template_by_name(name):
@@ -1032,7 +1414,7 @@ def plan_targets(values, log):
     overrides (the view itself or a template). Returns
     [(view, how, template)] and changes nothing yet.
     SAFETY: a template that is also used by views outside the scope
-    (fire alarm, PAVA...) is never written to or released - those BMS
+    (fire alarm, PAVA...) is never written to - those BMS
     views get their own per-level copy instead."""
     mode = values["template_mode"]
     scope = values["scope_words"]
@@ -1044,7 +1426,14 @@ def plan_targets(values, log):
             continue
         how = mode
         others = outside_users(template, scope)
-        if mode in ("template", "release") and others:
+        if mode == "release" and others:
+            log.append((view.Name, "-", "'RVT Links' unchecked in template "
+                        "'{}'. It is also used by {} other view(s) (e.g. "
+                        "'{}'); their link display stays exactly as it is "
+                        "now, it just becomes editable per view".format(
+                            element_name(template), len(others),
+                            others[0].Name)))
+        elif mode == "template" and others:
             how = "per_level"
             log.append((view.Name, "-", "Template '{}' is also used by {} "
                         "non-{} view(s) (e.g. '{}') - left untouched; a "
@@ -1099,8 +1488,9 @@ def apply_links_to_view(view, how, template, values, report, created):
             report.append((view.Name, link.name, "NOT SET: " + note))
             continue
         try:
-            target.SetLinkOverrides(link.instance.Id,
-                                    link_settings_for(linked_view))
+            link_graphics, display_note = link_settings_for(
+                linked_view, values["link_display"])
+            target.SetLinkOverrides(link.instance.Id, link_graphics)
         except Exception as error:
             report.append((view.Name, link.name,
                            "FAILED on {}: {}".format(
@@ -1110,6 +1500,8 @@ def apply_links_to_view(view, how, template, values, report, created):
         where = "template '{}'".format(element_name(target)) \
             if target.IsTemplate else "view"
         text = "{}  ({}, on {})".format(linked_view.Name, note, where)
+        if display_note:
+            text += "  | " + display_note
         if others:
             text += "  | other matches: " + ", ".join(others[:4])
         if values["clear_halftone"]:
@@ -1221,18 +1613,12 @@ class TagTypeMap(object):
 def linked_view_for(view, link, keywords, values):
     """The linked plan shown in this view (its 'By linked view' setting on
     the view or its template), else the matching plan of the same level."""
-    holders = [view]
-    template = doc.GetElement(view.ViewTemplateId)
-    if template is not None:
-        holders.insert(0, template)
-    for holder in holders:
+    for holder in [link_settings_holder(view)]:
         try:
             settings = holder.GetLinkOverrides(link.instance.Id)
         except Exception:
             settings = None
-        if settings is not None and \
-                settings.LinkVisibilityType == DB.LinkVisibility.ByLinkView \
-                and settings.LinkedViewId != DB.ElementId.InvalidElementId:
+        if uses_linked_view(settings):
             linked_view = link.link_doc.GetElement(settings.LinkedViewId)
             if linked_view is not None:
                 return linked_view
@@ -1924,33 +2310,32 @@ def grey_reasons(view, link, values):
     # Which linked view is really used?
     linked_view = None
     mode = None
-    for holder in holders:
-        if holder is None:
-            continue
-        try:
-            settings = holder.GetLinkOverrides(link.instance.Id)
-        except Exception:
-            settings = None
-        if settings is not None:
-            mode = settings.LinkVisibilityType
-            if mode == DB.LinkVisibility.ByLinkView:
-                linked_view = link.link_doc.GetElement(settings.LinkedViewId)
-            break
+    try:
+        settings = link_settings_holder(view).GetLinkOverrides(
+            link.instance.Id)
+    except Exception:
+        settings = None
+    if settings is not None:
+        mode = settings.LinkVisibilityType
+        if uses_linked_view(settings):
+            linked_view = link.link_doc.GetElement(settings.LinkedViewId)
 
     categories = [c for c, _ in values["categories"]]
-    if linked_view is None:
-        # By host view: the HOST view's category / filter settings apply.
+    if linked_view is None or mode == DB.LinkVisibility.Custom:
+        # By host view / Custom: model categories follow the HOST view.
         for category in categories:
             try:
                 overrides = view.GetCategoryOverrides(
                     DB.ElementId(category.element_bic))
                 if overrides.Halftone:
                     reasons.append((
-                        "'{}' is halftone in the host view (link is "
-                        "'By host view')".format(category.label),
+                        "'{}' is halftone in the host view / template "
+                        "(link model categories follow the host)".format(
+                            category.label),
                         "Untick Halftone for the category in V/G"))
             except Exception:
                 pass
+    if linked_view is None:
         return reasons
 
     # 2. Linked view settings (By linked view uses ALL of them)
