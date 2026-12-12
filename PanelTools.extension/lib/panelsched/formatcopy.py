@@ -44,8 +44,8 @@
 #   lines                             thick black outline, thin inside
 #   Arial 7 pt (title rows 16 pt bold, 14 mm high, pale blue)
 # Colours and font are set in JR_* below.
-# ELS RATING (DB / LDB only) writes one value, e.g. 30 mA, into the ELS
-# Rating parameter of every circuit (and spare) of the ticked DB / LDB panel
+# ELS RATING (DB / LDB / PDB / EDB only) writes one value, e.g. 30 mA, into the ELS
+# Rating parameter of every circuit (and spare) of the ticked DB / LDB / PDB / EDB panel
 # schedules - so the whole ELS RATING column shows it. See MODE_ELS below.
 # Same Revit project only (Transfer Project Standards > Panel Schedule
 # Templates brings a template into another project first).
@@ -61,7 +61,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-12 v26 (ELS rating: adds parameter to circuits)"
+VERSION = u"2026-12-12 v27 (ELS rating: DB / LDB / PDB / EDB choice)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2306,12 +2306,12 @@ def run_tidy():
 
 
 # =============================================================================
-# ELS rating - one value (e.g. 30 mA) on every circuit of DB / LDB panels
+# ELS rating - one value (e.g. 30 mA) on every circuit of DB / LDB / PDB / EDB panels
 # -----------------------------------------------------------------------------
 # A panel schedule column such as ELS RATING shows an instance parameter of
 # each electrical circuit. This writes one value into that parameter on all
-# circuits (and spares) of the ticked panel schedules - only for DB and LDB
-# panels (by panel name: DB-.., LDB-.., also EDB / ELDB when ticked; never
+# circuits (and spares) of the ticked panel schedules - only for distribution
+# panels (by panel name: DB, LDB, PDB, EDB, ELDB, EPDB - tick which; never
 # MDB / SMDB / ESMDB). Rows without a circuit can get a spare first, so the
 # whole column is filled. Text parameter -> the text as typed ("30 mA");
 # Electrical Current parameter -> 0.03 A (shown as set in the template);
@@ -2322,24 +2322,26 @@ def run_tidy():
 # JR_Tools_Shared_Parameters.txt. An empty ELS RATING column in the template
 # is linked to it and the template re-applied to the ticked schedules.
 # =============================================================================
-MODE_ELS = u"ELS rating for DB / LDB circuits  (e.g. 30 mA in every row)"
+MODE_ELS = u"ELS rating for DB / LDB / PDB / EDB circuits  (e.g. 30 mA in every row)"
 ELS_PARAM = u"ELS Rating"         # default circuit parameter name
 ELS_VALUE = u"30 mA"              # default value
 ELS_PARAM_WORDS = (u"els", u"rcd", u"rccb", u"elcb", u"leak", u"residual",
                    u"earthleak")
-ELS_KIND_RE = re.compile(r"^(E?)(L?)DB\d*[A-Z]?$")
+ELS_KIND_RE = re.compile(r"^(E?)([LP]?)DB\d*[A-Z]?$")
+ELS_KINDS = (u"DB", u"LDB", u"PDB", u"EDB", u"ELDB", u"EPDB")   # tick boxes
+ELS_KIND_NAMES = {u"DB": u"DB", u"LDB": u"LDB (lighting)",
+                  u"PDB": u"PDB (power)", u"EDB": u"EDB (emergency)",
+                  u"ELDB": u"ELDB (emerg. lighting)",
+                  u"EPDB": u"EPDB (emerg. power)"}
 
 
-def els_kind(name, emergency=True):
-    """'DB' / 'LDB' / 'EDB' / 'ELDB' from a panel name, else None.
-    MDB, SMDB, ESMDB ... are never a match."""
+def els_kind(name):
+    """'DB' / 'LDB' / 'PDB' / 'EDB' / 'ELDB' / 'EPDB' from a panel name,
+    else None. MDB, SMDB, ESMDB ... are never a match."""
     for token in re.split(r"[^A-Za-z0-9]+", (name or u"").upper()):
         found = ELS_KIND_RE.match(token)
-        if not found:
-            continue
-        if found.group(1) and not emergency:
-            return None
-        return found.group(1) + found.group(2) + u"DB"
+        if found:
+            return found.group(1) + found.group(2) + u"DB"
     return None
 
 
@@ -2350,9 +2352,10 @@ def els_panel(view):
         return None
 
 
-def els_item_kind(item, emergency=True):
-    """DB / LDB kind of a schedule item (panel name, then schedule name,
-    then template name) - None for templates and other boards."""
+def els_item_kind(item, kinds=None):
+    """DB / LDB / PDB / EDB ... kind of a schedule item (panel name, then
+    schedule name, then template name) - None for templates, other boards
+    and kinds not in kinds (None = all kinds)."""
     if item.is_template:
         return None
     view = item.element
@@ -2363,9 +2366,9 @@ def els_item_kind(item, emergency=True):
     except Exception:
         pass
     for name in names:
-        kind = els_kind(name, emergency)
+        kind = els_kind(name)
         if kind:
-            return kind
+            return kind if kinds is None or kind in kinds else None
         if name and re.search(r"(^|[^A-Z])(E?S?M)DB", name.upper()):
             return None            # MDB / SMDB / ESMDB board
     return None
@@ -2394,7 +2397,7 @@ def els_circuit_type(system):
 
 
 def els_param_names(items):
-    """Writable parameter names of a circuit of the first DB / LDB panel -
+    """Writable parameter names of a circuit of the first DB / LDB / PDB / EDB panel -
     likely ELS / RCD ones first."""
     for item in items:
         if not getattr(item, "els", None):
@@ -2782,20 +2785,22 @@ def els_problem(s):
         return u"Type the circuit parameter name (e.g. ELS Rating)."
     if not (s.els_value or u"").strip():
         return u"Type the value (e.g. 30 mA)."
+    if not s.els_kinds:
+        return u"Tick at least one board type (DB, LDB, PDB, EDB ...)."
     return None
 
 
 def apply_els(targets, s):
     """Write the ELS value for real: one transaction. -> schedules done"""
     results = []
-    transaction = DB.Transaction(doc, u"ELS rating {} - DB / LDB".format(
+    transaction = DB.Transaction(doc, u"ELS rating {} - DB / LDB / PDB / EDB".format(
         s.els_value))
     transaction.Start()
     try:
-        boards = [i for i in targets if els_item_kind(i, s.els_emergency)]
+        boards = [i for i in targets if els_item_kind(i, s.els_kinds)]
         notes = els_prepare(boards, s)
         for item in targets:
-            kind = els_item_kind(item, s.els_emergency)
+            kind = els_item_kind(item, s.els_kinds)
             if not kind:
                 results.append((item.display, u"-", u"skipped - not a DB / "
                                 u"LDB panel"))
@@ -2828,18 +2833,24 @@ def run_els_menu():
         return
     s.els_value = forms.ask_for_string(
         default=config.get_option("els_value", ELS_VALUE),
-        prompt=u"Value for every circuit of the chosen DB / LDB panels:",
+        prompt=u"Value for every circuit of the chosen DB / LDB / PDB / EDB panels:",
         title=TITLE)
     if not s.els_value:
         return
-    items = [i for i in all_items() if els_item_kind(i, s.els_emergency)]
+    kinds = forms.SelectFromList.show(
+        [ELS_KIND_NAMES[k] for k in ELS_KINDS], multiselect=True,
+        button_name=u"Next", title=u"Which boards?")
+    if not kinds:
+        return
+    s.els_kinds = [k for k in ELS_KINDS if ELS_KIND_NAMES[k] in kinds]
+    items = [i for i in all_items() if els_item_kind(i, s.els_kinds)]
     if not items:
-        forms.alert(u"No DB / LDB panel schedules found (by panel name).",
+        forms.alert(u"No DB / LDB / PDB / EDB panel schedules found (by panel name).",
                     title=TITLE)
         return
     chosen = forms.SelectFromList.show(
         [i.display for i in items], multiselect=True, button_name=u"Apply",
-        title=u"DB / LDB schedules - {} in {}".format(s.els_value,
+        title=u"DB / LDB / PDB / EDB schedules - {} in {}".format(s.els_value,
                                                     s.els_param))
     if not chosen:
         return
@@ -3397,7 +3408,7 @@ MODE_NOTES = {
              u"e.g. footer totals labels in different sizes.",
     u"fit": u"Labels that wrap or run over the cell lines get a wider cell, "
             u"else slightly smaller text or a taller row.",
-    u"els": u"DB / LDB panels only (by panel name - MDB / SMDB / ESMDB are "
+    u"els": u"DB / LDB / PDB / EDB panels only (by panel name - MDB / SMDB / ESMDB are "
             u"never changed): writes the value into the circuit parameter "
             u"of every circuit, so the whole ELS RATING column shows it. "
             u"Changes circuit data, not the template look."}
@@ -3544,7 +3555,7 @@ CF_XAML = u"""
                 <RadioButton x:Name="mode_fit" GroupName="mode" Checked="mode_changed"
                              Content="Fit text only (labels that wrap)"/>
                 <RadioButton x:Name="mode_els" GroupName="mode" Checked="mode_changed"
-                             Content="ELS rating for DB / LDB circuits (e.g. 30 mA every row)"/>
+                             Content="ELS rating for DB / LDB / PDB / EDB circuits (e.g. 30 mA every row)"/>
                 <TextBlock x:Name="mode_note" Style="{StaticResource Note}" Margin="0,6,0,0"/>
               </StackPanel>
             </StackPanel>
@@ -3605,7 +3616,7 @@ CF_XAML = u"""
               </StackPanel></Border>
               <StackPanel Margin="12,8">
                 <StackPanel x:Name="els_panel" Margin="0,0,0,8">
-                  <TextBlock Text="ELS rating - DB / LDB only" FontWeight="SemiBold" Foreground="#1F3864"/>
+                  <TextBlock Text="ELS rating - DB / LDB / PDB / EDB only" FontWeight="SemiBold" Foreground="#1F3864"/>
                   <Grid Margin="0,4,0,0">
                     <Grid.ColumnDefinitions>
                       <ColumnDefinition Width="120"/>
@@ -3631,7 +3642,8 @@ CF_XAML = u"""
                             Content="Add a spare in empty rows (so every row shows the value)"/>
                   <CheckBox x:Name="els_spaces" Content="Spaces too" Click="option_changed"/>
                   <CheckBox x:Name="els_overwrite" Content="Overwrite values already there (untick = only empty ones)" Click="option_changed"/>
-                  <CheckBox x:Name="els_emergency" Content="Emergency boards EDB / ELDB count as DB / LDB" Click="els_kind_changed"/>
+                  <TextBlock Text="Boards (by panel name):" Margin="0,6,0,0" FontWeight="SemiBold" Foreground="#1F3864"/>
+                  <WrapPanel x:Name="els_kinds_panel"/>
                   <TextBlock Style="{StaticResource Note}"
                              Text="Text parameter gets the text as typed. Electrical Current parameter gets 0.03 A for 30 mA - set the column format to mA in the template."/>
                 </StackPanel>
@@ -3701,7 +3713,7 @@ class Settings(object):
         self.els_spaces = False
         self.els_fill = False
         self.els_overwrite = True
-        self.els_emergency = True
+        self.els_kinds = list(ELS_KINDS)
         self.els_bind = True
         self.els_link = True
 
@@ -4006,8 +4018,24 @@ class CopyFormatWindow(forms.WPFWindow):
         self.els_fill.IsChecked = bool(cfg.get_option("els_fill", False))
         self.els_overwrite.IsChecked = bool(cfg.get_option("els_overwrite",
                                                            True))
-        self.els_emergency.IsChecked = bool(cfg.get_option("els_emergency",
-                                                           True))
+        chosen = cfg.get_option("els_kinds", u",".join(ELS_KINDS)).split(u",")
+        counts = {}
+        for item in self.items:
+            kind = els_item_kind(item)
+            if kind:
+                counts[kind] = counts.get(kind, 0) + 1
+        self.els_kind_checks = []
+        from System.Windows.Controls import CheckBox
+        from System.Windows import Thickness
+        for kind in ELS_KINDS:
+            check = CheckBox()
+            check.Content = u"{}  ({})".format(ELS_KIND_NAMES[kind],
+                                              counts.get(kind, 0))
+            check.Margin = Thickness(0, 3, 14, 3)
+            check.IsChecked = kind in chosen
+            check.Click += self.els_kind_changed
+            self.els_kind_checks.append((check, kind))
+            self.els_kinds_panel.Children.Add(check)
         self.els_bind.IsChecked = bool(cfg.get_option("els_bind", True))
         self.els_link.IsChecked = bool(cfg.get_option("els_link", True))
         self.mark_els()
@@ -4064,16 +4092,20 @@ class CopyFormatWindow(forms.WPFWindow):
         s.els_spaces = bool(self.els_spaces.IsChecked)
         s.els_fill = bool(self.els_fill.IsChecked)
         s.els_overwrite = bool(self.els_overwrite.IsChecked)
-        s.els_emergency = bool(self.els_emergency.IsChecked)
+        s.els_kinds = self.els_kinds()
         s.els_bind = bool(self.els_bind.IsChecked)
         s.els_link = bool(self.els_link.IsChecked)
         return s
 
+    def els_kinds(self):
+        return [kind for check, kind in self.els_kind_checks
+                if check.IsChecked]
+
     def mark_els(self):
-        """Note on each schedule item whether it is a DB / LDB board."""
-        emergency = bool(self.els_emergency.IsChecked)
+        """Note on each schedule item whether it is a DB / LDB / PDB / EDB board."""
+        kinds = self.els_kinds()
         for check, item in self.target_checks:
-            item.els = els_item_kind(item, emergency)
+            item.els = els_item_kind(item, kinds)
             if not item.is_template:
                 check.Content = item.display + (
                     u"   [{}]".format(item.els) if item.els else u"")
@@ -4293,7 +4325,7 @@ class CopyFormatWindow(forms.WPFWindow):
     def show_els_after(self, item, s):
         if not item.els:
             self.preview_host.Content = message_block(
-                u"Not a DB / LDB panel - it is not changed.")
+                u"Not a DB / LDB / PDB / EDB panel - it is not changed.")
             return
         view = item.element
         transaction = DB.Transaction(doc, u"ELS rating preview")
@@ -4317,7 +4349,7 @@ class CopyFormatWindow(forms.WPFWindow):
         if s.mode in (u"copy", u"rows") and s.source is not None:
             targets = [t for t in targets if t is not s.source]
         if not trouble and not targets:
-            trouble = u"Tick the DB / LDB schedules to change." \
+            trouble = u"Tick the DB / LDB / PDB / EDB schedules to change." \
                 if s.mode == u"els" else u"Tick the templates to change."
         if trouble:
             forms.alert(trouble, title=TITLE)
@@ -4357,7 +4389,7 @@ class CopyFormatWindow(forms.WPFWindow):
             cfg.els_param, cfg.els_value = s.els_param, s.els_value
             cfg.els_spares, cfg.els_spaces = s.els_spares, s.els_spaces
             cfg.els_fill, cfg.els_overwrite = s.els_fill, s.els_overwrite
-            cfg.els_emergency = s.els_emergency
+            cfg.els_kinds = u",".join(s.els_kinds)
             cfg.els_bind, cfg.els_link = s.els_bind, s.els_link
         script.save_config()
 
