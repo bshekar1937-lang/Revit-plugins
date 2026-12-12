@@ -246,6 +246,7 @@ DEFAULT_SETTINGS = {
     "skip_nested": "1",
     "clear_halftone": "1",
     "hide_unneeded": "1",
+    "switch_all": "1",
     "containment_keyword": "BMS",
     "clear_tags": "0",
     "preview": "0",
@@ -932,6 +933,9 @@ FORM_XAML = """
                 <TextBox Grid.Column="3" x:Name="tbIgnore"
                          ToolTip="e.g. WORKING, COORD, OLD"/>
               </Grid>
+              <CheckBox x:Name="cbSwitchAll"
+                        Content="Also switch every other 'By linked view' link to By host view"
+                        ToolTip="After the tags are copied, any loaded link still drawn By linked view (also links not ticked above, e.g. an electrical or ELV file) is set to By host view - its equipment stays visible, its tags and other elements go. Links set to Custom (architecture underlay...) are not touched."/>
               <CheckBox x:Name="cbHideUnneeded" FontWeight="SemiBold"
                         Content="Turn off everything except the ticked equipment"
                         ToolTip="Switches off fixtures, lighting, devices, wires, conduits, cable trays, pipes, ducts, fittings, accessories, sprinklers... in the BMS view / BMS-only template. Categories your own model shows in the view (e.g. your BMS cable trays) stay on. Walls, doors and other architecture stay."/>
@@ -1144,6 +1148,7 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbSkipNested.IsChecked = settings["skip_nested"] == "1"
         self.cbClearHalftone.IsChecked = settings["clear_halftone"] == "1"
         self.cbHideUnneeded.IsChecked = settings["hide_unneeded"] == "1"
+        self.cbSwitchAll.IsChecked = settings["switch_all"] == "1"
         self.tbContainment.Text = settings["containment_keyword"]
         self.cbClearTags.IsChecked = settings["clear_tags"] == "1"
         self.cbPreview.IsChecked = settings["preview"] == "1"
@@ -1490,6 +1495,7 @@ class LinkedViewsForm(forms.WPFWindow):
             "skip_nested": bool(self.cbSkipNested.IsChecked),
             "clear_halftone": bool(self.cbClearHalftone.IsChecked),
             "hide_unneeded": bool(self.cbHideUnneeded.IsChecked),
+            "switch_all": bool(self.cbSwitchAll.IsChecked),
             "containment_keyword": self.tbContainment.Text.strip().upper(),
             "clear_tags": bool(self.cbClearTags.IsChecked),
             "preview": bool(self.cbPreview.IsChecked),
@@ -1516,6 +1522,7 @@ class LinkedViewsForm(forms.WPFWindow):
                 "skip_nested": "1" if self.cbSkipNested.IsChecked else "0",
                 "containment_keyword": self.tbContainment.Text.strip(),
                 "clear_tags": "1" if self.cbClearTags.IsChecked else "0",
+                "switch_all": "1" if self.cbSwitchAll.IsChecked else "0",
                 "hide_unneeded":
                     "1" if self.cbHideUnneeded.IsChecked else "0",
                 "clear_halftone":
@@ -1822,10 +1829,12 @@ def hide_unneeded_categories(view, values, done_holders, report):
     keep = set()
     for link, _ in values["links"]:
         keep.update(link.tag_categories)
+    keep.update([ME, EE, PE])     # equipment always stays visible
     keep_ids = set()
-    for category, _ in values["categories"]:
-        if category.label in keep:
-            keep_ids.add(element_id_value(DB.ElementId(category.element_bic)))
+    for label, element_name_, _ in CATEGORY_SPECS:
+        built_in = bic(element_name_)
+        if label in keep and built_in is not None:
+            keep_ids.add(element_id_value(DB.ElementId(built_in)))
 
     holder = view
     views = [view]
@@ -1926,7 +1935,19 @@ def switch_links_to_host_view(view, values, done_holders, report):
     done_holders.add(key)
     where = "template '{}'".format(element_name(holder)) \
         if holder.IsTemplate else "view"
-    for link, _ in values["links"]:
+    links = [link for link, _ in values["links"]]
+    if values["switch_all"]:
+        # every other loaded link still drawn 'By linked view' (e.g. an
+        # electrical / ELV file not ticked or not recognised) is switched
+        # too. 'Custom' links (architecture underlay...) are left alone.
+        ticked = set(element_id_value(l.instance.Id) for l in links)
+        for link in values["all_links"]:
+            if element_id_value(link.instance.Id) in ticked:
+                continue
+            if any(link_state(holder, i) == "By linked view"
+                   for i in link_ids(link)):
+                links.append(link)
+    for link in links:
         states = []
         for link_id in link_ids(link):
             try:
