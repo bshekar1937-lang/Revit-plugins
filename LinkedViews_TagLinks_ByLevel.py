@@ -58,6 +58,17 @@ __doc__ = (
 #                       template keep their current link display (it only
 #                       becomes editable per view), so this is allowed on
 #                       shared templates and reported.
+#   LINKS & EQUIPMENT - only links LOADED in this model are offered. Each
+#      link's discipline is read from its file name (changeable per link)
+#      and only that discipline's EQUIPMENT is tagged:
+#         Mechanical       -> Mechanical Equipment
+#         Electrical       -> Electrical Equipment
+#         Fire alarm       -> Electrical Equipment (FA panels; tick Fire
+#                             Alarm Devices if panels are modelled so)
+#         Fire protection  -> Mechanical + Plumbing Equipment (pumps, tanks)
+#         Drainage         -> Plumbing + Mechanical Equipment
+#         Other            -> not used (architecture, structure, ...)
+#      Fixtures, devices, pipes, ducts etc. are never tagged.
 #   2. TAGS - for the elements of the ticked categories that are visible in
 #      the view from the ticked links (elements already tagged in the view
 #      and nested sub-components are skipped):
@@ -116,7 +127,7 @@ from System.Windows import (
 )
 from System.Windows.Controls import (
     Border, CheckBox, ColumnDefinition, ComboBox, Grid, StackPanel,
-    TextBlock, TextBox
+    TextBlock, TextBox, WrapPanel
 )
 from System.Windows.Input import Cursors
 from System.Windows.Media import BrushConverter
@@ -135,41 +146,60 @@ TITLE = "Linked Views & Tags by Level"
 PLAN_TYPES = (DB.ViewType.FloorPlan, DB.ViewType.CeilingPlan,
               DB.ViewType.EngineeringPlan)
 
-# (label, element category, tag category, ticked by default)
-# Categories that do not exist in the running Revit version are left out.
+# EQUIPMENT ONLY - (label, element category, tag category). Fixtures,
+# devices, pipes, ducts... are deliberately not offered. Categories that do
+# not exist in the running Revit version are left out.
+ME, EE, PE, FAD = ("Mechanical Equipment", "Electrical Equipment",
+                   "Plumbing Equipment", "Fire Alarm Devices")
 CATEGORY_SPECS = [
-    ("Mechanical Equipment", "OST_MechanicalEquipment",
-     "OST_MechanicalEquipmentTags", True),
-    ("Mechanical Control Devices", "OST_MechanicalControlDevices",
-     "OST_MechanicalControlDeviceTags", False),
-    ("Air Terminals", "OST_DuctTerminal", "OST_DuctTerminalTags", False),
-    ("Duct Accessories (dampers)", "OST_DuctAccessory",
-     "OST_DuctAccessoryTags", False),
-    ("Plumbing Equipment (pumps, tanks)", "OST_PlumbingEquipment",
-     "OST_PlumbingEquipmentTags", True),
-    ("Plumbing Fixtures", "OST_PlumbingFixtures",
-     "OST_PlumbingFixtureTags", True),
-    ("Pipe Accessories (valves, meters)", "OST_PipeAccessory",
-     "OST_PipeAccessoryTags", False),
-    ("Sprinklers", "OST_Sprinklers", "OST_SprinklerTags", False),
-    ("Electrical Equipment", "OST_ElectricalEquipment",
-     "OST_ElectricalEquipmentTags", True),
-    ("Electrical Fixtures", "OST_ElectricalFixtures",
-     "OST_ElectricalFixtureTags", False),
-    ("Lighting Fixtures", "OST_LightingFixtures",
-     "OST_LightingFixtureTags", False),
-    ("Fire Alarm Devices", "OST_FireAlarmDevices",
-     "OST_FireAlarmDeviceTags", False),
-    ("Data Devices", "OST_DataDevices", "OST_DataDeviceTags", False),
-    ("Communication Devices", "OST_CommunicationDevices",
-     "OST_CommunicationDeviceTags", False),
-    ("Security Devices", "OST_SecurityDevices",
-     "OST_SecurityDeviceTags", False),
-    ("Ducts", "OST_DuctCurves", "OST_DuctTags", False),
-    ("Pipes", "OST_PipeCurves", "OST_PipeTags", False),
-    ("Cable Trays", "OST_CableTray", "OST_CableTrayTags", False),
-    ("Conduits", "OST_Conduit", "OST_ConduitTags", False),
+    (ME, "OST_MechanicalEquipment", "OST_MechanicalEquipmentTags"),
+    (EE, "OST_ElectricalEquipment", "OST_ElectricalEquipmentTags"),
+    (PE, "OST_PlumbingEquipment", "OST_PlumbingEquipmentTags"),
+    (FAD, "OST_FireAlarmDevices", "OST_FireAlarmDeviceTags"),
 ]
+
+# Link disciplines, detected from the link file name. Each takes only its
+# own equipment by default; the categories can be changed per link.
+#   (key, label, phrases in the name, short codes as separate words,
+#    default categories)
+DISCIPLINES = [
+    ("fa", "Fire alarm", ["FIRE ALARM", "FIREALARM", "FIRE-ALARM"],
+     ["FA", "FAS", "FD"], [EE]),
+    ("fp", "Fire protection",
+     ["FIRE PROTECTION", "FIREPROTECTION", "FIRE FIGHTING",
+      "FIREFIGHTING", "SPRINKLER", "FIRE SUPPRESSION"],
+     ["FP", "FF", "FPS", "SPK"], [ME, PE]),
+    ("dr", "Drainage / plumbing",
+     ["DRAINAGE", "PLUMBING", "SANITARY", "WATER SUPPLY", "STORM",
+      "SOIL", "WASTE"],
+     ["DR", "PL", "PLU", "PHE", "PH", "WS", "SD", "SW"], [PE, ME]),
+    ("mech", "Mechanical", ["MECHANICAL", "MECH", "HVAC"],
+     ["M", "ME", "AC", "MEC"], [ME]),
+    ("elec", "Electrical", ["ELECTRICAL", "ELEC", "POWER", "LIGHTING"],
+     ["E", "EL", "ELE", "LV"], [EE]),
+    ("other", "Other - not used", [], [], []),
+]
+DISCIPLINE_KEYS = [d[0] for d in DISCIPLINES]
+
+
+def detect_discipline(link_name):
+    """-> discipline key from the link file name ('other' if unknown)."""
+    text = link_name.upper()
+    words = set(w for w in "".join(
+        ch if ch.isalnum() else " " for ch in text).split())
+    for key, _, phrases, codes, _ in DISCIPLINES:
+        if any(phrase in text for phrase in phrases) or \
+                any(code in words for code in codes):
+            return key
+    return "other"
+
+
+def discipline_defaults(key):
+    for d_key, _, _, _, defaults in DISCIPLINES:
+        if d_key == key:
+            return list(defaults)
+    return []
+
 
 DEFAULT_SETTINGS = {
     "scope_words": "BMS",
@@ -190,8 +220,7 @@ DEFAULT_SETTINGS = {
     "tag_mode": "copy",
     "tag_rest": "1",
     "load_tag_types": "1",
-    "link_keywords": "",        # "<link name>=kw1,kw2|<link name>=kw..."
-    "categories": "",           # "label|label|..." ticked last time
+    "link_config": "",          # "<link>=discipline~cat;cat~keywords|..."
     "tag_types": "",            # "label=tag name|..." chosen last time
 }
 
@@ -370,6 +399,7 @@ class LinkInfo(object):
         self.instance = instance
         self.link_doc = instance.GetLinkDocument()
         self.transform = instance.GetTotalTransform()
+        self.tag_categories = set()     # equipment labels chosen per link
         link_type = doc.GetElement(instance.GetTypeId())
         self.name = element_name(link_type) if link_type else instance.Name
         # Instance name shows "file.rvt : location" - keep it readable.
@@ -506,12 +536,12 @@ def collect_plan_views():
 
 def collect_categories():
     result = []
-    for label, element_name_, tag_name, default_on in CATEGORY_SPECS:
+    for label, element_name_, tag_name in CATEGORY_SPECS:
         element_bic = bic(element_name_)
         if element_bic is None or not category_exists(element_bic):
             continue
         tag_bic = bic(tag_name)
-        result.append(CategoryInfo(label, element_bic, tag_bic, default_on))
+        result.append(CategoryInfo(label, element_bic, tag_bic, False))
     return result
 
 
@@ -741,8 +771,8 @@ FORM_XAML = """
     <!-- 2 + 3. VIEWS / LINKS -->
     <Grid Grid.Row="1" Grid.Column="1">
       <Grid.RowDefinitions>
-        <RowDefinition Height="3*"/>
         <RowDefinition Height="2*"/>
+        <RowDefinition Height="3*"/>
       </Grid.RowDefinitions>
       <Border Grid.Row="0" Style="{StaticResource Card}">
         <DockPanel>
@@ -788,10 +818,11 @@ FORM_XAML = """
             <Border Style="{StaticResource Badge}">
               <TextBlock Style="{StaticResource BadgeText}" Text="3"/>
             </Border>
-            <TextBlock Style="{StaticResource CardTitle}" Text="Links"/>
+            <TextBlock Style="{StaticResource CardTitle}"
+                       Text="Loaded links  /  equipment to tag"/>
           </StackPanel>
           <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}"
-                     Text="Optional: words the linked plan's name must contain (e.g. MECH, HVAC). Empty = the plan of the same level with the shortest name."/>
+                     Text="Only links loaded in this model are listed. The discipline is read from the file name and picks that link's own equipment: Mechanical - Mechanical Equip.; Electrical / Fire alarm - Electrical Equip.; Fire protection and Drainage - Plumbing + Mechanical Equip. Change it if a name is not recognised. 'Other' links (architecture, structure...) are not used."/>
           <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="spLinks"/>
           </ScrollViewer>
@@ -802,8 +833,8 @@ FORM_XAML = """
     <!-- 4 + 5. CATEGORIES / OPTIONS -->
     <Grid Grid.Row="1" Grid.Column="2">
       <Grid.RowDefinitions>
-        <RowDefinition Height="2*"/>
-        <RowDefinition Height="3*"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
       </Grid.RowDefinitions>
       <Border Grid.Row="0" Style="{StaticResource Card}">
         <DockPanel>
@@ -813,7 +844,7 @@ FORM_XAML = """
               <TextBlock Style="{StaticResource BadgeText}" Text="4"/>
             </Border>
             <TextBlock Style="{StaticResource CardTitle}"
-                       Text="Equipment to tag  /  tag type"/>
+                       Text="Tag type per equipment category"/>
           </StackPanel>
           <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="spCategories"/>
@@ -985,74 +1016,53 @@ class LinkedViewsForm(forms.WPFWindow):
             self.view_boxes.append(box)
             self.spViews.Children.Add(box)
 
-        # --- links --------------------------------------------------------
-        keywords = decode_pairs(settings["link_keywords"])
+        # --- links: one card per LOADED link ------------------------------
+        stored = decode_pairs(settings["link_config"])
         self.link_rows = []
         for link in links:
-            row = Grid()
-            row.Margin = Thickness(0, 2, 0, 2)
-            col_a = ColumnDefinition()
-            col_a.Width = GridLength(1, GridUnitType.Star)
-            col_b = ColumnDefinition()
-            col_b.Width = GridLength(140)
-            row.ColumnDefinitions.Add(col_a)
-            row.ColumnDefinitions.Add(col_b)
-            box = CheckBox()
-            box.Content = link.label
-            box.IsChecked = True
-            box.VerticalAlignment = VerticalAlignment.Center
-            text = TextBox()
-            text.Text = keywords.get(link.name, "")
-            text.ToolTip = "Linked view name contains (comma separated)"
-            Grid.SetColumn(text, 1)
-            row.Children.Add(box)
-            row.Children.Add(text)
-            self.spLinks.Children.Add(row)
-            self.link_rows.append((link, box, text))
+            self.link_rows.append(self.make_link_card(
+                link, stored.get(link.name)))
         if not links:
             note = TextBlock()
             note.Text = "No loaded Revit links in this model."
             self.spLinks.Children.Add(note)
 
-        # --- categories ---------------------------------------------------
-        ticked = set(c for c in settings["categories"].split("|") if c)
+        # --- categories: tag type per equipment category -----------------
         chosen_tags = decode_pairs(settings["tag_types"])
         self.category_rows = []
         for category in categories:
             row = Grid()
-            row.Margin = Thickness(0, 2, 0, 2)
+            row.Margin = Thickness(0, 3, 0, 3)
             col_a = ColumnDefinition()
-            col_a.Width = GridLength(190)
+            col_a.Width = GridLength(150)
             col_b = ColumnDefinition()
             col_b.Width = GridLength(1, GridUnitType.Star)
             row.ColumnDefinitions.Add(col_a)
             row.ColumnDefinitions.Add(col_b)
-            box = CheckBox()
-            box.Content = category.label
-            box.VerticalAlignment = VerticalAlignment.Center
+            label = TextBlock()
+            label.Text = category.label
+            label.VerticalAlignment = VerticalAlignment.Center
+            label.FontWeight = FontWeights.SemiBold
+            label.Foreground = brush("#334155")
             combo = ComboBox()
             Grid.SetColumn(combo, 1)
             if category.tag_types:
-                for label, _ in category.tag_types:
-                    combo.Items.Add(label)
+                for tag_label, _ in category.tag_types:
+                    combo.Items.Add(tag_label)
                 index = category.default_index
                 wanted = chosen_tags.get(category.label)
-                for i, (label, _) in enumerate(category.tag_types):
-                    if label == wanted:
+                for i, (tag_label, _) in enumerate(category.tag_types):
+                    if tag_label == wanted:
                         index = i
                 combo.SelectedIndex = index
-                box.IsChecked = (category.label in ticked) if ticked \
-                    else category.default_on
             else:
-                combo.Items.Add("(none loaded - copy mode only)")
+                combo.Items.Add("(none loaded - copied from the link)")
                 combo.SelectedIndex = 0
                 combo.IsEnabled = False
-                box.IsChecked = (category.label in ticked) if ticked \
-                    else category.default_on
-            row.Children.Add(box)
+            row.Children.Add(label)
             row.Children.Add(combo)
             self.spCategories.Children.Add(row)
-            self.category_rows.append((category, box, combo))
+            self.category_rows.append((category, combo))
 
         # --- options ------------------------------------------------------
         self.cbDoLinks.IsChecked = settings["do_links"] == "1"
@@ -1100,6 +1110,108 @@ class LinkedViewsForm(forms.WPFWindow):
         self.refresh_views(None, None)
 
     # ----------------------------------------------------------------------
+    def make_link_card(self, link, stored):
+        """Card: [x] link name  [discipline v]
+                 [x] Mechanical Equip. [x] Electrical Equip. ...
+                 Linked plan name contains [.......]"""
+        discipline, cats, keywords = None, None, ""
+        if stored:
+            parts = stored.split("~")
+            if parts and parts[0] in DISCIPLINE_KEYS:
+                discipline = parts[0]
+            if len(parts) > 1:
+                cats = [c for c in parts[1].split(";") if c]
+            if len(parts) > 2:
+                keywords = parts[2]
+        if discipline is None:
+            discipline = detect_discipline(link.name)
+        if cats is None:
+            cats = discipline_defaults(discipline)
+
+        card = Border()
+        card.CornerRadius = CornerRadius(8)
+        card.BorderThickness = Thickness(1)
+        card.BorderBrush = brush("#E2E8F0")
+        card.Background = brush("#F8FAFC")
+        card.Padding = Thickness(10, 8, 10, 8)
+        card.Margin = Thickness(0, 0, 0, 6)
+        panel = StackPanel()
+        top = Grid()
+        for width in (GridLength(1, GridUnitType.Star), GridLength(150)):
+            column = ColumnDefinition()
+            column.Width = width
+            top.ColumnDefinitions.Add(column)
+        box = CheckBox()
+        box.Content = link.label
+        box.FontWeight = FontWeights.SemiBold
+        box.VerticalAlignment = VerticalAlignment.Center
+        combo = ComboBox()
+        combo.Height = 26
+        for _, label, _, _, _ in DISCIPLINES:
+            combo.Items.Add(label)
+        combo.SelectedIndex = DISCIPLINE_KEYS.index(discipline)
+        Grid.SetColumn(combo, 1)
+        top.Children.Add(box)
+        top.Children.Add(combo)
+        panel.Children.Add(top)
+
+        chips = WrapPanel()
+        chips.Margin = Thickness(22, 4, 0, 2)
+        chip_boxes = {}
+        for category in self.categories:
+            chip = CheckBox()
+            chip.Content = category.label.replace(" Equipment", " Equip.")
+            chip.Margin = Thickness(0, 2, 12, 2)
+            chip.IsChecked = category.label in cats
+            chips.Children.Add(chip)
+            chip_boxes[category.label] = chip
+        panel.Children.Add(chips)
+
+        line = Grid()
+        line.Margin = Thickness(22, 2, 0, 0)
+        for width in (GridLength.Auto, GridLength(1, GridUnitType.Star)):
+            column = ColumnDefinition()
+            column.Width = width
+            line.ColumnDefinitions.Add(column)
+        hint = TextBlock()
+        hint.Text = "Linked plan name contains  "
+        hint.FontSize = 11
+        hint.Foreground = brush("#64748B")
+        hint.VerticalAlignment = VerticalAlignment.Center
+        text = TextBox()
+        text.Height = 26
+        text.Text = keywords
+        text.ToolTip = "Optional, comma separated, e.g. MECH, HVAC"
+        Grid.SetColumn(text, 1)
+        line.Children.Add(hint)
+        line.Children.Add(text)
+        panel.Children.Add(line)
+        card.Child = panel
+
+        row = {"link": link, "box": box, "combo": combo, "chips": chip_boxes,
+               "text": text, "card": card}
+
+        def restyle():
+            on = bool(box.IsChecked)
+            card.Background = brush("#EFF6FF" if on else "#F8FAFC")
+            card.BorderBrush = brush("#2563EB" if on else "#E2E8F0")
+            card.Opacity = 1.0 if on else 0.6
+
+        def on_discipline(sender, args):
+            key = DISCIPLINE_KEYS[combo.SelectedIndex]
+            defaults = discipline_defaults(key)
+            for label, chip in chip_boxes.items():
+                chip.IsChecked = label in defaults
+            box.IsChecked = key != "other"
+            restyle()
+
+        box.IsChecked = discipline != "other" and bool(cats)
+        combo.SelectionChanged += on_discipline
+        box.Click += lambda s, e: restyle()
+        restyle()
+        self.spLinks.Children.Add(card)
+        return row
+
     def make_level_card(self, level, key):
         card = Border()
         card.CornerRadius = CornerRadius(8)
@@ -1236,8 +1348,15 @@ class LinkedViewsForm(forms.WPFWindow):
                  if b.IsChecked and in_scope(b.Tag, scope)]
         if not views:
             raise ValueError("Tick at least one plan view (step 2).")
-        links = [(link, split_words(text.Text))
-                 for link, box, text in self.link_rows if box.IsChecked]
+        links = []
+        for row in self.link_rows:
+            if not row["box"].IsChecked:
+                continue
+            link = row["link"]
+            link.tag_categories = set(
+                label for label, chip in row["chips"].items()
+                if chip.IsChecked)
+            links.append((link, split_words(row["text"].Text)))
         if not links:
             raise ValueError("Tick at least one link (step 3).")
         do_links = bool(self.cbDoLinks.IsChecked)
@@ -1246,8 +1365,11 @@ class LinkedViewsForm(forms.WPFWindow):
             raise ValueError("Tick 'Set links' and / or 'Tag linked "
                              "elements' in the options.")
         categories = []
-        for category, box, combo in self.category_rows:
-            if not box.IsChecked:
+        wanted = set()
+        for link, _ in links:
+            wanted.update(link.tag_categories)
+        for category, combo in self.category_rows:
+            if category.label not in wanted:
                 continue
             symbol = None
             if category.tag_types and combo.SelectedIndex >= 0:
@@ -1255,7 +1377,8 @@ class LinkedViewsForm(forms.WPFWindow):
             categories.append((category, symbol))
         tag_mode = str(self.cbTagMode.SelectedItem.Tag)
         if do_tags and not categories:
-            raise ValueError("Tick at least one category to tag (step 4).")
+            raise ValueError("Tick at least one equipment category on a "
+                             "link (step 3).")
         if do_tags and tag_mode == "centre" and \
                 not [c for c, s in categories if s is not None]:
             raise ValueError("No tag family is loaded for the ticked "
@@ -1311,15 +1434,16 @@ class LinkedViewsForm(forms.WPFWindow):
                 "tag_rest": "1" if self.cbTagRest.IsChecked else "0",
                 "load_tag_types":
                     "1" if self.cbLoadTagTypes.IsChecked else "0",
-                "link_keywords": encode_pairs(dict(
-                    (link.name, text.Text.strip())
-                    for link, _, text in self.link_rows)),
-                "categories": "|".join(
-                    c.label for c, box, _ in self.category_rows
-                    if box.IsChecked),
+                "link_config": encode_pairs(dict(
+                    (row["link"].name, "{}~{}~{}".format(
+                        DISCIPLINE_KEYS[row["combo"].SelectedIndex],
+                        ";".join(label for label, chip in
+                                 row["chips"].items() if chip.IsChecked),
+                        row["text"].Text.strip().replace("~", " ")))
+                    for row in self.link_rows)),
                 "tag_types": encode_pairs(dict(
                     (c.label, str(combo.SelectedItem))
-                    for c, _, combo in self.category_rows
+                    for c, combo in self.category_rows
                     if c.tag_types and combo.SelectedIndex >= 0)),
             },
         }
@@ -1697,6 +1821,8 @@ def tag_view(view, values, report, tag_map):
                 row[4] = message
 
         for category, tag_symbol in values["categories"]:
+            if category.label not in link.tag_categories:
+                continue       # only this link's own equipment
             try:
                 elements = DB.FilteredElementCollector(
                     doc, view.Id, link.instance.Id) \
@@ -2320,7 +2446,8 @@ def grey_reasons(view, link, values):
         if uses_linked_view(settings):
             linked_view = link.link_doc.GetElement(settings.LinkedViewId)
 
-    categories = [c for c, _ in values["categories"]]
+    categories = [c for c, _ in values["categories"]
+                  if c.label in link.tag_categories]
     if linked_view is None or mode == DB.LinkVisibility.Custom:
         # By host view / Custom: model categories follow the HOST view.
         for category in categories:
