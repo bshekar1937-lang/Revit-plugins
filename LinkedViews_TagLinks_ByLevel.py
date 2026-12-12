@@ -72,6 +72,15 @@ __doc__ = (
 #         Drainage         -> Plumbing + Mechanical Equipment
 #         Other            -> not used (architecture, structure, ...)
 #      Fixtures, devices, pipes, ducts etc. are never tagged.
+#   1b. TURN OFF UNNEEDED (option, default on) - with 'By host view' the
+#      links follow the BMS view's categories, so every MEP category except
+#      the ticked equipment (fixtures, lighting, devices, wires, conduits,
+#      cable trays, pipes, ducts, fittings, accessories, sprinklers...) is
+#      switched off in the BMS view or its BMS-only template. Categories
+#      this model itself shows in the view (your BMS cable trays, DDC
+#      panels...) stay on. Architecture / structure is never touched. A
+#      template shared with non-BMS views only gets 'V/G Overrides Model'
+#      unchecked (those views keep their look); the BMS views are changed.
 #   2. TAGS - for the elements of the ticked categories that are visible in
 #      the view from the ticked links (elements already tagged in the view
 #      and nested sub-components are skipped):
@@ -219,6 +228,7 @@ DEFAULT_SETTINGS = {
     "offset_y": "0",
     "skip_nested": "1",
     "clear_halftone": "1",
+    "hide_unneeded": "1",
     "preview": "0",
     "tag_mode": "copy",
     "tag_rest": "1",
@@ -903,6 +913,9 @@ FORM_XAML = """
                 <TextBox Grid.Column="3" x:Name="tbIgnore"
                          ToolTip="e.g. WORKING, COORD, OLD"/>
               </Grid>
+              <CheckBox x:Name="cbHideUnneeded" FontWeight="SemiBold"
+                        Content="Turn off everything except the ticked equipment"
+                        ToolTip="Switches off fixtures, lighting, devices, wires, conduits, cable trays, pipes, ducts, fittings, accessories, sprinklers... in the BMS view / BMS-only template. Categories your own model shows in the view (e.g. your BMS cable trays) stay on. Walls, doors and other architecture stay."/>
               <CheckBox x:Name="cbClearHalftone"
                         Content="Remove link halftone (grey equipment)"/>
 
@@ -1077,6 +1090,7 @@ class LinkedViewsForm(forms.WPFWindow):
         self.tbTagGap.Text = settings["tag_gap"]
         self.cbSkipNested.IsChecked = settings["skip_nested"] == "1"
         self.cbClearHalftone.IsChecked = settings["clear_halftone"] == "1"
+        self.cbHideUnneeded.IsChecked = settings["hide_unneeded"] == "1"
         self.cbPreview.IsChecked = settings["preview"] == "1"
         self.cbTagRest.IsChecked = settings["tag_rest"] == "1"
         self.cbLoadTagTypes.IsChecked = settings["load_tag_types"] == "1"
@@ -1416,6 +1430,7 @@ class LinkedViewsForm(forms.WPFWindow):
                                    allow_negative=False),
             "skip_nested": bool(self.cbSkipNested.IsChecked),
             "clear_halftone": bool(self.cbClearHalftone.IsChecked),
+            "hide_unneeded": bool(self.cbHideUnneeded.IsChecked),
             "preview": bool(self.cbPreview.IsChecked),
             "tag_mode": tag_mode,
             "tag_rest": bool(self.cbTagRest.IsChecked),
@@ -1435,6 +1450,8 @@ class LinkedViewsForm(forms.WPFWindow):
                 "offset_x": self.tbOffsetX.Text.strip(),
                 "offset_y": self.tbOffsetY.Text.strip(),
                 "skip_nested": "1" if self.cbSkipNested.IsChecked else "0",
+                "hide_unneeded":
+                    "1" if self.cbHideUnneeded.IsChecked else "0",
                 "clear_halftone":
                     "1" if self.cbClearHalftone.IsChecked else "0",
                 "preview": "1" if self.cbPreview.IsChecked else "0",
@@ -1660,6 +1677,135 @@ def apply_links_to_view(view, how, template, values, report, created):
                 text += "  | halftone removed on " + " + ".join(cleared)
         report.append((view.Name, link.name, text))
     return True
+
+
+# =============================================================================
+# Step 1b - turn off the MEP categories that are not needed
+# -----------------------------------------------------------------------------
+# With 'By host view' the linked models are drawn with the BMS view's own
+# category settings, so every fixture, device, pipe, duct... of the links
+# shows. These MEP categories are switched OFF in the BMS view (or its
+# BMS-only template), except:
+#   - the equipment categories ticked on the links (kept on), and
+#   - categories THIS model itself shows in that view (e.g. your own BMS
+#     cable trays or DDC panels) - they stay on and are reported, because
+#     switching them off would hide your own BMS work.
+# Architecture / structure categories (walls, doors, floors...) are never
+# touched, so the background stays.
+# =============================================================================
+UNNEEDED_MEP_CATEGORIES = [
+    "OST_ElectricalFixtures", "OST_LightingFixtures", "OST_LightingDevices",
+    "OST_DataDevices", "OST_CommunicationDevices", "OST_SecurityDevices",
+    "OST_NurseCallDevices", "OST_TelephoneDevices", "OST_FireAlarmDevices",
+    "OST_Wire", "OST_Conduit", "OST_ConduitFitting", "OST_ConduitRun",
+    "OST_CableTray", "OST_CableTrayFitting", "OST_CableTrayRun",
+    "OST_DuctCurves", "OST_DuctFitting", "OST_DuctAccessory",
+    "OST_DuctTerminal", "OST_FlexDuctCurves", "OST_DuctInsulations",
+    "OST_DuctLinings", "OST_PlaceHolderDucts", "OST_PipeCurves",
+    "OST_PipeFitting", "OST_PipeAccessory", "OST_FlexPipeCurves",
+    "OST_PipeInsulations", "OST_PlaceHolderPipes", "OST_PlumbingFixtures",
+    "OST_Sprinklers", "OST_MechanicalControlDevices", "OST_FireProtection",
+    "OST_FabricationDuctwork", "OST_FabricationPipework",
+    "OST_FabricationContainment", "OST_FabricationHangers",
+    "OST_MechanicalEquipment", "OST_ElectricalEquipment",
+    "OST_PlumbingEquipment",
+]
+
+
+def model_categories_parameter_id():
+    return DB.ElementId(DB.BuiltInParameter.VIS_GRAPHICS_MODEL)
+
+
+def template_controls_model(template):
+    target = element_id_value(model_categories_parameter_id())
+    for pid in template.GetNonControlledTemplateParameterIds():
+        if element_id_value(pid) == target:
+            return False
+    return True
+
+
+def host_shows_category(views, category_id):
+    """True if THIS model has elements of the category visible in any of
+    the views (linked elements are not returned by this collector)."""
+    for view in views:
+        try:
+            if DB.FilteredElementCollector(doc, view.Id) \
+                    .OfCategoryId(category_id) \
+                    .WhereElementIsNotElementType().FirstElement() is not None:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def hide_unneeded_categories(view, values, done_holders, report):
+    """Inside an open transaction."""
+    keep = set()
+    for link, _ in values["links"]:
+        keep.update(link.tag_categories)
+    keep_ids = set()
+    for category, _ in values["categories"]:
+        if category.label in keep:
+            keep_ids.add(element_id_value(DB.ElementId(category.element_bic)))
+
+    holder = view
+    views = [view]
+    template = doc.GetElement(view.ViewTemplateId)
+    note = ""
+    if template is not None and template_controls_model(template):
+        others = outside_users(template, values["scope_words"])
+        if others:
+            # shared with fire alarm / PAVA...: stop the template
+            # controlling Model categories (their display stays as it is)
+            ids = list(template.GetNonControlledTemplateParameterIds())
+            ids.append(model_categories_parameter_id())
+            template.SetNonControlledTemplateParameterIds(
+                List[DB.ElementId](ids))
+            note = ("'V/G Overrides Model' unchecked in template '{}' "
+                    "(also used by {} non-BMS view(s), unchanged)").format(
+                        element_name(template), len(others))
+        else:
+            holder = template
+            views = [v for v in template_users(template)]
+    key = element_id_value(holder.Id)
+    if key in done_holders:
+        return
+    done_holders.add(key)
+
+    hidden, kept_for_host, shown = [], [], []
+    for name in UNNEEDED_MEP_CATEGORIES:
+        built_in = bic(name)
+        if built_in is None or not category_exists(built_in):
+            continue
+        category_id = DB.ElementId(built_in)
+        label = DB.Category.GetCategory(doc, built_in).Name
+        if element_id_value(category_id) in keep_ids:
+            try:
+                if holder.GetCategoryHidden(category_id):
+                    holder.SetCategoryHidden(category_id, False)
+                    shown.append(label)
+            except Exception:
+                pass
+            continue
+        try:
+            if not holder.CanCategoryBeHidden(category_id) or \
+                    holder.GetCategoryHidden(category_id):
+                continue
+        except Exception:
+            continue
+        if host_shows_category(views, category_id):
+            kept_for_host.append(label)
+            continue
+        try:
+            holder.SetCategoryHidden(category_id, True)
+            hidden.append(label)
+        except Exception:
+            pass
+    where = "template '{}'".format(element_name(holder)) \
+        if holder.IsTemplate else "view '{}'".format(holder.Name)
+    report.append((where, ", ".join(hidden) or "-",
+                   ", ".join(kept_for_host) or "-",
+                   ", ".join(shown) or "-", note))
 
 
 # =============================================================================
@@ -2563,6 +2709,7 @@ def run(values):
     link_report = []
     tag_report = []
     grey_report = []
+    hidden_report = []
     created_templates = []
     total_tags = 0
     plans = plan_targets(values, link_report)
@@ -2582,6 +2729,11 @@ def run(values):
                 if apply_links_to_view(view, how, template, values,
                                        link_report, created_templates):
                     processed.append(view)
+            if values["hide_unneeded"]:
+                done_holders = set()
+                for view in processed:
+                    hide_unneeded_categories(view, values, done_holders,
+                                             hidden_report)
             t.Commit()
         else:
             processed = [view for view, how, _ in plans]
@@ -2628,6 +2780,12 @@ def run(values):
         if tag_map.loaded:
             output.print_md("**Tag types loaded from links:** " +
                             ", ".join(sorted(set(tag_map.loaded))))
+    if hidden_report:
+        output.print_md("## Categories turned off")
+        output.print_table(
+            table_data=[list(r) for r in hidden_report],
+            columns=["Where", "Turned off", "Kept on - used by this model",
+                     "Equipment turned back on", "Notes"])
     output.print_md("## Grey / halftone check")
     if grey_report:
         output.print_table(table_data=[list(r) for r in grey_report],
