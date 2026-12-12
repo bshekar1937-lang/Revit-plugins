@@ -5,13 +5,32 @@ __doc__ = (
     "model groups - that sit inside rooms whose Short Name parameter has "
     "any value. Fully automatic: tick the levels once and the script opens "
     "every parent AND dependent view of those levels and hides in each.\n"
+    "PICK ROOMS: pick (or pre-select with Tab) linked rooms - every light "
+    "and device inside them is hidden in the active view.\n"
     "Ctrl+Click: TEST - only select the items in the active view."
 )
 
 # =============================================================================
 # HIDE LINKED GUESTROOM LIGHTS  -  fully automatic, all levels in one click
 # -----------------------------------------------------------------------------
-# What it does
+# Two modes (chosen when the script starts):
+#
+#   PICK ROOMS (this view) - the direct way
+#     Pick the guestroom(s) in the linked architectural model (or select
+#     them BEFORE starting: hover the room, press TAB until the room is
+#     highlighted, click; Ctrl+Tab-click for more). Then choose:
+#       - Only the room(s) I picked, or
+#       - All rooms with a Short Name on the same level of that model.
+#     Every Lighting Fixture / Lighting Device of ALL loaded links (also
+#     model-group members) inside those rooms is hidden in the ACTIVE view.
+#     The outline comes from the picked room itself (room boundary, else its
+#     bounding box, else Revit's IsPointInRoom); the height from the room's
+#     level and height. Lights without a level count by plan position only.
+#     A table shows how many lights were found per room.
+#
+#   ALL LEVELS - automatic (all views), described below.
+#
+# What it does (ALL LEVELS mode)
 #   1. You choose the linked model(s) that hold the lighting.
 #   2. You tick the LEVELS. Next to each level the views that will be used
 #      are shown: the PARENT views of the same series as the active view -
@@ -92,6 +111,7 @@ from Autodesk.Revit.DB import (
     Reference,
     RevitLinkInstance,
     SpatialElement,
+    SpatialElementBoundaryLocation,
     SpatialElementBoundaryOptions,
     StorageType,
     View,
@@ -100,6 +120,7 @@ from Autodesk.Revit.DB import (
 )
 from Autodesk.Revit.UI import PostableCommand, RevitCommandId
 from Autodesk.Revit.UI.Events import IdlingEventArgs
+from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType
 from System import DateTime, EventHandler, AppDomain
 from System.Collections.Generic import List
 
@@ -114,7 +135,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v17 (2026-12-12)"
+VERSION = "v18 (2026-12-12)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -977,6 +998,315 @@ def print_diagnostics(sources, links):
 
 
 # -----------------------------------------------------------------------------
+# PICK ROOMS mode - you pick the linked room(s), every light / device inside
+# them is hidden in the active view. No level or floor logic at all: the
+# outline and height come straight from the room you picked.
+# -----------------------------------------------------------------------------
+PICK_MODE = "Pick rooms - hide lights inside them (this view)"
+AUTO_MODE = "All levels - automatic (all views)"
+SCOPE_PICKED = "Only the room(s) I picked"
+SCOPE_LEVEL = "All rooms with a Short Name on the same level (same model)"
+
+
+class LinkedRoomFilter(ISelectionFilter):
+    """Only rooms of linked models can be picked."""
+    def AllowElement(self, elem):
+        return True
+
+    def AllowReference(self, ref, pt):
+        try:
+            return linked_room(ref) is not None
+        except Exception:
+            return False
+
+
+def linked_room(ref):
+    """(link instance, room) of a reference to a room in a link, or None."""
+    if ref is None or ref.LinkedElementId == ElementId.InvalidElementId:
+        return None
+    link = doc.GetElement(ref.ElementId)
+    if not isinstance(link, RevitLinkInstance):
+        return None
+    ldoc = link.GetLinkDocument()
+    if ldoc is None:
+        return None
+    rm = ldoc.GetElement(ref.LinkedElementId)
+    if not isinstance(rm, SpatialElement) or rm.Category is None or \
+            element_id_value(rm.Category.Id) != \
+            int(BuiltInCategory.OST_Rooms):
+        return None
+    return link, rm
+
+
+def preselected_rooms():
+    out = []
+    try:
+        for ref in uidoc.Selection.GetReferences():
+            lr = linked_room(ref)
+            if lr is not None:
+                out.append(lr)
+    except Exception:
+        pass
+    return out
+
+
+def pick_rooms():
+    try:
+        refs = uidoc.Selection.PickObjects(
+            ObjectType.LinkedElement, LinkedRoomFilter(),
+            "Pick the guestroom(s) in the linked model, then click FINISH "
+            "(top left). TIP: hover a room edge or its tag and press TAB "
+            "until the room is highlighted.")
+    except Exception:
+        return []         # Esc
+    out = []
+    for ref in refs:
+        lr = linked_room(ref)
+        if lr is not None:
+            out.append(lr)
+    return out
+
+
+BOUNDARY_LOCATIONS = ("Finish", "Center", "CoreBoundary", "CoreCenter")
+
+
+class RoomShape(object):
+    """Outline (in the room's own link coordinates) and height range of one
+    picked room. Tries every boundary location, then the bounding box, then
+    Revit's IsPointInRoom."""
+
+    def __init__(self, link, rm):
+        self.link = link
+        self.rm = rm
+        self.inv = link.GetTotalTransform().Inverse     # host -> link
+        self.loops = []
+        self.method = "IsPointInRoom"
+        for name in BOUNDARY_LOCATIONS:
+            self.loops = self._loops(name)
+            if self.loops:
+                self.method = "boundary ({})".format(name)
+                break
+        bb = rm.get_BoundingBox(None)
+        if not self.loops and bb is not None:
+            self.loops = [[(bb.Min.X, bb.Min.Y), (bb.Max.X, bb.Min.Y),
+                           (bb.Max.X, bb.Max.Y), (bb.Min.X, bb.Max.Y)]]
+            self.method = "bounding box"
+        if self.loops:
+            xs = [q[0] for pts in self.loops for q in pts]
+            ys = [q[1] for pts in self.loops for q in pts]
+            self.ext = (min(xs), min(ys), max(xs), max(ys))
+        else:
+            self.ext = None
+        # height range (link coordinates)
+        base = None
+        loc = rm.Location
+        if isinstance(loc, LocationPoint):
+            base = loc.Point.Z
+        if base is None:
+            lvl = rm.Document.GetElement(rm.LevelId)
+            base = lvl.ProjectElevation if isinstance(lvl, Level) else 0.0
+        try:
+            height = rm.UnboundedHeight
+        except Exception:
+            height = 0.0
+        if not height or height <= 0:
+            height = 10.0
+        self.base = base
+        self.zmin = base - LEVEL_TOLERANCE * 3
+        self.zmax = base + height + LEVEL_TOLERANCE * 3
+
+    def _loops(self, name):
+        loops = []
+        try:
+            opts = SpatialElementBoundaryOptions()
+            opts.SpatialElementBoundaryLocation = getattr(
+                SpatialElementBoundaryLocation, name)
+            for loop in self.rm.GetBoundarySegments(opts):
+                pts = []
+                for seg in loop:
+                    for q in seg.GetCurve().Tessellate():
+                        pts.append((q.X, q.Y))
+                if len(pts) >= 3:
+                    loops.append(pts)
+        except Exception:
+            return []
+        return loops
+
+    def contains_xy(self, host_pt):
+        """True when the point is inside the room outline in PLAN."""
+        p = self.inv.OfPoint(host_pt)
+        if self.loops:
+            e = self.ext
+            if not (e[0] <= p.X <= e[2] and e[1] <= p.Y <= e[3]):
+                return False
+            inside = False
+            for pts in self.loops:
+                n = len(pts)
+                for k in range(n):
+                    x1, y1 = pts[k]
+                    x2, y2 = pts[(k + 1) % n]
+                    if (y1 > p.Y) != (y2 > p.Y):
+                        xc = x1 + (p.Y - y1) * (x2 - x1) / (y2 - y1)
+                        if xc > p.X:
+                            inside = not inside
+            return inside
+        for dz in (1.0, 4.0, 8.0):
+            try:
+                if self.rm.IsPointInRoom(XYZ(p.X, p.Y, self.base + dz)):
+                    return True
+            except Exception:
+                return False
+        return False
+
+    def height_ok(self, host_pt):
+        z = self.inv.OfPoint(host_pt).Z
+        return self.zmin <= z <= self.zmax
+
+
+def level_short_name_rooms(link, rm):
+    """All placed rooms with a Short Name on the same level of the same
+    linked model as the picked room."""
+    out = []
+    for r in (FilteredElementCollector(rm.Document)
+              .OfCategory(BuiltInCategory.OST_Rooms)
+              .WhereElementIsNotElementType()):
+        try:
+            if r.LevelId != rm.LevelId or r.Area <= 0:
+                continue
+        except Exception:
+            continue
+        if room_short_name(r):
+            out.append((link, r))
+    return out
+
+
+def lights_in_shapes(shapes, view):
+    """(refs, per-shape counts, notes) of every linked lighting item inside
+    one of the room shapes. Height is checked for items with a level;
+    items without a level count by plan position only."""
+    all_links = [li for li in FilteredElementCollector(doc)
+                 .OfClass(RevitLinkInstance)
+                 if li.GetLinkDocument() is not None]
+    counts = [0] * len(shapes)
+    by_xy = []          # inside in plan, any height
+    by_z = []           # inside in plan AND in the room's height
+    group_total = {}
+    for link in all_links:
+        ldoc = link.GetLinkDocument()
+        tf = link.GetTotalTransform()
+        for el in (FilteredElementCollector(ldoc)
+                   .WherePasses(lighting_filter())
+                   .WhereElementIsNotElementType()):
+            grp = top_group(el, ldoc)
+            if grp is not None:
+                gk = (element_id_value(link.Id), element_id_value(grp.Id))
+                group_total[gk] = group_total.get(gk, 0) + 1
+            pt = element_point(el)
+            if pt is None:
+                continue
+            hpt = tf.OfPoint(pt)
+            if not in_crop(view, hpt):
+                continue
+            has_level = item_level(el, ldoc, grp) is not None
+            for k, sh in enumerate(shapes):
+                if not sh.contains_xy(hpt):
+                    continue
+                rec = (link, el, grp, k, ldoc)
+                by_xy.append(rec)
+                if not has_level or sh.height_ok(hpt):
+                    by_z.append(rec)
+                break
+    notes = []
+    chosen = by_z
+    if not by_z and by_xy:
+        chosen = by_xy
+        notes.append("No item was at the room's height - the {} item(s) "
+                     "inside the room outline (any height) are used."
+                     .format(len(by_xy)))
+    elif len(by_xy) > len(by_z):
+        notes.append("{} item(s) inside the outline but on another floor "
+                     "were left alone.".format(len(by_xy) - len(by_z)))
+    refs = List[Reference]()
+    rows = []
+    group_hit = {}
+    for link, el, grp, k, ldoc in chosen:
+        counts[k] += 1
+        refs.Add(Reference(el).CreateLinkReference(link))
+        sym = getattr(el, "Symbol", None)
+        rows.append([ldoc.Title,
+                     el.Category.Name if el.Category is not None else "",
+                     str(element_id_value(el.Id)),
+                     sym.Family.Name if sym is not None else "",
+                     grp.Name if grp is not None else "",
+                     room_number(shapes[k].rm), room_short_name(shapes[k].rm)])
+        if grp is not None:
+            gk = (element_id_value(link.Id), element_id_value(grp.Id))
+            group_hit.setdefault(gk, [link, grp, 0])[2] += 1
+    for gk, (link, grp, n) in group_hit.items():
+        if n == group_total.get(gk, 0):
+            refs.Add(Reference(grp).CreateLinkReference(link))
+            rows.append(["", "Model Group", str(element_id_value(grp.Id)),
+                         grp.Name, grp.Name, "", "(whole group)"])
+    return refs, counts, rows, notes
+
+
+def run_pick_mode(picked):
+    """Hide (or in TEST mode select) the lighting inside the picked rooms."""
+    view = doc.ActiveView
+    output.print_md("*Hide Linked Guestroom Lights - {} - PICK ROOMS{}*"
+                    .format(VERSION, " - TEST (select only)"
+                            if SELECT_ONLY else ""))
+    if not picked:
+        picked = pick_rooms()
+    if not picked:
+        script.exit()
+    scope = forms.CommandSwitchWindow.show(
+        [SCOPE_PICKED, SCOPE_LEVEL],
+        message="{} room(s) picked. Hide the lights in:".format(len(picked)))
+    if not scope:
+        script.exit()
+    rooms = []
+    seen = set()
+    for link, rm in picked:
+        group = level_short_name_rooms(link, rm) \
+            if scope == SCOPE_LEVEL else [(link, rm)]
+        if scope == SCOPE_LEVEL and not group:
+            group = [(link, rm)]
+        for lr in group:
+            key = (element_id_value(lr[0].Id), element_id_value(lr[1].Id))
+            if key not in seen:
+                seen.add(key)
+                rooms.append(lr)
+    shapes = [RoomShape(link, rm) for link, rm in rooms]
+    refs, counts, rows, notes = lights_in_shapes(shapes, view)
+    output.print_table(
+        [[sh.link.GetLinkDocument().Title, room_number(sh.rm),
+          room_name(sh.rm), room_short_name(sh.rm) or "(none)",
+          sh.method, str(counts[k])] for k, sh in enumerate(shapes)],
+        columns=["Room in link", "Room No", "Room Name", "Short Name",
+                 "Outline from", "Lights inside"])
+    for n in notes:
+        output.print_md("*{}*".format(n))
+    if refs.Count == 0:
+        forms.alert("No linked light fixture / lighting device was found "
+                    "inside the picked room(s) in this view.",
+                    exitscript=True)
+    output.print_table(rows, columns=["Link", "Category", "Element Id",
+                                      "Family", "Model Group", "Room No",
+                                      "Short Name"])
+    uidoc.Selection.SetReferences(refs)
+    if SELECT_ONLY:
+        output.print_md("**{} items SELECTED** (TEST). Press **EH** to hide "
+                        "them by hand.".format(refs.Count))
+    else:
+        uiapp.PostCommand(hide_cmd)
+        output.print_md("**Hiding {} items in '{}'.** If they are still "
+                        "visible, they stay selected - press **EH**."
+                        .format(refs.Count, view.Name))
+    script.exit()
+
+
+# -----------------------------------------------------------------------------
 # view-by-view runner (Idling event)
 # -----------------------------------------------------------------------------
 RUN_KEY = "HideLinkedGuestroomLights.running"
@@ -1130,6 +1460,18 @@ hide_cmd = RevitCommandId.LookupPostableCommandId(PostableCommand.HideElements)
 if hide_cmd is None:
     forms.alert("Revit's 'Hide in View > Elements' command is not "
                 "available (needs Revit 2024+).", exitscript=True)
+
+# rooms already selected (Tab-click a linked room before starting)?
+# -> straight to PICK ROOMS mode; otherwise ask which mode
+PRESELECTED = preselected_rooms()
+if PRESELECTED:
+    run_pick_mode(PRESELECTED)
+mode = forms.CommandSwitchWindow.show(
+    [PICK_MODE, AUTO_MODE], message="Hide linked guestroom lights:")
+if not mode:
+    script.exit()
+if mode == PICK_MODE:
+    run_pick_mode([])
 
 TOTAL_CHECKED = [0]
 ITEM_COLUMNS = ["Link", "Link Level", "Category", "Element Id", "Family",
