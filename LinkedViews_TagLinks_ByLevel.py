@@ -62,6 +62,12 @@ __doc__ = (
 #      Tag text size follows the host view scale; keep the host view at the
 #      linked plan's scale so copied tags sit exactly as in the link.
 #
+#      ARRANGE (option): tags never pile up - tags of equipment close
+#      together are stacked in one column beside the group with leaders
+#      (all horizontal, leaders never cross); a tag clashing with host model
+#      elements, annotations or other tags is moved a little away. Copied
+#      tags keep the designer's layout and are only nudged off host
+#      elements. Clearance is in mm on the sheet (scaled by the view).
 #   3. GREY CHECK - linked equipment drawn grey is explained per view and
 #      link: halftone ticked for the link (V/G > Revit Links; removed by
 #      the tool when 'Remove link halftone' is ticked - BMS views and
@@ -83,6 +89,7 @@ __doc__ = (
 # =============================================================================
 
 import clr
+import math
 
 from Autodesk.Revit import DB
 from pyrevit import forms, revit, script
@@ -149,6 +156,8 @@ DEFAULT_SETTINGS = {
     "do_links": "1",
     "do_tags": "1",
     "leader": "0",
+    "arrange": "1",
+    "tag_gap": "2",
     "offset_x": "0",
     "offset_y": "0",
     "skip_nested": "1",
@@ -650,8 +659,16 @@ FORM_XAML = """
                     Content="Copy mode: also tag elements untagged in the link (at centre)"/>
           <CheckBox x:Name="cbLoadTagTypes" Margin="0,2"
                     Content="Copy mode: load missing tag families from the link"/>
+          <CheckBox x:Name="cbArrange" Margin="0,2"
+                    Content="Arrange tags: stack close equipment, avoid host elements"
+                    ToolTip="Close equipment: tags stacked in a column with leaders (all horizontal). Tags clashing with host model elements, annotations or other tags are moved a little away. Copied tags keep their layout and are only nudged off host elements."/>
+          <StackPanel Orientation="Horizontal" Margin="20,0,0,2">
+            <TextBlock Text="Tag clearance (mm on sheet) "
+                       VerticalAlignment="Center"/>
+            <TextBox x:Name="tbTagGap" Width="50"/>
+          </StackPanel>
           <CheckBox x:Name="cbLeader" Margin="0,2"
-                    Content="Centre tags: add leader"/>
+                    Content="Centre tags: always add leader"/>
           <CheckBox x:Name="cbClearHalftone" Margin="0,2"
                     Content="Remove link halftone (V/G &gt; Revit Links &gt; Halftone)"
                     ToolTip="Grey linked equipment is often the link's Halftone tick in the BMS view / template. Only BMS views are touched."/>
@@ -800,6 +817,8 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbDoLinks.IsChecked = settings["do_links"] == "1"
         self.cbDoTags.IsChecked = settings["do_tags"] == "1"
         self.cbLeader.IsChecked = settings["leader"] == "1"
+        self.cbArrange.IsChecked = settings["arrange"] == "1"
+        self.tbTagGap.Text = settings["tag_gap"]
         self.cbSkipNested.IsChecked = settings["skip_nested"] == "1"
         self.cbClearHalftone.IsChecked = settings["clear_halftone"] == "1"
         self.cbPreview.IsChecked = settings["preview"] == "1"
@@ -923,6 +942,9 @@ class LinkedViewsForm(forms.WPFWindow):
                                                 "Tag offset Y")),
             "ignore_words": split_words(self.tbIgnore.Text),
             "leader": bool(self.cbLeader.IsChecked),
+            "arrange": bool(self.cbArrange.IsChecked),
+            "tag_gap_mm": parse_mm(self.tbTagGap.Text, "Tag clearance",
+                                   allow_negative=False),
             "skip_nested": bool(self.cbSkipNested.IsChecked),
             "clear_halftone": bool(self.cbClearHalftone.IsChecked),
             "preview": bool(self.cbPreview.IsChecked),
@@ -938,6 +960,8 @@ class LinkedViewsForm(forms.WPFWindow):
                 "do_links": "1" if do_links else "0",
                 "do_tags": "1" if do_tags else "0",
                 "leader": "1" if self.cbLeader.IsChecked else "0",
+                "arrange": "1" if self.cbArrange.IsChecked else "0",
+                "tag_gap": self.tbTagGap.Text.strip(),
                 "offset_x": self.tbOffsetX.Text.strip(),
                 "offset_y": self.tbOffsetY.Text.strip(),
                 "skip_nested": "1" if self.cbSkipNested.IsChecked else "0",
@@ -1257,7 +1281,7 @@ def copy_tag(link_tag, link, view, symbol, target_ids):
         except Exception:
             pass
     new_tag.TagHeadPosition = head          # Create may nudge the head
-    return note
+    return new_tag, note
 
 
 def tag_view(view, values, report, tag_map):
@@ -1266,6 +1290,11 @@ def tag_view(view, values, report, tag_map):
     offset = view.RightDirection.Multiply(values["offset_x"]) + \
         view.UpDirection.Multiply(values["offset_y"])
     copy_mode = values["tag_mode"] == "copy"
+    arrange = values["arrange"]
+    frame = Frame(view)
+    new_items = []          # centre tags to arrange
+    copied_tags = []        # copied tags (nudged only)
+    equipment_boxes = []    # linked equipment outlines (obstacles)
     total = 0
     for link, keywords in values["links"]:
         link_key = element_id_value(link.instance.Id)
@@ -1295,6 +1324,14 @@ def tag_view(view, values, report, tag_map):
                     continue
                 element_key = element_id_value(element.Id)
                 visible[element_key] = (element, category, tag_symbol)
+                if arrange:
+                    try:
+                        equipment_boxes.append((
+                            (link_key, element_key),
+                            frame.box_rect(element.get_BoundingBox(None),
+                                           link.transform)))
+                    except Exception:
+                        pass
                 if (link_key, element_key) in already:
                     stat(category)[2] += 1
 
@@ -1327,7 +1364,9 @@ def tag_view(view, values, report, tag_map):
                         fail(category, "tag type not in this model")
                         continue
                     try:
-                        note = copy_tag(link_tag, link, view, symbol, targets)
+                        new_tag, note = copy_tag(link_tag, link, view, symbol,
+                                                 targets)
+                        copied_tags.append(new_tag)
                         for i in targets:
                             already.add((link_key, i))
                         stat(category)[0] += 1
@@ -1354,10 +1393,13 @@ def tag_view(view, values, report, tag_map):
                 try:
                     reference = DB.Reference(element) \
                         .CreateLinkReference(link.instance)
-                    DB.IndependentTag.Create(
+                    new_tag = DB.IndependentTag.Create(
                         doc, tag_symbol.Id, view.Id, reference,
-                        values["leader"], DB.TagOrientation.Horizontal,
-                        point + offset)
+                        values["leader"] and not arrange,
+                        DB.TagOrientation.Horizontal, point + offset)
+                    if arrange:
+                        new_items.append({"tag": new_tag, "centre": point,
+                                          "owner": (link_key, element_key)})
                     already.add((link_key, element_key))
                     stat(category)[1] += 1
                     total += 1
@@ -1375,7 +1417,451 @@ def tag_view(view, values, report, tag_map):
                 notes.append(note)
             report.append((view.Name, link.name, label, copied, centre, had,
                            "; ".join(notes)))
+
+    if arrange and (new_items or copied_tags):
+        boxes = dict((owner, rect) for owner, rect in equipment_boxes
+                     if rect is not None)
+        for item in new_items:
+            item["equipment_rect"] = boxes.get(item["owner"])
+        try:
+            summary = arrange_tags(view, new_items, copied_tags,
+                                   [(o, r) for o, r in boxes.items()],
+                                   values)
+            text = ("{groups} group(s) of close equipment stacked "
+                    "({grouped} tags), {moved} single tag(s) moved clear, "
+                    "{nudged} copied tag(s) nudged off host elements"
+                    ).format(**summary)
+            if summary["unresolved"]:
+                text += "; {} place(s) still tight - check by eye".format(
+                    summary["unresolved"])
+        except Exception as error:
+            text = "arrangement failed: {}".format(error)
+        report.append((view.Name, "-", "Tag arrangement", "", "", "", text))
     return total
+
+
+# =============================================================================
+# Step 2b - tag arrangement (close equipment -> stacked column, clash nudge)
+# -----------------------------------------------------------------------------
+# All layout work is done in the view plane: u = along the view's right
+# direction, v = along its up direction (model units, so tag sizes already
+# follow the view scale). Tags always stay HORIZONTAL.
+#   - Tags whose boxes would touch (equipment close together) form a group.
+#     A group's tags are stacked in one column beside the group (right /
+#     left, above / below - whichever side is clear), every tag with a
+#     leader: free end on the equipment, elbow straight above / below it,
+#     the farthest equipment on the outer row so leaders never cross.
+#   - A single tag that clashes with host model elements, annotations,
+#     other tags or other equipment is moved to the nearest clear spot
+#     (rings around the equipment); a leader is added when it no longer
+#     sits on its equipment.
+#   - Copied tags keep the designer's layout; they are only nudged when
+#     they clash with HOST model elements / annotations or other tags.
+# =============================================================================
+HOST_SKIP_CATEGORIES = [
+    "OST_Rooms", "OST_Areas", "OST_MEPSpaces", "OST_Levels", "OST_Grids",
+    "OST_CLines", "OST_Cameras", "OST_Elev", "OST_Sections",
+    "OST_VolumeOfInterest", "OST_RvtLinks", "OST_Floors", "OST_Ceilings",
+    "OST_Roofs", "OST_Topography", "OST_SectionBox", "OST_Viewers",
+    "OST_IOSModelGroups", "OST_IOSDetailGroups", "OST_Matchline",
+    "OST_SketchLines", "OST_RoomSeparationLines", "OST_AreaSchemeLines",
+    "OST_RasterImages", "OST_ReferenceViewer", "OST_RoomTags",
+    "OST_AreaTags", "OST_MEPSpaceTags", "OST_GridChains",
+]
+THICKNESS_PARAMETERS = [
+    "WALL_ATTR_WIDTH_PARAM", "RBS_CABLETRAY_WIDTH_PARAM",
+    "RBS_CURVE_WIDTH_PARAM", "RBS_PIPE_OUTER_DIAMETER",
+    "RBS_CONDUIT_OUTER_DIAM_PARAM", "RBS_CURVE_DIAMETER_PARAM",
+]
+LARGE_ELEMENT_MM = 8000.0       # boxes bigger than this both ways are
+                                # backgrounds (filled regions...) - ignored
+
+
+class Frame(object):
+    """View plane coordinates."""
+
+    def __init__(self, view):
+        self.origin = view.Origin
+        self.right = view.RightDirection
+        self.up = view.UpDirection
+
+    def uv(self, point):
+        d = point - self.origin
+        return d.DotProduct(self.right), d.DotProduct(self.up)
+
+    def xyz(self, u, v, like=None):
+        point = self.origin + self.right.Multiply(u) + self.up.Multiply(v)
+        if like is not None:          # keep the depth of a reference point
+            normal = self.right.CrossProduct(self.up)
+            point = point + normal.Multiply(
+                (like - self.origin).DotProduct(normal))
+        return point
+
+    def box_rect(self, box, transform=None):
+        if box is None:
+            return None
+        us, vs = [], []
+        for x in (box.Min.X, box.Max.X):
+            for y in (box.Min.Y, box.Max.Y):
+                for z in (box.Min.Z, box.Max.Z):
+                    point = box.Transform.OfPoint(DB.XYZ(x, y, z))
+                    if transform is not None:
+                        point = transform.OfPoint(point)
+                    u, v = self.uv(point)
+                    us.append(u)
+                    vs.append(v)
+        return (min(us), min(vs), max(us), max(vs))
+
+
+def rect_at(cu, cv, w, h):
+    return (cu - w / 2.0, cv - h / 2.0, cu + w / 2.0, cv + h / 2.0)
+
+
+def inflate(rect, d):
+    return (rect[0] - d, rect[1] - d, rect[2] + d, rect[3] + d)
+
+
+def rects_overlap(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def segment_hits_rect(x0, y0, x1, y1, rect):
+    """Liang-Barsky clip of a segment against a rectangle."""
+    dx, dy = x1 - x0, y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x0 - rect[0]), (dx, rect[2] - x0),
+                 (-dy, y0 - rect[1]), (dy, rect[3] - y0)):
+        if abs(p) < 1e-12:
+            if q < 0:
+                return False
+            continue
+        t = q / p
+        if p < 0:
+            if t > t1:
+                return False
+            t0 = max(t0, t)
+        else:
+            if t < t0:
+                return False
+            t1 = min(t1, t)
+    return True
+
+
+class Obstacle(object):
+    def __init__(self, kind, bounds, segment=None, owner=None):
+        self.kind = kind            # 'host' / 'tag' / 'equipment'
+        self.bounds = bounds
+        self.segment = segment      # (u0, v0, u1, v1, half thickness)
+        self.owner = owner
+
+    def hits(self, rect):
+        if not rects_overlap(self.bounds, rect):
+            return False
+        if self.segment is None:
+            return True
+        u0, v0, u1, v1, half = self.segment
+        return segment_hits_rect(u0, v0, u1, v1, inflate(rect, half))
+
+
+class SpatialGrid(object):
+    def __init__(self, cell):
+        self.cell = cell
+        self.cells = {}
+
+    def _keys(self, rect):
+        c = self.cell
+        for i in range(int(math.floor(rect[0] / c)),
+                       int(math.floor(rect[2] / c)) + 1):
+            for j in range(int(math.floor(rect[1] / c)),
+                           int(math.floor(rect[3] / c)) + 1):
+                yield (i, j)
+
+    def add(self, obstacle):
+        for key in self._keys(obstacle.bounds):
+            self.cells.setdefault(key, []).append(obstacle)
+
+    def query(self, rect):
+        seen = set()
+        for key in self._keys(rect):
+            for obstacle in self.cells.get(key, ()):
+                if id(obstacle) not in seen:
+                    seen.add(id(obstacle))
+                    yield obstacle
+
+
+def clash_count(grid, rect, gap, kinds=None, ignore=None):
+    test = inflate(rect, gap)
+    count = 0
+    for obstacle in grid.query(test):
+        if ignore is not None and obstacle.owner == ignore:
+            continue
+        if kinds is not None and obstacle.kind not in kinds:
+            continue
+        if obstacle.hits(test):
+            count += 1
+    return count
+
+
+def element_thickness(element):
+    if isinstance(element, DB.Wall):
+        try:
+            return element.Width
+        except Exception:
+            pass
+    for name in THICKNESS_PARAMETERS:
+        built_in = getattr(DB.BuiltInParameter, name, None)
+        if built_in is None:
+            continue
+        parameter = element.get_Parameter(built_in)
+        if parameter is not None and parameter.HasValue:
+            try:
+                value = parameter.AsDouble()
+                if value > 0:
+                    return value
+            except Exception:
+                pass
+    return 0.0
+
+
+def host_obstacles(view, frame, exclude_ids):
+    """Host model elements and annotations visible in the view."""
+    skip = set()
+    for name in HOST_SKIP_CATEGORIES:
+        built_in = bic(name)
+        if built_in is not None:
+            skip.add(element_id_value(DB.ElementId(built_in)))
+    large = mm_to_internal(LARGE_ELEMENT_MM)
+    obstacles = []
+    for element in DB.FilteredElementCollector(doc, view.Id) \
+            .WhereElementIsNotElementType():
+        if element_id_value(element.Id) in exclude_ids:
+            continue
+        category = element.Category
+        if category is None or element_id_value(category.Id) in skip:
+            continue
+        if isinstance(element, (DB.View, DB.RevitLinkInstance)):
+            continue
+        curve = None
+        location = element.Location
+        if isinstance(location, DB.LocationCurve):
+            curve = location.Curve
+        elif isinstance(element, DB.CurveElement):
+            curve = element.GeometryCurve
+        if isinstance(curve, DB.Line):
+            u0, v0 = frame.uv(curve.GetEndPoint(0))
+            u1, v1 = frame.uv(curve.GetEndPoint(1))
+            half = element_thickness(element) / 2.0
+            bounds = (min(u0, u1) - half, min(v0, v1) - half,
+                      max(u0, u1) + half, max(v0, v1) + half)
+            obstacles.append(Obstacle("host", bounds,
+                                      (u0, v0, u1, v1, half)))
+            continue
+        try:
+            rect = frame.box_rect(element.get_BoundingBox(view))
+        except Exception:
+            rect = None
+        if rect is None:
+            continue
+        if rect[2] - rect[0] > large and rect[3] - rect[1] > large:
+            continue
+        kind = "tag" if isinstance(element, DB.IndependentTag) else "host"
+        obstacles.append(Obstacle(kind, rect))
+    return obstacles
+
+
+def measure_tag(tag, view, frame):
+    """-> (rect, (du, dv)) where (du, dv) = box centre - tag head."""
+    rect = frame.box_rect(tag.get_BoundingBox(view))
+    if rect is None:
+        return None, None
+    hu, hv = frame.uv(tag.TagHeadPosition)
+    return rect, ((rect[0] + rect[2]) / 2.0 - hu,
+                  (rect[1] + rect[3]) / 2.0 - hv)
+
+
+def move_tag(tag, frame, centre_u, centre_v, head_offset, like):
+    tag.TagHeadPosition = frame.xyz(centre_u - head_offset[0],
+                                    centre_v - head_offset[1], like)
+
+
+def set_leader(tag, frame, end_uv, elbow_uv, like):
+    tag.HasLeader = True
+    try:
+        tag.LeaderEndCondition = DB.LeaderEndCondition.Free
+        reference = list(tag.GetTaggedReferences())[0]
+        tag.SetLeaderEnd(reference, frame.xyz(end_uv[0], end_uv[1], like))
+        if elbow_uv is not None:
+            tag.SetLeaderElbow(reference,
+                               frame.xyz(elbow_uv[0], elbow_uv[1], like))
+    except Exception:
+        pass            # an attached leader is still fine
+
+
+def ring_positions(cu, cv, w, h, gap, rings=6):
+    yield cu, cv
+    for k in range(1, rings + 1):
+        sx = k * (w * 0.6 + gap)
+        sy = k * (h + gap)
+        for du, dv in ((0, sy), (sx, 0), (0, -sy), (-sx, 0),
+                       (sx, sy), (-sx, sy), (sx, -sy), (-sx, -sy)):
+            yield cu + du, cv + dv
+
+
+def best_ring_spot(grid, cu, cv, w, h, gap, kinds, ignore):
+    best = None
+    for u, v in ring_positions(cu, cv, w, h, gap):
+        count = clash_count(grid, rect_at(u, v, w, h), gap, kinds, ignore)
+        if count == 0:
+            return u, v, 0
+        if best is None or count < best[2]:
+            best = (u, v, count)
+    return best
+
+
+def column_layout(members, side, vertical, gap, leader, push):
+    """Stack the group's tags in one column. -> [(item, u, v)]"""
+    umin = min(m["box"][0] for m in members)
+    umax = max(m["box"][2] for m in members)
+    vmin = min(m["box"][1] for m in members)
+    vmax = max(m["box"][3] for m in members)
+    row = max(m["h"] for m in members) + gap
+    reverse = side == "left"
+    # farthest equipment from the column -> outer row: leaders never cross
+    ordered = sorted(members, key=lambda m: m["eu"], reverse=reverse)
+    count = len(ordered)
+    result = []
+    for index, member in enumerate(ordered):
+        level = count - 1 - index          # 0 = row nearest the group
+        if vertical == "above":
+            v = vmax + 2 * gap + row / 2.0 + level * row
+        else:
+            v = vmin - 2 * gap - row / 2.0 - level * row
+        if side == "right":
+            u = umax + leader + push + member["w"] / 2.0
+        else:
+            u = umin - leader - push - member["w"] / 2.0
+        result.append((member, u, v))
+    return result
+
+
+def arrange_tags(view, new_items, copied_tags, equipment_boxes, values):
+    """new_items: [{'tag', 'centre' (XYZ), 'owner'}]. Returns a summary."""
+    frame = Frame(view)
+    gap = mm_to_internal(values["tag_gap_mm"]) * max(view.Scale, 1)
+    leader = gap * 4
+    exclude = set(element_id_value(i["tag"].Id) for i in new_items)
+    exclude.update(element_id_value(t.Id) for t in copied_tags)
+    doc.Regenerate()
+
+    grid = SpatialGrid(max(gap * 60, mm_to_internal(1500)))
+    for obstacle in host_obstacles(view, frame, exclude):
+        grid.add(obstacle)
+    for owner, rect in equipment_boxes:
+        grid.add(Obstacle("equipment", rect, owner=owner))
+
+    summary = {"groups": 0, "grouped": 0, "moved": 0, "nudged": 0,
+               "unresolved": 0}
+
+    # 1. copied tags: keep the designer's layout, nudge only on host clash
+    for tag in copied_tags:
+        rect, offset = measure_tag(tag, view, frame)
+        if rect is None:
+            continue
+        if clash_count(grid, rect, gap, ("host", "tag")):
+            w, h = rect[2] - rect[0], rect[3] - rect[1]
+            u, v, left = best_ring_spot(
+                grid, (rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0,
+                w, h, gap, ("host", "tag"), None)
+            move_tag(tag, frame, u, v, offset, tag.TagHeadPosition)
+            rect = rect_at(u, v, w, h)
+            summary["nudged"] += 1
+            if left:
+                summary["unresolved"] += 1
+        grid.add(Obstacle("tag", rect))
+
+    # 2. measure new tags
+    items = []
+    for item in new_items:
+        rect, offset = measure_tag(item["tag"], view, frame)
+        if rect is None:
+            continue
+        eu, ev = frame.uv(item["centre"])
+        item.update({"rect": rect, "offset": offset, "eu": eu, "ev": ev,
+                     "w": rect[2] - rect[0], "h": rect[3] - rect[1]})
+        box = item.get("equipment_rect") or (eu, ev, eu, ev)
+        item["box"] = box
+        items.append(item)
+
+    # 3. group tags that would touch each other (union-find)
+    parent = list(range(len(items)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(items)):
+        grown = inflate(items[i]["rect"], gap)
+        for j in range(i + 1, len(items)):
+            if rects_overlap(grown, items[j]["rect"]):
+                parent[root(i)] = root(j)
+    groups = {}
+    for i in range(len(items)):
+        groups.setdefault(root(i), []).append(items[i])
+
+    # 4. place: biggest groups first, they need the most room
+    for members in sorted(groups.values(), key=len, reverse=True):
+        if len(members) == 1:
+            item = members[0]
+            cu = (item["rect"][0] + item["rect"][2]) / 2.0
+            cv = (item["rect"][1] + item["rect"][3]) / 2.0
+            u, v, left = best_ring_spot(grid, cu, cv, item["w"], item["h"],
+                                        gap, None, item["owner"])
+            rect = rect_at(u, v, item["w"], item["h"])
+            if (u, v) != (cu, cv):
+                move_tag(item["tag"], frame, u, v, item["offset"],
+                         item["centre"])
+                summary["moved"] += 1
+            sits_on = rect[0] <= item["eu"] <= rect[2] and \
+                rect[1] <= item["ev"] <= rect[3]
+            if values["leader"] or not sits_on:
+                set_leader(item["tag"], frame, (item["eu"], item["ev"]),
+                           None, item["centre"])
+            if left:
+                summary["unresolved"] += 1
+            grid.add(Obstacle("tag", rect))
+            continue
+
+        best = None
+        for push in (0.0, leader, 2 * leader, 4 * leader):
+            for vertical in ("above", "below"):
+                for side in ("right", "left"):
+                    layout = column_layout(members, side, vertical, gap,
+                                           leader, push)
+                    score = 0
+                    for member, u, v in layout:
+                        score += clash_count(
+                            grid, rect_at(u, v, member["w"], member["h"]),
+                            gap, None, None)
+                    if best is None or score < best[0]:
+                        best = (score, layout, vertical)
+            if best[0] == 0:
+                break
+        score, layout, vertical = best
+        for member, u, v in layout:
+            move_tag(member["tag"], frame, u, v, member["offset"],
+                     member["centre"])
+            # leader: equipment -> straight up/down -> across to the tag
+            set_leader(member["tag"], frame, (member["eu"], member["ev"]),
+                       (member["eu"], v), member["centre"])
+            grid.add(Obstacle("tag", rect_at(u, v, member["w"],
+                                             member["h"])))
+        summary["groups"] += 1
+        summary["grouped"] += len(members)
+        if score:
+            summary["unresolved"] += 1
+    return summary
 
 
 # =============================================================================
