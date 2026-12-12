@@ -44,6 +44,9 @@
 #   lines                             thick black outline, thin inside
 #   Arial 7 pt (title rows 16 pt bold, 14 mm high, pale blue)
 # Colours and font are set in JR_* below.
+# ELS RATING (DB / LDB only) writes one value, e.g. 30 mA, into the ELS
+# Rating parameter of every circuit (and spare) of the ticked DB / LDB panel
+# schedules - so the whole ELS RATING column shows it. See MODE_ELS below.
 # Same Revit project only (Transfer Project Standards > Panel Schedule
 # Templates brings a template into another project first).
 # Revit 2024, pyRevit (IronPython or CPython engine).
@@ -58,7 +61,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-06 v24 (alignment, spaces, header fit)"
+VERSION = u"2026-12-12 v25 (ELS rating for DB / LDB)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2303,6 +2306,347 @@ def run_tidy():
 
 
 # =============================================================================
+# ELS rating - one value (e.g. 30 mA) on every circuit of DB / LDB panels
+# -----------------------------------------------------------------------------
+# A panel schedule column such as ELS RATING shows an instance parameter of
+# each electrical circuit. This writes one value into that parameter on all
+# circuits (and spares) of the ticked panel schedules - only for DB and LDB
+# panels (by panel name: DB-.., LDB-.., also EDB / ELDB when ticked; never
+# MDB / SMDB / ESMDB). Rows without a circuit can get a spare first, so the
+# whole column is filled. Text parameter -> the text as typed ("30 mA");
+# Electrical Current parameter -> 0.03 A (shown as set in the template);
+# Number parameter -> the number (30).
+# =============================================================================
+MODE_ELS = u"ELS rating for DB / LDB circuits  (e.g. 30 mA in every row)"
+ELS_PARAM = u"ELS Rating"         # default circuit parameter name
+ELS_VALUE = u"30 mA"              # default value
+ELS_PARAM_WORDS = (u"els", u"rcd", u"rccb", u"elcb", u"leak", u"residual",
+                   u"earthleak")
+ELS_KIND_RE = re.compile(r"^(E?)(L?)DB\d*[A-Z]?$")
+
+
+def els_kind(name, emergency=True):
+    """'DB' / 'LDB' / 'EDB' / 'ELDB' from a panel name, else None.
+    MDB, SMDB, ESMDB ... are never a match."""
+    for token in re.split(r"[^A-Za-z0-9]+", (name or u"").upper()):
+        found = ELS_KIND_RE.match(token)
+        if not found:
+            continue
+        if found.group(1) and not emergency:
+            return None
+        return found.group(1) + found.group(2) + u"DB"
+    return None
+
+
+def els_panel(view):
+    try:
+        return doc.GetElement(view.GetPanel())
+    except Exception:
+        return None
+
+
+def els_item_kind(item, emergency=True):
+    """DB / LDB kind of a schedule item (panel name, then schedule name,
+    then template name) - None for templates and other boards."""
+    if item.is_template:
+        return None
+    view = item.element
+    names = [element_name(els_panel(view)) if els_panel(view) else u"",
+             element_name(view)]
+    try:
+        names.append(element_name(doc.GetElement(view.GetTemplate())))
+    except Exception:
+        pass
+    for name in names:
+        kind = els_kind(name, emergency)
+        if kind:
+            return kind
+        if name and re.search(r"(^|[^A-Z])(E?S?M)DB", name.upper()):
+            return None            # MDB / SMDB / ESMDB board
+    return None
+
+
+def els_circuits(panel):
+    """Circuits, spares and spaces fed by the panel."""
+    from Autodesk.Revit.DB.Electrical import ElectricalSystem
+    out = []
+    pid = id_value(panel.Id)
+    for system in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
+        try:
+            base = system.BaseEquipment
+        except Exception:
+            base = None
+        if base is not None and id_value(base.Id) == pid:
+            out.append(system)
+    return out
+
+
+def els_circuit_type(system):
+    try:
+        return u"{}".format(system.CircuitType)     # Circuit / Spare / Space
+    except Exception:
+        return u"Circuit"
+
+
+def els_param_names(items):
+    """Writable parameter names of a circuit of the first DB / LDB panel -
+    likely ELS / RCD ones first."""
+    for item in items:
+        if not getattr(item, "els", None):
+            continue
+        panel = els_panel(item.element)
+        circuits = els_circuits(panel) if panel else []
+        circuits = [c for c in circuits if els_circuit_type(c) == u"Circuit"]
+        if not circuits:
+            continue
+        names = set()
+        for param in circuits[0].Parameters:
+            try:
+                if param.IsReadOnly or param.StorageType not in (
+                        DB.StorageType.String, DB.StorageType.Double,
+                        DB.StorageType.Integer):
+                    continue
+                names.add(param.Definition.Name)
+            except Exception:
+                pass
+        return sorted(names, key=lambda n: (
+            not any(w in norm(n) for w in ELS_PARAM_WORDS), n.lower()))
+    return []
+
+
+def els_number(text):
+    """'30 mA' -> (30.0, 'ma'), '0.03 A' -> (0.03, 'a'), else (None, '')"""
+    found = re.match(r"^\s*([0-9]+(?:[.,][0-9]+)?)\s*([a-zA-Z]*)\s*$",
+                     text or u"")
+    if not found:
+        return None, u""
+    return float(found.group(1).replace(u",", u".")), found.group(2).lower()
+
+
+def els_is_current(param):
+    try:
+        return param.Definition.GetDataType() == DB.SpecTypeId.Current
+    except Exception:
+        try:
+            return u"{}".format(param.Definition.UnitType) == u"UT_Electrical_Current"
+        except Exception:
+            return False
+
+
+def els_current_internal(amps):
+    try:
+        return DB.UnitUtils.ConvertToInternalUnits(amps, DB.UnitTypeId.Amperes)
+    except Exception:
+        return amps                # internal unit of current is the ampere
+
+
+def els_is_empty(param):
+    try:
+        if not param.HasValue:
+            return True
+        if param.StorageType == DB.StorageType.String:
+            return not (param.AsString() or u"").strip()
+        if param.StorageType == DB.StorageType.Double:
+            return abs(param.AsDouble()) < 1e-9
+        if param.StorageType == DB.StorageType.Integer:
+            return param.AsInteger() == 0
+    except Exception:
+        pass
+    return False
+
+
+def els_set(param, text):
+    """Write the value. -> 'set' / 'same' / reason it was not written"""
+    if param.IsReadOnly:
+        return u"read-only (formula or built-in)"
+    kind = param.StorageType
+    if kind == DB.StorageType.String:
+        if (param.AsString() or u"") == text:
+            return u"same"
+        param.Set(text)
+        return u"set"
+    number, unit = els_number(text)
+    if number is None:
+        return u"'{}' is not a number for a number parameter".format(text)
+    if kind == DB.StorageType.Double:
+        if els_is_current(param):
+            amps = number / 1000.0 if unit == u"ma" else number
+            value = els_current_internal(amps)
+        else:
+            value = number
+        if param.HasValue and abs(param.AsDouble() - value) < 1e-9:
+            return u"same"
+        param.Set(value)
+        return u"set"
+    if kind == DB.StorageType.Integer:
+        if param.HasValue and param.AsInteger() == int(round(number)):
+            return u"same"
+        param.Set(int(round(number)))
+        return u"set"
+    return u"parameter type not supported"
+
+
+def els_fill_spares(view):
+    """A spare in every empty slot of the schedule. -> number added"""
+    body = view.GetTableData().GetSectionData(DB.SectionType.Body)
+    if body is None:
+        return 0
+    added, seen = 0, set()
+    for r in rows(body):
+        for c in cols(body):
+            try:
+                slot = view.GetSlotNumberByCell(r, c)
+            except Exception:
+                continue
+            if slot is None or slot <= 0 or slot in seen:
+                continue
+            try:
+                circuit = view.GetCircuitIdByCell(r, c)
+            except Exception:
+                continue
+            if circuit is None or circuit == DB.ElementId.InvalidElementId:
+                try:
+                    if view.IsSpace(r, c) or view.IsSpare(r, c):
+                        seen.add(slot)
+                        continue
+                except Exception:
+                    pass
+                try:
+                    view.AddSpare(r, c)
+                    added += 1
+                except Exception:
+                    continue
+            seen.add(slot)
+    return added
+
+
+def els_panel_run(view, s):
+    """Fill the ELS parameter on one schedule's panel (inside a transaction).
+    -> dict of counts / problems"""
+    out = {u"set": 0, u"same": 0, u"kept": 0, u"spares added": 0,
+           u"skipped": 0, u"no parameter": 0, u"notes": []}
+    panel = els_panel(view)
+    if panel is None:
+        out[u"notes"].append(u"no panel")
+        return out
+    if s.els_fill:
+        out[u"spares added"] = els_fill_spares(view)
+        if out[u"spares added"]:
+            doc.Regenerate()
+    allowed = [u"Circuit"] + ([u"Spare"] if s.els_spares else []) + \
+        ([u"Space"] if s.els_spaces else [])
+    reasons = {}
+    for circuit in els_circuits(panel):
+        if els_circuit_type(circuit) not in allowed:
+            out[u"skipped"] += 1
+            continue
+        param = circuit.LookupParameter(s.els_param)
+        if param is None:
+            out[u"no parameter"] += 1
+            continue
+        if not s.els_overwrite and not els_is_empty(param):
+            out[u"kept"] += 1
+            continue
+        try:
+            result = els_set(param, s.els_value)
+        except Exception as error:
+            result = u"{}".format(error)
+        if result in (u"set", u"same"):
+            out[result] += 1
+        else:
+            reasons[result] = reasons.get(result, 0) + 1
+    for reason, count in sorted(reasons.items()):
+        out[u"notes"].append(u"{} circuit(s): {}".format(count, reason))
+    if out[u"no parameter"]:
+        out[u"notes"].append(
+            u"{} circuit(s) have no '{}' parameter - add it as an instance "
+            u"parameter of Electrical Circuits".format(out[u"no parameter"],
+                                                      s.els_param))
+    return out
+
+
+def els_summary(out):
+    parts = [u"{} set".format(out[u"set"])]
+    for key in (u"same", u"kept", u"spares added", u"no parameter"):
+        if out.get(key):
+            parts.append(u"{} {}".format(out[key], {
+                u"same": u"already right", u"kept": u"kept (had a value)",
+                u"spares added": u"spares added",
+                u"no parameter": u"without the parameter"}[key]))
+    return u", ".join(parts) + (u"; " + u"; ".join(out[u"notes"])
+                                if out[u"notes"] else u"")
+
+
+def els_problem(s):
+    if not (s.els_param or u"").strip():
+        return u"Type the circuit parameter name (e.g. ELS Rating)."
+    if not (s.els_value or u"").strip():
+        return u"Type the value (e.g. 30 mA)."
+    return None
+
+
+def apply_els(targets, s):
+    """Write the ELS value for real: one transaction. -> schedules done"""
+    results = []
+    transaction = DB.Transaction(doc, u"ELS rating {} - DB / LDB".format(
+        s.els_value))
+    transaction.Start()
+    try:
+        for item in targets:
+            kind = els_item_kind(item, s.els_emergency)
+            if not kind:
+                results.append((item.display, u"-", u"skipped - not a DB / "
+                                u"LDB panel"))
+                continue
+            out = els_panel_run(item.element, s)
+            results.append((item.display, kind, els_summary(out)))
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    output.print_md(u"## Copy Format - ELS rating '{}' in '{}' - {}".format(
+        s.els_value, s.els_param, VERSION))
+    output.print_table([list(r) for r in results],
+                       columns=[u"Schedule", u"Board", u"Circuits"])
+    return len([r for r in results if r[1] != u"-"])
+
+
+def run_els_menu():
+    """Step-by-step version (when the window cannot open)."""
+    config = script.get_config()
+    s = Settings()
+    s.mode = u"els"
+    s.els_param = forms.ask_for_string(
+        default=config.get_option("els_param", ELS_PARAM),
+        prompt=u"Circuit parameter shown in the ELS column:", title=TITLE)
+    if not s.els_param:
+        return
+    s.els_value = forms.ask_for_string(
+        default=config.get_option("els_value", ELS_VALUE),
+        prompt=u"Value for every circuit of the chosen DB / LDB panels:",
+        title=TITLE)
+    if not s.els_value:
+        return
+    items = [i for i in all_items() if els_item_kind(i, s.els_emergency)]
+    if not items:
+        forms.alert(u"No DB / LDB panel schedules found (by panel name).",
+                    title=TITLE)
+        return
+    chosen = forms.SelectFromList.show(
+        [i.display for i in items], multiselect=True, button_name=u"Apply",
+        title=u"DB / LDB schedules - {} in {}".format(s.els_value,
+                                                    s.els_param))
+    if not chosen:
+        return
+    config.els_param, config.els_value = s.els_param, s.els_value
+    script.save_config()
+    done = apply_els([i for i in items if i.display in chosen], s)
+    forms.alert(u"{} schedule(s) done. One undo step (Ctrl+Z). Details in "
+                u"the output window.".format(done), title=TITLE)
+
+
+# =============================================================================
 # Run
 # =============================================================================
 class Item(object):
@@ -2419,7 +2763,8 @@ def run():
 
 def run_menu():
     mode = forms.CommandSwitchWindow.show(
-        [MODE_MDB, MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT],
+        [MODE_MDB, MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT,
+         MODE_ELS],
         message=u"Copy Format - " + VERSION)
     if mode == MODE_MDB:
         run_jr(layout=True)
@@ -2433,6 +2778,8 @@ def run_menu():
         run_tidy()
     elif mode == MODE_FIT:
         run_fit()
+    elif mode == MODE_ELS:
+        run_els_menu()
 
 
 class LiveTable(object):
@@ -2826,7 +3173,7 @@ PREVIEW_WIDTH_PX = 860.0      # widest section is drawn this wide
 
 MODES = [  # key, radio button name
     (u"mdb", u"mode_mdb"), (u"jr", u"mode_jr"), (u"copy", u"mode_copy"), (u"rows", u"mode_rows"),
-    (u"tidy", u"mode_tidy"), (u"fit", u"mode_fit")]
+    (u"tidy", u"mode_tidy"), (u"fit", u"mode_fit"), (u"els", u"mode_els")]
 MODE_NOTES = {
     u"mdb": u"MDB layout as the approved image: adds the title rows "
             u"(<Project Name> | <Project Code>, MAIN DISTRIBUTION BOARD "
@@ -2845,7 +3192,11 @@ MODE_NOTES = {
     u"tidy": u"Same font, size, bold and alignment for every cell of a kind - "
              u"e.g. footer totals labels in different sizes.",
     u"fit": u"Labels that wrap or run over the cell lines get a wider cell, "
-            u"else slightly smaller text or a taller row."}
+            u"else slightly smaller text or a taller row.",
+    u"els": u"DB / LDB panels only (by panel name - MDB / SMDB / ESMDB are "
+            u"never changed): writes the value into the circuit parameter "
+            u"of every circuit, so the whole ELS RATING column shows it. "
+            u"Changes circuit data, not the template look."}
 
 CF_XAML = u"""
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -2988,6 +3339,8 @@ CF_XAML = u"""
                              Content="Tidy text (same size for labels of a kind)"/>
                 <RadioButton x:Name="mode_fit" GroupName="mode" Checked="mode_changed"
                              Content="Fit text only (labels that wrap)"/>
+                <RadioButton x:Name="mode_els" GroupName="mode" Checked="mode_changed"
+                             Content="ELS rating for DB / LDB circuits (e.g. 30 mA every row)"/>
                 <TextBlock x:Name="mode_note" Style="{StaticResource Note}" Margin="0,6,0,0"/>
               </StackPanel>
             </StackPanel>
@@ -3047,6 +3400,33 @@ CF_XAML = u"""
                 <TextBlock Text="Options" Style="{StaticResource HeadText}"/>
               </StackPanel></Border>
               <StackPanel Margin="12,8">
+                <StackPanel x:Name="els_panel" Margin="0,0,0,8">
+                  <TextBlock Text="ELS rating - DB / LDB only" FontWeight="SemiBold" Foreground="#1F3864"/>
+                  <Grid Margin="0,4,0,0">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="120"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="Circuit parameter:" VerticalAlignment="Center"/>
+                    <ComboBox x:Name="els_param_box" Grid.Column="1" IsEditable="True"
+                              LostFocus="option_changed" SelectionChanged="option_changed"/>
+                    <TextBlock Grid.Row="1" Text="Value:" VerticalAlignment="Center" Margin="0,4,0,0"/>
+                    <ComboBox x:Name="els_value_box" Grid.Row="1" Grid.Column="1" IsEditable="True"
+                              Margin="0,4,0,0" LostFocus="option_changed" SelectionChanged="option_changed"/>
+                  </Grid>
+                  <CheckBox x:Name="els_spares" Content="Spares too" Click="option_changed"/>
+                  <CheckBox x:Name="els_fill" Click="option_changed"
+                            Content="Add a spare in empty rows (so every row shows the value)"/>
+                  <CheckBox x:Name="els_spaces" Content="Spaces too" Click="option_changed"/>
+                  <CheckBox x:Name="els_overwrite" Content="Overwrite values already there (untick = only empty ones)" Click="option_changed"/>
+                  <CheckBox x:Name="els_emergency" Content="Emergency boards EDB / ELDB count as DB / LDB" Click="els_kind_changed"/>
+                  <TextBlock Style="{StaticResource Note}"
+                             Text="Text parameter gets the text as typed. Electrical Current parameter gets 0.03 A for 30 mA - set the column format to mA in the template."/>
+                </StackPanel>
                 <WrapPanel x:Name="groups_panel">
                   <CheckBox x:Name="opt_font" Content="Font / size" Margin="0,3,14,3" Click="option_changed"/>
                   <CheckBox x:Name="opt_colours" Content="Colours / shading" Margin="0,3,14,3" Click="option_changed"/>
@@ -3107,6 +3487,13 @@ class Settings(object):
         self.reapply = False
         self.rows = []
         self.size_text = ROWS_TEXT_SIZE
+        self.els_param = ELS_PARAM
+        self.els_value = ELS_VALUE
+        self.els_spares = True
+        self.els_spaces = False
+        self.els_fill = False
+        self.els_overwrite = True
+        self.els_emergency = True
 
 
 def look_cells(counts):
@@ -3404,6 +3791,23 @@ class CopyFormatWindow(forms.WPFWindow):
                                                        True))
         self.opt_reapply.IsChecked = bool(cfg.get_option("reapply", False))
         self.size_box.Text = cfg.get_option("rows_text_size", ROWS_TEXT_SIZE)
+        self.els_spares.IsChecked = bool(cfg.get_option("els_spares", True))
+        self.els_spaces.IsChecked = bool(cfg.get_option("els_spaces", False))
+        self.els_fill.IsChecked = bool(cfg.get_option("els_fill", False))
+        self.els_overwrite.IsChecked = bool(cfg.get_option("els_overwrite",
+                                                           True))
+        self.els_emergency.IsChecked = bool(cfg.get_option("els_emergency",
+                                                           True))
+        self.mark_els()
+        params = els_param_names(self.items)
+        last_param = cfg.get_option("els_param", ELS_PARAM)
+        if last_param not in params:
+            params.insert(0, last_param)
+        self.els_param_box.ItemsSource = params
+        self.els_param_box.Text = last_param
+        self.els_value_box.ItemsSource = [u"30 mA", u"100 mA", u"300 mA",
+                                          u"10 mA"]
+        self.els_value_box.Text = cfg.get_option("els_value", ELS_VALUE)
         mode = cfg.get_option("last_mode", u"copy")
         getattr(self, dict(MODES).get(mode, u"mode_copy")).IsChecked = True
         self._ready = True
@@ -3442,9 +3846,27 @@ class CopyFormatWindow(forms.WPFWindow):
         s.reapply = bool(self.opt_reapply.IsChecked)
         s.rows = [r for check, r in self.row_checks if check.IsChecked]
         s.size_text = (self.size_box.Text or u"").strip()
+        s.els_param = (self.els_param_box.Text or u"").strip()
+        s.els_value = (self.els_value_box.Text or u"").strip()
+        s.els_spares = bool(self.els_spares.IsChecked)
+        s.els_spaces = bool(self.els_spaces.IsChecked)
+        s.els_fill = bool(self.els_fill.IsChecked)
+        s.els_overwrite = bool(self.els_overwrite.IsChecked)
+        s.els_emergency = bool(self.els_emergency.IsChecked)
         return s
 
+    def mark_els(self):
+        """Note on each schedule item whether it is a DB / LDB board."""
+        emergency = bool(self.els_emergency.IsChecked)
+        for check, item in self.target_checks:
+            item.els = els_item_kind(item, emergency)
+            if not item.is_template:
+                check.Content = item.display + (
+                    u"   [{}]".format(item.els) if item.els else u"")
+
     def problem(self, s):
+        if s.mode == u"els":
+            return els_problem(s)
         if s.mode in (u"copy", u"rows") and s.source is None:
             return u"Pick a source."
         if s.mode == u"rows" and not s.rows:
@@ -3472,6 +3894,17 @@ class CopyFormatWindow(forms.WPFWindow):
         self.opt_caps.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
         self.opt_brown.IsEnabled = mode in (u"jr", u"mdb")
         self.opt_fit.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
+        for box in (self.opt_also, self.opt_reapply):
+            box.IsEnabled = mode != u"els"
+        self.els_panel.Visibility = Visibility.Visible if mode == u"els" \
+            else Visibility.Collapsed
+        self.templates_only.IsEnabled = mode != u"els"
+        if mode == u"els":
+            for check, item in self.target_checks:
+                if check.IsChecked and not item.els:
+                    check.IsChecked = False
+            self.targets_changed(None, None)
+        self.search_changed(None, None)
         self.tab_source.IsEnabled = uses_source
         if not uses_source and self.tab_source.IsChecked:
             self.tab_after.IsChecked = True
@@ -3517,9 +3950,11 @@ class CopyFormatWindow(forms.WPFWindow):
         from System.Windows import Visibility
         text = (self.search_box.Text or u"").strip().lower()
         only = bool(self.templates_only.IsChecked)
+        els = self.mode() == u"els"
         for check, item in self.target_checks:
             show = (not text or text in item.display.lower()) and \
-                (item.is_template or not only)
+                ((bool(getattr(item, "els", None)) if els else
+                  (item.is_template or not only)))
             check.Visibility = Visibility.Visible if show \
                 else Visibility.Collapsed
 
@@ -3551,6 +3986,12 @@ class CopyFormatWindow(forms.WPFWindow):
             self.preview_box.SelectedIndex = 0
         self._ready = True
         self.refresh()
+
+    def els_kind_changed(self, sender, args):
+        if not self._ready:
+            return
+        self.mark_els()
+        self.mode_changed(None, None)
 
     def preview_changed(self, sender, args):
         if self._ready:
@@ -3620,6 +4061,9 @@ class CopyFormatWindow(forms.WPFWindow):
             self.preview_host.Content = message_block(trouble)
             return
         element = item.element
+        if s.mode == u"els":
+            self.show_els_after(item, s)
+            return
         transaction = DB.Transaction(doc, u"Copy format preview")
         transaction.Start()
         try:
@@ -3632,6 +4076,23 @@ class CopyFormatWindow(forms.WPFWindow):
         self.preview_note.Text = u"After (not applied yet): {}   -   {}" \
             .format(item.display, summary_text(out))
 
+    def show_els_after(self, item, s):
+        if not item.els:
+            self.preview_host.Content = message_block(
+                u"Not a DB / LDB panel - it is not changed.")
+            return
+        view = item.element
+        transaction = DB.Transaction(doc, u"ELS rating preview")
+        transaction.Start()
+        try:
+            out = els_panel_run(view, s)
+            doc.Regenerate()
+            self.preview_host.Content = draw_table(view.GetTableData(), view)
+        finally:
+            transaction.RollBack()
+        self.preview_note.Text = u"After (not applied yet): {}  [{}]   -   {}" \
+            .format(item.display, item.els, els_summary(out))
+
     # ---- apply -------------------------------------------------------------
     def apply_click(self, sender, args):
         s = self.settings()
@@ -3640,13 +4101,17 @@ class CopyFormatWindow(forms.WPFWindow):
         if s.mode in (u"copy", u"rows") and s.source is not None:
             targets = [t for t in targets if t is not s.source]
         if not trouble and not targets:
-            trouble = u"Tick the templates to change."
+            trouble = u"Tick the DB / LDB schedules to change." \
+                if s.mode == u"els" else u"Tick the templates to change."
         if trouble:
             forms.alert(trouble, title=TITLE)
             return
         self.save_choices(s)
         try:
-            done = apply_settings(self.items, targets, s)
+            if s.mode == u"els":
+                done = apply_els(targets, s)
+            else:
+                done = apply_settings(self.items, targets, s)
         except Exception as error:
             output.print_md(u"### Copy Format stopped with an error")
             output.print_code(traceback.format_exc())
@@ -3672,6 +4137,11 @@ class CopyFormatWindow(forms.WPFWindow):
         cfg.also_schedules, cfg.reapply = s.also, s.reapply
         if s.mode == u"rows":
             cfg.rows_text_size = s.size_text
+        if s.mode == u"els":
+            cfg.els_param, cfg.els_value = s.els_param, s.els_value
+            cfg.els_spares, cfg.els_spaces = s.els_spares, s.els_spaces
+            cfg.els_fill, cfg.els_overwrite = s.els_fill, s.els_overwrite
+            cfg.els_emergency = s.els_emergency
         script.save_config()
 
     def close_click(self, sender, args):
