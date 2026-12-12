@@ -1,0 +1,1173 @@
+# -*- coding: utf-8 -*-
+__title__ = "Linked Views & Tags by Level"
+__doc__ = (
+    "Level by level: set every Revit link in the chosen plan views (or their "
+    "view templates) to 'By linked view' with the linked plan of the same "
+    "level, then tag the linked mechanical, plumbing / water supply and "
+    "electrical elements that are visible in each view. Elements that are "
+    "already tagged are skipped, so the tool can be run again at any time."
+)
+
+# =============================================================================
+# LINKED VIEWS & TAGS BY LEVEL
+# -----------------------------------------------------------------------------
+# Typical use (BMS / coordination drawings):
+#   - The MEP models (mechanical, plumbing, electrical...) are linked.
+#   - For every level (Basement 2, Level 1, ...) the host plan must show each
+#     link "By linked view" using that discipline's plan of the SAME level,
+#     and the linked equipment must be tagged.
+#
+# What it does, for every plan view you tick:
+#   1. LINKED VIEWS - for each ticked link, the linked plan of the same level
+#      is found:
+#         a) linked level = the one whose elevation (after the link's
+#            position transform) is nearest the host level, within the
+#            tolerance; if none is close enough, a level with the same name;
+#         b) linked plans on that level of the same view type (floor plan /
+#            ceiling plan / structural plan), not templates;
+#         c) the "name contains" keywords of that link (e.g. MECH or
+#            "HVAC, MECHANICAL") narrow the list, the global "ignore views
+#            containing" words remove working / coordination copies;
+#         d) of what is left, the shortest name wins (alternatives are listed
+#            in the report).
+#      The link is then set to Display = "By linked view" with that view.
+#      Where the view's template controls "RVT Links", you choose:
+#         - TEMPLATE  : write it into the template (skipped when the same
+#                       template is used by views of different levels, as a
+#                       template can only show one linked view per link);
+#         - PER LEVEL : copy the template as "<template> - <level>", set the
+#                       links there and assign it to that level's views
+#                       (the copy is reused on later runs);
+#         - RELEASE   : untick "RVT Links" in the template and set the links
+#                       on each view.
+#   2. TAGS - every element of the ticked categories that is visible in the
+#      view from the ticked links gets a tag of the chosen tag type, placed at
+#      the element's centre (+ optional offset / leader). Elements already
+#      tagged in that view are skipped. Nested sub-components are skipped.
+#
+# "Preview only" runs everything inside transactions that are ROLLED BACK
+# and prints what would happen - nothing is changed.
+#
+# MODIFIES THE MODEL - one Undo group per run ("Linked Views & Tags").
+# Revit versions: 2024, 2025, 2026, 2027 (pyRevit, IronPython engine).
+#   - View.SetLinkOverrides / RevitLinkGraphicsSettings and the
+#     FilteredElementCollector(doc, viewId, linkId) constructor need 2024+.
+#   - Element ids are read through element_id_value() (IntegerValue was
+#     removed in 2026).
+# =============================================================================
+
+import clr
+
+from Autodesk.Revit import DB
+from pyrevit import forms, revit, script
+
+clr.AddReference("PresentationFramework")
+clr.AddReference("PresentationCore")
+clr.AddReference("WindowsBase")
+from System.Collections.Generic import List
+from System.Windows import GridLength, GridUnitType, SystemParameters, Thickness
+from System.Windows import VerticalAlignment, Visibility
+from System.Windows.Controls import (
+    CheckBox, ColumnDefinition, ComboBox, Grid, TextBlock, TextBox
+)
+
+doc = revit.doc
+uidoc = revit.uidoc
+output = script.get_output()
+
+TITLE = "Linked Views & Tags by Level"
+PLAN_TYPES = (DB.ViewType.FloorPlan, DB.ViewType.CeilingPlan,
+              DB.ViewType.EngineeringPlan)
+
+# (label, element category, tag category, ticked by default)
+# Categories that do not exist in the running Revit version are left out.
+CATEGORY_SPECS = [
+    ("Mechanical Equipment", "OST_MechanicalEquipment",
+     "OST_MechanicalEquipmentTags", True),
+    ("Mechanical Control Devices", "OST_MechanicalControlDevices",
+     "OST_MechanicalControlDeviceTags", False),
+    ("Air Terminals", "OST_DuctTerminal", "OST_DuctTerminalTags", False),
+    ("Duct Accessories (dampers)", "OST_DuctAccessory",
+     "OST_DuctAccessoryTags", False),
+    ("Plumbing Equipment (pumps, tanks)", "OST_PlumbingEquipment",
+     "OST_PlumbingEquipmentTags", True),
+    ("Plumbing Fixtures", "OST_PlumbingFixtures",
+     "OST_PlumbingFixtureTags", True),
+    ("Pipe Accessories (valves, meters)", "OST_PipeAccessory",
+     "OST_PipeAccessoryTags", False),
+    ("Sprinklers", "OST_Sprinklers", "OST_SprinklerTags", False),
+    ("Electrical Equipment", "OST_ElectricalEquipment",
+     "OST_ElectricalEquipmentTags", True),
+    ("Electrical Fixtures", "OST_ElectricalFixtures",
+     "OST_ElectricalFixtureTags", False),
+    ("Lighting Fixtures", "OST_LightingFixtures",
+     "OST_LightingFixtureTags", False),
+    ("Fire Alarm Devices", "OST_FireAlarmDevices",
+     "OST_FireAlarmDeviceTags", False),
+    ("Data Devices", "OST_DataDevices", "OST_DataDeviceTags", False),
+    ("Communication Devices", "OST_CommunicationDevices",
+     "OST_CommunicationDeviceTags", False),
+    ("Security Devices", "OST_SecurityDevices",
+     "OST_SecurityDeviceTags", False),
+    ("Ducts", "OST_DuctCurves", "OST_DuctTags", False),
+    ("Pipes", "OST_PipeCurves", "OST_PipeTags", False),
+    ("Cable Trays", "OST_CableTray", "OST_CableTrayTags", False),
+    ("Conduits", "OST_Conduit", "OST_ConduitTags", False),
+]
+
+DEFAULT_SETTINGS = {
+    "template_mode": "per_level",
+    "tolerance_mm": "300",
+    "ignore_words": "",
+    "do_links": "1",
+    "do_tags": "1",
+    "leader": "0",
+    "offset_x": "0",
+    "offset_y": "0",
+    "skip_nested": "1",
+    "preview": "0",
+    "link_keywords": "",        # "<link name>=kw1,kw2|<link name>=kw..."
+    "categories": "",           # "label|label|..." ticked last time
+    "tag_types": "",            # "label=tag name|..." chosen last time
+}
+
+
+# =============================================================================
+# Small helpers
+# =============================================================================
+def element_id_value(element_id):
+    try:
+        return element_id.Value
+    except AttributeError:
+        return element_id.IntegerValue
+
+
+def mm_to_internal(value):
+    return DB.UnitUtils.ConvertToInternalUnits(value, DB.UnitTypeId.Millimeters)
+
+
+def internal_to_mm(value):
+    return value / mm_to_internal(1.0)
+
+
+def element_name(element):
+    try:
+        return DB.Element.Name.__get__(element)
+    except Exception:
+        parameter = element.get_Parameter(DB.BuiltInParameter.SYMBOL_NAME_PARAM)
+        return parameter.AsString() if parameter else "?"
+
+
+def symbol_label(symbol):
+    return "{} : {}".format(symbol.FamilyName, element_name(symbol))
+
+
+def bic(name):
+    return getattr(DB.BuiltInCategory, name, None)
+
+
+def category_exists(built_in):
+    try:
+        return DB.Category.GetCategory(doc, built_in) is not None
+    except Exception:
+        return False
+
+
+def split_words(text):
+    return [w.strip().upper() for w in (text or "").replace(";", ",")
+            .split(",") if w.strip()]
+
+
+def normalise(text):
+    return "".join(ch for ch in (text or "").upper() if ch.isalnum())
+
+
+def parse_mm(text, label, allow_negative=True):
+    try:
+        value = float(str(text).strip().replace(",", "."))
+    except ValueError:
+        raise ValueError("'{}' must be a number in mm.".format(label))
+    if not allow_negative and value < 0:
+        raise ValueError("'{}' cannot be negative.".format(label))
+    return value
+
+
+def level_of_view(view):
+    level = view.GenLevel
+    if level is None:
+        return None
+    return level
+
+
+def rvt_links_parameter_id():
+    return DB.ElementId(DB.BuiltInParameter.VIS_GRAPHICS_RVT_LINKS)
+
+
+def template_controls_links(template):
+    target = element_id_value(rvt_links_parameter_id())
+    for pid in template.GetNonControlledTemplateParameterIds():
+        if element_id_value(pid) == target:
+            return False
+    return True
+
+
+# =============================================================================
+# Settings
+# =============================================================================
+def load_settings():
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        config = script.get_config()
+    except Exception:
+        return settings, None
+    for key in DEFAULT_SETTINGS:
+        try:
+            stored = config.get_option(key, None)
+        except Exception:
+            stored = None
+        if stored is not None:
+            settings[key] = str(stored)
+    return settings, config
+
+
+def save_settings(config, settings):
+    if config is None:
+        return
+    try:
+        for key, value in settings.items():
+            setattr(config, key, value)
+        script.save_config()
+    except Exception:
+        pass
+
+
+def decode_pairs(text):
+    pairs = {}
+    for chunk in (text or "").split("|"):
+        if "=" in chunk:
+            key, value = chunk.split("=", 1)
+            pairs[key] = value
+    return pairs
+
+
+def encode_pairs(pairs):
+    return "|".join("{}={}".format(k.replace("|", " ").replace("=", " "),
+                                   v.replace("|", " "))
+                    for k, v in pairs.items())
+
+
+# =============================================================================
+# Model data
+# =============================================================================
+class LinkInfo(object):
+    def __init__(self, instance):
+        self.instance = instance
+        self.link_doc = instance.GetLinkDocument()
+        self.transform = instance.GetTotalTransform()
+        link_type = doc.GetElement(instance.GetTypeId())
+        self.name = element_name(link_type) if link_type else instance.Name
+        # Instance name shows "file.rvt : location" - keep it readable.
+        self.label = "{}  (id {})".format(self.name,
+                                          element_id_value(instance.Id))
+        self._levels = None
+        self._plans = None
+
+    def levels(self):
+        """[(level, elevation in HOST coordinates)]"""
+        if self._levels is None:
+            self._levels = []
+            for level in DB.FilteredElementCollector(self.link_doc) \
+                    .OfClass(DB.Level):
+                z = self.transform.OfPoint(
+                    DB.XYZ(0, 0, level.ProjectElevation)).Z
+                self._levels.append((level, z))
+        return self._levels
+
+    def plans(self):
+        if self._plans is None:
+            self._plans = [
+                v for v in DB.FilteredElementCollector(self.link_doc)
+                .OfClass(DB.ViewPlan)
+                if not v.IsTemplate and v.ViewType in PLAN_TYPES
+                and v.GenLevel is not None
+            ]
+        return self._plans
+
+    def match_level(self, host_level, tolerance):
+        host_z = host_level.ProjectElevation
+        best, best_gap = None, None
+        for level, z in self.levels():
+            gap = abs(z - host_z)
+            if gap <= tolerance and (best_gap is None or gap < best_gap):
+                best, best_gap = level, gap
+        if best is not None:
+            return best, "elevation"
+        wanted = normalise(host_level.Name)
+        for level, _ in self.levels():
+            if normalise(level.Name) == wanted:
+                return level, "name"
+        return None, None
+
+    def match_view(self, host_view, tolerance, keywords, ignore_words):
+        """-> (linked view or None, note, alternatives)"""
+        host_level = level_of_view(host_view)
+        if host_level is None:
+            return None, "host view has no level", []
+        level, how = self.match_level(host_level, tolerance)
+        if level is None:
+            return None, "no linked level near '{}'".format(
+                host_level.Name), []
+        lid = element_id_value(level.Id)
+        candidates = [v for v in self.plans()
+                      if v.ViewType == host_view.ViewType
+                      and element_id_value(v.GenLevel.Id) == lid]
+        if not candidates:
+            return None, "no {} on linked level '{}'".format(
+                host_view.ViewType, level.Name), []
+        if ignore_words:
+            candidates = [v for v in candidates
+                          if not any(w in v.Name.upper()
+                                     for w in ignore_words)]
+        if keywords:
+            candidates = [v for v in candidates
+                          if any(w in v.Name.upper() for w in keywords)]
+        if not candidates:
+            return None, "no view on '{}' matches the name filters".format(
+                level.Name), []
+        candidates.sort(key=lambda v: (len(v.Name), v.Name))
+        note = "level '{}' by {}".format(level.Name, how)
+        return candidates[0], note, [v.Name for v in candidates[1:]]
+
+
+class CategoryInfo(object):
+    def __init__(self, label, element_bic, tag_bic, default_on):
+        self.label = label
+        self.element_bic = element_bic
+        self.tag_bic = tag_bic
+        self.default_on = default_on
+        self.tag_types = []        # [(label, symbol)]
+        self.default_index = -1
+        self._collect_tag_types()
+
+    def _collect_tag_types(self):
+        own = []
+        if self.tag_bic is not None:
+            own = sorted(DB.FilteredElementCollector(doc)
+                         .OfClass(DB.FamilySymbol).OfCategory(self.tag_bic),
+                         key=symbol_label)
+        multi = sorted(DB.FilteredElementCollector(doc)
+                       .OfClass(DB.FamilySymbol)
+                       .OfCategory(DB.BuiltInCategory.OST_MultiCategoryTags),
+                       key=symbol_label)
+        self.tag_types = [(symbol_label(s), s) for s in own] + \
+                         [("[Multi-Category] " + symbol_label(s), s)
+                          for s in multi]
+        if not self.tag_types:
+            return
+        self.default_index = 0
+        if self.tag_bic is not None:
+            try:
+                default_id = doc.GetDefaultFamilyTypeId(
+                    DB.ElementId(self.tag_bic))
+                for index, (_, symbol) in enumerate(self.tag_types):
+                    if symbol.Id == default_id:
+                        self.default_index = index
+                        break
+            except Exception:
+                pass
+
+
+def collect_links():
+    links = []
+    for instance in DB.FilteredElementCollector(doc) \
+            .OfClass(DB.RevitLinkInstance):
+        try:
+            if instance.GetLinkDocument() is not None:
+                links.append(LinkInfo(instance))
+        except Exception:
+            pass
+    links.sort(key=lambda l: l.label.upper())
+    return links
+
+
+def collect_plan_views():
+    views = [v for v in DB.FilteredElementCollector(doc).OfClass(DB.ViewPlan)
+             if not v.IsTemplate and v.ViewType in PLAN_TYPES
+             and v.GenLevel is not None]
+    views.sort(key=lambda v: (v.GenLevel.ProjectElevation, v.Name))
+    return views
+
+
+def collect_categories():
+    result = []
+    for label, element_name_, tag_name, default_on in CATEGORY_SPECS:
+        element_bic = bic(element_name_)
+        if element_bic is None or not category_exists(element_bic):
+            continue
+        tag_bic = bic(tag_name)
+        result.append(CategoryInfo(label, element_bic, tag_bic, default_on))
+    return result
+
+
+# =============================================================================
+# Dialog
+# =============================================================================
+FORM_XAML = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Linked Views &amp; Tags by Level" Width="1060" Height="760"
+        WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
+        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
+        Foreground="#1E293B" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="12,10"/>
+      <Setter Property="Margin" Value="0,0,10,10"/>
+    </Style>
+    <Style x:Key="Head" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,0,0,6"/>
+    </Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Margin" Value="0,0,0,6"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Padding" Value="10,3"/>
+      <Setter Property="Margin" Value="0,0,6,0"/>
+    </Style>
+  </Window.Resources>
+  <Grid Margin="14">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="200"/>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="*"/>
+    </Grid.ColumnDefinitions>
+
+    <!-- 1. Levels -->
+    <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource Card}">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource Head}"
+                   Text="1. Levels"/>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}"
+                   Text="Tick one level (or more) to list its plan views."/>
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal"
+                    Margin="0,6,0,0">
+          <Button x:Name="btnLevelsAll" Content="All"/>
+          <Button x:Name="btnLevelsNone" Content="None"/>
+        </StackPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel x:Name="spLevels"/>
+        </ScrollViewer>
+      </DockPanel>
+    </Border>
+
+    <!-- 2. Views + links -->
+    <Grid Grid.Row="0" Grid.Column="1">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
+      <Border Grid.Row="0" Style="{StaticResource Card}">
+        <DockPanel>
+          <TextBlock DockPanel.Dock="Top" Style="{StaticResource Head}"
+                     Text="2. Plan views to update"/>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+            <TextBlock Text="Filter " VerticalAlignment="Center"/>
+            <TextBox x:Name="tbViewFilter"/>
+          </DockPanel>
+          <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal"
+                      Margin="0,6,0,0">
+            <Button x:Name="btnViewsAll" Content="All shown"/>
+            <Button x:Name="btnViewsNone" Content="None"/>
+            <TextBlock x:Name="lblViewCount" VerticalAlignment="Center"
+                       Foreground="#64748B"/>
+          </StackPanel>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel x:Name="spViews"/>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+      <Border Grid.Row="1" Style="{StaticResource Card}">
+        <DockPanel>
+          <TextBlock DockPanel.Dock="Top" Style="{StaticResource Head}"
+                     Text="3. Links  (linked view name contains...)"/>
+          <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}"
+                     Text="Optional keywords, comma separated, to pick the right plan in each link, e.g. MECH or HVAC. Leave empty to take the plan of the same level with the shortest name."/>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel x:Name="spLinks"/>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+    </Grid>
+
+    <!-- 3. Categories + options -->
+    <Grid Grid.Row="0" Grid.Column="2">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <Border Grid.Row="0" Style="{StaticResource Card}">
+        <DockPanel>
+          <TextBlock DockPanel.Dock="Top" Style="{StaticResource Head}"
+                     Text="4. Linked elements to tag  /  tag type"/>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel x:Name="spCategories"/>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+      <Border Grid.Row="1" Style="{StaticResource Card}">
+        <StackPanel>
+          <TextBlock Style="{StaticResource Head}" Text="5. Options"/>
+          <CheckBox x:Name="cbDoLinks" Margin="0,2"
+                    Content="Set links to 'By linked view' (same level)"/>
+          <CheckBox x:Name="cbDoTags" Margin="0,2"
+                    Content="Tag linked elements (skip already tagged)"/>
+          <TextBlock Margin="0,8,0,2"
+                     Text="When the view template controls RVT Links:"/>
+          <ComboBox x:Name="cbTemplateMode">
+            <ComboBoxItem Tag="per_level"
+              Content="Copy template per level  ('Template - Level')"/>
+            <ComboBoxItem Tag="template"
+              Content="Write into the existing template"/>
+            <ComboBoxItem Tag="release"
+              Content="Release 'RVT Links' from template, set on view"/>
+          </ComboBox>
+          <Grid Margin="0,8,0,0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="70"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+              <RowDefinition/><RowDefinition/><RowDefinition/>
+            </Grid.RowDefinitions>
+            <TextBlock Grid.Row="0" Text="Level tolerance (mm) "
+                       VerticalAlignment="Center"/>
+            <TextBox Grid.Row="0" Grid.Column="1" x:Name="tbTolerance"
+                     Margin="0,2"/>
+            <TextBlock Grid.Row="1" Text="Tag offset X / Y (mm) "
+                       VerticalAlignment="Center"/>
+            <TextBox Grid.Row="1" Grid.Column="1" x:Name="tbOffsetX"
+                     Margin="0,2"/>
+            <TextBox Grid.Row="1" Grid.Column="2" x:Name="tbOffsetY"
+                     Margin="4,2,0,2" Width="70"/>
+            <TextBlock Grid.Row="2" Text="Ignore views containing "
+                       VerticalAlignment="Center"/>
+            <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3"
+                     x:Name="tbIgnore" Margin="0,2"
+                     ToolTip="e.g. WORKING, COORD, OLD"/>
+          </Grid>
+          <CheckBox x:Name="cbLeader" Margin="0,4,0,2"
+                    Content="Add leader to tags"/>
+          <CheckBox x:Name="cbSkipNested" Margin="0,2"
+                    Content="Skip nested sub-components"/>
+          <CheckBox x:Name="cbPreview" Margin="0,2" FontWeight="SemiBold"
+                    Content="Preview only (roll back, just report)"/>
+        </StackPanel>
+      </Border>
+    </Grid>
+
+    <TextBlock Grid.Row="1" Grid.ColumnSpan="3" x:Name="lblStatus"
+               Foreground="#B91C1C" TextWrapping="Wrap" Margin="0,0,0,6"/>
+    <StackPanel Grid.Row="2" Grid.ColumnSpan="3" Orientation="Horizontal"
+                HorizontalAlignment="Right">
+      <Button x:Name="btnRun" Content="Run" Width="110" IsDefault="True"
+              Background="#2563EB" Foreground="White" FontWeight="SemiBold"/>
+      <Button x:Name="btnCancel" Content="Cancel" Width="90"
+              IsCancel="True"/>
+    </StackPanel>
+  </Grid>
+</Window>
+"""
+
+
+class LinkedViewsForm(forms.WPFWindow):
+    def __init__(self, views, links, categories, settings, preselect_ids):
+        forms.WPFWindow.__init__(self, FORM_XAML, literal_string=True)
+        self.views = views
+        self.links = links
+        self.categories = categories
+        self.settings = settings
+        self.values = None
+        try:
+            self.MaxHeight = SystemParameters.WorkArea.Height - 20
+        except Exception:
+            pass
+
+        # --- levels -------------------------------------------------------
+        self.level_boxes = []
+        seen = {}
+        for view in views:
+            level = view.GenLevel
+            key = element_id_value(level.Id)
+            if key in seen:
+                continue
+            seen[key] = True
+            box = CheckBox()
+            box.Content = level.Name
+            box.Tag = key
+            box.Margin = Thickness(0, 2, 0, 2)
+            box.Click += self.refresh_views
+            self.level_boxes.append(box)
+            self.spLevels.Children.Add(box)
+
+        # --- views (all built once, shown / hidden by the filters) --------
+        self.view_boxes = []
+        for view in views:
+            template = doc.GetElement(view.ViewTemplateId)
+            text = "{}   [{}]".format(view.Name, view.GenLevel.Name)
+            if template is not None:
+                text += "   template: " + element_name(template)
+            box = CheckBox()
+            box.Content = text
+            box.Tag = view
+            box.Margin = Thickness(0, 2, 0, 2)
+            box.Click += self.update_count
+            if element_id_value(view.Id) in preselect_ids:
+                box.IsChecked = True
+                for level_box in self.level_boxes:
+                    if level_box.Tag == element_id_value(view.GenLevel.Id):
+                        level_box.IsChecked = True
+            self.view_boxes.append(box)
+            self.spViews.Children.Add(box)
+
+        # --- links --------------------------------------------------------
+        keywords = decode_pairs(settings["link_keywords"])
+        self.link_rows = []
+        for link in links:
+            row = Grid()
+            row.Margin = Thickness(0, 2, 0, 2)
+            col_a = ColumnDefinition()
+            col_a.Width = GridLength(1, GridUnitType.Star)
+            col_b = ColumnDefinition()
+            col_b.Width = GridLength(140)
+            row.ColumnDefinitions.Add(col_a)
+            row.ColumnDefinitions.Add(col_b)
+            box = CheckBox()
+            box.Content = link.label
+            box.IsChecked = True
+            box.VerticalAlignment = VerticalAlignment.Center
+            text = TextBox()
+            text.Text = keywords.get(link.name, "")
+            text.ToolTip = "Linked view name contains (comma separated)"
+            Grid.SetColumn(text, 1)
+            row.Children.Add(box)
+            row.Children.Add(text)
+            self.spLinks.Children.Add(row)
+            self.link_rows.append((link, box, text))
+        if not links:
+            note = TextBlock()
+            note.Text = "No loaded Revit links in this model."
+            self.spLinks.Children.Add(note)
+
+        # --- categories ---------------------------------------------------
+        ticked = set(c for c in settings["categories"].split("|") if c)
+        chosen_tags = decode_pairs(settings["tag_types"])
+        self.category_rows = []
+        for category in categories:
+            row = Grid()
+            row.Margin = Thickness(0, 2, 0, 2)
+            col_a = ColumnDefinition()
+            col_a.Width = GridLength(190)
+            col_b = ColumnDefinition()
+            col_b.Width = GridLength(1, GridUnitType.Star)
+            row.ColumnDefinitions.Add(col_a)
+            row.ColumnDefinitions.Add(col_b)
+            box = CheckBox()
+            box.Content = category.label
+            box.VerticalAlignment = VerticalAlignment.Center
+            combo = ComboBox()
+            Grid.SetColumn(combo, 1)
+            if category.tag_types:
+                for label, _ in category.tag_types:
+                    combo.Items.Add(label)
+                index = category.default_index
+                wanted = chosen_tags.get(category.label)
+                for i, (label, _) in enumerate(category.tag_types):
+                    if label == wanted:
+                        index = i
+                combo.SelectedIndex = index
+                box.IsChecked = (category.label in ticked) if ticked \
+                    else category.default_on
+            else:
+                combo.Items.Add("(no tag family loaded)")
+                combo.SelectedIndex = 0
+                combo.IsEnabled = False
+                box.IsChecked = False
+                box.IsEnabled = False
+            row.Children.Add(box)
+            row.Children.Add(combo)
+            self.spCategories.Children.Add(row)
+            self.category_rows.append((category, box, combo))
+
+        # --- options ------------------------------------------------------
+        self.cbDoLinks.IsChecked = settings["do_links"] == "1"
+        self.cbDoTags.IsChecked = settings["do_tags"] == "1"
+        self.cbLeader.IsChecked = settings["leader"] == "1"
+        self.cbSkipNested.IsChecked = settings["skip_nested"] == "1"
+        self.cbPreview.IsChecked = settings["preview"] == "1"
+        self.tbTolerance.Text = settings["tolerance_mm"]
+        self.tbOffsetX.Text = settings["offset_x"]
+        self.tbOffsetY.Text = settings["offset_y"]
+        self.tbIgnore.Text = settings["ignore_words"]
+        self.cbTemplateMode.SelectedIndex = 0
+        for i in range(self.cbTemplateMode.Items.Count):
+            if str(self.cbTemplateMode.Items[i].Tag) == \
+                    settings["template_mode"]:
+                self.cbTemplateMode.SelectedIndex = i
+
+        self.btnLevelsAll.Click += lambda s, e: self.set_levels(True)
+        self.btnLevelsNone.Click += lambda s, e: self.set_levels(False)
+        self.btnViewsAll.Click += lambda s, e: self.set_views(True)
+        self.btnViewsNone.Click += lambda s, e: self.set_views(False)
+        self.tbViewFilter.TextChanged += self.refresh_views
+        self.btnRun.Click += self.on_run
+        self.btnCancel.Click += lambda s, e: self.Close()
+        self.refresh_views(None, None)
+
+    # ----------------------------------------------------------------------
+    def set_levels(self, state):
+        for box in self.level_boxes:
+            box.IsChecked = state
+        self.refresh_views(None, None)
+
+    def visible_view_boxes(self):
+        return [b for b in self.view_boxes
+                if b.Visibility == Visibility.Visible]
+
+    def set_views(self, state):
+        for box in self.visible_view_boxes():
+            box.IsChecked = state
+        self.update_count(None, None)
+
+    def refresh_views(self, sender, args):
+        levels = set(b.Tag for b in self.level_boxes if b.IsChecked)
+        words = split_words(self.tbViewFilter.Text)
+        for box in self.view_boxes:
+            view = box.Tag
+            show = element_id_value(view.GenLevel.Id) in levels
+            if show and words:
+                text = str(box.Content).upper()
+                show = all(w in text for w in words)
+            box.Visibility = Visibility.Visible if show else \
+                Visibility.Collapsed
+            if not show:
+                box.IsChecked = False
+        self.update_count(None, None)
+
+    def update_count(self, sender, args):
+        shown = len(self.visible_view_boxes())
+        ticked = len([b for b in self.view_boxes if b.IsChecked])
+        self.lblViewCount.Text = "{} ticked / {} shown".format(ticked, shown)
+
+    # ----------------------------------------------------------------------
+    def on_run(self, sender, args):
+        try:
+            self.values = self.read_values()
+        except ValueError as error:
+            self.lblStatus.Text = str(error)
+            return
+        self.Close()
+
+    def read_values(self):
+        views = [b.Tag for b in self.view_boxes if b.IsChecked]
+        if not views:
+            raise ValueError("Tick at least one plan view (step 2).")
+        links = [(link, split_words(text.Text))
+                 for link, box, text in self.link_rows if box.IsChecked]
+        if not links:
+            raise ValueError("Tick at least one link (step 3).")
+        do_links = bool(self.cbDoLinks.IsChecked)
+        do_tags = bool(self.cbDoTags.IsChecked)
+        if not (do_links or do_tags):
+            raise ValueError("Tick 'Set links' and / or 'Tag linked "
+                             "elements' in the options.")
+        categories = []
+        for category, box, combo in self.category_rows:
+            if box.IsChecked and category.tag_types \
+                    and combo.SelectedIndex >= 0:
+                categories.append(
+                    (category, category.tag_types[combo.SelectedIndex][1]))
+        if do_tags and not categories:
+            raise ValueError("Tick at least one category to tag (step 4).")
+        tolerance = parse_mm(self.tbTolerance.Text, "Level tolerance",
+                             allow_negative=False)
+        return {
+            "views": views,
+            "links": links,
+            "categories": categories,
+            "do_links": do_links,
+            "do_tags": do_tags,
+            "template_mode": str(self.cbTemplateMode.SelectedItem.Tag),
+            "tolerance": mm_to_internal(tolerance),
+            "tolerance_mm": tolerance,
+            "offset_x": mm_to_internal(parse_mm(self.tbOffsetX.Text,
+                                                "Tag offset X")),
+            "offset_y": mm_to_internal(parse_mm(self.tbOffsetY.Text,
+                                                "Tag offset Y")),
+            "ignore_words": split_words(self.tbIgnore.Text),
+            "leader": bool(self.cbLeader.IsChecked),
+            "skip_nested": bool(self.cbSkipNested.IsChecked),
+            "preview": bool(self.cbPreview.IsChecked),
+            # for remembering
+            "_settings": {
+                "template_mode": str(self.cbTemplateMode.SelectedItem.Tag),
+                "tolerance_mm": self.tbTolerance.Text.strip(),
+                "ignore_words": self.tbIgnore.Text.strip(),
+                "do_links": "1" if do_links else "0",
+                "do_tags": "1" if do_tags else "0",
+                "leader": "1" if self.cbLeader.IsChecked else "0",
+                "offset_x": self.tbOffsetX.Text.strip(),
+                "offset_y": self.tbOffsetY.Text.strip(),
+                "skip_nested": "1" if self.cbSkipNested.IsChecked else "0",
+                "preview": "1" if self.cbPreview.IsChecked else "0",
+                "link_keywords": encode_pairs(dict(
+                    (link.name, text.Text.strip())
+                    for link, _, text in self.link_rows)),
+                "categories": "|".join(
+                    c.label for c, box, _ in self.category_rows
+                    if box.IsChecked),
+                "tag_types": encode_pairs(dict(
+                    (c.label, str(combo.SelectedItem))
+                    for c, _, combo in self.category_rows
+                    if c.tag_types and combo.SelectedIndex >= 0)),
+            },
+        }
+
+
+# =============================================================================
+# Step 1 - linked views
+# =============================================================================
+def link_settings_for(linked_view):
+    settings = DB.RevitLinkGraphicsSettings()
+    settings.LinkVisibilityType = DB.LinkVisibility.ByLinkView
+    settings.LinkedViewId = linked_view.Id
+    return settings
+
+
+def find_template_by_name(name):
+    for view in DB.FilteredElementCollector(doc).OfClass(DB.View):
+        if view.IsTemplate and view.Name == name:
+            return view
+    return None
+
+
+def copy_template(template, new_name):
+    existing = find_template_by_name(new_name)
+    if existing is not None:
+        return existing, False
+    new_id = None
+    try:
+        new_id = template.Duplicate(DB.ViewDuplicateOption.Duplicate)
+    except Exception:
+        ids = List[DB.ElementId]([template.Id])
+        copied = DB.ElementTransformUtils.CopyElements(
+            doc, ids, doc, DB.Transform.Identity, DB.CopyPasteOptions())
+        new_id = list(copied)[0]
+    new_template = doc.GetElement(new_id)
+    new_template.Name = new_name
+    return new_template, True
+
+
+def plan_targets(values, log):
+    """Decide, for every ticked view, which element receives the link
+    overrides (the view itself or a template). Returns
+    [(view, target element, how)] and changes nothing yet."""
+    mode = values["template_mode"]
+    by_template = {}
+    for view in values["views"]:
+        template = doc.GetElement(view.ViewTemplateId)
+        if template is not None and template_controls_links(template):
+            by_template.setdefault(element_id_value(template.Id),
+                                   (template, []))[1].append(view)
+    plans = []
+    for view in values["views"]:
+        template = doc.GetElement(view.ViewTemplateId)
+        if template is None or not template_controls_links(template):
+            plans.append((view, "view", None))
+            continue
+        if mode == "release":
+            plans.append((view, "release", template))
+        elif mode == "per_level":
+            plans.append((view, "per_level", template))
+        else:
+            group = by_template[element_id_value(template.Id)][1]
+            levels = set(element_id_value(v.GenLevel.Id) for v in group)
+            if len(levels) > 1:
+                log.append((view.Name, "-", "SKIPPED: template '{}' is used "
+                            "on {} levels - choose 'Copy template per level' "
+                            "or 'Release'".format(element_name(template),
+                                                  len(levels))))
+                plans.append((view, "skip", template))
+            else:
+                plans.append((view, "template", template))
+    return plans
+
+
+def apply_links_to_view(view, how, template, values, report, created):
+    """Inside an open transaction. Returns False if the view was skipped."""
+    if how == "skip":
+        return False
+    target = view
+    if how == "template":
+        target = template
+    elif how == "release" and template_controls_links(template):
+        ids = list(template.GetNonControlledTemplateParameterIds())
+        ids.append(rvt_links_parameter_id())
+        template.SetNonControlledTemplateParameterIds(
+            List[DB.ElementId](ids))
+    elif how == "per_level":
+        name = "{} - {}".format(element_name(template), view.GenLevel.Name)
+        if element_name(template).endswith(" - " + view.GenLevel.Name):
+            target = template            # already a per-level copy
+        else:
+            target, is_new = copy_template(template, name)
+            if is_new:
+                created.append(name)
+            view.ViewTemplateId = target.Id
+
+    for link, keywords in values["links"]:
+        linked_view, note, others = link.match_view(
+            view, values["tolerance"], keywords, values["ignore_words"])
+        if linked_view is None:
+            report.append((view.Name, link.name, "NOT SET: " + note))
+            continue
+        try:
+            target.SetLinkOverrides(link.instance.Id,
+                                    link_settings_for(linked_view))
+        except Exception as error:
+            report.append((view.Name, link.name,
+                           "FAILED on {}: {}".format(
+                               "template '" + element_name(target) + "'"
+                               if target.IsTemplate else "view", error)))
+            continue
+        where = "template '{}'".format(element_name(target)) \
+            if target.IsTemplate else "view"
+        text = "{}  ({}, on {})".format(linked_view.Name, note, where)
+        if others:
+            text += "  | other matches: " + ", ".join(others[:4])
+        report.append((view.Name, link.name, text))
+    return True
+
+
+# =============================================================================
+# Step 2 - tags
+# =============================================================================
+def tagged_link_elements(view):
+    """{(link instance id, linked element id)} already tagged in the view."""
+    tagged = set()
+    for tag in DB.FilteredElementCollector(doc, view.Id) \
+            .OfClass(DB.IndependentTag):
+        try:
+            for link_element_id in tag.GetTaggedElementIds():
+                if link_element_id.LinkInstanceId != DB.ElementId.InvalidElementId:
+                    tagged.add((element_id_value(link_element_id.LinkInstanceId),
+                                element_id_value(
+                                    link_element_id.LinkedElementId)))
+        except Exception:
+            pass
+    return tagged
+
+
+def element_centre(element, transform):
+    location = element.Location
+    point = None
+    if isinstance(location, DB.LocationPoint):
+        point = location.Point
+    elif isinstance(location, DB.LocationCurve):
+        point = location.Curve.Evaluate(0.5, True)
+    if point is None:
+        box = element.get_BoundingBox(None)
+        if box is None:
+            return None
+        point = (box.Min + box.Max) * 0.5
+    return transform.OfPoint(point)
+
+
+def is_nested(element):
+    try:
+        return element.SuperComponent is not None
+    except Exception:
+        return False
+
+
+def tag_view(view, values, report):
+    """Inside an open transaction (links already regenerated)."""
+    already = tagged_link_elements(view)
+    right = view.RightDirection.Multiply(values["offset_x"])
+    up = view.UpDirection.Multiply(values["offset_y"])
+    offset = right + up
+    total = 0
+    for link, _ in values["links"]:
+        link_key = element_id_value(link.instance.Id)
+        for category, tag_symbol in values["categories"]:
+            if not tag_symbol.IsActive:
+                tag_symbol.Activate()
+            try:
+                elements = DB.FilteredElementCollector(
+                    doc, view.Id, link.instance.Id) \
+                    .OfCategory(category.element_bic) \
+                    .WhereElementIsNotElementType().ToElements()
+            except Exception as error:
+                report.append((view.Name, link.name, category.label,
+                               0, 0, "collector failed: {}".format(error)))
+                continue
+            made = skipped = failed = 0
+            first_error = ""
+            for element in elements:
+                key = (link_key, element_id_value(element.Id))
+                if key in already:
+                    skipped += 1
+                    continue
+                if values["skip_nested"] and is_nested(element):
+                    continue
+                point = element_centre(element, link.transform)
+                if point is None:
+                    failed += 1
+                    continue
+                try:
+                    reference = DB.Reference(element) \
+                        .CreateLinkReference(link.instance)
+                    DB.IndependentTag.Create(
+                        doc, tag_symbol.Id, view.Id, reference,
+                        values["leader"], DB.TagOrientation.Horizontal,
+                        point + offset)
+                    already.add(key)
+                    made += 1
+                except Exception as error:
+                    failed += 1
+                    if not first_error:
+                        first_error = str(error)
+            if elements.Count or made or failed:
+                note = "{} failed ({})".format(failed, first_error) \
+                    if failed else ""
+                report.append((view.Name, link.name, category.label,
+                               made, skipped, note))
+            total += made
+    return total
+
+
+# =============================================================================
+# Run
+# =============================================================================
+def run(values):
+    link_report = []
+    tag_report = []
+    created_templates = []
+    total_tags = 0
+    plans = plan_targets(values, link_report)
+    preview = values["preview"]
+
+    group = DB.TransactionGroup(doc, "Linked Views & Tags")
+    group.Start()
+    try:
+        # Templates are shared, so link overrides go in one transaction
+        # first; tags follow view by view.
+        processed = []
+        if values["do_links"]:
+            t = DB.Transaction(doc, "Set linked views by level")
+            t.Start()
+            for view, how, template in plans:
+                if apply_links_to_view(view, how, template, values,
+                                       link_report, created_templates):
+                    processed.append(view)
+            t.Commit()
+        else:
+            processed = [view for view, how, _ in plans]
+
+        if values["do_tags"]:
+            for view in processed:
+                t = DB.Transaction(doc, "Tag linked elements - " + view.Name)
+                t.Start()
+                doc.Regenerate()
+                total_tags += tag_view(view, values, tag_report)
+                t.Commit()
+    except Exception:
+        group.RollBack()
+        raise
+    if preview:
+        group.RollBack()
+    else:
+        group.Assimilate()
+
+    # ---- report --------------------------------------------------------
+    output.set_title(TITLE)
+    output.print_md("# {}{}".format(
+        TITLE, "  -  PREVIEW (nothing changed)" if preview else ""))
+    if values["do_links"]:
+        output.print_md("## Linked views")
+        output.print_table(table_data=[list(r) for r in link_report],
+                           columns=["Host view", "Link", "Linked view"])
+        if created_templates:
+            output.print_md("**View templates created:** " +
+                            ", ".join(created_templates))
+    if values["do_tags"]:
+        output.print_md("## Tags")
+        output.print_table(
+            table_data=[list(r) for r in tag_report],
+            columns=["Host view", "Link", "Category", "New tags",
+                     "Already tagged", "Notes"])
+    output.print_md("**{} tag(s) {}.**".format(
+        total_tags, "would be placed" if preview else "placed"))
+
+    problems = len([r for r in link_report if not r[2] or
+                    r[2].startswith(("NOT SET", "FAILED", "SKIPPED"))])
+    message = "{} view(s) processed.\n{} tag(s) {}.".format(
+        len(values["views"]), total_tags,
+        "would be placed" if preview else "placed")
+    if created_templates:
+        message += "\n{} per-level template(s) created.".format(
+            len(created_templates))
+    if problems:
+        message += "\n{} link(s) could not be set - see the report.".format(
+            problems)
+    if preview:
+        message += "\n\nPREVIEW ONLY - nothing was changed."
+    forms.alert(message, title=TITLE)
+
+
+def main():
+    if not hasattr(DB.View, "SetLinkOverrides"):
+        forms.alert("This tool needs Revit 2024 or newer.", title=TITLE,
+                    exitscript=True)
+    links = collect_links()
+    if not links:
+        forms.alert("No loaded Revit links in this model.", title=TITLE,
+                    exitscript=True)
+    views = collect_plan_views()
+    if not views:
+        forms.alert("No plan views with a level in this model.",
+                    title=TITLE, exitscript=True)
+
+    preselect = set()
+    active = doc.ActiveView
+    if active is not None and not active.IsTemplate:
+        preselect.add(element_id_value(active.Id))
+    for element_id in uidoc.Selection.GetElementIds():
+        preselect.add(element_id_value(element_id))   # project browser
+
+    settings, config = load_settings()
+    form = LinkedViewsForm(views, links, collect_categories(), settings,
+                           preselect)
+    form.ShowDialog()
+    values = form.values
+    if values is None:
+        return
+    save_settings(config, values.pop("_settings"))
+    run(values)
+
+
+main()
