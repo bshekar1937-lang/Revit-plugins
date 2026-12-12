@@ -40,6 +40,10 @@ __doc__ = (
 #       level name, else by height (nearest floor of the view series,
 #       looking above AND below). Group members without a level of their
 #       own use their group's level.
+#     - Items WITHOUT ANY LEVEL (no own level, no group level, work plane
+#       "not associated"): their height is not used. The rooms that contain
+#       them in PLAN are looked up, and in each view only the rooms on that
+#       view's floor count - same region = hidden.
 #     - Views with an active crop region only get the items inside it.
 #     - It must sit in a room / space whose "Short Name" parameter has any
 #       value (see ROOM_SHORT_NAME_PARAMS). Rooms are searched in the
@@ -108,7 +112,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v15 (2026-12-12)"
+VERSION = "v16 (2026-12-12)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -409,6 +413,23 @@ class RoomIndex(object):
         top = max(h[0] for h in hits)
         return [(rm, label) for base, rm, label in hits
                 if base >= top - LEVEL_TOLERANCE]
+
+    def find_xy(self, host_pt):
+        """ALL rooms/spaces whose outline contains the point in PLAN, on any
+        floor (height ignored): [(room, label, base height in host feet)].
+        Used for lights without a level."""
+        p = self.inv.OfPoint(host_pt) if self.inv is not None else host_pt
+        fwd = self.inv.Inverse if self.inv is not None else None
+        out = []
+        for rm, ext, base, label in self.grid.get((self._c(p.X),
+                                                   self._c(p.Y)), ()):
+            if not (ext[0] <= p.X <= ext[2] and ext[1] <= p.Y <= ext[3]):
+                continue
+            if self.inside(rm, p, base):
+                hb = fwd.OfPoint(XYZ(p.X, p.Y, base)).Z if fwd is not None \
+                    else base
+                out.append((rm, label, hb))
+        return out
 
 
 def build_room_sources():
@@ -743,12 +764,25 @@ def collect_items(links, sources):
             grp = top_group(el, ldoc)
             z, lname = item_height(el, ldoc, tf, grp)
             has_level = lname != "<no level>"
+            pt = element_point(el)
+            hpt = tf.OfPoint(pt) if pt is not None else None
+            if not has_level:
+                # NO LEVEL (own or group): its height is not reliable, so
+                # only its PLAN position counts - the rooms containing it on
+                # every floor are kept and the view's floor picks one later
+                xy_rooms = []
+                if hpt is not None:
+                    for idx in sources:
+                        xy_rooms.extend(idx.find_xy(hpt))
+                out.append({"link": link, "ldoc": ldoc, "el": el,
+                            "grp": grp, "z": z, "has_level": False,
+                            "lname": lname, "levelless": True,
+                            "xy_rooms": xy_rooms, "hpt": hpt})
+                continue
             rm, short, src, any_room = find_short_name_room(el, ldoc, tf,
                                                             sources)
             rlvl = room_level_name(rm) if rm is not None else ""
-            key = floor_key(rlvl) or (floor_key(lname) if has_level
-                                      else None)
-            pt = element_point(el)
+            key = floor_key(rlvl) or floor_key(lname)
             row = None
             if rm is not None:
                 sym = getattr(el, "Symbol", None)
@@ -760,9 +794,9 @@ def collect_items(links, sources):
                        room_number(rm), room_name(rm), short, src]
             out.append({"link": link, "ldoc": ldoc, "el": el, "grp": grp,
                         "z": z, "has_level": has_level, "lname": lname,
+                        "levelless": False,
                         "rm": rm, "any_room": any_room, "rlvl": rlvl,
-                        "key": key, "row": row,
-                        "hpt": tf.OfPoint(pt) if pt is not None else None})
+                        "key": key, "row": row, "hpt": hpt})
     return out
 
 
@@ -779,6 +813,49 @@ def on_view_floor(it, view_key, view_z):
     return matches_view_level(it["z"], it["has_level"], view_z)
 
 
+def room_on_view_floor(room, base_z, view_key, view_z):
+    """Is this room on the view's floor? By the floor number of the room's
+    (architectural) level, else by the height of its level."""
+    if view_z is None:
+        return True
+    key = floor_key(room_level_name(room))
+    if view_key is not None and key is not None:
+        return key == view_key
+    if FLOORS:
+        return nearest_floor(base_z) == nearest_floor(view_z)
+    return abs(base_z - view_z) <= SAME_FLOOR_GAP
+
+
+def resolve_levelless(it, view_key, view_z):
+    """Light WITHOUT a level: look only at the rooms on the view's floor
+    that contain it in plan. Fills it["rm"], ["row"] etc. for this view.
+    Returns False when no room of this floor contains it."""
+    on_floor = [(rm, label) for rm, label, bz in it["xy_rooms"]
+                if room_on_view_floor(rm, bz, view_key, view_z)]
+    if not on_floor:
+        return False
+    it["any_room"] = True
+    it["rm"], it["rlvl"], it["row"] = None, "", None
+    for rm, label in on_floor:
+        remember_room(rm, label)
+        short = room_short_name(rm)
+        if short:
+            el, grp = it["el"], it["grp"]
+            sym = getattr(el, "Symbol", None)
+            it["rm"], it["rlvl"] = rm, room_level_name(rm)
+            it["row"] = [it["ldoc"].Title, "<no level>",
+                         el.Category.Name if el.Category is not None else "",
+                         str(element_id_value(el.Id)),
+                         sym.Family.Name if sym is not None else "",
+                         grp.Name if grp is not None else "",
+                         room_number(rm), room_name(rm), short,
+                         label + " (plan position)"]
+            break
+    if it["rm"] is None:
+        it["rlvl"] = room_level_name(on_floor[0][0])
+    return True
+
+
 def items_for_view(target, links, sources):
     """List of (Reference, row, host point) to hide on the target's floor."""
     if not ALL_ITEMS:
@@ -791,7 +868,10 @@ def items_for_view(target, links, sources):
              "link_levels": set(), "room_levels": set(), "per_link": {}}
     group_info = {}   # key -> [link, group, total, matched, point]
     for it in ALL_ITEMS:
-        if not on_view_floor(it, view_key, view_z):
+        if it["levelless"]:
+            if not resolve_levelless(it, view_key, view_z):
+                continue          # no room of this floor contains it
+        elif not on_view_floor(it, view_key, view_z):
             continue
         link, grp = it["link"], it["grp"]
         stats["checked"] += 1
