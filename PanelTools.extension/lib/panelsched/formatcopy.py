@@ -61,7 +61,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-12 v25 (ELS rating for DB / LDB)"
+VERSION = u"2026-12-12 v26 (ELS rating: adds parameter to circuits)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2316,6 +2316,11 @@ def run_tidy():
 # whole column is filled. Text parameter -> the text as typed ("30 mA");
 # Electrical Current parameter -> 0.03 A (shown as set in the template);
 # Number parameter -> the number (30).
+# Missing parameter: added to Electrical Circuits (instance) - an existing
+# project parameter of that name gets the category, else a Text shared
+# parameter from Revit's shared parameter file or %APPDATA%\JR Tools\
+# JR_Tools_Shared_Parameters.txt. An empty ELS RATING column in the template
+# is linked to it and the template re-applied to the ticked schedules.
 # =============================================================================
 MODE_ELS = u"ELS rating for DB / LDB circuits  (e.g. 30 mA in every row)"
 ELS_PARAM = u"ELS Rating"         # default circuit parameter name
@@ -2520,6 +2525,201 @@ def els_fill_spares(view):
     return added
 
 
+ELS_SHARED_GROUP = u"JR Tools"
+ELS_SHARED_FILE = u"JR_Tools_Shared_Parameters.txt"   # in %APPDATA%\JR Tools
+
+
+def els_circuit_category():
+    return doc.Settings.Categories.get_Item(
+        DB.BuiltInCategory.OST_ElectricalCircuit)
+
+
+def els_binding(name):
+    """(definition, binding) of the project parameter called name"""
+    iterator = doc.ParameterBindings.ForwardIterator()
+    iterator.Reset()
+    while iterator.MoveNext():
+        if iterator.Key is not None and iterator.Key.Name == name:
+            return iterator.Key, iterator.Current
+    return None, None
+
+
+def els_param_id(name):
+    definition, _ = els_binding(name)
+    try:
+        return definition.Id
+    except Exception:
+        return None
+
+
+def els_shared_definition(name):
+    """External definition called name: from the shared parameter file
+    already set in Revit, else made in the JR Tools file (Text)."""
+    import io
+    import os
+    app = doc.Application
+    original = app.SharedParametersFilename or u""
+    try:
+        if original and os.path.isfile(original):
+            opened = app.OpenSharedParameterFile()
+            if opened is not None:
+                for group in opened.Groups:
+                    for definition in group.Definitions:
+                        if definition.Name == name:
+                            return definition, original
+        folder = os.path.join(os.environ.get("APPDATA") or
+                              os.path.expanduser(u"~"), u"JR Tools")
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+        path = os.path.join(folder, ELS_SHARED_FILE)
+        if not os.path.isfile(path):
+            with io.open(path, "w", encoding="utf-16") as f:
+                f.write(u"")
+        app.SharedParametersFilename = path
+        opened = app.OpenSharedParameterFile()
+        group = opened.Groups.get_Item(ELS_SHARED_GROUP) or \
+            opened.Groups.Create(ELS_SHARED_GROUP)
+        definition = group.Definitions.get_Item(name)
+        if definition is None:
+            try:
+                options = DB.ExternalDefinitionCreationOptions(
+                    name, DB.SpecTypeId.String.Text)
+            except Exception:
+                options = DB.ExternalDefinitionCreationOptions(
+                    name, DB.ParameterType.Text)
+            options.Description = u"ELS / RCD rating of the circuit"
+            definition = group.Definitions.Create(options)
+        return definition, path
+    finally:
+        try:
+            app.SharedParametersFilename = original
+        except Exception:
+            pass
+
+
+def els_insert(definition, binding, again=False):
+    bindings = doc.ParameterBindings
+    method = bindings.ReInsert if again else bindings.Insert
+    for group in (u"GroupTypeId", u"BuiltInParameterGroup"):
+        try:
+            value = DB.GroupTypeId.Electrical if group == u"GroupTypeId" \
+                else DB.BuiltInParameterGroup.PG_ELECTRICAL
+            if method(definition, binding, value):
+                return True
+        except Exception:
+            pass
+    return bool(method(definition, binding))
+
+
+def els_ensure_param(name):
+    """Make sure name is an instance parameter of Electrical Circuits.
+    -> (ok, message)"""
+    category = els_circuit_category()
+    definition, binding = els_binding(name)
+    if definition is not None:
+        if binding.Categories.Contains(category):
+            return True, u"already on Electrical Circuits"
+        if isinstance(binding, DB.TypeBinding):
+            return False, (u"'{}' is a TYPE parameter - circuits need an "
+                           u"instance parameter".format(name))
+        categories = binding.Categories
+        categories.Insert(category)
+        new = doc.Application.Create.NewInstanceBinding(categories)
+        if els_insert(definition, new, again=True):
+            return True, u"Electrical Circuits added to the existing " \
+                u"parameter"
+        return False, u"could not add Electrical Circuits to '{}'".format(name)
+    definition, path = els_shared_definition(name)
+    categories = doc.Application.Create.NewCategorySet()
+    categories.Insert(category)
+    binding = doc.Application.Create.NewInstanceBinding(categories)
+    if els_insert(definition, binding):
+        return True, u"new shared parameter '{}' (from {}) added to " \
+            u"Electrical Circuits".format(name, path)
+    return False, u"could not add '{}' to Electrical Circuits".format(name)
+
+
+def els_link_template(template, name):
+    """Show the parameter in the template's ELS RATING column (body cells
+    that are empty or plain text). -> 'linked' / 'already' / reason"""
+    pid = els_param_id(name)
+    if pid is None:
+        return u"parameter not in the project"
+    data = template.GetTableData()
+    body = data.GetSectionData(DB.SectionType.Body)
+    if body is None or body.NumberOfRows == 0:
+        return u"template has no circuit rows"
+    columns = [c for c, key in sorted(body_headings(data).items())
+               if key.startswith(u"els")]
+    if not columns:
+        return u"no ELS RATING column found in the template"
+    category = DB.ElementId(DB.BuiltInCategory.OST_ElectricalCircuit)
+    linked = already = other = 0
+    for c in columns:
+        for r in rows(body):
+            if is_child(body, r, c):
+                continue
+            current = param_key(body, r, c)
+            if current == id_value(pid):
+                already += 1
+                continue
+            if current is not None:
+                other += 1          # shows another parameter - left as is
+                continue
+            if text_of(body, r, c).strip():
+                other += 1          # typed text - left as is
+                continue
+            try:
+                if body.IsAcceptableParamIdAndCategoryId(r, pid, category):
+                    body.SetCellParamIdAndCategoryId(r, c, pid, category)
+                    linked += 1
+            except Exception:
+                pass
+    if linked:
+        template.SetTableData(data)
+        return u"linked"
+    if already:
+        return u"already"
+    return u"ELS column shows something else - left as is" if other \
+        else u"Revit did not accept the parameter in the column"
+
+
+def els_prepare(targets, s):
+    """Parameter on circuits + template column, before the values.
+    -> list of report lines"""
+    lines = []
+    if s.els_bind:
+        ok, message = els_ensure_param(s.els_param)
+        lines.append(u"Parameter: " + message)
+        doc.Regenerate()
+    if s.els_link and els_param_id(s.els_param) is not None:
+        templates = {}
+        for item in targets:
+            try:
+                template_id = item.element.GetTemplate()
+                templates.setdefault(id_value(template_id),
+                                     (template_id, []))[1].append(item)
+            except Exception:
+                pass
+        for template_id, items in templates.values():
+            template = doc.GetElement(template_id)
+            if template is None:
+                continue
+            result = els_link_template(template, s.els_param)
+            lines.append(u"Template {}: {}".format(element_name(template),
+                                                   result))
+            if result != u"linked":
+                continue
+            for item in items:
+                try:
+                    item.element.GenerateInstanceFromTemplate(template_id)
+                except Exception as error:
+                    lines.append(u"{}: template not re-applied - {}".format(
+                        item.display, error))
+        doc.Regenerate()
+    return lines
+
+
 def els_panel_run(view, s):
     """Fill the ELS parameter on one schedule's panel (inside a transaction).
     -> dict of counts / problems"""
@@ -2592,6 +2792,8 @@ def apply_els(targets, s):
         s.els_value))
     transaction.Start()
     try:
+        boards = [i for i in targets if els_item_kind(i, s.els_emergency)]
+        notes = els_prepare(boards, s)
         for item in targets:
             kind = els_item_kind(item, s.els_emergency)
             if not kind:
@@ -2607,6 +2809,8 @@ def apply_els(targets, s):
         raise
     output.print_md(u"## Copy Format - ELS rating '{}' in '{}' - {}".format(
         s.els_value, s.els_param, VERSION))
+    for line in notes:
+        output.print_md(u"- " + line)
     output.print_table([list(r) for r in results],
                        columns=[u"Schedule", u"Board", u"Circuits"])
     return len([r for r in results if r[1] != u"-"])
@@ -3418,6 +3622,10 @@ CF_XAML = u"""
                     <ComboBox x:Name="els_value_box" Grid.Row="1" Grid.Column="1" IsEditable="True"
                               Margin="0,4,0,0" LostFocus="option_changed" SelectionChanged="option_changed"/>
                   </Grid>
+                  <CheckBox x:Name="els_bind" Click="option_changed"
+                            Content="Add the parameter to Electrical Circuits if missing (Text, shared)"/>
+                  <CheckBox x:Name="els_link" Click="option_changed"
+                            Content="Show it in the template's ELS RATING column if that column is empty (re-applies the template to the ticked schedules)"/>
                   <CheckBox x:Name="els_spares" Content="Spares too" Click="option_changed"/>
                   <CheckBox x:Name="els_fill" Click="option_changed"
                             Content="Add a spare in empty rows (so every row shows the value)"/>
@@ -3494,6 +3702,8 @@ class Settings(object):
         self.els_fill = False
         self.els_overwrite = True
         self.els_emergency = True
+        self.els_bind = True
+        self.els_link = True
 
 
 def look_cells(counts):
@@ -3798,6 +4008,8 @@ class CopyFormatWindow(forms.WPFWindow):
                                                            True))
         self.els_emergency.IsChecked = bool(cfg.get_option("els_emergency",
                                                            True))
+        self.els_bind.IsChecked = bool(cfg.get_option("els_bind", True))
+        self.els_link.IsChecked = bool(cfg.get_option("els_link", True))
         self.mark_els()
         params = els_param_names(self.items)
         last_param = cfg.get_option("els_param", ELS_PARAM)
@@ -3853,6 +4065,8 @@ class CopyFormatWindow(forms.WPFWindow):
         s.els_fill = bool(self.els_fill.IsChecked)
         s.els_overwrite = bool(self.els_overwrite.IsChecked)
         s.els_emergency = bool(self.els_emergency.IsChecked)
+        s.els_bind = bool(self.els_bind.IsChecked)
+        s.els_link = bool(self.els_link.IsChecked)
         return s
 
     def mark_els(self):
@@ -4085,13 +4299,15 @@ class CopyFormatWindow(forms.WPFWindow):
         transaction = DB.Transaction(doc, u"ELS rating preview")
         transaction.Start()
         try:
+            notes = els_prepare([item], s)
             out = els_panel_run(view, s)
             doc.Regenerate()
             self.preview_host.Content = draw_table(view.GetTableData(), view)
         finally:
             transaction.RollBack()
         self.preview_note.Text = u"After (not applied yet): {}  [{}]   -   {}" \
-            .format(item.display, item.els, els_summary(out))
+            .format(item.display, item.els, u"; ".join(
+                notes + [els_summary(out)]))
 
     # ---- apply -------------------------------------------------------------
     def apply_click(self, sender, args):
@@ -4142,6 +4358,7 @@ class CopyFormatWindow(forms.WPFWindow):
             cfg.els_spares, cfg.els_spaces = s.els_spares, s.els_spaces
             cfg.els_fill, cfg.els_overwrite = s.els_fill, s.els_overwrite
             cfg.els_emergency = s.els_emergency
+            cfg.els_bind, cfg.els_link = s.els_bind, s.els_link
         script.save_config()
 
     def close_click(self, sender, args):
