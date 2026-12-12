@@ -14,10 +14,12 @@ __doc__ = (
 # What it does
 #   1. You choose the linked model(s) that hold the lighting.
 #   2. You tick the LEVELS. Next to each level the views that will be used
-#      are shown: the PARENT view of the same series as the active view
-#      (same name apart from the level name, e.g. "... LIGHTING LAYOUT -
-#      LEVEL 01/02/03", else the same view template) PLUS all its DEPENDENT
-#      views. The active view's level is ticked by default.
+#      are shown: the PARENT views of the same series as the active view -
+#      for ALL TOWERS (same name apart from the level and the tower code,
+#      e.g. "HOTEL AND BRANDED RESIDENCE C1/D1 - ... LIGHTING LAYOUT -
+#      LEVEL 09", or the same view template) PLUS all their DEPENDENT views.
+#      The active view's level and the same floor of the other towers are
+#      ticked by default.
 #   3. The script then works through those views by itself: it opens each
 #      view, selects the matching linked items and runs Revit's "Hide in
 #      View > Elements", then goes on to the next view and finally returns
@@ -112,7 +114,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v16 (2026-12-12)"
+VERSION = "v17 (2026-12-12)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -627,11 +629,20 @@ class LevelItem(forms.TemplateListItem):
 
 
 def series_key(v):
-    """View name without its level name: 'LAYOUT - LEVEL 01' and
-    'LAYOUT - LEVEL 02' give the same key."""
+    """View name without its level AND tower code, so all floors of all
+    towers of one drawing series give the same key:
+    'HOTEL AND BRANDED RESIDENCE C1 - ... LAYOUT - LEVEL 09' and
+    'HOTEL AND BRANDED RESIDENCE D1 - ... LAYOUT - L05' ->
+    'HOTEL AND BRANDED RESIDENCE ~ - ... LAYOUT - #'."""
     name = v.Name.upper()
     if v.GenLevel is not None:
         name = name.replace(v.GenLevel.Name.upper(), "#")
+    # level words: LEVEL 09, L09, FLOOR 9, B1, BASEMENT 1, GROUND, GF
+    name = re.sub(r"(?:\bLEVEL|\bLVL|\bFLOOR|\bFL|\bL|\bBASEMENT|\bB)"
+                  r"\s*-?\s*\d+", "#", name)
+    name = re.sub(r"\bGROUND(\s+FLOOR)?\b|\bGF\b", "#", name)
+    # tower / block codes: A1, C1, D1, T2 ...
+    name = re.sub(r"\b[A-Z]\d{1,2}\b", "~", name)
     return " ".join(name.split())
 
 
@@ -675,15 +686,14 @@ def parents_like_active():
              if not v.IsTemplate and v.ViewType == vtype
              and v.GenLevel is not None and not is_dependent(v)]
     if active.ViewType in PLAN_TYPES and active.GenLevel is not None:
+        # same series name (any tower, any level) OR same view template
         key = series_key(active)
-        same = [v for v in plans if series_key(v) == key]
+        tid = active.ViewTemplateId
+        has_tid = tid is not None and tid != ElementId.InvalidElementId
+        same = [v for v in plans if series_key(v) == key or
+                (has_tid and v.ViewTemplateId == tid)]
         if len(same) > 1:
             return same
-        tid = active.ViewTemplateId
-        if tid is not None and tid != ElementId.InvalidElementId:
-            same = [v for v in plans if v.ViewTemplateId == tid]
-            if len(same) > 1:
-                return same
     return plans
 
 
@@ -722,11 +732,20 @@ def pick_views():
             views.append(pv)
             views.extend(dependents_of(pv))
         entries.append((lvl, views))
-    act_lvl = active.GenLevel.Id if active.GenLevel is not None else None
+    act_lvl = active.GenLevel if active.GenLevel is not None else None
+    act_key = floor_key(act_lvl.Name) if act_lvl is not None else None
+
+    def tick(lvl):
+        """Active view's level, and the same floor of the other tower(s)."""
+        if act_lvl is None:
+            return False
+        if lvl.Id == act_lvl.Id:
+            return True
+        return act_key is not None and floor_key(lvl.Name) == act_key
 
     picked = forms.SelectFromList.show(
-        [LevelItem(e, checked=(e[0].Id == act_lvl)) for e in entries],
-        title="Levels to hide in (parent + dependent views of each level)",
+        [LevelItem(e, checked=tick(e[0])) for e in entries],
+        title="Levels to hide in - all towers (parent + dependent views)",
         multiselect=True, button_name="Start")
     if not picked:
         script.exit()
