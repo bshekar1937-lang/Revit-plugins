@@ -25,6 +25,10 @@ __doc__ = (
 #      height; lights WITHOUT a level count by plan position only.
 #      When ALL the lighting of a model group is inside such rooms, the
 #      whole group is hidden as well.
+#      ONLY lights that are really SHOWN in the view are selected (Revit
+#      lists the linked elements visible in a view): Revit's Hide command
+#      does nothing when the selection holds elements the view does not
+#      show, e.g. the same guestroom's lights on the floors above / below.
 #   4. You tick the LEVELS once (the active view's level and the same floor
 #      of the other towers are ticked already). The views used are the
 #      PARENT views of the same series as the active view, for all towers,
@@ -95,7 +99,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v19 (2026-12-12)"
+VERSION = "v20 (2026-12-12)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -690,16 +694,53 @@ ITEM_COLUMNS = ["Link", "Category", "Element Id", "Family", "Model Group",
                 "Room in", "Room No", "Room Name", "Short Name"]
 
 
+def visible_light_ids(view, lights):
+    """{link id: set of lighting element ids SHOWN in the view} - Revit 2024+
+    can list the linked elements visible in a host view. None if not
+    available (then crop + view range are used instead)."""
+    links = {}
+    for it in lights:
+        links[element_id_value(it["link"].Id)] = it["link"]
+    out = {}
+    for lk, link in links.items():
+        try:
+            col = FilteredElementCollector(doc, view.Id, link.Id)
+        except Exception:
+            return None
+        try:
+            out[lk] = set(element_id_value(e.Id) for e in
+                          col.WherePasses(lighting_filter())
+                          .WhereElementIsNotElementType())
+        except Exception:
+            return None
+    return out
+
+
 def items_for_view(view, shapes, lights):
-    """[(Reference, row, host point)] to hide in the view, and stats."""
-    rooms = rooms_for_view(shapes, view_z_range(view))
+    """[(Reference, row, host point)] to hide in the view, and stats.
+    ONLY items that are really shown in the view are taken: Revit's Hide
+    command does nothing when the selection holds elements the view does
+    not show (e.g. the same guestroom's lights on other floors)."""
+    zr = view_z_range(view)
+    rooms = rooms_for_view(shapes, zr)
     grid = room_grid(rooms)
+    visible = visible_light_ids(view, lights)
     result = []
     per_room = {}
     group_hit = {}
+    shown = 0
     for it in lights:
-        if not in_crop(view, it["hpt"]):
-            continue
+        if visible is not None:
+            ids = visible.get(element_id_value(it["link"].Id), ())
+            if element_id_value(it["el"].Id) not in ids:
+                continue
+        else:
+            if not in_crop(view, it["hpt"]):
+                continue
+            if zr is not None and not (zr[0] - LEVEL_TOLERANCE <=
+                                       it["hpt"].Z <= zr[1] + 5.0):
+                continue
+        shown += 1
         sh = room_of(grid, it)
         if sh is None:
             continue
@@ -720,13 +761,15 @@ def items_for_view(view, shapes, lights):
             group_hit.setdefault(gk, [link, grp, 0, it["hpt"]])[2] += 1
     groups = 0
     for gk, (link, grp, n, gpt) in group_hit.items():
-        if n == GROUP_TOTAL.get(gk, 0):
+        if visible is not None and n == GROUP_TOTAL.get(gk, 0):
             groups += 1
             result.append((Reference(grp).CreateLinkReference(link),
                            ["", "Model Group", str(element_id_value(grp.Id)),
                             grp.Name, grp.Name, "", "", "",
                             "(all its lights)"], gpt))
-    stats = {"rooms": len(rooms), "rooms_with_lights": len(per_room),
+    stats = {"shown": shown if visible is not None else
+             "{} (crop/height)".format(shown),
+             "rooms": len(rooms), "rooms_with_lights": len(per_room),
              "lights": len(result) - groups, "groups": groups}
     return result, stats
 
@@ -744,7 +787,8 @@ def print_room_summary(shapes, lights):
 
 def print_stats(label, stats):
     output.print_md(
-        "**{}**: guestrooms in the view range {rooms} | guestrooms with "
+        "**{}**: linked lights shown in the view {shown} | guestrooms in "
+        "the view range {rooms} | guestrooms with "
         "lights {rooms_with_lights} | lights to hide **{lights}** | whole "
         "groups {groups}".format(label, **stats))
 
@@ -942,21 +986,15 @@ if not shapes:
     forms.alert("No room with a value in 'Short Name' was found in the host "
                 "or in any loaded link.", exitscript=True)
 
-# parent and dependents share the view range: work it out once per parent
-by_parent = {}
+# each view on its own: only what that view (or dependent) really shows
 jobs = []
 summary = []
 for v in views:
-    pv = primary_view(v)
-    key = element_id_value(pv.Id)
-    if key not in by_parent:
-        items, stats = items_for_view(pv, shapes, lights)
-        by_parent[key] = items
-        print_stats(pv.Name, stats)
+    items, stats = items_for_view(v, shapes, lights)
+    print_stats(v.Name, stats)
     refs = List[Reference]()
-    for it in by_parent[key]:
-        if in_crop(v, it[2]):
-            refs.Add(it[0])
+    for it in items:
+        refs.Add(it[0])
     summary.append([v.Name, "dependent" if is_dependent(v) else "parent",
                     str(refs.Count)])
     if refs.Count:
