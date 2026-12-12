@@ -30,12 +30,15 @@ __doc__ = (
 #       rest of the group, e.g. corridor lights, stays visible). When ALL the
 #       lighting of a model group is in short-name rooms, the whole group is
 #       hidden as well.
-#     - Its level must belong to the view's FLOOR, compared by HEIGHT, not
-#       by name: each level goes to the NEAREST floor of the lighting view
-#       series, looking above AND below. So link level "L01" = host level
-#       "LEVEL 01", and with TWO TOWERS whose levels of the same floor
-#       differ in height (higher or lower), both towers' lights are hidden
-#       in that floor's view. Group members without a level of their
+#     - It must be on the view's FLOOR. The floor is taken from the
+#       ARCHITECTURAL LEVEL of the room the item sits in: the floor number
+#       in the level name ("L05", "LEVEL 05", "T2-L05", "FLOOR 5" -> 5;
+#       "B1"/"BASEMENT 1" are basements; "GROUND"/"GF" is 0) must equal the
+#       floor number of the view's level. So with TWO TOWERS whose levels
+#       differ in height by any amount, both towers' lights are hidden in
+#       that floor's view. Without a number in the name: the item's own
+#       level name, else by height (nearest floor of the view series,
+#       looking above AND below). Group members without a level of their
 #       own use their group's level.
 #     - Views with an active crop region only get the items inside it.
 #     - It must sit in a room / space whose "Short Name" parameter has any
@@ -67,6 +70,7 @@ __doc__ = (
 __persistentengine__ = True
 
 import math
+import re
 
 from pyrevit import forms, script
 
@@ -104,7 +108,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v13 (2026-12-12)"
+VERSION = "v14 (2026-12-12)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -121,6 +125,8 @@ LEVEL_TOLERANCE = 1.0
 # lighting view series, looking above and below (any offset up to half a
 # storey). Levels closer together than this (mm) count as ONE floor.
 SAME_FLOOR_GAP = 2000 / 304.8                 # feet
+# Items further than this (mm) from the view's level are not looked at.
+COARSE_RANGE = 6000 / 304.8                   # feet
 # Items without any level: their own height may be up to this far (mm)
 # above the view's level (ceiling lights).
 NO_LEVEL_RANGE = 4500 / 304.8                 # feet
@@ -509,6 +515,47 @@ def nearest_floor(z):
     return best
 
 
+def floor_key(name):
+    """Floor of a level NAME: ('L', n) for L05 / LEVEL 05 / T2-L05 /
+    FLOOR 5, ('B', n) for B1 / BASEMENT 1, ('L', 0) for GROUND / GF,
+    ('M', n) for a mezzanine; None when the name has no floor number."""
+    if not name:
+        return None
+    up = name.upper()
+    mezz = "MEZZ" in up
+    m = re.search(r"(?:\bLEVEL|\bLVL|\bFLOOR|\bFL|\bL)\s*-?\s*(\d+)", up)
+    if m:
+        return ("M" if mezz else "L", int(m.group(1)))
+    m = re.search(r"(?:\bBASEMENT|\bB)\s*-?\s*(\d+)", up)
+    if m:
+        return ("B", int(m.group(1)))
+    if "GROUND" in up or re.search(r"\bGF\b", up):
+        return ("L", 0)
+    nums = re.findall(r"\d+", up)
+    if nums:
+        return ("M" if mezz else "L", int(nums[-1]))
+    return None
+
+
+def room_level_name(room):
+    """Name of the room's level in its own (architectural) model."""
+    try:
+        lvl = room.Document.GetElement(room.LevelId)
+        return lvl.Name if isinstance(lvl, Level) else ""
+    except Exception:
+        return ""
+
+
+def near_view_level(z, has_level, view_z):
+    """Quick pre-filter: within about one storey of the view's level."""
+    if view_z is None or z is None:
+        return True
+    d = z - view_z
+    if has_level:
+        return abs(d) <= COARSE_RANGE
+    return -COARSE_RANGE <= d <= COARSE_RANGE + NO_LEVEL_RANGE
+
+
 def matches_view_level(z, has_level, view_z):
     """Does an item at height z belong to the view whose level is at view_z?
     Items with a level: their level's NEAREST floor (above or below, any
@@ -663,9 +710,11 @@ def pick_views():
 def items_for_view(target, links, sources):
     """List of (Reference, row, host point) to hide on the target's level."""
     view_z = view_level_height(target)
+    view_key = floor_key(target.GenLevel.Name) \
+        if target.GenLevel is not None else None
     result = []
     stats = {"checked": 0, "no_room": 0, "no_short": 0, "groups": 0,
-             "link_levels": set()}
+             "link_levels": set(), "room_levels": set()}
     group_info = {}   # key -> [link, group, total, matched, point]
     for link in links:
         ldoc = link.GetLinkDocument()
@@ -677,16 +726,31 @@ def items_for_view(target, links, sources):
                    .WhereElementIsNotElementType()):
             grp = top_group(el, ldoc)
             z, lname = item_height(el, ldoc, tf, grp)
-            if not matches_view_level(z, lname != "<no level>", view_z):
+            has_level = lname != "<no level>"
+            if not near_view_level(z, has_level, view_z):
+                continue          # clearly another floor - skip quickly
+            rm, short, src, any_room = find_short_name_room(el, ldoc, tf,
+                                                            sources)
+            # FLOOR: from the ARCHITECTURAL level of the room the item is in
+            # (e.g. "T2-L05" -> floor 5); else the item's own level name;
+            # else by height (nearest floor, above or below)
+            rlvl = room_level_name(rm) if rm is not None else ""
+            key = floor_key(rlvl) or (floor_key(lname) if has_level
+                                      else None)
+            if view_key is not None and key is not None:
+                same_floor = key == view_key
+            else:
+                same_floor = matches_view_level(z, has_level, view_z)
+            if not same_floor:
                 continue
             stats["checked"] += 1
             stats["link_levels"].add(lname)
+            if rlvl:
+                stats["room_levels"].add(rlvl)
             if grp is not None:
                 gkey = (element_id_value(link.Id), element_id_value(grp.Id))
                 gi = group_info.setdefault(gkey, [link, grp, 0, 0, None])
                 gi[2] += 1
-            rm, short, src, any_room = find_short_name_room(el, ldoc, tf,
-                                                            sources)
             if rm is None:
                 stats["no_short" if any_room else "no_room"] += 1
                 continue
@@ -940,8 +1004,10 @@ if SELECT_ONLY:
     output.print_md(
         "Items on this level: **{checked}** | no room found: {no_room} | "
         "room has no Short Name value: {no_short} | whole groups: {groups}"
-        " | link levels matched: {lv}".format(
-            lv=", ".join(sorted(stats["link_levels"])) or "-", **stats))
+        " | architectural room levels: {rl} | lighting link levels: {lv}"
+        .format(rl=", ".join(sorted(stats["room_levels"])) or "-",
+                lv=", ".join(sorted(stats["link_levels"])) or "-",
+                **stats))
     output.print_md("**Selected: {}**".format(len(items)))
     if items:
         output.print_table([it[1] for it in items], columns=ITEM_COLUMNS)
@@ -983,11 +1049,13 @@ for v in views:
         output.print_md(
             "**{}**: items on this level {checked} | no room found "
             "{no_room} | room has no Short Name value {no_short} | to hide "
-            "**{n}** (whole groups {groups}) | link levels matched: "
-            "{lv}".format(
+            "**{n}** (whole groups {groups}) | architectural room levels: "
+            "{rl} | lighting link levels: {lv}".format(
                 v.GenLevel.Name if v.GenLevel is not None else v.Name,
-                n=len(items), lv=", ".join(sorted(stats["link_levels"]))
-                or "-", **stats))
+                n=len(items),
+                rl=", ".join(sorted(stats["room_levels"])) or "-",
+                lv=", ".join(sorted(stats["link_levels"])) or "-",
+                **stats))
     items, stats = level_items[key]
     refs = List[Reference]()
     for it in items:
