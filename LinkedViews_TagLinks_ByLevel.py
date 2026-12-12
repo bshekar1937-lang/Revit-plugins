@@ -3531,15 +3531,44 @@ def column_layout(members, side, vertical, gap, leader, push):
             u = umax + leader + push + member["w"] / 2.0
         else:
             u = umin - leader - push - widest + member["w"] / 2.0
-        result.append((member, u, v))
+        result.append((member, u, v, (member["eu"], v)))
+    return result
+
+
+def side_column_layout(members, side, gap, leader, push):
+    """CROWDED ROOM (as drawn by hand): every tag in one column out in the
+    open beside the group, evenly spaced, text left-aligned, in the same
+    top-to-bottom order as the equipment. Leader: a horizontal shoulder
+    from the tag to a common elbow line, then straight to the equipment.
+    -> [(item, u, v, elbow_uv)]"""
+    umin = min(m["box"][0] for m in members)
+    umax = max(m["box"][2] for m in members)
+    vmid = (min(m["box"][1] for m in members) +
+            max(m["box"][3] for m in members)) / 2.0
+    row = max(m["h"] for m in members) + 2 * gap
+    widest = max(m["w"] for m in members)
+    ordered = sorted(members, key=lambda m: (-m["ev"], m["eu"]))
+    top = vmid + row * (len(ordered) - 1) / 2.0
+    shoulder = leader
+    if side == "right":
+        left_edge = umax + push + 2 * shoulder
+        elbow_u = left_edge - shoulder
+    else:
+        left_edge = umin - push - 2 * shoulder - widest
+        elbow_u = left_edge + widest + shoulder
+    result = []
+    for index, member in enumerate(ordered):
+        v = top - index * row
+        u = left_edge + member["w"] / 2.0
+        result.append((member, u, v, (elbow_u, v)))
     return result
 
 
 def leader_length(layout):
     total = 0.0
-    for member, u, v in layout:
-        total += max(abs(u - member["eu"]) - member["w"] / 2.0, 0.0) + \
-            abs(v - member["ev"])
+    for member, u, v, elbow in layout:
+        for x0, y0, x1, y1 in leader_segments(member, u, v, elbow):
+            total += math.hypot(x1 - x0, y1 - y0)
     return total
 
 
@@ -3548,15 +3577,20 @@ def best_group_layout(members, clashes, gap, leader):
       - SPLIT (a row, as drawn by hand): left half's tags stacked left of
         the row, right half's right of it, each below or above, leaders
         straight down / up then across - never crossing;
-      - one column on one side.
-    Fewest clashes first, then the shortest leaders.
-    -> (clash count, layout [(member, u, v)])"""
+      - one column on one side, above / below;
+      - CROWDED ROOM: one evenly spaced column out in the open beside
+        the group, leaders with a shoulder then straight to the
+        equipment (pushed further out until clear).
+    Fewest clashes (leaders over other equipment included) first, then
+    the shortest leaders. -> (clash count, layout [(m, u, v, elbow)])"""
     by_u = sorted(members, key=lambda m: m["eu"])
     half = (len(by_u) + 1) // 2
     left_half, right_half = by_u[:half], by_u[half:]
     best = None
-    for push in (0.0, leader, 2 * leader, 4 * leader, 8 * leader):
-        options = []
+    for push in (0.0, leader, 2 * leader, 4 * leader, 8 * leader,
+                 16 * leader, 32 * leader):
+        options = [side_column_layout(members, side, gap, leader, push)
+                   for side in ("left", "right")]
         for vertical in ("below", "above"):
             for side in ("right", "left"):
                 options.append(column_layout(members, side, vertical, gap,
@@ -3570,7 +3604,8 @@ def best_group_layout(members, clashes, gap, leader):
                         column_layout(right_half, "right", v_right, gap,
                                       leader, push))
         for layout in options:
-            score = (sum(clashes(m, u, v) for m, u, v in layout),
+            score = (sum(clashes(m, u, v, elbow)
+                         for m, u, v, elbow in layout),
                      leader_length(layout))
             if best is None or score < best[0]:
                 best = (score, layout)
@@ -3659,10 +3694,14 @@ def linked_annotation_obstacles(view, frame, links):
 
 def leader_segments(item, u, v, elbow):
     """Leader path from the equipment to the tag box at (u, v):
+    elbow=(u, v) point: tag's near side -> elbow -> equipment;
     elbow=True: straight up / down, then across to the tag's near side;
-    elbow=False: one straight line to the nearest point of the tag."""
+    elbow=False/None: one straight line to the nearest point of the tag."""
     w, h = item["w"], item["h"]
     eu, ev = item["eu"], item["ev"]
+    if isinstance(elbow, tuple):
+        edge = u - w / 2.0 if elbow[0] <= u else u + w / 2.0
+        return [(edge, v, elbow[0], elbow[1]), (elbow[0], elbow[1], eu, ev)]
     if elbow:
         edge = u - w / 2.0 if eu <= u else u + w / 2.0
         return [(eu, ev, eu, v), (eu, v, edge, v)]
@@ -3853,13 +3892,13 @@ def arrange_beside(view, values, new_tag_ids, links_by_id):
 
     for members in ordered:
         if len(members) > 1:
-            def group_cost(m, u, v):
+            def group_cost(m, u, v, elbow):
                 return clashes(m, u, v) + leader_crossings(
-                    grid, m, leader_segments(m, u, v, True))
+                    grid, m, leader_segments(m, u, v, elbow))
             score, layout = best_group_layout(members, group_cost, gap,
                                               leader)
-            for member, u, v in layout:
-                place(member, u, v, True, (member["eu"], v))
+            for member, u, v, elbow in layout:
+                place(member, u, v, True, elbow)
             summary["groups"] += 1
             summary["grouped"] += len(members)
             if score:
@@ -4062,15 +4101,14 @@ def arrange_view(view, values, new_tag_ids, links_by_id):
             continue
 
         score, layout = best_group_layout(
-            members, lambda m, u, v: clash_count(
+            members, lambda m, u, v, elbow: clash_count(
                 grid, rect_at(u, v, m["w"], m["h"]), gap, None, None),
             gap, leader)
-        for member, u, v in layout:
+        for member, u, v, elbow in layout:
             move_tag(member["tag"], frame, u, v, member["offset"],
                      member["centre"])
-            # leader: equipment -> straight up/down -> across to the tag
             set_leader(member["tag"], frame, (member["eu"], member["ev"]),
-                       (member["eu"], v), member["centre"])
+                       elbow, member["centre"])
             grid.add(Obstacle("tag", rect_at(u, v, member["w"],
                                              member["h"])))
         summary["groups"] += 1
