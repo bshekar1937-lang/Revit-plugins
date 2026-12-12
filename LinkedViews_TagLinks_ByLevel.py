@@ -235,6 +235,8 @@ DEFAULT_SETTINGS = {
     "skip_nested": "1",
     "clear_halftone": "1",
     "hide_unneeded": "1",
+    "containment_keyword": "BMS",
+    "clear_tags": "0",
     "preview": "0",
     "tag_mode": "copy",
     "tag_rest": "1",
@@ -922,6 +924,16 @@ FORM_XAML = """
               <CheckBox x:Name="cbHideUnneeded" FontWeight="SemiBold"
                         Content="Turn off everything except the ticked equipment"
                         ToolTip="Switches off fixtures, lighting, devices, wires, conduits, cable trays, pipes, ducts, fittings, accessories, sprinklers... in the BMS view / BMS-only template. Categories your own model shows in the view (e.g. your BMS cable trays) stay on. Walls, doors and other architecture stay."/>
+              <Grid Margin="22,0,0,4">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="90"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Keep only containment named  "
+                           VerticalAlignment="Center"
+                           ToolTip="Linked cable trays / conduits are hidden with a view filter unless their Type Name or Service Type contains this word. Your own BMS containment must contain it too, otherwise that category is left out of the filter. Empty = no filter."/>
+                <TextBox Grid.Column="1" x:Name="tbContainment"/>
+              </Grid>
               <CheckBox x:Name="cbClearHalftone"
                         Content="Remove link halftone (grey equipment)"/>
 
@@ -934,6 +946,8 @@ FORM_XAML = """
                 <ComboBoxItem Tag="centre"
                   Content="New tags at equipment centre (tag types above)"/>
               </ComboBox>
+              <CheckBox x:Name="cbClearTags" Foreground="#B91C1C"
+                        Content="Delete earlier tags on linked equipment first (start clean)"/>
               <CheckBox x:Name="cbTagRest"
                         Content="Also tag equipment the link left untagged"/>
               <CheckBox x:Name="cbLoadTagTypes"
@@ -1110,6 +1124,8 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbSkipNested.IsChecked = settings["skip_nested"] == "1"
         self.cbClearHalftone.IsChecked = settings["clear_halftone"] == "1"
         self.cbHideUnneeded.IsChecked = settings["hide_unneeded"] == "1"
+        self.tbContainment.Text = settings["containment_keyword"]
+        self.cbClearTags.IsChecked = settings["clear_tags"] == "1"
         self.cbPreview.IsChecked = settings["preview"] == "1"
         self.cbTagRest.IsChecked = settings["tag_rest"] == "1"
         self.cbLoadTagTypes.IsChecked = settings["load_tag_types"] == "1"
@@ -1452,6 +1468,8 @@ class LinkedViewsForm(forms.WPFWindow):
             "skip_nested": bool(self.cbSkipNested.IsChecked),
             "clear_halftone": bool(self.cbClearHalftone.IsChecked),
             "hide_unneeded": bool(self.cbHideUnneeded.IsChecked),
+            "containment_keyword": self.tbContainment.Text.strip().upper(),
+            "clear_tags": bool(self.cbClearTags.IsChecked),
             "preview": bool(self.cbPreview.IsChecked),
             "tag_mode": tag_mode,
             "tag_rest": bool(self.cbTagRest.IsChecked),
@@ -1472,6 +1490,8 @@ class LinkedViewsForm(forms.WPFWindow):
                 "offset_x": self.tbOffsetX.Text.strip(),
                 "offset_y": self.tbOffsetY.Text.strip(),
                 "skip_nested": "1" if self.cbSkipNested.IsChecked else "0",
+                "containment_keyword": self.tbContainment.Text.strip(),
+                "clear_tags": "1" if self.cbClearTags.IsChecked else "0",
                 "hide_unneeded":
                     "1" if self.cbHideUnneeded.IsChecked else "0",
                 "clear_halftone":
@@ -1683,6 +1703,13 @@ def apply_links_to_view(view, how, template, values, report, created):
                                 "it) -> pass 2: By host view, linked tags "
                                 "and unwanted elements off")
             target.SetLinkOverrides(link.instance.Id, link_graphics)
+            if values["link_display"] == "by_host":
+                # file (type) row too, so pass 2 can switch both off
+                try:
+                    target.SetLinkOverrides(link.instance.GetTypeId(),
+                                            link_graphics)
+                except Exception:
+                    pass
         except Exception as error:
             report.append((view.Name, link.name,
                            "FAILED on {}: {}".format(
@@ -1836,23 +1863,201 @@ def hide_unneeded_categories(view, values, done_holders, report):
                    ", ".join(shown) or "-", note))
 
 
+def link_ids(link):
+    """The link's instance id and its type id: V/G > Revit Links keeps a
+    setting on the file (type) row AND on each instance row."""
+    ids = [link.instance.Id]
+    type_id = link.instance.GetTypeId()
+    if type_id != DB.ElementId.InvalidElementId:
+        ids.append(type_id)
+    return ids
+
+
+def link_state(holder, link_id):
+    try:
+        settings = holder.GetLinkOverrides(link_id)
+    except Exception:
+        return "?"
+    if settings is None:
+        return "By host view"
+    kind = settings.LinkVisibilityType
+    if kind == DB.LinkVisibility.ByLinkView:
+        return "By linked view"
+    if kind == DB.LinkVisibility.Custom:
+        return "Custom (linked view)" if uses_linked_view(settings) \
+            else "Custom"
+    return "By host view"
+
+
 def switch_links_to_host_view(view, values, done_holders, report):
     """Pass 2 (inside an open transaction): the tags are copied, so the
-    linked view is no longer needed - By host view hides the linked
-    model's own tags and text."""
+    linked view is no longer needed. Every override is removed from the
+    link's type row AND instance row, so both fall back to 'By host view'
+    (the linked model's own tags and text are then never drawn). The
+    result is read back and reported."""
     holder = link_settings_holder(view)
     key = element_id_value(holder.Id)
     if key in done_holders:
         return
     done_holders.add(key)
+    where = "template '{}'".format(element_name(holder)) \
+        if holder.IsTemplate else "view"
     for link, _ in values["links"]:
-        try:
-            holder.SetLinkOverrides(link.instance.Id,
-                                    link_settings_for(None, "by_host")[0])
-        except Exception as error:
-            report.append((view.Name, link.name,
-                           "pass 2 FAILED (still By linked view): {}".format(
-                               error)))
+        states = []
+        for link_id in link_ids(link):
+            try:
+                holder.RemoveLinkOverrides(link_id)
+            except Exception:
+                pass
+            if link_state(holder, link_id) != "By host view":
+                try:
+                    holder.SetLinkOverrides(
+                        link_id, link_settings_for(None, "by_host")[0])
+                except Exception:
+                    pass
+            states.append(link_state(holder, link_id))
+        if all(state == "By host view" for state in states):
+            report.append((view.Name, link.name, "pass 2 OK: linked view "
+                           "OFF (By host view) on {}".format(where)))
+        else:
+            report.append((view.Name, link.name, "pass 2 FAILED on {} - "
+                           "instance: {}, file row: {}. Set it to By host "
+                           "view in V/G > Revit Links".format(
+                               where, states[0],
+                               states[1] if len(states) > 1 else "-")))
+
+
+# -----------------------------------------------------------------------------
+# Linked containment: Cable Trays / Conduits must stay ON for this model's
+# own BMS containment, so the links' containment is hidden with a view
+# filter instead: trays / conduits whose Type Name AND Service Type do not
+# contain the keyword (e.g. BMS) are hidden. A category is left out of the
+# filter when one of THIS model's elements in the view would be hidden.
+# -----------------------------------------------------------------------------
+CONTAINMENT_CATEGORIES = ["OST_CableTray", "OST_CableTrayFitting",
+                          "OST_Conduit", "OST_ConduitFitting"]
+FILTER_NAME = "LVT - hide non-{} containment"
+
+
+def filters_parameter_id():
+    return DB.ElementId(DB.BuiltInParameter.VIS_GRAPHICS_FILTERS)
+
+
+def template_controls(template, parameter_id):
+    target = element_id_value(parameter_id)
+    for pid in template.GetNonControlledTemplateParameterIds():
+        if element_id_value(pid) == target:
+            return False
+    return True
+
+
+def keep_by_keyword(element, keyword):
+    texts = []
+    type_element = doc.GetElement(element.GetTypeId())
+    if type_element is not None:
+        texts.append(element_name(type_element))
+    for built_in in ("RBS_CTC_SERVICE_TYPE",):
+        parameter_id = getattr(DB.BuiltInParameter, built_in, None)
+        parameter = element.get_Parameter(parameter_id) \
+            if parameter_id is not None else None
+        if parameter is not None and parameter.AsString():
+            texts.append(parameter.AsString())
+    return any(keyword in t.upper() for t in texts)
+
+
+def string_contains_rule(parameter_id, keyword):
+    try:
+        return DB.ParameterFilterRuleFactory.CreateContainsRule(
+            parameter_id, keyword)
+    except TypeError:       # Revit 2024: case-sensitivity argument
+        return DB.ParameterFilterRuleFactory.CreateContainsRule(
+            parameter_id, keyword, False)
+
+
+def hide_linked_containment(view, values, done_holders, report):
+    keyword = values["containment_keyword"]
+    if not keyword:
+        return
+    holder = view
+    template = doc.GetElement(view.ViewTemplateId)
+    note = ""
+    if template is not None and \
+            template_controls(template, filters_parameter_id()):
+        if outside_users(template, values["scope_words"]):
+            ids = list(template.GetNonControlledTemplateParameterIds())
+            ids.append(filters_parameter_id())
+            template.SetNonControlledTemplateParameterIds(
+                List[DB.ElementId](ids))
+            note = "'V/G Overrides Filters' unchecked in shared template"
+        else:
+            holder = template
+    key = element_id_value(holder.Id)
+    if key in done_holders:
+        return
+    done_holders.add(key)
+
+    categories, spared = [], []
+    for name in CONTAINMENT_CATEGORIES:
+        built_in = bic(name)
+        if built_in is None or not category_exists(built_in):
+            continue
+        host_hit = False
+        for element in DB.FilteredElementCollector(doc, view.Id) \
+                .OfCategory(built_in).WhereElementIsNotElementType():
+            if not keep_by_keyword(element, keyword):
+                host_hit = True
+                break
+        label = DB.Category.GetCategory(doc, built_in).Name
+        if host_hit:
+            spared.append(label)
+        else:
+            categories.append(DB.ElementId(built_in))
+    if not categories:
+        report.append(("filter", "-", "-", "-",
+                       "containment filter skipped: this model's own "
+                       "containment would be hidden ({})".format(
+                           ", ".join(spared))))
+        return
+
+    rules = []
+    type_name = DB.ElementId(DB.BuiltInParameter.ALL_MODEL_TYPE_NAME)
+    rules.append(DB.ElementParameterFilter(
+        string_contains_rule(type_name, keyword), True))
+    service = getattr(DB.BuiltInParameter, "RBS_CTC_SERVICE_TYPE", None)
+    if service is not None:
+        rules.append(DB.ElementParameterFilter(
+            string_contains_rule(DB.ElementId(service), keyword), True))
+    element_filter = DB.LogicalAndFilter(
+        List[DB.ElementFilter](rules)) if len(rules) > 1 else rules[0]
+    name = FILTER_NAME.format(keyword)
+    existing = None
+    for f in DB.FilteredElementCollector(doc) \
+            .OfClass(DB.ParameterFilterElement):
+        if f.Name == name:
+            existing = f
+            break
+    category_list = List[DB.ElementId](categories)
+    try:
+        if existing is None:
+            existing = DB.ParameterFilterElement.Create(
+                doc, name, category_list, element_filter)
+        else:
+            existing.SetCategories(category_list)
+            existing.SetElementFilter(element_filter)
+        if not holder.IsFilterApplied(existing.Id):
+            holder.AddFilter(existing.Id)
+        holder.SetFilterVisibility(existing.Id, False)
+        where = "template '{}'".format(element_name(holder)) \
+            if holder.IsTemplate else "view '{}'".format(holder.Name)
+        text = "filter '{}' hides linked containment".format(name)
+        if spared:
+            text += " (not applied to {} - this model has non-{} ones)" \
+                .format(", ".join(spared), keyword)
+        report.append((where, "Linked containment (view filter)", "-",
+                       "-", (note + "; " if note else "") + text))
+    except Exception as error:
+        report.append(("filter", "-", "-", "-",
+                       "containment filter failed: {}".format(error)))
 
 
 # =============================================================================
@@ -2012,6 +2217,23 @@ def copy_tag(link_tag, link, view, symbol, target_ids):
 
 def tag_view(view, values, report, tag_map):
     """Inside an open transaction (links already regenerated)."""
+    if values["clear_tags"]:
+        ticked = set(element_id_value(l.instance.Id)
+                     for l, _ in values["links"])
+        doomed = []
+        for tag in DB.FilteredElementCollector(doc, view.Id) \
+                .OfClass(DB.IndependentTag):
+            try:
+                if any(element_id_value(i.LinkInstanceId) in ticked
+                       for i in tag.GetTaggedElementIds()):
+                    doomed.append(tag.Id)
+            except Exception:
+                pass
+        if doomed:
+            doc.Delete(List[DB.ElementId](doomed))
+            report.append((view.Name, "-", "Earlier tags removed",
+                           "", "", "", "{} tag(s) on linked equipment "
+                           "deleted before tagging".format(len(doomed))))
     already = tagged_link_elements(view)
     offset = view.RightDirection.Multiply(values["offset_x"]) + \
         view.UpDirection.Multiply(values["offset_y"])
@@ -2172,6 +2394,7 @@ THICKNESS_PARAMETERS = [
     "RBS_CURVE_WIDTH_PARAM", "RBS_PIPE_OUTER_DIAMETER",
     "RBS_CONDUIT_OUTER_DIAM_PARAM", "RBS_CURVE_DIAMETER_PARAM",
 ]
+MAX_GROUP = 6                   # most tags stacked in one column
 LARGE_ELEMENT_MM = 8000.0       # boxes bigger than this both ways are
                                 # backgrounds (filled regions...) - ignored
 
@@ -2386,16 +2609,32 @@ def move_tag(tag, frame, centre_u, centre_v, head_offset, like):
 
 
 def set_leader(tag, frame, end_uv, elbow_uv, like):
-    tag.HasLeader = True
+    """Leader from the tag to the equipment; with an elbow so the last leg
+    runs straight up / down to the equipment. Each step is tried on its
+    own: a linked reference may refuse a free end but still take the
+    elbow (then the leader stays attached to the equipment)."""
+    try:
+        tag.HasLeader = True
+    except Exception:
+        return
+    try:
+        reference = list(tag.GetTaggedReferences())[0]
+    except Exception:
+        return
     try:
         tag.LeaderEndCondition = DB.LeaderEndCondition.Free
-        reference = list(tag.GetTaggedReferences())[0]
         tag.SetLeaderEnd(reference, frame.xyz(end_uv[0], end_uv[1], like))
-        if elbow_uv is not None:
+    except Exception:
+        try:
+            tag.LeaderEndCondition = DB.LeaderEndCondition.Attached
+        except Exception:
+            pass
+    if elbow_uv is not None:
+        try:
             tag.SetLeaderElbow(reference,
                                frame.xyz(elbow_uv[0], elbow_uv[1], like))
-    except Exception:
-        pass            # an attached leader is still fine
+        except Exception:
+            pass
 
 
 def ring_positions(cu, cv, w, h, gap, rings=6):
@@ -2552,9 +2791,23 @@ def arrange_view(view, values, new_tag_ids, links_by_id):
         for j in range(i + 1, len(items)):
             if rects_overlap(grown, items[j]["rect"]):
                 parent[root(i)] = root(j)
-    groups = {}
+    chained = {}
     for i in range(len(items)):
-        groups.setdefault(root(i), []).append(items[i])
+        chained.setdefault(root(i), []).append(items[i])
+    # Overlaps can chain a whole row of equipment into one group; a column
+    # of 20 tags with long leaders is worse than the clash. Split chains
+    # into neighbours of at most MAX_GROUP along the longer direction.
+    groups = {}
+    for key, members in chained.items():
+        if len(members) <= MAX_GROUP:
+            groups[key] = members
+            continue
+        span_u = max(m["eu"] for m in members) - min(m["eu"] for m in members)
+        span_v = max(m["ev"] for m in members) - min(m["ev"] for m in members)
+        axis = "eu" if span_u >= span_v else "ev"
+        members.sort(key=lambda m: m[axis])
+        for n in range(0, len(members), MAX_GROUP):
+            groups[(key, n)] = members[n:n + MAX_GROUP]
 
     # 4. place: biggest groups first, they need the most room
     for members in sorted(groups.values(), key=len, reverse=True):
@@ -2814,8 +3067,7 @@ def run(values):
                 t.Commit()
 
         # PASS 2 - linked view off (By host view), unwanted elements off
-        if values["do_links"] and (values["link_display"] == "by_host" or
-                                   values["hide_unneeded"]):
+        if values["do_links"]:
             t = DB.Transaction(doc, "Linked tags and unwanted elements off")
             t.Start()
             if values["link_display"] == "by_host":
@@ -2827,6 +3079,10 @@ def run(values):
                 for view in processed:
                     hide_unneeded_categories(view, values, done,
                                              hidden_report)
+                done = set()
+                for view in processed:
+                    hide_linked_containment(view, values, done,
+                                            hidden_report)
             t.Commit()
 
         # ARRANGE - every tag clear of the others and of this model
