@@ -30,10 +30,12 @@ __doc__ = (
 #       rest of the group, e.g. corridor lights, stays visible). When ALL the
 #       lighting of a model group is in short-name rooms, the whole group is
 #       hidden as well.
-#     - It must be on the view's storey: from the view's level up to the
-#       next clearly higher host level, compared by HEIGHT (link level "L01"
-#       = host level "LEVEL 01"; duplicate host levels do not matter). Group
-#       members without a level of their own use their group's level.
+#     - Its level must be within 1500 mm above OR below the view's level
+#       (LEVEL_MATCH_TOLERANCE), compared by HEIGHT, not by name. So link
+#       level "L01" = host level "LEVEL 01", and with TWO TOWERS whose
+#       levels of the same floor differ in height, both towers' lights are
+#       hidden in that floor's view. Group members without a level of their
+#       own use their group's level.
 #     - Views with an active crop region only get the items inside it.
 #     - It must sit in a room / space whose "Short Name" parameter has any
 #       value (see ROOM_SHORT_NAME_PARAMS). Rooms are searched in the
@@ -101,7 +103,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v11 (2026-12-09)"
+VERSION = "v12 (2026-12-12)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -111,9 +113,16 @@ ROOM_SHORT_NAME_PARAMS = ["Short Name"]
 LIGHTING_CATEGORIES = (BuiltInCategory.OST_LightingFixtures,
                        BuiltInCategory.OST_LightingDevices)
 
-# An item belongs to the highest host level at or below its own level
-# (+ this tolerance, feet), so small level differences between models are OK.
+# Small height differences between models / rooms (feet).
 LEVEL_TOLERANCE = 1.0
+
+# TWO TOWERS: an item belongs to a view when its level is within this
+# distance (mm) above OR below the view's level. Covers towers whose levels
+# of the same floor differ in height; must stay below half a storey height.
+LEVEL_MATCH_TOLERANCE = 1500 / 304.8          # feet
+# Items without any level: their own height may be up to this far (mm)
+# above the view's level (ceiling lights).
+NO_LEVEL_RANGE = 4500 / 304.8                 # feet
 
 PLAN_TYPES = (ViewType.FloorPlan, ViewType.CeilingPlan,
               ViewType.EngineeringPlan, ViewType.AreaPlan)
@@ -443,10 +452,6 @@ def find_short_name_room(elem, ldoc, tf, sources):
 # -----------------------------------------------------------------------------
 # levels by height
 # -----------------------------------------------------------------------------
-host_levels = sorted(FilteredElementCollector(doc).OfClass(Level),
-                     key=lambda l: l.ProjectElevation)
-
-
 def item_height(elem, ldoc, tf, grp):
     """(height in host feet or None, link level name). The height of the
     item's level (group members: their group's level), else its own Z."""
@@ -459,19 +464,26 @@ def item_height(elem, ldoc, tf, grp):
     return None, "<no level>"
 
 
-def view_height_band(target):
-    """(bottom, top) heights of the view's storey in host feet, or None for
-    views without a level (3D, sections: everything). The storey runs from
-    the view's level up to the next host level that is clearly higher, so
-    duplicate levels at the same height do not matter."""
+def view_level_height(target):
+    """Height (host feet) of the view's level, or None for views without a
+    level (3D, sections: they take every level)."""
     gl = target.GenLevel
-    if gl is None:
-        return None
-    bottom = gl.ProjectElevation - LEVEL_TOLERANCE
-    higher = [l.ProjectElevation for l in host_levels
-              if l.ProjectElevation > gl.ProjectElevation + LEVEL_TOLERANCE]
-    top = (min(higher) - LEVEL_TOLERANCE) if higher else 1e9
-    return bottom, top
+    return gl.ProjectElevation if gl is not None else None
+
+
+def matches_view_level(z, has_level, view_z):
+    """Does an item at height z belong to the view whose level is at view_z?
+    Items with a level: their level within LEVEL_MATCH_TOLERANCE above OR
+    below the view's level - so both towers' levels of the same floor
+    (e.g. Tower A L01 at +0.0 and Tower B L01 at +0.5 m) match, but the
+    floors above and below do not. Items without a level (their own Z is
+    used): from just below the view's level up to NO_LEVEL_RANGE above."""
+    if view_z is None or z is None:
+        return True
+    d = z - view_z
+    if has_level:
+        return abs(d) <= LEVEL_MATCH_TOLERANCE
+    return -LEVEL_MATCH_TOLERANCE <= d <= NO_LEVEL_RANGE
 
 
 # -----------------------------------------------------------------------------
@@ -610,9 +622,10 @@ def pick_views():
 # -----------------------------------------------------------------------------
 def items_for_view(target, links, sources):
     """List of (Reference, row, host point) to hide on the target's level."""
-    band = view_height_band(target)
+    view_z = view_level_height(target)
     result = []
-    stats = {"checked": 0, "no_room": 0, "no_short": 0, "groups": 0}
+    stats = {"checked": 0, "no_room": 0, "no_short": 0, "groups": 0,
+             "link_levels": set()}
     group_info = {}   # key -> [link, group, total, matched, point]
     for link in links:
         ldoc = link.GetLinkDocument()
@@ -624,10 +637,10 @@ def items_for_view(target, links, sources):
                    .WhereElementIsNotElementType()):
             grp = top_group(el, ldoc)
             z, lname = item_height(el, ldoc, tf, grp)
-            if band is not None and z is not None \
-                    and not (band[0] <= z < band[1]):
+            if not matches_view_level(z, lname != "<no level>", view_z):
                 continue
             stats["checked"] += 1
+            stats["link_levels"].add(lname)
             if grp is not None:
                 gkey = (element_id_value(link.Id), element_id_value(grp.Id))
                 gi = group_info.setdefault(gkey, [link, grp, 0, 0, None])
@@ -886,7 +899,8 @@ if SELECT_ONLY:
     output.print_md(
         "Items on this level: **{checked}** | no room found: {no_room} | "
         "room has no Short Name value: {no_short} | whole groups: {groups}"
-        .format(**stats))
+        " | link levels matched: {lv}".format(
+            lv=", ".join(sorted(stats["link_levels"])) or "-", **stats))
     output.print_md("**Selected: {}**".format(len(items)))
     if items:
         output.print_table([it[1] for it in items], columns=ITEM_COLUMNS)
@@ -927,9 +941,11 @@ for v in views:
         output.print_md(
             "**{}**: items on this level {checked} | no room found "
             "{no_room} | room has no Short Name value {no_short} | to hide "
-            "**{n}** (whole groups {groups})".format(
+            "**{n}** (whole groups {groups}) | link levels matched: "
+            "{lv}".format(
                 v.GenLevel.Name if v.GenLevel is not None else v.Name,
-                n=len(items), **stats))
+                n=len(items), lv=", ".join(sorted(stats["link_levels"]))
+                or "-", **stats))
     items, stats = level_items[key]
     refs = List[Reference]()
     for it in items:
