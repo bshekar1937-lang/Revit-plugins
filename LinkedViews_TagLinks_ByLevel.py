@@ -31,13 +31,16 @@ __doc__ = (
 #         d) of what is left, the shortest name wins (alternatives are listed
 #            in the report).
 #      The link is then set, as chosen, to:
-#         - CUSTOM (default): V/G Custom with that linked plan; filters,
+#         - BY HOST VIEW (default): the linked model's own tags and text
+#           are NEVER drawn (the only reliable way - the API cannot switch
+#           off a link's annotation categories). The linked equipment uses
+#           the BMS view's own settings. The linked plan found above is
+#           still the source the tags are copied from.
+#         - CUSTOM: V/G Custom with that linked plan; filters,
 #           object styles, colour fill, nested links, discipline, phase,
 #           phase filter, detail level and view range come from the linked
-#           plan, annotation categories do not - so the LINKED MODEL'S OWN
-#           TAGS ARE HIDDEN and only the tags placed in this model show.
-#           (The Revit API cannot set annotation categories; Custom leaves
-#           them at their default, 'By host view'.)
+#           plan; annotation categories cannot be set by the API, and in
+#           practice the linked tags may still show.
 #         - BY LINKED VIEW: everything from the linked plan, its tags too.
 #      SCOPE: only plan views whose name or view template contains the scope
 #      words (default "BMS") are listed and changed, so fire alarm, PAVA and
@@ -204,7 +207,7 @@ def discipline_defaults(key):
 DEFAULT_SETTINGS = {
     "scope_words": "BMS",
     "template_mode": "release",
-    "link_display": "custom_hide",
+    "link_display_v2": "by_host",
     "tolerance_mm": "300",
     "ignore_words": "",
     "do_links": "1",
@@ -866,13 +869,15 @@ FORM_XAML = """
               <CheckBox x:Name="cbDoLinks"
                         Content="Show each link from its plan of the same level"/>
               <ComboBox x:Name="cbLinkDisplay" Margin="0,4,0,0">
+                <ComboBoxItem Tag="by_host"
+                  Content="By host view: linked tags NEVER shown (recommended)"/>
                 <ComboBoxItem Tag="custom_hide"
-                  Content="Custom: linked plan, linked model's tags HIDDEN"/>
+                  Content="Custom with linked plan (linked tags may still show)"/>
                 <ComboBoxItem Tag="by_link_view"
                   Content="By linked view (linked model's tags shown)"/>
               </ComboBox>
               <TextBlock Style="{StaticResource Hint}"
-                         Text="Custom keeps the linked plan's view filters, object styles, phase, detail level and view range, but not its annotations - so only the tags placed in this model show."/>
+                         Text="By host view: the linked equipment is drawn with this BMS view's own settings and the linked model's tags and text are never drawn - only the tags placed in this model show. The linked plan of the same level is still found and used as the source to copy the tags from."/>
               <TextBlock Margin="0,4,0,4" Foreground="#334155"
                          Text="View template:"/>
               <ComboBox x:Name="cbTemplateMode">
@@ -1083,8 +1088,11 @@ class LinkedViewsForm(forms.WPFWindow):
         self.tbIgnore.Text = settings["ignore_words"]
         self.tbScope.Text = settings["scope_words"]
         self.cbTemplateMode.SelectedIndex = 0
-        self.cbLinkDisplay.SelectedIndex = 1 if \
-            settings["link_display"] == "by_link_view" else 0
+        self.cbLinkDisplay.SelectedIndex = 0
+        for i in range(self.cbLinkDisplay.Items.Count):
+            if str(self.cbLinkDisplay.Items[i].Tag) == \
+                    settings["link_display_v2"]:
+                self.cbLinkDisplay.SelectedIndex = i
         for i in range(self.cbTemplateMode.Items.Count):
             if str(self.cbTemplateMode.Items[i].Tag) == \
                     settings["template_mode"]:
@@ -1415,7 +1423,7 @@ class LinkedViewsForm(forms.WPFWindow):
             # for remembering
             "_settings": {
                 "scope_words": self.tbScope.Text.strip(),
-                "link_display": str(self.cbLinkDisplay.SelectedItem.Tag),
+                "link_display_v2": str(self.cbLinkDisplay.SelectedItem.Tag),
                 "template_mode": str(self.cbTemplateMode.SelectedItem.Tag),
                 "tolerance_mm": self.tbTolerance.Text.strip(),
                 "ignore_words": self.tbIgnore.Text.strip(),
@@ -1467,6 +1475,10 @@ def link_settings_for(linked_view, display):
     stay at Custom's default ('By host view') - the linked plan's own tags
     are no longer drawn. Returns (settings, note)."""
     settings = DB.RevitLinkGraphicsSettings()
+    if display == "by_host":
+        settings.LinkVisibilityType = DB.LinkVisibility.ByHostView
+        return settings, "By host view - linked tags hidden; tags copied " \
+            "from this plan"
     if display != "custom_hide":
         settings.LinkVisibilityType = DB.LinkVisibility.ByLinkView
         settings.LinkedViewId = linked_view.Id
@@ -1608,6 +1620,17 @@ def apply_links_to_view(view, how, template, values, report, created):
     for link, keywords in values["links"]:
         linked_view, note, others = link.match_view(
             view, values["tolerance"], keywords, values["ignore_words"])
+        if linked_view is None and values["link_display"] == "by_host":
+            try:
+                target.SetLinkOverrides(link.instance.Id,
+                                        link_settings_for(None, "by_host")[0])
+                report.append((view.Name, link.name, "By host view set "
+                               "(linked tags hidden) - NO linked plan to "
+                               "copy tags from: " + note))
+            except Exception as error:
+                report.append((view.Name, link.name,
+                               "FAILED: {}".format(error)))
+            continue
         if linked_view is None:
             report.append((view.Name, link.name, "NOT SET: " + note))
             continue
@@ -2454,6 +2477,12 @@ def grey_reasons(view, link, values):
             try:
                 overrides = view.GetCategoryOverrides(
                     DB.ElementId(category.element_bic))
+                if view.GetCategoryHidden(DB.ElementId(category.element_bic)):
+                    reasons.append((
+                        "'{}' is HIDDEN in the host view / template - the "
+                        "linked equipment will not show".format(
+                            category.label),
+                        "Tick the category in V/G > Model Categories"))
                 if overrides.Halftone:
                     reasons.append((
                         "'{}' is halftone in the host view / template "
