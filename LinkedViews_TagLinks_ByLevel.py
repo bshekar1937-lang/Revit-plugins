@@ -970,9 +970,9 @@ FORM_XAML = """
                   <ColumnDefinition Width="Auto"/>
                   <ColumnDefinition Width="90"/>
                 </Grid.ColumnDefinitions>
-                <TextBlock Text="Also keep containment named  "
+                <TextBlock Text="Also keep service types named  "
                            VerticalAlignment="Center"
-                           ToolTip="Linked cable trays / conduits are hidden with a view filter. Trays of the types THIS model uses are always kept (no naming needed); trays whose type name, service type, comments or mark contain this word are kept too. Empty = only this model's types."/>
+                           ToolTip="Linked cable trays / conduits are hidden with one view filter per Service Type found in the links. Service types THIS model's own containment uses are always kept; service types containing this word are kept too."/>
                 <TextBox Grid.Column="1" x:Name="tbContainment"/>
               </Grid>
               <CheckBox x:Name="cbHideGrids"
@@ -2106,14 +2106,12 @@ def switch_links_to_host_view(view, values, done_holders, report):
 
 # -----------------------------------------------------------------------------
 # Linked containment: Cable Trays / Conduits must stay ON for this model's
-# own BMS containment, so the links' containment is hidden with a view
-# filter instead: trays / conduits whose Type Name AND Service Type do not
-# contain the keyword (e.g. BMS) are hidden. A category is left out of the
-# filter when one of THIS model's elements in the view would be hidden.
+# own BMS containment, so the links' containment is hidden with view
+# filters instead - one per SERVICE TYPE the links use (that this model's
+# own containment does not use).
 # -----------------------------------------------------------------------------
 CONTAINMENT_CATEGORIES = ["OST_CableTray", "OST_CableTrayFitting",
                           "OST_Conduit", "OST_ConduitFitting"]
-FILTER_NAME = "LVT - hide non-{} containment"
 
 
 def filters_parameter_id():
@@ -2126,32 +2124,6 @@ def template_controls(template, parameter_id):
         if element_id_value(pid) == target:
             return False
     return True
-
-
-def keep_by_keyword(element, keyword):
-    """True if this model's element would be kept by the containment
-    filter's keyword (type name, service type, comments or mark)."""
-    texts = []
-    type_element = doc.GetElement(element.GetTypeId())
-    if type_element is not None:
-        texts.append(element_name(type_element))
-    for name in ("RBS_CTC_SERVICE_TYPE", "ALL_MODEL_INSTANCE_COMMENTS",
-                 "ALL_MODEL_MARK"):
-        parameter_id = getattr(DB.BuiltInParameter, name, None)
-        parameter = element.get_Parameter(parameter_id) \
-            if parameter_id is not None else None
-        if parameter is not None and parameter.AsString():
-            texts.append(parameter.AsString())
-    return any(keyword in t.upper() for t in texts)
-
-
-def string_contains_rule(parameter_id, keyword):
-    try:
-        return DB.ParameterFilterRuleFactory.CreateContainsRule(
-            parameter_id, keyword)
-    except TypeError:       # older signature: case-sensitivity argument
-        return DB.ParameterFilterRuleFactory.CreateContainsRule(
-            parameter_id, keyword, False)
 
 
 def string_equals_rule(parameter_id, value):
@@ -2181,13 +2153,35 @@ def holder_for(view, parameter_id, label, values):
     return template, ""
 
 
+SERVICE_FILTER_PREFIX = "LVT - hide linked containment - "
+
+
+def service_types_in(document, categories):
+    """{service type: count} of the containment in a document
+    ('' = no service type)."""
+    found = {}
+    parameter_id = getattr(DB.BuiltInParameter, "RBS_CTC_SERVICE_TYPE", None)
+    if parameter_id is None:
+        return found
+    for built_in in categories:
+        for element in DB.FilteredElementCollector(document) \
+                .OfCategory(built_in).WhereElementIsNotElementType():
+            parameter = element.get_Parameter(parameter_id)
+            value = (parameter.AsString() or "").strip() \
+                if parameter is not None else ""
+            found[value] = found.get(value, 0) + 1
+    return found
+
+
 def hide_linked_containment(view, values, done_holders, report):
-    """Linked cable trays / conduits off, this model's own containment on.
-    A view filter hides every tray, conduit and fitting that is NOT of a
-    type this model uses itself, and whose type name / service type /
-    comments / mark do not contain the keyword (e.g. BMS). This model's
-    own elements always pass (their types are on the list), so no naming
-    is needed; the keyword only adds more to keep."""
+    """Linked cable trays / conduits off by SERVICE TYPE.
+    The service types used by the links' trays, conduits and fittings are
+    read; every one that THIS model's own containment does not use (and
+    that does not contain the keyword, e.g. BMS) gets its own view filter
+    'LVT - hide linked containment - <service type>', switched off in the
+    BMS template (or view). Your own trays always stay. Linked containment
+    WITHOUT a service type gets a 'no service type' filter, only when this
+    model has none without one."""
     holder, note = holder_for(view, filters_parameter_id(),
                               "V/G Overrides Filters", values)
     key = element_id_value(holder.Id)
@@ -2195,81 +2189,95 @@ def hide_linked_containment(view, values, done_holders, report):
         return
     done_holders.add(key)
     keyword = values["containment_keyword"]
+    where = "template '{}'".format(element_name(holder)) \
+        if holder.IsTemplate else "view '{}'".format(holder.Name)
 
+    built_ins = [bic(n) for n in CONTAINMENT_CATEGORIES]
+    built_ins = [b for b in built_ins if b is not None and category_exists(b)]
+    service_param = getattr(DB.BuiltInParameter, "RBS_CTC_SERVICE_TYPE", None)
+    if not built_ins or service_param is None:
+        return
+    service_id = DB.ElementId(service_param)
+    # categories where Service Type can be used in a filter
     categories = []
-    host_types = set()
-    for name in CONTAINMENT_CATEGORIES:
-        built_in = bic(name)
-        if built_in is None or not category_exists(built_in):
-            continue
-        categories.append(DB.ElementId(built_in))
-        for element in DB.FilteredElementCollector(doc) \
-                .OfCategory(built_in).WhereElementIsNotElementType():
-            type_element = doc.GetElement(element.GetTypeId())
-            if type_element is not None:
-                host_types.add(element_name(type_element))
+    for built_in in built_ins:
+        ids = List[DB.ElementId]([DB.ElementId(built_in)])
+        try:
+            usable = set(element_id_value(i) for i in
+                         DB.ParameterFilterUtilities
+                         .GetFilterableParametersInCommon(doc, ids))
+        except Exception:
+            usable = set()
+        if element_id_value(service_id) in usable:
+            categories.append(DB.ElementId(built_in))
     if not categories:
+        report.append((where, "-", "-", "-", "Service Type cannot be used "
+                       "in filters for trays / conduits here"))
         return
     category_list = List[DB.ElementId](categories)
-    try:
-        usable = set(element_id_value(i) for i in
-                     DB.ParameterFilterUtilities
-                     .GetFilterableParametersInCommon(doc, category_list))
-    except Exception:
-        usable = None
 
-    def ok(parameter_id):
-        return usable is None or element_id_value(parameter_id) in usable
+    host = service_types_in(doc, built_ins)
+    linked = {}
+    for link in values["all_links"]:
+        for value, count in service_types_in(link.link_doc,
+                                             built_ins).items():
+            linked[value] = linked.get(value, 0) + count
 
-    rules = []
-    type_name = DB.ElementId(DB.BuiltInParameter.ALL_MODEL_TYPE_NAME)
-    if ok(type_name):
-        for name in sorted(host_types):
-            rules.append(DB.ElementParameterFilter(
-                string_equals_rule(type_name, name), True))
-    if keyword:
-        for name in ("ALL_MODEL_TYPE_NAME", "RBS_CTC_SERVICE_TYPE",
-                     "ALL_MODEL_INSTANCE_COMMENTS", "ALL_MODEL_MARK"):
-            built_in = getattr(DB.BuiltInParameter, name, None)
-            if built_in is None or not ok(DB.ElementId(built_in)):
+    hidden, kept = [], []
+    for value in sorted(linked):
+        if value in host or (keyword and keyword in value.upper()):
+            kept.append(value or "(none)")
+            continue
+        if value == "":
+            try:
+                rule = DB.ParameterFilterRuleFactory \
+                    .CreateHasNoValueParameterRule(service_id)
+            except Exception:
+                kept.append("(none) - no rule available")
                 continue
-            rules.append(DB.ElementParameterFilter(
-                string_contains_rule(DB.ElementId(built_in), keyword), True))
-    if not rules:
-        report.append(("filter", "-", "-", "-", "containment filter "
-                       "skipped: no filterable parameter"))
-        return
-    element_filter = DB.LogicalAndFilter(List[DB.ElementFilter](rules)) \
-        if len(rules) > 1 else rules[0]
-    name = "LVT - hide linked containment"
-    existing = None
+            name = SERVICE_FILTER_PREFIX + "no service type"
+        else:
+            rule = string_equals_rule(service_id, value)
+            clean = "".join(" " if ch in '\\:{}[]|;<>?`~' else ch
+                            for ch in value)
+            name = SERVICE_FILTER_PREFIX + clean
+        element_filter = DB.ElementParameterFilter(rule)
+        try:
+            existing = None
+            for f in DB.FilteredElementCollector(doc) \
+                    .OfClass(DB.ParameterFilterElement):
+                if f.Name == name:
+                    existing = f
+                    break
+            if existing is None:
+                existing = DB.ParameterFilterElement.Create(
+                    doc, name, category_list, element_filter)
+            else:
+                existing.SetCategories(category_list)
+                existing.SetElementFilter(element_filter)
+            if not holder.IsFilterApplied(existing.Id):
+                holder.AddFilter(existing.Id)
+            holder.SetFilterVisibility(existing.Id, False)
+            hidden.append("{} ({})".format(value or "no service type",
+                                           linked[value]))
+        except Exception as error:
+            kept.append("{} - filter failed: {}".format(value, error))
+
+    # the old single filter of earlier versions is switched off again
     for f in DB.FilteredElementCollector(doc) \
             .OfClass(DB.ParameterFilterElement):
-        if f.Name in (name, FILTER_NAME.format(keyword)):
-            existing = f
-            break
-    try:
-        if existing is None:
-            existing = DB.ParameterFilterElement.Create(
-                doc, name, category_list, element_filter)
-        else:
-            existing.SetCategories(category_list)
-            existing.SetElementFilter(element_filter)
-        if not holder.IsFilterApplied(existing.Id):
-            holder.AddFilter(existing.Id)
-        holder.SetFilterVisibility(existing.Id, False)
-        where = "template '{}'".format(element_name(holder)) \
-            if holder.IsTemplate else "view '{}'".format(holder.Name)
-        text = ("filter '{}' hides linked trays / conduits; kept: this "
-                "model's types ({}){}").format(
-                    existing.Name,
-                    ", ".join(sorted(host_types)[:6]) or "none",
-                    " and names with '{}'".format(keyword) if keyword else "")
-        report.append((where, "Linked containment (view filter)", "-", "-",
-                       (note + "; " if note else "") + text))
-    except Exception as error:
-        report.append(("filter", "-", "-", "-",
-                       "containment filter failed: {}".format(error)))
+        if f.Name == "LVT - hide linked containment" or \
+                f.Name.startswith("LVT - hide non-"):
+            try:
+                if holder.IsFilterApplied(f.Id):
+                    holder.RemoveFilter(f.Id)
+            except Exception:
+                pass
+
+    report.append((where, "Linked containment, by service type: " +
+                   (", ".join(hidden) or "none found"),
+                   "This model's / kept service types: " +
+                   (", ".join(sorted(set(kept))) or "-"), "-", note))
 
 
 def hide_linked_grids(view, values, done_holders, report):
