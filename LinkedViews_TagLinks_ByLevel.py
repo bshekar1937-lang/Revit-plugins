@@ -92,6 +92,13 @@ __doc__ = (
 #            Missing tag families are copied in from the link (optional;
 #            same-named types already in the model are kept). Optionally the
 #            elements nobody tagged in the link get a tag at their centre.
+#            EXACT FORMAT (default): the tag family is opened from the link
+#            and loaded as it is, named '<family> [<link>]' - a same-named
+#            family of another version in this model is what shows '?'.
+#            Tags are taken from the plan shown in pass 1 first, then from
+#            the link's other plans of the same level (FCUs are often
+#            tagged there). Equipment still untagged gets the tag type the
+#            link uses for that family (or most for the category).
 #         CENTRE mode - every element gets a tag of the chosen type at its
 #            centre (+ optional offset / leader).
 #      Tag text size follows the host view scale; keep the host view at the
@@ -130,6 +137,8 @@ __doc__ = (
 
 import clr
 import math
+import os
+import tempfile
 
 from Autodesk.Revit import DB
 from pyrevit import forms, revit, script
@@ -228,7 +237,9 @@ DEFAULT_SETTINGS = {
     "do_tags": "1",
     "leader": "0",
     "arrange": "1",
-    "arrange_scope": "linked",
+    "arrange_scope2": "clashing",
+    "exact_tags": "1",
+    "all_sources": "1",
     "tag_gap": "2",
     "offset_x": "0",
     "offset_y": "0",
@@ -950,11 +961,18 @@ FORM_XAML = """
                         Content="Delete earlier tags on linked equipment first (start clean)"/>
               <CheckBox x:Name="cbTagRest"
                         Content="Also tag equipment the link left untagged"/>
+              <CheckBox x:Name="cbExactTags" FontWeight="SemiBold"
+                        Content="Use the link's exact tag families (same format, no '?')"
+                        ToolTip="The tag family is opened from the link and loaded as it is. If this model has a different family with the same name, the link's one is loaded next to it as 'Family [link]'."/>
+              <CheckBox x:Name="cbAllSources"
+                        Content="Also copy tags from the link's other plans of the same level"/>
               <CheckBox x:Name="cbLoadTagTypes"
                         Content="Load missing tag families from the link"/>
               <CheckBox x:Name="cbArrange" FontWeight="SemiBold"
                         Content="Arrange tags: no clashes with each other or this model"/>
               <ComboBox x:Name="cbArrangeScope" Margin="22,2,0,2">
+                <ComboBoxItem Tag="clashing"
+                  Content="Only tags that clash - keep the link's layout (recommended)"/>
                 <ComboBoxItem Tag="linked"
                   Content="All tags on linked equipment (also earlier ones)"/>
                 <ComboBoxItem Tag="new"
@@ -1116,9 +1134,11 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbLeader.IsChecked = settings["leader"] == "1"
         self.cbArrange.IsChecked = settings["arrange"] == "1"
         self.cbArrangeScope.SelectedIndex = 0
+        self.cbExactTags.IsChecked = settings["exact_tags"] == "1"
+        self.cbAllSources.IsChecked = settings["all_sources"] == "1"
         for i in range(self.cbArrangeScope.Items.Count):
             if str(self.cbArrangeScope.Items[i].Tag) == \
-                    settings["arrange_scope"]:
+                    settings["arrange_scope2"]:
                 self.cbArrangeScope.SelectedIndex = i
         self.tbTagGap.Text = settings["tag_gap"]
         self.cbSkipNested.IsChecked = settings["skip_nested"] == "1"
@@ -1447,6 +1467,8 @@ class LinkedViewsForm(forms.WPFWindow):
             "views": views,
             "all_links": [row["link"] for row in self.link_rows],
             "arrange_scope": str(self.cbArrangeScope.SelectedItem.Tag),
+            "exact_tags": bool(self.cbExactTags.IsChecked),
+            "all_sources": bool(self.cbAllSources.IsChecked),
             "scope_words": scope,
             "links": links,
             "categories": categories,
@@ -1485,7 +1507,9 @@ class LinkedViewsForm(forms.WPFWindow):
                 "do_tags": "1" if do_tags else "0",
                 "leader": "1" if self.cbLeader.IsChecked else "0",
                 "arrange": "1" if self.cbArrange.IsChecked else "0",
-                "arrange_scope": str(self.cbArrangeScope.SelectedItem.Tag),
+                "arrange_scope2": str(self.cbArrangeScope.SelectedItem.Tag),
+                "exact_tags": "1" if self.cbExactTags.IsChecked else "0",
+                "all_sources": "1" if self.cbAllSources.IsChecked else "0",
                 "tag_gap": self.tbTagGap.Text.strip(),
                 "offset_x": self.tbOffsetX.Text.strip(),
                 "offset_y": self.tbOffsetY.Text.strip(),
@@ -2110,20 +2134,82 @@ class UseDestinationTypes(DB.IDuplicateTypeNamesHandler):
 
 
 class TagTypeMap(object):
-    """Linked tag type -> tag type in this model (same category, family
-    name and type name). Missing ones are copied from the link if allowed."""
+    """Linked tag type -> tag type in this model.
+    EXACT mode (default): the tag FAMILY THE LINK USES is brought in as it
+    is in the link - opened from the link (EditFamily), saved to a temp
+    .rfa and loaded as '<family> [<link>]', next to any same-named family
+    of this model (another version of it is what makes tags show '?').
+    Loaded once and reused on later runs.
+    Otherwise: same family + type name in this model, copied from the link
+    when missing."""
 
-    def __init__(self, load_missing):
+    def __init__(self, load_missing, exact):
         self.load_missing = load_missing
+        self.exact = exact
         self.cache = {}
         self.loaded = []
+        self.paths = {}          # (link name, family id) -> rfa path
+        self.failed = {}
 
-    def find(self, category_id, family, name):
+    @staticmethod
+    def find(category_id, family, name):
         for symbol in DB.FilteredElementCollector(doc) \
                 .OfClass(DB.FamilySymbol).OfCategoryId(category_id):
             if symbol.FamilyName == family and element_name(symbol) == name:
                 return symbol
         return None
+
+    @staticmethod
+    def host_family_names():
+        return set(f.Name for f in
+                   DB.FilteredElementCollector(doc).OfClass(DB.Family))
+
+    @staticmethod
+    def link_short(link):
+        name = link.name
+        if name.lower().endswith(".rvt"):
+            name = name[:-4]
+        return name[-24:]
+
+    def exact_name(self, link, family_name):
+        """Name the link's family gets in this model: '<family> [<link>]',
+        always - so it never mixes with a same-named family of another
+        version, and later runs find and reuse it."""
+        bad = '\\/:*?"<>|[]'
+        clean = "".join("_" if ch in bad else ch for ch in family_name)
+        short = "".join("_" if ch in bad else ch
+                        for ch in self.link_short(link))
+        return "{} [{}]".format(clean, short)
+
+    def prepare(self, link, link_symbol):
+        """OUTSIDE any transaction: export the link's tag family to a temp
+        .rfa named as it will be called in this model."""
+        if not self.exact or link_symbol is None:
+            return
+        family = link_symbol.Family
+        key = (link.name, family.Name)
+        if key in self.paths or key in self.failed:
+            return
+        target = self.exact_name(link, family.Name)
+        if target in self.host_family_names():
+            self.paths[key] = (None, target)       # already loaded
+            return
+        family_doc = None
+        try:
+            family_doc = link.link_doc.EditFamily(family)
+            path = os.path.join(tempfile.gettempdir(), target + ".rfa")
+            options = DB.SaveAsOptions()
+            options.OverwriteExistingFile = True
+            family_doc.SaveAs(path, options)
+            self.paths[key] = (path, target)
+        except Exception as error:
+            self.failed[key] = str(error)
+        finally:
+            if family_doc is not None:
+                try:
+                    family_doc.Close(False)
+                except Exception:
+                    pass
 
     def host_symbol(self, link, link_symbol):
         if link_symbol is None or link_symbol.Category is None:
@@ -2136,7 +2222,20 @@ class TagTypeMap(object):
             element_id_value(link_symbol.Category.Id))
         family = link_symbol.FamilyName
         name = element_name(link_symbol)
-        found = self.find(category_id, family, name)
+        found = None
+        if self.exact:
+            path, target = self.paths.get((link.name, family), (None, None))
+            if target:
+                found = self.find(category_id, target, name)
+                if found is None and path:
+                    try:
+                        if doc.LoadFamily(path):
+                            self.loaded.append(target)
+                    except Exception:
+                        pass
+                    found = self.find(category_id, target, name)
+        if found is None:
+            found = self.find(category_id, family, name)
         if found is None and self.load_missing:
             try:
                 options = DB.CopyPasteOptions()
@@ -2153,6 +2252,44 @@ class TagTypeMap(object):
             found.Activate()
         self.cache[key] = found
         return found
+
+
+def tag_source_views(view, link, keywords, values):
+    """Linked plans to copy tags from: the one shown in pass 1 first, then
+    (option) every other plan of the link on the same level and of the
+    same view type - FCUs are often tagged in another plan."""
+    primary = linked_view_for(view, link, keywords, values)
+    if primary is None:
+        return []
+    sources = [primary]
+    if values["all_sources"]:
+        level_id = element_id_value(primary.GenLevel.Id)
+        others = [v for v in link.plans()
+                  if element_id_value(v.GenLevel.Id) == level_id
+                  and v.ViewType == primary.ViewType
+                  and v.Id != primary.Id]
+        others.sort(key=lambda v: v.Name)
+        sources.extend(others)
+    return sources
+
+
+def prepare_tag_families(views, values, tag_map):
+    """OUTSIDE any transaction: export every tag family the source plans
+    use, so they can be loaded exactly as the link has them."""
+    if not tag_map.exact:
+        return
+    for view in views:
+        for link, keywords in values["links"]:
+            for source in tag_source_views(view, link, keywords, values):
+                seen = set()
+                for link_tag in DB.FilteredElementCollector(
+                        link.link_doc, source.Id).OfClass(DB.IndependentTag):
+                    type_id = element_id_value(link_tag.GetTypeId())
+                    if type_id in seen:
+                        continue
+                    seen.add(type_id)
+                    tag_map.prepare(link, link.link_doc.GetElement(
+                        link_tag.GetTypeId()))
 
 
 def linked_view_for(view, link, keywords, values):
@@ -2275,28 +2412,48 @@ def tag_view(view, values, report, tag_map):
                     stat(category)[2] += 1
 
         source_name = ""
+        family_tags = {}     # element family name -> link tag type
+        category_tags = {}   # category -> {tag type id: [count, tag type]}
         if copy_mode and visible:
-            linked_view = linked_view_for(view, link, keywords, values)
-            if linked_view is None:
+            sources = tag_source_views(view, link, keywords, values)
+            if not sources:
                 report.append((view.Name, link.name, "-", 0, 0, 0,
                                "no linked view found to copy tags from"))
-            else:
-                source_name = linked_view.Name
+            source_name = ", ".join(v.Name for v in sources[:3]) + \
+                (" +{}".format(len(sources) - 3) if len(sources) > 3 else "")
+            for source in sources:
                 for link_tag in DB.FilteredElementCollector(
-                        link.link_doc, linked_view.Id) \
+                        link.link_doc, source.Id) \
                         .OfClass(DB.IndependentTag):
                     try:
                         local = [element_id_value(i) for i in
                                  link_tag.GetTaggedLocalElementIds()]
                     except Exception:
                         continue
+                    if not local:
+                        continue
+                    link_symbol = link.link_doc.GetElement(
+                        link_tag.GetTypeId())
+                    # remember which tag the link uses for each family
+                    tagged_element = link.link_doc.GetElement(
+                        DB.ElementId(local[0]))
+                    family_name = getattr(getattr(
+                        tagged_element, "Symbol", None), "FamilyName", None)
+                    if family_name and family_name not in family_tags:
+                        family_tags[family_name] = link_symbol
+                    if tagged_element is not None and \
+                            tagged_element.Category is not None:
+                        counts = category_tags.setdefault(
+                            tagged_element.Category.Name, {})
+                        type_key = element_id_value(link_symbol.Id)
+                        entry = counts.setdefault(type_key, [0, link_symbol])
+                        entry[0] += 1
                     targets = [i for i in local if i in visible
                                and (link_key, i) not in already]
                     if not targets:
                         continue
                     _, category, fallback = visible[targets[0]]
-                    symbol = tag_map.host_symbol(
-                        link, link.link_doc.GetElement(link_tag.GetTypeId()))
+                    symbol = tag_map.host_symbol(link, link_symbol)
                     if symbol is None:
                         symbol = fallback
                     if symbol is None:
@@ -2320,6 +2477,18 @@ def tag_view(view, values, report, tag_map):
                     visible.items():
                 if (link_key, element_key) in already:
                     continue
+                # the link's own tag for this family (else the one it uses
+                # most for the category) - same format, no '?'
+                link_symbol = family_tags.get(getattr(getattr(
+                    element, "Symbol", None), "FamilyName", None))
+                if link_symbol is None and element.Category is not None:
+                    counts = category_tags.get(element.Category.Name)
+                    if counts:
+                        link_symbol = max(counts.values(),
+                                          key=lambda entry: entry[0])[1]
+                if link_symbol is not None:
+                    tag_symbol = tag_map.host_symbol(link, link_symbol) \
+                        or tag_symbol
                 if tag_symbol is None:
                     fail(category, "no tag type loaded for the category")
                     continue
@@ -2515,7 +2684,8 @@ def clash_count(grid, rect, gap, kinds=None, ignore=None):
     test = inflate(rect, gap)
     count = 0
     for obstacle in grid.query(test):
-        if ignore is not None and obstacle.owner == ignore:
+        if ignore and obstacle.owner is not None and \
+                obstacle.owner in ignore:
             continue
         if kinds is not None and obstacle.kind not in kinds:
             continue
@@ -2648,6 +2818,7 @@ def ring_positions(cu, cv, w, h, gap, rings=6):
 
 
 def best_ring_spot(grid, cu, cv, w, h, gap, kinds, ignore):
+    """ignore: list of obstacle owners to skip (own equipment / tag)."""
     best = None
     for u, v in ring_positions(cu, cv, w, h, gap):
         count = clash_count(grid, rect_at(u, v, w, h), gap, kinds, ignore)
@@ -2744,14 +2915,31 @@ def arrange_view(view, values, new_tag_ids, links_by_id):
     if not targets:
         return None
 
-    # leaders off first: the measured box must be the tag text only
+    # Measure every tag WITHOUT its leader (text box only) inside a
+    # sub-transaction that is rolled back - nothing moves yet.
+    sub = DB.SubTransaction(doc)
+    sub.Start()
+    try:
+        for item in targets:
+            try:
+                if item["tag"].HasLeader:
+                    item["tag"].HasLeader = False
+            except Exception:
+                pass
+        doc.Regenerate()
+        for item in targets:
+            item["rect"], item["offset"] = measure_tag(item["tag"], view,
+                                                        frame)
+    finally:
+        sub.RollBack()
+    targets = [t for t in targets if t["rect"] is not None]
     for item in targets:
-        try:
-            if item["tag"].HasLeader:
-                item["tag"].HasLeader = False
-        except Exception:
-            pass
-    doc.Regenerate()
+        item["tag_owner"] = ("tag", element_id_value(item["tag"].Id))
+        eu, ev = frame.uv(item["centre"])
+        item.update({"eu": eu, "ev": ev,
+                     "w": item["rect"][2] - item["rect"][0],
+                     "h": item["rect"][3] - item["rect"][1],
+                     "box": item["equipment_rect"] or (eu, ev, eu, ev)})
 
     exclude = set(element_id_value(i["tag"].Id) for i in targets)
     grid = SpatialGrid(max(gap * 60, mm_to_internal(1500)))
@@ -2762,20 +2950,37 @@ def arrange_view(view, values, new_tag_ids, links_by_id):
             grid.add(Obstacle("equipment", item["equipment_rect"],
                               owner=item["owner"]))
 
-    summary = {"tags": len(targets), "groups": 0, "grouped": 0,
-               "moved": 0, "unresolved": 0}
+    # Which tags move? Scope 'clashing' (default): only tags whose text
+    # really overlaps another tag or this model's elements / notes - every
+    # other tag keeps the linked model's position and leader exactly.
+    if scope == "clashing":
+        probe = SpatialGrid(grid.cell)
+        for item in targets:
+            probe.add(Obstacle("tag", item["rect"], owner=item["tag_owner"]))
+        for obstacle_list in grid.cells.values():
+            for obstacle in obstacle_list:
+                if obstacle.kind == "host":
+                    probe.add(obstacle)
+        movers = [t for t in targets
+                  if clash_count(probe, t["rect"], 0.0, ("tag", "host"),
+                                 [t["tag_owner"], t["owner"]])]
+    else:
+        movers = list(targets)
+    mover_ids = set(element_id_value(t["tag"].Id) for t in movers)
+    for item in targets:                  # tags that stay = obstacles
+        if element_id_value(item["tag"].Id) not in mover_ids:
+            grid.add(Obstacle("tag", item["rect"], owner=item["tag_owner"]))
+    for item in movers:                   # movers: leader off, re-added
+        try:
+            if item["tag"].HasLeader:
+                item["tag"].HasLeader = False
+        except Exception:
+            pass
 
-    items = []
-    for item in targets:
-        rect, offset = measure_tag(item["tag"], view, frame)
-        if rect is None:
-            continue
-        eu, ev = frame.uv(item["centre"])
-        item.update({"rect": rect, "offset": offset, "eu": eu, "ev": ev,
-                     "w": rect[2] - rect[0], "h": rect[3] - rect[1]})
-        box = item.get("equipment_rect") or (eu, ev, eu, ev)
-        item["box"] = box
-        items.append(item)
+    summary = {"tags": len(targets), "groups": 0, "grouped": 0,
+               "moved": 0, "unresolved": 0, "kept": len(targets) -
+               len(movers)}
+    items = movers
 
     # 3. group tags that would touch each other (union-find)
     parent = list(range(len(items)))
@@ -2816,7 +3021,7 @@ def arrange_view(view, values, new_tag_ids, links_by_id):
             cu = (item["rect"][0] + item["rect"][2]) / 2.0
             cv = (item["rect"][1] + item["rect"][3]) / 2.0
             u, v, left = best_ring_spot(grid, cu, cv, item["w"], item["h"],
-                                        gap, None, item["owner"])
+                                        gap, None, [item["owner"]])
             rect = rect_at(u, v, item["w"], item["h"])
             if (u, v) != (cu, cv):
                 move_tag(item["tag"], frame, u, v, item["offset"],
@@ -3033,7 +3238,7 @@ def run(values):
     total_tags = 0
     plans = plan_targets(values, link_report)
     preview = values["preview"]
-    tag_map = TagTypeMap(values["load_tag_types"])
+    tag_map = TagTypeMap(values["load_tag_types"], values["exact_tags"])
 
     group = DB.TransactionGroup(doc, "Linked Views & Tags")
     group.Start()
@@ -3056,6 +3261,8 @@ def run(values):
             processed = [view for view, how, _ in plans]
 
         # TAGS - copied from the linked plan / placed at the equipment
+        if values["do_tags"] and values["tag_mode"] == "copy":
+            prepare_tag_families(processed, values, tag_map)
         if values["do_tags"]:
             for view in processed:
                 t = DB.Transaction(doc, "Tag linked elements - " + view.Name)
@@ -3105,9 +3312,10 @@ def run(values):
                 if "error" in summary:
                     text = "arrangement failed: " + summary["error"]
                 else:
-                    text = ("{tags} tag(s) checked: {groups} group(s) of "
-                            "close equipment stacked ({grouped} tags), "
-                            "{moved} tag(s) moved clear").format(**summary)
+                    text = ("{tags} tag(s) checked, {kept} kept exactly as "
+                            "placed; {groups} group(s) of clashing tags "
+                            "stacked ({grouped} tags), {moved} tag(s) moved "
+                            "clear").format(**summary)
                     if summary["unresolved"]:
                         text += "; {} place(s) still tight - check by " \
                                 "eye".format(summary["unresolved"])
@@ -3144,8 +3352,14 @@ def run(values):
             columns=["Host view", "Link", "Category", "Copied from link",
                      "New at centre", "Already tagged", "Notes"])
         if tag_map.loaded:
-            output.print_md("**Tag types loaded from links:** " +
-                            ", ".join(sorted(set(tag_map.loaded))))
+            output.print_md("**Tag families loaded exactly as in the "
+                            "links:** " + ", ".join(sorted(set(
+                                tag_map.loaded))))
+        if tag_map.failed:
+            output.print_md("**Could not open from the link (used this "
+                            "model's family of the same name):** " +
+                            ", ".join("{} ({})".format(k[1], v[:60]) for
+                                      k, v in tag_map.failed.items()))
     if arrange_report:
         output.print_md("## Tag arrangement")
         output.print_table(table_data=[list(r) for r in arrange_report],
