@@ -2344,6 +2344,118 @@ def hide_linked_containment(view, values, done_holders, report):
                    (", ".join(sorted(set(kept))) or "-"), "-", note))
 
 
+GRID_FILTER_NAME = "LVT - hide linked grids"
+HOST_GRID_SUFFIX = " (host)"
+
+
+def string_not_equals_rule(parameter_id, value):
+    try:
+        return DB.ParameterFilterRuleFactory.CreateNotEqualsRule(
+            parameter_id, value)
+    except TypeError:
+        return DB.ParameterFilterRuleFactory.CreateNotEqualsRule(
+            parameter_id, value, False)
+
+
+def grid_type_names(document):
+    names = set()
+    for grid in DB.FilteredElementCollector(document) \
+            .OfCategory(DB.BuiltInCategory.OST_Grids) \
+            .WhereElementIsNotElementType():
+        grid_type = document.GetElement(grid.GetTypeId())
+        if grid_type is not None:
+            names.add(element_name(grid_type))
+    return names
+
+
+def hide_linked_grids_by_filter(view, values, report):
+    """This model HAS grids, so the Grids category must stay on. A view
+    filter on Grids hides every grid whose TYPE NAME is not one of this
+    model's grid types - i.e. the links' grids (a host view filter also
+    acts on linked elements shown By host view). If a link uses the same
+    grid type name as this model, this model's grid type is renamed
+    '<name> (host)' first (look unchanged). -> True when done."""
+    grids = DB.ElementId(DB.BuiltInCategory.OST_Grids)
+    holder, note = holder_for(view, filters_parameter_id(),
+                              "V/G Overrides Filters", values)
+    where = "template '{}'".format(element_name(holder)) \
+        if holder.IsTemplate else "view '{}'".format(holder.Name)
+    try:
+        filterable = set(element_id_value(i) for i in
+                         DB.ParameterFilterUtilities
+                         .GetAllFilterableCategories())
+    except Exception:
+        filterable = set()
+    if element_id_value(grids) not in filterable:
+        return False
+    usable = set(element_id_value(i) for i in
+                 DB.ParameterFilterUtilities.GetFilterableParametersInCommon(
+                     doc, List[DB.ElementId]([grids])))
+    parameter_id = None
+    for name in ("ALL_MODEL_TYPE_NAME", "SYMBOL_NAME_PARAM"):
+        built_in = getattr(DB.BuiltInParameter, name, None)
+        if built_in is not None and \
+                element_id_value(DB.ElementId(built_in)) in usable:
+            parameter_id = DB.ElementId(built_in)
+            break
+    if parameter_id is None:
+        return False
+
+    linked = set()
+    for link in values["all_links"]:
+        linked |= grid_type_names(link.link_doc)
+    renamed = []
+    used = set(element_name(t) for t in DB.FilteredElementCollector(doc)
+               .OfClass(DB.GridType))
+    for grid_type in DB.FilteredElementCollector(doc).OfClass(DB.GridType):
+        old = element_name(grid_type)
+        if old in linked:
+            new = old + HOST_GRID_SUFFIX
+            while new in used or new in linked:
+                new += "+"
+            try:
+                grid_type.Name = new
+                used.add(new)
+                renamed.append("'{}' -> '{}'".format(old, new))
+            except Exception:
+                pass
+    host = grid_type_names(doc)
+    if not host or host & linked:
+        return False
+
+    rules = List[DB.FilterRule]([string_not_equals_rule(parameter_id, name)
+                                 for name in sorted(host)])
+    element_filter = DB.ElementParameterFilter(rules)
+    categories = List[DB.ElementId]([grids])
+    try:
+        existing = None
+        for f in DB.FilteredElementCollector(doc) \
+                .OfClass(DB.ParameterFilterElement):
+            if f.Name == GRID_FILTER_NAME:
+                existing = f
+                break
+        if existing is None:
+            existing = DB.ParameterFilterElement.Create(
+                doc, GRID_FILTER_NAME, categories, element_filter)
+        else:
+            existing.SetCategories(categories)
+            existing.SetElementFilter(element_filter)
+        if not holder.IsFilterApplied(existing.Id):
+            holder.AddFilter(existing.Id)
+        holder.SetFilterVisibility(existing.Id, False)
+    except Exception as error:
+        report.append((where, "-", "Grids", "-",
+                       "links' grids filter failed: {}".format(error)))
+        return False
+    text = "links' grids hidden by filter '{}' (keeps grid types: {})" \
+        .format(GRID_FILTER_NAME, ", ".join(sorted(host)))
+    if renamed:
+        text += "; this model's grid type renamed " + ", ".join(renamed)
+    report.append((where, "Grids from links", "-", "-",
+                   text + ("; " + note if note else "")))
+    return True
+
+
 def hide_linked_grids(view, values, done_holders, report):
     """Grids of the links off. With By host view the links' grids follow
     this view's Grids category. If THIS model has no grids of its own in
@@ -2374,9 +2486,9 @@ def hide_linked_grids(view, values, done_holders, report):
                 break
         except Exception:
             pass
-    if own and values.get("link_master") is not None:
-        return                      # handled by the copied link settings
     if own:
+        if hide_linked_grids_by_filter(view, values, report):
+            return
         report.append((where, "-", "Grids", "-", (note + "; " if note else "")
                        + "NOT turned off: this model has its own grids in "
                        "the view. To hide only the links' grids: set up one "
