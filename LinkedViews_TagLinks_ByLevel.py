@@ -118,6 +118,12 @@ __doc__ = (
 #         the link left untagged (or a link with no matching plan) gets
 #         the link's tag for that family / the step 4 type at its centre
 #      4. only clashing tags are arranged
+#   LINKS' GRIDS: the API cannot untick a link's Grids. Set ONE view or
+#      template up by hand (V/G > Revit Links > link > Custom > Annotation
+#      Categories: Custom > untick Grids) and pick it in 'copy V/G Revit
+#      Links from': every BMS view gets exactly those link settings
+#      (ApplyViewTemplateParameters with only 'RVT Links'). Links already
+#      set to Custom by hand are never reset by the quick process.
 #   FULL PROCESS ('Linked view first, then off'):
 #      pass 1  links By linked view (plan of the same level)
 #      tags    copied from that linked plan into this model
@@ -263,6 +269,7 @@ DEFAULT_SETTINGS = {
     "hide_unneeded": "1",
     "switch_all": "1",
     "hide_grids": "1",
+    "link_master": "",
     "process": "quick",
     "unhide_links": "1",
     "containment_keyword": "BMS",
@@ -982,6 +989,12 @@ FORM_XAML = """
               <CheckBox x:Name="cbHideGrids"
                         Content="Turn off the grids coming from the links"
                         ToolTip="Switches off the Grids category in the BMS template / view when this model has no grids of its own there (with By host view the links' grids follow it). If this model has grids, it is reported instead."/>
+              <TextBlock Margin="22,2,0,2" Foreground="#334155"
+                         Text="Links' grids when this model has its own - copy V/G 'Revit Links' from:"/>
+              <ComboBox x:Name="cbLinkMaster" Margin="22,0,0,2"
+                        ToolTip="Revit's API cannot untick a link's Grids. Set it up ONCE by hand in one view or template, pick it here, and every BMS view gets exactly those link settings - grids from the links off, yours on."/>
+              <TextBlock Style="{StaticResource Hint}" Margin="22,0,0,4"
+                         Text="Set up once by hand: V/G &gt; Revit Links &gt; each link &gt; Custom &gt; Basics: By host view, Annotation Categories: Custom &gt; untick Grids. Then pick that view / template here."/>
               <CheckBox x:Name="cbClearHalftone"
                         Content="Remove link halftone (grey equipment)"/>
 
@@ -1183,6 +1196,13 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbHideUnneeded.IsChecked = settings["hide_unneeded"] == "1"
         self.cbSwitchAll.IsChecked = settings["switch_all"] == "1"
         self.cbHideGrids.IsChecked = settings["hide_grids"] == "1"
+        self.master_views = link_master_candidates()
+        self.cbLinkMaster.Items.Add("(none)")
+        self.cbLinkMaster.SelectedIndex = 0
+        for index, (label, _) in enumerate(self.master_views):
+            self.cbLinkMaster.Items.Add(label)
+            if label == settings["link_master"]:
+                self.cbLinkMaster.SelectedIndex = index + 1
         self.cbProcess.SelectedIndex = 1 if settings["process"] == "full" \
             else 0
         self.cbUnhideLinks.IsChecked = settings["unhide_links"] == "1"
@@ -1537,6 +1557,9 @@ class LinkedViewsForm(forms.WPFWindow):
             "hide_unneeded": bool(self.cbHideUnneeded.IsChecked),
             "switch_all": bool(self.cbSwitchAll.IsChecked),
             "hide_grids": bool(self.cbHideGrids.IsChecked),
+            "link_master": self.master_views[
+                self.cbLinkMaster.SelectedIndex - 1][1]
+            if self.cbLinkMaster.SelectedIndex > 0 else None,
             "unhide_links": bool(self.cbUnhideLinks.IsChecked),
             "containment_keyword": self.tbContainment.Text.strip().upper(),
             "clear_tags": bool(self.cbClearTags.IsChecked),
@@ -1567,6 +1590,8 @@ class LinkedViewsForm(forms.WPFWindow):
                 "clear_tags": "1" if self.cbClearTags.IsChecked else "0",
                 "switch_all": "1" if self.cbSwitchAll.IsChecked else "0",
                 "hide_grids": "1" if self.cbHideGrids.IsChecked else "0",
+                "link_master": str(self.cbLinkMaster.SelectedItem)
+                if self.cbLinkMaster.SelectedIndex > 0 else "",
                 "unhide_links": "1" if self.cbUnhideLinks.IsChecked else "0",
                 "hide_unneeded":
                     "1" if self.cbHideUnneeded.IsChecked else "0",
@@ -1988,6 +2013,13 @@ def set_links_by_host_view(view, holder, values, report):
                 links.append(link)
     for link in links:
         states = []
+        if all(link_state(holder, i) in ("Custom", "By host view")
+                for i in link_ids(link)) and any(
+                link_state(holder, i) == "Custom" for i in link_ids(link)):
+            # set up by hand (e.g. Custom > Annotation > Grids off): keep
+            report.append((view.Name, link.name, "kept your Custom setting "
+                           "on {} (e.g. links' grids off)".format(where)))
+            continue
         for link_id in link_ids(link):
             try:
                 holder.RemoveLinkOverrides(link_id)
@@ -2310,12 +2342,15 @@ def hide_linked_grids(view, values, done_holders, report):
                 break
         except Exception:
             pass
+    if own and values.get("link_master") is not None:
+        return                      # handled by the copied link settings
     if own:
         report.append((where, "-", "Grids", "-", (note + "; " if note else "")
                        + "NOT turned off: this model has its own grids in "
-                       "the view. To hide only the links' grids: V/G > Revit "
-                       "Links > link > Custom > Annotation Categories: "
-                       "Custom > untick Grids."))
+                       "the view. To hide only the links' grids: set up one "
+                       "view by hand (V/G > Revit Links > link > Custom > "
+                       "Annotation Categories: Custom > untick Grids) and "
+                       "pick it in 'copy V/G Revit Links from'."))
         return
     try:
         holder.SetCategoryHidden(grids, True)
@@ -2324,6 +2359,96 @@ def hide_linked_grids(view, values, done_holders, report):
     except Exception as error:
         report.append((where, "-", "-", "-",
                        "grids could not be turned off: {}".format(error)))
+
+
+def link_master_candidates():
+    """[(label, view)] - templates and plans that can lend their V/G
+    'Revit Links' settings (set up once by hand with the links' grids
+    off). Templates first."""
+    templates, plans = [], []
+    for v in DB.FilteredElementCollector(doc).OfClass(DB.View):
+        try:
+            if v.ViewType not in (DB.ViewType.FloorPlan,
+                                  DB.ViewType.CeilingPlan,
+                                  DB.ViewType.EngineeringPlan):
+                continue
+        except Exception:
+            continue
+        if v.IsTemplate:
+            templates.append(("[Template] " + element_name(v), v))
+        else:
+            plans.append(("[View] " + v.Name, v))
+    templates.sort(key=lambda pair: pair[0])
+    plans.sort(key=lambda pair: pair[0])
+    return templates + plans
+
+
+class LinkMaster(object):
+    """Copies ONLY the V/G 'Revit Links' settings - including what the API
+    cannot set, such as a link's annotation categories (Grids off) - from
+    a view or template set up by hand: ApplyViewTemplateParameters with
+    every other template parameter switched off for the moment."""
+
+    def __init__(self, source):
+        self.source = source
+        self.temp = None
+
+    def template(self):
+        if self.source.IsTemplate:
+            return self.source
+        if self.temp is None:
+            self.temp = self.source.CreateViewTemplate()
+        return self.temp
+
+    def apply(self, view):
+        template = self.template()
+        original = list(template.GetNonControlledTemplateParameterIds())
+        links = element_id_value(rvt_links_parameter_id())
+        others = [pid for pid in template.GetTemplateParameterIds()
+                  if element_id_value(pid) != links]
+        try:
+            template.SetNonControlledTemplateParameterIds(
+                List[DB.ElementId](others))
+            view.ApplyViewTemplateParameters(template)
+        finally:
+            template.SetNonControlledTemplateParameterIds(
+                List[DB.ElementId](original))
+
+    def close(self):
+        if self.temp is not None:
+            try:
+                doc.Delete(self.temp.Id)
+            except Exception:
+                pass
+            self.temp = None
+
+
+def apply_link_master(view, master, values, report):
+    """The BMS view gets the master's 'Revit Links' settings. Its template
+    stops controlling 'RVT Links' (other views keep their look), so the
+    settings live on each view."""
+    if view.Id == master.source.Id:
+        return
+    template = doc.GetElement(view.ViewTemplateId)
+    note = ""
+    if template is not None and template.Id != master.source.Id and \
+            template_controls_links(template):
+        ids = list(template.GetNonControlledTemplateParameterIds())
+        ids.append(rvt_links_parameter_id())
+        template.SetNonControlledTemplateParameterIds(
+            List[DB.ElementId](ids))
+        note = "; 'RVT Links' unchecked in template '{}'".format(
+            element_name(template))
+    try:
+        master.apply(view)
+        report.append((view.Name, "all links",
+                       "V/G Revit Links copied from '{}' (links' grids as "
+                       "set there){}".format(
+                           element_name(master.source), note)))
+    except Exception as error:
+        report.append((view.Name, "all links",
+                       "Revit Links settings could not be copied from "
+                       "'{}': {}".format(element_name(master.source), error)))
 
 
 # =============================================================================
@@ -3614,6 +3739,23 @@ def run(values):
                 done = set()
                 for view in processed:
                     switch_links_to_host_view(view, values, done, link_report)
+            t.Commit()
+
+        # LINKS' GRIDS - V/G 'Revit Links' copied from the view / template
+        # set up by hand (Custom > Annotation > Grids off)
+        if values.get("link_master") is not None:
+            t = DB.Transaction(doc, "Revit Links settings from master")
+            t.Start()
+            master = LinkMaster(values["link_master"])
+            try:
+                for view in processed:
+                    apply_link_master(view, master, values, link_report)
+            finally:
+                master.close()
+            if values["unhide_links"]:
+                done = set()
+                for view in processed:
+                    turn_on_links(view, values, done, link_report)
             t.Commit()
 
         # ARRANGE - every tag clear of the others and of this model
