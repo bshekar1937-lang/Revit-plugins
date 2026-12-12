@@ -259,7 +259,7 @@ DEFAULT_SETTINGS = {
     "leader": "0",
     "arrange": "1",
     "beside": "1",
-    "arrange_ee_only": "1",
+    "arrange_ee_only2": "0",
     "arrange_scope2": "clashing",
     "exact_tags": "1",
     "all_sources": "1",
@@ -1023,10 +1023,10 @@ FORM_XAML = """
               <CheckBox x:Name="cbArrange" FontWeight="SemiBold"
                         Content="Arrange tags: no clashes with each other or this model"/>
               <CheckBox x:Name="cbBeside" FontWeight="SemiBold"
-                        Content="No leaders: every tag right next to its equipment"
-                        ToolTip="Leaders are removed from the tags on linked equipment and each tag is placed just beside its equipment (right side, horizontal)."/>
+                        Content="Tags right next to the equipment, leaders only where needed"
+                        ToolTip="Each tag sits just beside its equipment without a leader. Where that clashes (other tags, this model's door / room tags, the arch link's tags and text, walls, trays...), it goes to the nearest open spot - close equipment as one aligned column - with a leader."/>
               <CheckBox x:Name="cbArrangeEEOnly" Margin="22,0,0,2"
-                        Content="Arrange only Electrical Equipment tags (panels close together)"
+                        Content="Move only Electrical Equipment tags off their spot (others stay right of the equipment)"
                         ToolTip="Electrical tags are moved to the nearest clear side of their panel (right, left, above, below, then stepped up / down) so they do not clash. Mechanical and other tags stay right next to their equipment, not moved further."/>
               <ComboBox x:Name="cbArrangeScope" Margin="22,2,0,2">
                 <ComboBoxItem Tag="clashing"
@@ -1192,7 +1192,7 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbLeader.IsChecked = settings["leader"] == "1"
         self.cbArrange.IsChecked = settings["arrange"] == "1"
         self.cbBeside.IsChecked = settings["beside"] == "1"
-        self.cbArrangeEEOnly.IsChecked = settings["arrange_ee_only"] == "1"
+        self.cbArrangeEEOnly.IsChecked = settings["arrange_ee_only2"] == "1"
         self.cbArrangeScope.SelectedIndex = 0
         self.cbExactTags.IsChecked = settings["exact_tags"] == "1"
         self.cbAllSources.IsChecked = settings["all_sources"] == "1"
@@ -1593,7 +1593,7 @@ class LinkedViewsForm(forms.WPFWindow):
                 "leader": "1" if self.cbLeader.IsChecked else "0",
                 "arrange": "1" if self.cbArrange.IsChecked else "0",
                 "beside": "1" if self.cbBeside.IsChecked else "0",
-                "arrange_ee_only":
+                "arrange_ee_only2":
                     "1" if self.cbArrangeEEOnly.IsChecked else "0",
                 "arrange_scope2": str(self.cbArrangeScope.SelectedItem.Tag),
                 "exact_tags": "1" if self.cbExactTags.IsChecked else "0",
@@ -3003,9 +3003,8 @@ HOST_SKIP_CATEGORIES = [
     "OST_Roofs", "OST_Topography", "OST_SectionBox", "OST_Viewers",
     "OST_IOSModelGroups", "OST_IOSDetailGroups", "OST_Matchline",
     "OST_SketchLines", "OST_RoomSeparationLines", "OST_AreaSchemeLines",
-    "OST_RasterImages", "OST_ReferenceViewer", "OST_RoomTags",
-    "OST_AreaTags", "OST_MEPSpaceTags", "OST_GridChains",
-]
+    "OST_RasterImages", "OST_ReferenceViewer", "OST_GridChains",
+]                               # room / area / space tags ARE obstacles
 THICKNESS_PARAMETERS = [
     "WALL_ATTR_WIDTH_PARAM", "RBS_CABLETRAY_WIDTH_PARAM",
     "RBS_CURVE_WIDTH_PARAM", "RBS_PIPE_OUTER_DIAMETER",
@@ -3205,7 +3204,9 @@ def host_obstacles(view, frame, exclude_ids):
             continue
         if rect[2] - rect[0] > large and rect[3] - rect[1] > large:
             continue
-        kind = "tag" if isinstance(element, DB.IndependentTag) else "host"
+        kind = "tag" if isinstance(element, (DB.IndependentTag,
+                                             DB.SpatialElementTag,
+                                             DB.TextNote)) else "host"
         obstacles.append(Obstacle(kind, rect, owner=(
             None if kind == "tag" else ("host", element_id_value(element.Id)))))
     return obstacles
@@ -3346,13 +3347,61 @@ def beside_spots(box, w, h, gap, steps=6):
             yield u, v
 
 
+def linked_annotation_obstacles(view, frame, links):
+    """Tags, room tags and text of links drawn from a linked view (e.g. the
+    architectural model By linked view / Custom): their boxes in that
+    linked plan, moved into this view - so our tags keep off arch tags."""
+    obstacles = []
+    holder = link_settings_holder(view)
+    for link in links:
+        linked_view = None
+        for link_id in link_ids(link):
+            try:
+                settings = holder.GetLinkOverrides(link_id)
+            except Exception:
+                settings = None
+            if uses_linked_view(settings):
+                linked_view = link.link_doc.GetElement(settings.LinkedViewId)
+                break
+        if linked_view is None:
+            continue
+        for cls in (DB.IndependentTag, DB.SpatialElementTag, DB.TextNote):
+            try:
+                found = DB.FilteredElementCollector(
+                    link.link_doc, linked_view.Id).OfClass(cls)
+            except Exception:
+                continue
+            for element in found:
+                try:
+                    rect = frame.box_rect(element.get_BoundingBox(
+                        linked_view), link.transform)
+                except Exception:
+                    rect = None
+                if rect is not None:
+                    obstacles.append(Obstacle("tag", rect))
+    return obstacles
+
+
+def near_box(rect, box, reach):
+    """The tag touches (or nearly touches) the equipment box."""
+    return rects_overlap(inflate(rect, reach), box)
+
+
 def arrange_beside(view, values, new_tag_ids, links_by_id):
-    """NO LEADERS: every tag on linked equipment (this run's and earlier
-    ones) loses its leader and sits right next to its equipment.
-    Electrical Equipment tags (option: all tags) are de-clashed - the
-    nearest clear side of the panel; the rest stay at the right side."""
+    """Tags on linked equipment (this run's and earlier ones):
+      1. right next to the equipment, NO leader, when that spot is clear
+         (right, left, above, below, then a step up / down);
+      2. still clashing: equipment close together -> their tags stacked
+         in one aligned column in the nearest open space, with leaders;
+         a single tag -> the nearest open spot, lined up under / over a
+         tag already moved nearby when that is clear, with a leader.
+    Clear = no clash with other tags, this model's tags (doors, rooms...),
+    the arch link's tags and text when shown from its plan, this model's
+    elements and other equipment. Option: only Electrical Equipment is
+    moved off its spot; the rest stays right of its equipment."""
     frame = Frame(view)
     gap = mm_to_internal(values["tag_gap_mm"]) * max(view.Scale, 1)
+    leader = gap * 4
     declash_all = values["arrange"] and not values["arrange_ee_only"]
     declash_ee = values["arrange"]
     ee = element_id_value(DB.ElementId(
@@ -3376,12 +3425,16 @@ def arrange_beside(view, values, new_tag_ids, links_by_id):
         category = element.Category
         is_ee = category is not None and \
             element_id_value(category.Id) == ee
+        centre = element_centre(element, transform)
+        eu, ev = frame.uv(centre) if centre is not None else (
+            (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
         targets.append({"tag": tag, "owner": owner, "box": box,
+                        "eu": eu, "ev": ev,
                         "declash": declash_all or (declash_ee and is_ee),
-                        "like": element_centre(element, transform)})
+                        "like": centre or tag.TagHeadPosition})
     if not targets:
         return None
-    for item in targets:                 # leaders off for good
+    for item in targets:                 # leaders off; back where needed
         try:
             if item["tag"].HasLeader:
                 item["tag"].HasLeader = False
@@ -3391,43 +3444,137 @@ def arrange_beside(view, values, new_tag_ids, links_by_id):
     for item in targets:
         item["rect"], item["offset"] = measure_tag(item["tag"], view, frame)
     targets = [t for t in targets if t["rect"] is not None]
+    for item in targets:
+        item["w"] = item["rect"][2] - item["rect"][0]
+        item["h"] = item["rect"][3] - item["rect"][1]
+        item["tag_owner"] = ("tag", element_id_value(item["tag"].Id))
 
     exclude = set(element_id_value(t["tag"].Id) for t in targets)
     grid = SpatialGrid(max(gap * 60, mm_to_internal(1500)))
     for obstacle in host_obstacles(view, frame, exclude):
         grid.add(obstacle)
+    for obstacle in linked_annotation_obstacles(view, frame,
+                                                values["all_links"]):
+        grid.add(obstacle)
     for item in targets:
         grid.add(Obstacle("equipment", item["box"], owner=item["owner"]))
 
     summary = {"tags": len(targets), "groups": 0, "grouped": 0,
-               "moved": 0, "unresolved": 0, "kept": 0}
-    # tags that are not de-clashed first (fixed), then the electrical ones
-    # top to bottom so close panels stack naturally
+               "moved": 0, "unresolved": 0, "kept": 0, "leaders": 0}
+    placed_far = []          # moved tags with leaders: alignment anchors
+
+    def place(item, u, v, with_leader, elbow=None):
+        move_tag(item["tag"], frame, u, v, item["offset"], item["like"])
+        rect = rect_at(u, v, item["w"], item["h"])
+        if with_leader:
+            set_leader(item["tag"], frame, (item["eu"], item["ev"]), elbow,
+                       item["like"])
+            summary["leaders"] += 1
+            placed_far.append(rect)
+        grid.add(Obstacle("tag", rect, owner=item["tag_owner"]))
+        summary["moved"] += 1
+
+    def clashes(item, u, v):
+        return clash_count(grid, rect_at(u, v, item["w"], item["h"]),
+                           gap * 0.5, None, [item["owner"]])
+
+    # 1. right next to the equipment, no leader
     fixed = [t for t in targets if not t["declash"]]
     free = sorted([t for t in targets if t["declash"]],
                   key=lambda t: (-t["box"][3], t["box"][0]))
-    for item in fixed + free:
-        w = item["rect"][2] - item["rect"][0]
-        h = item["rect"][3] - item["rect"][1]
-        if item["declash"]:
-            best = None
-            for u, v in beside_spots(item["box"], w, h, gap):
-                count = clash_count(grid, rect_at(u, v, w, h), gap * 0.5,
-                                    None, [item["owner"]])
-                if best is None or count < best[2]:
-                    best = (u, v, count)
-                if count == 0:
-                    break
-            u, v, left = best
-            if left:
-                summary["unresolved"] += 1
+    for item in fixed:
+        u, v = next(beside_spots(item["box"], item["w"], item["h"], gap))
+        place(item, u, v, False)
+    waiting = []
+    for item in free:
+        spot = None
+        for u, v in beside_spots(item["box"], item["w"], item["h"], gap,
+                                 steps=1):
+            if clashes(item, u, v) == 0:
+                spot = (u, v)
+                break
+        if spot is None:
+            waiting.append(item)
         else:
-            u, v = next(beside_spots(item["box"], w, h, gap))
-        like = item["like"] or item["tag"].TagHeadPosition
-        move_tag(item["tag"], frame, u, v, item["offset"], like)
-        summary["moved"] += 1
-        grid.add(Obstacle("tag", rect_at(u, v, w, h),
-                          owner=("tag", element_id_value(item["tag"].Id))))
+            place(item, spot[0], spot[1], False)
+
+    # 2. the rest: close equipment -> one aligned column; else nearest
+    #    open spot (aligned with a moved tag nearby when clear)
+    parent = list(range(len(waiting)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(waiting)):
+        reach = inflate(waiting[i]["box"], waiting[i]["w"] / 2.0 + gap)
+        for j in range(i + 1, len(waiting)):
+            if rects_overlap(reach, waiting[j]["box"]):
+                parent[root(i)] = root(j)
+    groups = {}
+    for i in range(len(waiting)):
+        groups.setdefault(root(i), []).append(waiting[i])
+    ordered = []
+    for members in groups.values():
+        members.sort(key=lambda m: (-m["ev"], m["eu"]))
+        for n in range(0, len(members), MAX_GROUP):
+            ordered.append(members[n:n + MAX_GROUP])
+    ordered.sort(key=len, reverse=True)
+
+    for members in ordered:
+        if len(members) > 1:
+            best = None
+            for push in (0.0, leader, 2 * leader, 4 * leader, 8 * leader):
+                for vertical in ("above", "below"):
+                    for side in ("right", "left"):
+                        layout = column_layout(members, side, vertical, gap,
+                                               leader, push)
+                        score = sum(clashes(m, u, v) for m, u, v in layout)
+                        if best is None or score < best[0]:
+                            best = (score, layout)
+                if best[0] == 0:
+                    break
+            score, layout = best
+            for member, u, v in layout:
+                place(member, u, v, True, (member["eu"], v))
+            summary["groups"] += 1
+            summary["grouped"] += len(members)
+            if score:
+                summary["unresolved"] += 1
+            continue
+        item = members[0]
+        w, h = item["w"], item["h"]
+        candidates = []
+        for u, v in ring_positions(item["eu"], item["ev"], w, h, gap,
+                                   rings=10):
+            candidates.append((u, v, 1.0))
+        radius = 12 * (h + gap)
+        for rect in placed_far:          # line up with moved tags nearby
+            cu = (rect[0] + rect[2]) / 2.0
+            if abs(cu - item["eu"]) > radius or \
+                    abs((rect[1] + rect[3]) / 2.0 - item["ev"]) > radius:
+                continue
+            left_aligned = rect[0] + w / 2.0
+            candidates.append((left_aligned, rect[1] - gap - h / 2.0, 0.6))
+            candidates.append((left_aligned, rect[3] + gap + h / 2.0, 0.6))
+        best = None
+        for u, v, weight in candidates:
+            if rects_overlap(rect_at(u, v, w, h), item["box"]):
+                continue                 # not on top of its own equipment
+            count = clashes(item, u, v)
+            distance = math.hypot(u - item["eu"], v - item["ev"]) * weight
+            score = (count, distance)
+            if best is None or score < best[0]:
+                best = (score, u, v)
+        if best is None:
+            continue
+        (count, _), u, v = best
+        rect = rect_at(u, v, w, h)
+        place(item, u, v, not near_box(rect, item["box"], gap * 1.5))
+        if count:
+            summary["unresolved"] += 1
     return summary
 
 
@@ -3900,10 +4047,10 @@ def run(values):
                 if "error" in summary:
                     text = "arrangement failed: " + summary["error"]
                 elif values["beside"]:
-                    text = ("{tags} tag(s) placed right next to their "
-                            "equipment, no leaders").format(**summary) + \
-                        ("; electrical tags kept clear of each other"
-                         if values["arrange"] else "")
+                    text = ("{tags} tag(s) next to their equipment; "
+                            "{leaders} moved to open space with a leader "
+                            "({groups} aligned column(s), {grouped} tags)"
+                            ).format(**summary)
                     if summary["unresolved"]:
                         text += "; {} place(s) still tight - check by " \
                                 "eye".format(summary["unresolved"])
