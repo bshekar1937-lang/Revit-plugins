@@ -25,6 +25,10 @@ __doc__ = (
 #      height; lights WITHOUT a level count by plan position only.
 #      When ALL the lighting of a model group is inside such rooms, the
 #      whole group is hidden as well.
+#      Lights that the view SHOWS are matched to the guestrooms of the
+#      view's floor by PLAN position only - the light's own level does not
+#      matter (a light on "Level 08" of the lighting model that shows in
+#      the Level 09 view is hidden there).
 #      ONLY lights that are really SHOWN in the view are selected (Revit
 #      lists the linked elements visible in a view): Revit's Hide command
 #      does nothing when the selection holds elements the view does not
@@ -99,7 +103,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v20 (2026-12-12)"
+VERSION = "v21 (2026-12-12)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -690,6 +694,20 @@ def room_of(grid, it):
     return None
 
 
+def room_of_xy(grid, it):
+    """Short-name room containing the light in PLAN - level and height of
+    the light ignored (used for lights the view really shows: e.g. a light
+    on Level 08 of the lighting model that shows in the Level 09 view)."""
+    hp = it["hpt"]
+    for sh in grid.get((cell(hp.X), cell(hp.Y)), ()):
+        if sh.contains_xy(hp):
+            return sh
+    return None
+
+
+ALL_GRID = []      # grid of every short-name room (any floor), built once
+
+
 ITEM_COLUMNS = ["Link", "Category", "Element Id", "Family", "Model Group",
                 "Room in", "Room No", "Room Name", "Short Name"]
 
@@ -741,7 +759,16 @@ def items_for_view(view, shapes, lights):
                                        it["hpt"].Z <= zr[1] + 5.0):
                 continue
         shown += 1
-        sh = room_of(grid, it)
+        if visible is not None:
+            # shown in this view: the guestrooms of the view's floor by
+            # plan position, whatever level the light itself is on
+            sh = room_of_xy(grid, it)
+            if sh is None:
+                if not ALL_GRID:
+                    ALL_GRID.append(room_grid(shapes))
+                sh = room_of(ALL_GRID[0], it)
+        else:
+            sh = room_of(grid, it)
         if sh is None:
             continue
         el, link, grp = it["el"], it["link"], it["grp"]
