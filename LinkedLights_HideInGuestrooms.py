@@ -30,11 +30,12 @@ __doc__ = (
 #       rest of the group, e.g. corridor lights, stays visible). When ALL the
 #       lighting of a model group is in short-name rooms, the whole group is
 #       hidden as well.
-#     - Its level must be within 1500 mm above OR below the view's level
-#       (LEVEL_MATCH_TOLERANCE), compared by HEIGHT, not by name. So link
-#       level "L01" = host level "LEVEL 01", and with TWO TOWERS whose
-#       levels of the same floor differ in height, both towers' lights are
-#       hidden in that floor's view. Group members without a level of their
+#     - Its level must belong to the view's FLOOR, compared by HEIGHT, not
+#       by name: each level goes to the NEAREST floor of the lighting view
+#       series, looking above AND below. So link level "L01" = host level
+#       "LEVEL 01", and with TWO TOWERS whose levels of the same floor
+#       differ in height (higher or lower), both towers' lights are hidden
+#       in that floor's view. Group members without a level of their
 #       own use their group's level.
 #     - Views with an active crop region only get the items inside it.
 #     - It must sit in a room / space whose "Short Name" parameter has any
@@ -103,7 +104,7 @@ try:
 except NameError:
     SELECT_ONLY = False
 
-VERSION = "v12 (2026-12-12)"
+VERSION = "v13 (2026-12-12)"
 
 # Room parameter(s) holding the short name. Any room where one of these has
 # a value is treated as a guestroom - no values need to be typed in.
@@ -116,10 +117,10 @@ LIGHTING_CATEGORIES = (BuiltInCategory.OST_LightingFixtures,
 # Small height differences between models / rooms (feet).
 LEVEL_TOLERANCE = 1.0
 
-# TWO TOWERS: an item belongs to a view when its level is within this
-# distance (mm) above OR below the view's level. Covers towers whose levels
-# of the same floor differ in height; must stay below half a storey height.
-LEVEL_MATCH_TOLERANCE = 1500 / 304.8          # feet
+# TWO TOWERS: each item's level is given to the NEAREST floor of the
+# lighting view series, looking above and below (any offset up to half a
+# storey). Levels closer together than this (mm) count as ONE floor.
+SAME_FLOOR_GAP = 2000 / 304.8                 # feet
 # Items without any level: their own height may be up to this far (mm)
 # above the view's level (ceiling lights).
 NO_LEVEL_RANGE = 4500 / 304.8                 # feet
@@ -471,19 +472,58 @@ def view_level_height(target):
     return gl.ProjectElevation if gl is not None else None
 
 
+# FLOORS: list of (low, high) heights in host feet. Built from the levels of
+# the lighting view series (Level 01, 02, 03 ...); levels closer together
+# than SAME_FLOOR_GAP are one floor (e.g. Tower A L01 and Tower B L01).
+FLOORS = []
+
+
+def build_floors(heights):
+    floors = []
+    for h in sorted(set(heights)):
+        if floors and h - floors[-1][1] <= SAME_FLOOR_GAP:
+            floors[-1][1] = h
+        else:
+            floors.append([h, h])
+    return [tuple(f) for f in floors]
+
+
+def set_floors():
+    """Floors from the active view's series; if that has fewer than two
+    floors, from all host levels."""
+    heights = [v.GenLevel.ProjectElevation for v in parents_like_active()]
+    floors = build_floors(heights)
+    if len(floors) < 2:
+        floors = build_floors([l.ProjectElevation for l in
+                               FilteredElementCollector(doc).OfClass(Level)])
+    FLOORS[:] = floors
+
+
+def nearest_floor(z):
+    """Index of the floor nearest to height z - looking ABOVE and BELOW."""
+    best, best_d = None, None
+    for i, (lo, hi) in enumerate(FLOORS):
+        d = 0.0 if lo <= z <= hi else min(abs(z - lo), abs(z - hi))
+        if best_d is None or d < best_d:
+            best, best_d = i, d
+    return best
+
+
 def matches_view_level(z, has_level, view_z):
     """Does an item at height z belong to the view whose level is at view_z?
-    Items with a level: their level within LEVEL_MATCH_TOLERANCE above OR
-    below the view's level - so both towers' levels of the same floor
-    (e.g. Tower A L01 at +0.0 and Tower B L01 at +0.5 m) match, but the
-    floors above and below do not. Items without a level (their own Z is
-    used): from just below the view's level up to NO_LEVEL_RANGE above."""
+    Items with a level: their level's NEAREST floor (above or below, any
+    distance) is the view's floor - so the other tower's level of the same
+    floor matches even when it is much higher or lower, and the floors
+    above and below do not. Items without a level (own Z is used): from just
+    below the view's level up to NO_LEVEL_RANGE above."""
     if view_z is None or z is None:
         return True
-    d = z - view_z
-    if has_level:
-        return abs(d) <= LEVEL_MATCH_TOLERANCE
-    return -LEVEL_MATCH_TOLERANCE <= d <= NO_LEVEL_RANGE
+    if not has_level:
+        d = z - view_z
+        return -LEVEL_TOLERANCE <= d <= NO_LEVEL_RANGE
+    if not FLOORS:
+        return abs(z - view_z) <= SAME_FLOOR_GAP
+    return nearest_floor(z) == nearest_floor(view_z)
 
 
 # -----------------------------------------------------------------------------
@@ -894,6 +934,7 @@ if SELECT_ONLY:
                     "only)*".format(VERSION))
     sources = build_room_sources()
     links = pick_links()
+    set_floors()
     items, stats = items_for_view(doc.ActiveView, links, sources)
     items = [it for it in items if in_crop(doc.ActiveView, it[2])]
     output.print_md(
@@ -926,6 +967,7 @@ if running is not None and \
 output.print_md("*Hide Linked Guestroom Lights - {}*".format(VERSION))
 links = pick_links()
 views = pick_views()
+set_floors()
 sources = build_room_sources()
 
 # items per level (parent and dependents of a level share them)
