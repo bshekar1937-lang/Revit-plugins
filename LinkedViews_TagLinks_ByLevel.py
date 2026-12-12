@@ -258,6 +258,8 @@ DEFAULT_SETTINGS = {
     "do_tags": "1",
     "leader": "0",
     "arrange": "1",
+    "beside": "1",
+    "arrange_ee_only": "1",
     "arrange_scope2": "clashing",
     "exact_tags": "1",
     "all_sources": "1",
@@ -1020,6 +1022,12 @@ FORM_XAML = """
                         Content="Load missing tag families from the link"/>
               <CheckBox x:Name="cbArrange" FontWeight="SemiBold"
                         Content="Arrange tags: no clashes with each other or this model"/>
+              <CheckBox x:Name="cbBeside" FontWeight="SemiBold"
+                        Content="No leaders: every tag right next to its equipment"
+                        ToolTip="Leaders are removed from the tags on linked equipment and each tag is placed just beside its equipment (right side, horizontal)."/>
+              <CheckBox x:Name="cbArrangeEEOnly" Margin="22,0,0,2"
+                        Content="Arrange only Electrical Equipment tags (panels close together)"
+                        ToolTip="Electrical tags are moved to the nearest clear side of their panel (right, left, above, below, then stepped up / down) so they do not clash. Mechanical and other tags stay right next to their equipment, not moved further."/>
               <ComboBox x:Name="cbArrangeScope" Margin="22,2,0,2">
                 <ComboBoxItem Tag="clashing"
                   Content="Only tags that clash - keep the link's layout (recommended)"/>
@@ -1183,6 +1191,8 @@ class LinkedViewsForm(forms.WPFWindow):
         self.cbDoTags.IsChecked = settings["do_tags"] == "1"
         self.cbLeader.IsChecked = settings["leader"] == "1"
         self.cbArrange.IsChecked = settings["arrange"] == "1"
+        self.cbBeside.IsChecked = settings["beside"] == "1"
+        self.cbArrangeEEOnly.IsChecked = settings["arrange_ee_only"] == "1"
         self.cbArrangeScope.SelectedIndex = 0
         self.cbExactTags.IsChecked = settings["exact_tags"] == "1"
         self.cbAllSources.IsChecked = settings["all_sources"] == "1"
@@ -1500,7 +1510,8 @@ class LinkedViewsForm(forms.WPFWindow):
             raise ValueError("Tick at least one link (step 3).")
         do_links = bool(self.cbDoLinks.IsChecked)
         do_tags = bool(self.cbDoTags.IsChecked)
-        if not (do_links or do_tags or self.cbArrange.IsChecked):
+        if not (do_links or do_tags or self.cbArrange.IsChecked or
+                self.cbBeside.IsChecked):
             raise ValueError("Tick at least one of: linked views, tag the "
                              "linked equipment, arrange tags (options).")
         categories = []
@@ -1550,6 +1561,8 @@ class LinkedViewsForm(forms.WPFWindow):
             "ignore_words": split_words(self.tbIgnore.Text),
             "leader": bool(self.cbLeader.IsChecked),
             "arrange": bool(self.cbArrange.IsChecked),
+            "beside": bool(self.cbBeside.IsChecked),
+            "arrange_ee_only": bool(self.cbArrangeEEOnly.IsChecked),
             "tag_gap_mm": parse_mm(self.tbTagGap.Text, "Tag clearance",
                                    allow_negative=False),
             "skip_nested": bool(self.cbSkipNested.IsChecked),
@@ -1579,6 +1592,9 @@ class LinkedViewsForm(forms.WPFWindow):
                 "do_tags": "1" if do_tags else "0",
                 "leader": "1" if self.cbLeader.IsChecked else "0",
                 "arrange": "1" if self.cbArrange.IsChecked else "0",
+                "beside": "1" if self.cbBeside.IsChecked else "0",
+                "arrange_ee_only":
+                    "1" if self.cbArrangeEEOnly.IsChecked else "0",
                 "arrange_scope2": str(self.cbArrangeScope.SelectedItem.Tag),
                 "exact_tags": "1" if self.cbExactTags.IsChecked else "0",
                 "all_sources": "1" if self.cbAllSources.IsChecked else "0",
@@ -2925,7 +2941,8 @@ def tag_view(view, values, report, tag_map):
                         .CreateLinkReference(link.instance)
                     new_tag = DB.IndependentTag.Create(
                         doc, tag_symbol.Id, view.Id, reference,
-                        values["leader"] and not arrange,
+                        values["leader"] and not arrange and
+                        not values["beside"],
                         DB.TagOrientation.Horizontal, point + offset)
                     new_ids.add(element_id_value(new_tag.Id))
                     already.add((link_key, element_key))
@@ -3311,11 +3328,116 @@ def tag_target(tag, links_by_id):
     return None
 
 
+def beside_spots(box, w, h, gap, steps=6):
+    """Tag centres just outside the equipment box: right, left, above,
+    below, then stepped up / down along the right and left sides."""
+    cv = (box[1] + box[3]) / 2.0
+    cu = (box[0] + box[2]) / 2.0
+    right = box[2] + gap + w / 2.0
+    left = box[0] - gap - w / 2.0
+    yield right, cv
+    yield left, cv
+    yield cu, box[3] + gap + h / 2.0
+    yield cu, box[1] - gap - h / 2.0
+    for k in range(1, steps + 1):
+        dv = k * (h + gap)
+        for u, v in ((right, cv + dv), (right, cv - dv),
+                     (left, cv + dv), (left, cv - dv)):
+            yield u, v
+
+
+def arrange_beside(view, values, new_tag_ids, links_by_id):
+    """NO LEADERS: every tag on linked equipment (this run's and earlier
+    ones) loses its leader and sits right next to its equipment.
+    Electrical Equipment tags (option: all tags) are de-clashed - the
+    nearest clear side of the panel; the rest stay at the right side."""
+    frame = Frame(view)
+    gap = mm_to_internal(values["tag_gap_mm"]) * max(view.Scale, 1)
+    declash_all = values["arrange"] and not values["arrange_ee_only"]
+    declash_ee = values["arrange"]
+    ee = element_id_value(DB.ElementId(
+        DB.BuiltInCategory.OST_ElectricalEquipment))
+    targets = []
+    for tag in DB.FilteredElementCollector(doc, view.Id) \
+            .OfClass(DB.IndependentTag):
+        target = tag_target(tag, links_by_id)
+        if target is None:
+            continue
+        element, transform, owner = target
+        if owner[0] == "host" and \
+                element_id_value(tag.Id) not in new_tag_ids:
+            continue                     # this model's own tags: untouched
+        try:
+            box = frame.box_rect(element.get_BoundingBox(None), transform)
+        except Exception:
+            box = None
+        if box is None:
+            continue
+        category = element.Category
+        is_ee = category is not None and \
+            element_id_value(category.Id) == ee
+        targets.append({"tag": tag, "owner": owner, "box": box,
+                        "declash": declash_all or (declash_ee and is_ee),
+                        "like": element_centre(element, transform)})
+    if not targets:
+        return None
+    for item in targets:                 # leaders off for good
+        try:
+            if item["tag"].HasLeader:
+                item["tag"].HasLeader = False
+        except Exception:
+            pass
+    doc.Regenerate()
+    for item in targets:
+        item["rect"], item["offset"] = measure_tag(item["tag"], view, frame)
+    targets = [t for t in targets if t["rect"] is not None]
+
+    exclude = set(element_id_value(t["tag"].Id) for t in targets)
+    grid = SpatialGrid(max(gap * 60, mm_to_internal(1500)))
+    for obstacle in host_obstacles(view, frame, exclude):
+        grid.add(obstacle)
+    for item in targets:
+        grid.add(Obstacle("equipment", item["box"], owner=item["owner"]))
+
+    summary = {"tags": len(targets), "groups": 0, "grouped": 0,
+               "moved": 0, "unresolved": 0, "kept": 0}
+    # tags that are not de-clashed first (fixed), then the electrical ones
+    # top to bottom so close panels stack naturally
+    fixed = [t for t in targets if not t["declash"]]
+    free = sorted([t for t in targets if t["declash"]],
+                  key=lambda t: (-t["box"][3], t["box"][0]))
+    for item in fixed + free:
+        w = item["rect"][2] - item["rect"][0]
+        h = item["rect"][3] - item["rect"][1]
+        if item["declash"]:
+            best = None
+            for u, v in beside_spots(item["box"], w, h, gap):
+                count = clash_count(grid, rect_at(u, v, w, h), gap * 0.5,
+                                    None, [item["owner"]])
+                if best is None or count < best[2]:
+                    best = (u, v, count)
+                if count == 0:
+                    break
+            u, v, left = best
+            if left:
+                summary["unresolved"] += 1
+        else:
+            u, v = next(beside_spots(item["box"], w, h, gap))
+        like = item["like"] or item["tag"].TagHeadPosition
+        move_tag(item["tag"], frame, u, v, item["offset"], like)
+        summary["moved"] += 1
+        grid.add(Obstacle("tag", rect_at(u, v, w, h),
+                          owner=("tag", element_id_value(item["tag"].Id))))
+    return summary
+
+
 def arrange_view(view, values, new_tag_ids, links_by_id):
     """Arrange the tags of one view (inside an open transaction).
     Scope 'linked': every tag on linked equipment (+ this run's tags);
     'new': only this run's tags; 'all': every tag in the view.
     Returns a summary dict or None when there is nothing to arrange."""
+    if values["beside"]:
+        return arrange_beside(view, values, new_tag_ids, links_by_id)
     scope = values["arrange_scope"]
     frame = Frame(view)
     gap = mm_to_internal(values["tag_gap_mm"]) * max(view.Scale, 1)
@@ -3759,7 +3881,7 @@ def run(values):
             t.Commit()
 
         # ARRANGE - every tag clear of the others and of this model
-        if values["arrange"]:
+        if values["arrange"] or values["beside"]:
             for view in processed:
                 t = DB.Transaction(doc, "Arrange tags - " + view.Name)
                 t.Start()
@@ -3777,6 +3899,14 @@ def run(values):
                     continue
                 if "error" in summary:
                     text = "arrangement failed: " + summary["error"]
+                elif values["beside"]:
+                    text = ("{tags} tag(s) placed right next to their "
+                            "equipment, no leaders").format(**summary) + \
+                        ("; electrical tags kept clear of each other"
+                         if values["arrange"] else "")
+                    if summary["unresolved"]:
+                        text += "; {} place(s) still tight - check by " \
+                                "eye".format(summary["unresolved"])
                 else:
                     text = ("{tags} tag(s) checked, {kept} kept exactly as "
                             "placed; {groups} group(s) of clashing tags "
