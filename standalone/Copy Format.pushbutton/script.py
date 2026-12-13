@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v40 (lines: merged cell outline)"
+VERSION = u"2026-12-13 v41 (Shading)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2874,6 +2874,148 @@ def lines_table(data, missing_only=True, outline=True,
 
 
 # =============================================================================
+# Shading - one fill colour for the marked areas, every other cell white
+# -----------------------------------------------------------------------------
+# Shaded (each can be switched off):
+#   header      the whole Header section: title rows, panel info, INCOMING
+#               table, OUTGOING title and the circuit column headings (and
+#               heading rows of the circuit table, if a template has them)
+#   totals      TCL / DF / MDL / ODF / TDL / TOTAL LOAD PER PHASE block and
+#               the '* TCL SHALL INCLUDE ...' note row (Summary / Footer rows
+#               above the LOAD CLASSIFICATION heading, or rows with those
+#               labels)
+#   load summary heading row (LOAD CLASSIFICATION | CONNECTED LOAD ...) -
+#               off by default
+# Everything else (circuit rows, load summary rows) white - the tan / brown
+# input shading goes too. ONLY the cell fill changes: text, fonts, lines,
+# formulas and sizes stay.
+# =============================================================================
+MODE_SHADE = u"Shading  (header + totals block in one colour, rest white)"
+SHADE_PRESETS = [u"Light grey  #D9D9D9", u"Pale grey  #F2F2F2",
+                 u"Pale blue (JR)  #EAF1FA", u"Pale amber  #FFF7DD",
+                 u"Tan  #E4D5BC"]
+SHADE_DEFAULT = SHADE_PRESETS[0]
+SHADE_TOTAL_KEYS = (u"tcl", u"df", u"mdl", u"odf", u"tdl", u"perphase")
+
+
+def parse_hex(text):
+    """'Light grey  #D9D9D9' / 'd9d9d9' -> u'#D9D9D9', else None"""
+    found = re.search(r"#?([0-9A-Fa-f]{6})\s*$", (text or u"").strip())
+    return u"#" + found.group(1).upper() if found else None
+
+
+def row_raw_texts(section, r):
+    return [text_of(section, r, c) for c in cols(section)
+            if not is_child(section, r, c) and
+            cell_class(section, r, c) == u"text"]
+
+
+def is_lc_heading(section, r):
+    return any(u"loadclassification" in norm(t)
+               for t in row_raw_texts(section, r))
+
+
+def is_totals_row(section, r):
+    for text in row_raw_texts(section, r):
+        if text.strip().startswith(u"*") or \
+                meaning(norm(text)) in SHADE_TOTAL_KEYS:
+            return True
+    return False
+
+
+def shade_plan(name, section, s):
+    """row -> 'shade' or 'rest' for one section"""
+    plan = {}
+    all_rows = list(rows(section))
+    if name == "Header":
+        for r in all_rows:
+            plan[r] = u"shade" if s.shade_header else u"rest"
+        return plan
+    if name == "Body":
+        for r in all_rows:
+            plan[r] = u"shade" if (s.shade_header and
+                                   row_kind(section, r) == u"heading") \
+                else u"rest"
+        return plan
+    lc = next((r for r in all_rows if is_lc_heading(section, r)), None)
+    for r in all_rows:
+        if lc is not None and r == lc:
+            plan[r] = u"shade" if s.shade_lc else u"rest"
+        elif lc is not None and r < lc:
+            plan[r] = u"shade" if s.shade_totals else u"rest"
+        elif lc is None and is_totals_row(section, r):
+            plan[r] = u"shade" if s.shade_totals else u"rest"
+        else:
+            plan[r] = u"rest"
+    return plan
+
+
+def set_fill(section, r, c, color):
+    """Cell fill only. -> False when Revit locks the cell"""
+    try:
+        if not section.AllowOverrideCellStyle(r, c):
+            return False
+    except Exception:
+        pass
+    style = section.GetTableCellStyle(r, c)
+    options = style.GetCellStyleOverrideOptions()
+    style.BackgroundColor = color
+    options.BackgroundColor = True
+    style.SetCellStyleOverrideOptions(options)
+    section.SetCellStyle(r, c, style)
+    return True
+
+
+def shade_table(data, s):
+    """-> {'shaded': n, 'white': n, 'locked': n}"""
+    fill = to_color(parse_hex(s.shade_color) or u"#D9D9D9")
+    white = to_color(JR_WHITE)
+    counts = {u"shaded": 0, u"white": 0, u"locked": 0}
+    for name, section_type in present_sections(data):
+        section = data.GetSectionData(section_type)
+        plan = shade_plan(name, section, s)
+        for r in rows(section):
+            shade = plan.get(r) == u"shade"
+            if not shade and not s.shade_white_rest:
+                continue
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                try:
+                    ok = set_fill(section, r, c, fill if shade else white)
+                except Exception:
+                    ok = False
+                if not ok:
+                    counts[u"locked"] += 1
+                else:
+                    counts[u"shaded" if shade else u"white"] += 1
+    return counts
+
+
+def run_shade_menu():
+    """Step-by-step Shading (when the window cannot open)."""
+    items = [i for i in all_items() if i.is_template]
+    chosen = forms.SelectFromList.show(
+        [i.display for i in items], multiselect=True, button_name=u"Next",
+        title=u"Templates to shade")
+    if not chosen:
+        return
+    color = forms.ask_for_string(
+        default=script.get_config().get_option("shade_color", SHADE_DEFAULT),
+        prompt=u"Fill colour for the header and totals block (#RRGGBB):",
+        title=TITLE)
+    if not parse_hex(color):
+        return
+    s = Settings()
+    s.mode = u"shade"
+    s.shade_color = color
+    done = apply_settings(all_items(), [i for i in items
+                                        if i.display in chosen], s)
+    forms.alert(u"{} table(s) shaded. One undo step (Ctrl+Z).".format(done),
+                title=TITLE)
+
+
+# =============================================================================
 # ELS rating - one value (e.g. 30 mA) on every circuit of DB / LDB / PDB / EDB panels
 # -----------------------------------------------------------------------------
 # A panel schedule column such as ELS RATING shows an instance parameter of
@@ -3599,7 +3741,7 @@ def run():
 def run_menu():
     mode = forms.CommandSwitchWindow.show(
         [MODE_MDB, MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT,
-         MODE_LINES, MODE_ELS],
+         MODE_LINES, MODE_SHADE, MODE_ELS],
         message=u"Copy Format - " + VERSION)
     if mode == MODE_MDB:
         run_jr(layout=True)
@@ -3615,6 +3757,8 @@ def run_menu():
         run_fit()
     elif mode == MODE_LINES:
         run_lines_menu()
+    elif mode == MODE_SHADE:
+        run_shade_menu()
     elif mode == MODE_ELS:
         run_els_menu()
 
@@ -4011,6 +4155,7 @@ PREVIEW_WIDTH_PX = 860.0      # widest section is drawn this wide
 MODES = [  # key, radio button name
     (u"mdb", u"mode_mdb"), (u"jr", u"mode_jr"), (u"copy", u"mode_copy"), (u"rows", u"mode_rows"),
     (u"tidy", u"mode_tidy"), (u"fit", u"mode_fit"), (u"lines", u"mode_lines"),
+    (u"shade", u"mode_shade"),
     (u"els", u"mode_els")]
 MODE_NOTES = {
     u"mdb": u"MDB layout as the approved image: adds the title rows "
@@ -4037,6 +4182,11 @@ MODE_NOTES = {
               u"border lines change - text, font, size, colours, alignment, "
               u"widths, rows and formulas stay exactly as they are. Tick "
               u"'Re-apply the template' so placed schedules show them too.",
+    u"shade": u"One fill colour for the header (title rows, panel info, "
+              u"INCOMING, OUTGOING column headings) and the totals block "
+              u"(TCL / DF / MDL / ODF / TDL + note row); every other cell "
+              u"white - the tan input shading goes too. ONLY the fill "
+              u"changes: text, lines and formulas stay.",
     u"els": u"DB / LDB / PDB / EDB panels only (by panel name - MDB / SMDB / ESMDB are "
             u"never changed): writes the value into the circuit parameter "
             u"of every circuit, so the whole ELS RATING column shows it. "
@@ -4185,6 +4335,8 @@ CF_XAML = u"""
                              Content="Fit text only (labels that wrap)"/>
                 <RadioButton x:Name="mode_lines" GroupName="mode" Checked="mode_changed"
                              Content="Fix lines (add missing border lines, thick outline)"/>
+                <RadioButton x:Name="mode_shade" GroupName="mode" Checked="mode_changed"
+                             Content="Shading (header + totals block one colour, rest white)"/>
                 <RadioButton x:Name="mode_els" GroupName="mode" Checked="mode_changed"
                              Content="ELS rating for DB / LDB / PDB / EDB circuits (e.g. 30 mA every row)"/>
                 <TextBlock x:Name="mode_note" Style="{StaticResource Note}" Margin="0,6,0,0"/>
@@ -4246,6 +4398,24 @@ CF_XAML = u"""
                 <TextBlock Text="Options" Style="{StaticResource HeadText}"/>
               </StackPanel></Border>
               <StackPanel Margin="12,8">
+                <StackPanel x:Name="shade_panel" Margin="0,0,0,8">
+                  <TextBlock Text="Shading" FontWeight="SemiBold" Foreground="#1F3864"/>
+                  <DockPanel Margin="0,4,0,4">
+                    <TextBlock Text="Fill colour:" Width="120" VerticalAlignment="Center"/>
+                    <Border x:Name="shade_swatch" DockPanel.Dock="Right" Width="28" Height="20"
+                            BorderBrush="#8A97AB" BorderThickness="1" Margin="6,0,0,0"/>
+                    <ComboBox x:Name="shade_color_box" IsEditable="True"
+                              SelectionChanged="shade_color_changed" LostFocus="shade_color_changed"/>
+                  </DockPanel>
+                  <CheckBox x:Name="shade_header" Click="option_changed"
+                            Content="Header: title rows, panel info, INCOMING, OUTGOING column headings"/>
+                  <CheckBox x:Name="shade_totals" Click="option_changed"
+                            Content="Totals block: TCL / DF / MDL / ODF / TDL + note row"/>
+                  <CheckBox x:Name="shade_lc" Click="option_changed"
+                            Content="Load summary heading row (LOAD CLASSIFICATION ...)"/>
+                  <CheckBox x:Name="shade_white" Click="option_changed"
+                            Content="Every other cell white (removes the tan / brown input shading)"/>
+                </StackPanel>
                 <StackPanel x:Name="lines_panel" Margin="0,0,0,8">
                   <TextBlock Text="Fix lines" FontWeight="SemiBold" Foreground="#1F3864"/>
                   <Grid Margin="0,4,0,4">
@@ -4381,6 +4551,11 @@ class Settings(object):
         self.lines_outline = True
         self.lines_thin = LINES_AUTO
         self.lines_heavy = LINES_AUTO
+        self.shade_color = SHADE_DEFAULT
+        self.shade_header = True
+        self.shade_totals = True
+        self.shade_lc = False
+        self.shade_white_rest = True
         self.els_bind = True
         self.els_link = True
 
@@ -4422,6 +4597,9 @@ def process(element, data, s, prep):
                                                s.groups))
     elif s.mode == u"tidy":
         out[u"look"] = tidy_table(data)
+    elif s.mode == u"shade":
+        out[u"shade"] = shade_table(data, s)
+        return out
     elif s.mode == u"lines":
         LINES_LOCKED[0] = 0
         out[u"lines"] = lines_table(data, s.lines_missing_only,
@@ -4755,6 +4933,16 @@ class CopyFormatWindow(forms.WPFWindow):
             u"No line drawn by Revit found in this project's templates - "
             u"set one cell's Borders by hand in Edit Template so Auto can "
             u"copy it.")
+        self.shade_color_box.ItemsSource = SHADE_PRESETS
+        self.shade_color_box.Text = cfg.get_option("shade_color",
+                                                   SHADE_DEFAULT)
+        self.shade_header.IsChecked = bool(cfg.get_option("shade_header",
+                                                          True))
+        self.shade_totals.IsChecked = bool(cfg.get_option("shade_totals",
+                                                          True))
+        self.shade_lc.IsChecked = bool(cfg.get_option("shade_lc", False))
+        self.shade_white.IsChecked = bool(cfg.get_option("shade_white", True))
+        self.show_swatch()
         choices = [LINES_AUTO] + line_style_names()
         for box, key in ((self.lines_thin_box, "lines_thin"),
                          (self.lines_heavy_box, "lines_heavy")):
@@ -4819,6 +5007,11 @@ class CopyFormatWindow(forms.WPFWindow):
         s.els_kinds = self.els_kinds()
         s.lines_missing_only = bool(self.lines_missing.IsChecked)
         s.lines_outline = bool(self.lines_outline.IsChecked)
+        s.shade_color = (self.shade_color_box.Text or u"").strip()
+        s.shade_header = bool(self.shade_header.IsChecked)
+        s.shade_totals = bool(self.shade_totals.IsChecked)
+        s.shade_lc = bool(self.shade_lc.IsChecked)
+        s.shade_white_rest = bool(self.shade_white.IsChecked)
         s.lines_thin = self.lines_thin_box.SelectedItem or LINES_AUTO
         s.lines_heavy = self.lines_heavy_box.SelectedItem or LINES_AUTO
         s.els_bind = bool(self.els_bind.IsChecked)
@@ -4841,6 +5034,13 @@ class CopyFormatWindow(forms.WPFWindow):
     def problem(self, s):
         if s.mode == u"els":
             return els_problem(s)
+        if s.mode == u"shade":
+            if not parse_hex(s.shade_color):
+                return u"Type a fill colour like #D9D9D9."
+            if not (s.shade_header or s.shade_totals or s.shade_lc or
+                    s.shade_white_rest):
+                return u"Tick at least one shading option."
+            return None
         if s.mode in (u"copy", u"rows") and s.source is None:
             return u"Pick a source."
         if s.mode == u"rows" and not s.rows:
@@ -4869,13 +5069,15 @@ class CopyFormatWindow(forms.WPFWindow):
         self.opt_brown.IsEnabled = mode in (u"jr", u"mdb")
         self.opt_fit.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
         self.opt_caps.IsEnabled = self.opt_caps.IsEnabled and \
-            mode != u"lines"
+            mode not in (u"lines", u"shade")
         self.opt_also.IsEnabled = mode != u"els"
         self.opt_reapply.IsEnabled = mode != u"els"
         self.els_panel.Visibility = Visibility.Visible if mode == u"els" \
             else Visibility.Collapsed
         self.lines_panel.Visibility = Visibility.Visible \
             if mode == u"lines" else Visibility.Collapsed
+        self.shade_panel.Visibility = Visibility.Visible \
+            if mode == u"shade" else Visibility.Collapsed
         self.templates_only.IsEnabled = mode != u"els"
         if mode == u"els":
             for check, item in self.target_checks:
@@ -4963,6 +5165,22 @@ class CopyFormatWindow(forms.WPFWindow):
         elif names:
             self.preview_box.SelectedIndex = 0
         self._ready = True
+        self.refresh()
+
+    def show_swatch(self):
+        color = parse_hex(self.shade_color_box.Text)
+        if color:
+            self.shade_swatch.Background = wpf_brush(
+                (int(color[1:3], 16), int(color[3:5], 16),
+                 int(color[5:7], 16)))
+
+    def shade_color_changed(self, sender, args):
+        if not self._ready:
+            return
+        if sender is not None and getattr(sender, "SelectedItem", None) \
+                and args is not None and hasattr(args, "AddedItems"):
+            self.shade_color_box.Text = sender.SelectedItem
+        self.show_swatch()
         self.refresh()
 
     def lines_report_click(self, sender, args):
@@ -5153,6 +5371,10 @@ class CopyFormatWindow(forms.WPFWindow):
             cfg.els_spares, cfg.els_spaces = s.els_spares, s.els_spaces
             cfg.els_fill, cfg.els_overwrite = s.els_fill, s.els_overwrite
             cfg.els_kinds = u",".join(s.els_kinds)
+        if s.mode == u"shade":
+            cfg.shade_color = s.shade_color
+            cfg.shade_header, cfg.shade_totals = s.shade_header, s.shade_totals
+            cfg.shade_lc, cfg.shade_white = s.shade_lc, s.shade_white_rest
         if s.mode == u"lines":
             cfg.lines_missing = s.lines_missing_only
             cfg.lines_outline = s.lines_outline
@@ -5168,6 +5390,12 @@ def summary_text(out):
     parts = []
     if out.get(u"look") is not None:
         parts.append(u"{} cells styled".format(out[u"look"]))
+    if out.get(u"shade") is not None:
+        shade = out[u"shade"]
+        parts.append(u"{} cells shaded, {} white{}".format(
+            shade[u"shaded"], shade[u"white"],
+            u", {} locked by Revit".format(shade[u"locked"])
+            if shade[u"locked"] else u""))
     if out.get(u"lines") is not None:
         parts.append(u"{} cell lines added ({})".format(
             out[u"lines"], out.get(u"lines styles", u"")))
@@ -5278,7 +5506,8 @@ def apply_settings(items, targets, s):
         raise
     titles = {u"mdb": u"MDB layout + JR standard", u"jr": u"JR standard look", u"copy": u"copy the look",
               u"rows": u"copy top rows", u"tidy": u"tidy text",
-              u"fit": u"fit text", u"lines": u"fix lines"}
+              u"fit": u"fit text", u"lines": u"fix lines",
+              u"shade": u"shading"}
     output.print_md(u"## Copy Format - {} - {}".format(titles[s.mode],
                                                        VERSION))
     if s.source is not None and s.mode in (u"copy", u"rows"):
