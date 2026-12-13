@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v43 (Shading: spare rows)"
+VERSION = u"2026-12-13 v44 (Shading: spare rows)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
