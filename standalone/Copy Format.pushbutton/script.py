@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v36 (lines fix: border master override)"
+VERSION = u"2026-12-13 v37 (lines: learn Revit setting + report)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -601,7 +601,7 @@ def common_line(data):
                     key = id_value(line)
                 except Exception:
                     continue
-                if key is None or key < 0:
+                if key is None or key == -1:
                     continue
                 counts[key] = counts.get(key, 0) + 1
                 looks[key] = line
@@ -2400,6 +2400,173 @@ def project_common_line():
     return _PROJECT_LINE[0]
 
 
+# ---- learning Revit's own line setting + line report -----------------------
+def make_id(value):
+    try:
+        from System import Int64
+        return DB.ElementId(Int64(value))
+    except Exception:
+        return DB.ElementId(int(value))
+
+
+_LEARNED = []               # cache: (id, kind, name, master) or None
+
+
+def line_catalog():
+    """line style name -> {'projection': id, 'cut': id, 'subcategory': id}
+    (id values) - the three ids Revit could store for one line style."""
+    out = {}
+    try:
+        lines = DB.Category.GetCategory(doc, DB.BuiltInCategory.OST_Lines)
+        subs = [lines] + list(lines.SubCategories)
+    except Exception:
+        subs = []
+    for sub in subs:
+        ids = {}
+        for kind, gtype in ((u"projection", DB.GraphicsStyleType.Projection),
+                            (u"cut", DB.GraphicsStyleType.Cut)):
+            try:
+                ids[kind] = id_value(sub.GetGraphicsStyle(gtype).Id)
+            except Exception:
+                pass
+        try:
+            ids[u"subcategory"] = id_value(sub.Id)
+        except Exception:
+            pass
+        out[sub.Name] = ids
+    return out
+
+
+def describe_line(value, catalog):
+    """-> (name, kind) of a stored border id value"""
+    for name, ids in catalog.items():
+        for kind, v in ids.items():
+            if v == value:
+                return name, kind
+    return u"unknown id {}".format(value), u"unknown"
+
+
+def border_signatures(data):
+    """{(id value, side override, master override): cell sides}"""
+    counts = {}
+    for name, section_type in present_sections(data):
+        section = data.GetSectionData(section_type)
+        for r in rows(section):
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                try:
+                    style = section.GetTableCellStyle(r, c)
+                    options = style.GetCellStyleOverrideOptions()
+                except Exception:
+                    continue
+                try:
+                    master = bool(options.BorderLineStyle)
+                except Exception:
+                    master = None
+                for side in LINE_SIDES:
+                    try:
+                        value = id_value(getattr(
+                            style, "Border{}LineStyle".format(side)))
+                        flag = bool(getattr(
+                            options, "Border{}LineStyle".format(side)))
+                    except Exception:
+                        continue
+                    key = (value, flag, master)
+                    counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def written_by_script(key):
+    """Signatures earlier versions of this script wrote (not Revit's)."""
+    value, flag, master = key
+    return flag and master is False
+
+
+def learned_line():
+    """Revit's own line setting, learned from the templates / schedules of
+    this project: the most used valid border that Revit (not this script)
+    wrote. -> (id value, kind, name, master) or None"""
+    if _LEARNED:
+        return _LEARNED[0]
+    catalog = line_catalog()
+    known = set(v for ids in catalog.values() for v in ids.values())
+    counts = {}
+    views = list(DB.FilteredElementCollector(doc).OfClass(
+        PanelScheduleTemplate)) + list(DB.FilteredElementCollector(doc)
+                                       .OfClass(PanelScheduleView))
+    for view in views:
+        try:
+            signatures = border_signatures(view.GetTableData())
+        except Exception:
+            continue
+        for key, n in signatures.items():
+            value, flag, master = key
+            if value is None or value == -1 or value not in known or \
+                    written_by_script(key):
+                continue
+            name, kind = describe_line(value, catalog)
+            if u"invisible" in norm(name) or u"hidden" in norm(name):
+                continue
+            # set by hand in Revit (override on) counts most
+            weight = 3 if (flag and master) else (2 if flag else 1)
+            k = (value, kind, name, bool(master))
+            counts[k] = counts.get(k, 0) + n * weight
+    _LEARNED.append(max(counts, key=counts.get) if counts else None)
+    return _LEARNED[0]
+
+
+def same_kind(value, kind, catalog):
+    """The id of the same line style in the kind Revit uses."""
+    if kind in (None, u"projection", u"unknown"):
+        return value
+    name, _ = describe_line(value, catalog)
+    return catalog.get(name, {}).get(kind, value)
+
+
+def print_line_report(label, element, catalog=None):
+    catalog = catalog or line_catalog()
+    try:
+        signatures = border_signatures(element.GetTableData())
+    except Exception as error:
+        output.print_md(u"Line report {}: {}".format(label, error))
+        return
+    rows_out = []
+    for key, n in sorted(signatures.items(), key=lambda kv: -kv[1])[:10]:
+        value, flag, master = key
+        name, kind = (u"no line", u"-") if value in (None, -1) \
+            else describe_line(value, catalog)
+        rows_out.append([name, kind, value, u"yes" if flag else u"no",
+                         {True: u"yes", False: u"no"}.get(master, u"?"), n])
+    output.print_md(u"**Line report - {}**".format(label))
+    output.print_table(rows_out, columns=[
+        u"Line style", u"Stored as", u"Id", u"Side override",
+        u"Master override", u"Cell sides"])
+
+
+def print_line_overview(targets):
+    """Report of the first target and of the line Revit uses elsewhere."""
+    catalog = line_catalog()
+    learned = learned_line()
+    output.print_md(u"### Lines used")
+    output.print_md(u"Learned from your templates (Revit's own setting): " + (
+        u"**{}** stored as {} (id {}, master override {})".format(
+            learned[2], learned[1], learned[0],
+            u"on" if learned[3] else u"off") if learned else
+        u"**none found** - set the borders of ONE cell by hand in Revit "
+        u"(Edit Template > select a cell > Borders > Thin Lines on all "
+        u"sides), then run Fix lines again: it copies that setting."))
+    for item in targets[:1]:
+        print_line_report(item.display, item.element, catalog)
+    names = [n for n in catalog if any(w in norm(n) for w in
+                                       (u"thin", u"wide", u"medium"))]
+    output.print_table(
+        [[n, catalog[n].get(u"projection"), catalog[n].get(u"cut"),
+          catalog[n].get(u"subcategory")] for n in sorted(names)],
+        columns=[u"Line style", u"Projection id", u"Cut id",
+                 u"Subcategory id"])
+
+
 def pick_lines(data, thin_name=LINES_AUTO, heavy_name=LINES_AUTO):
     """(thin, heavy) line style ids: the chosen names, else Thin / Wide
     Lines by name, else any style called thin / wide / medium, else the
@@ -2417,14 +2584,30 @@ def pick_lines(data, thin_name=LINES_AUTO, heavy_name=LINES_AUTO):
                           if any(w in k for w in words) and
                           u"invisible" not in k), None)
         return found
-    thin = by_name(thin_name) or guess(JR_THIN_LINES, (u"thin",)) or \
+    learned = learned_line()
+    catalog = line_catalog()
+    kind = learned[1] if learned else None
+
+    def as_revit(element_id):
+        """Same line style, stored the way Revit stores it here."""
+        if element_id is None:
+            return None
+        value = same_kind(id_value(element_id), kind, catalog)
+        return make_id(value) if value != id_value(element_id) \
+            else element_id
+    if (not thin_name or thin_name == LINES_AUTO) and learned:
+        thin = make_id(learned[0])
+        heavy = as_revit(by_name(heavy_name) or guess(
+            JR_HEAVY_LINES, (u"wide", u"medium", u"thick"))) or thin
+        return thin, heavy
+    thin = as_revit(by_name(thin_name)) or as_revit(guess(
+        JR_THIN_LINES, (u"thin",))) or \
         common_line(data) or project_common_line() or \
         lower.get(u"lines") or next((v for k, v in sorted(lower.items())
                                      if u"invisible" not in k and
                                      u"hidden" not in k), None)
-    heavy = by_name(heavy_name) or guess(JR_HEAVY_LINES,
-                                         (u"wide", u"medium", u"thick")) \
-        or thin
+    heavy = as_revit(by_name(heavy_name) or guess(
+        JR_HEAVY_LINES, (u"wide", u"medium", u"thick"))) or thin
     return thin, heavy
 
 
@@ -2434,8 +2617,13 @@ def line_style_names():
 
 
 def line_names():
-    """GraphicsStyle id value -> line style name"""
-    return dict((id_value(v), k) for k, v in line_styles().items())
+    """Stored border id value (projection / cut style or subcategory) ->
+    line style name"""
+    out = {}
+    for name, ids in line_catalog().items():
+        for value in ids.values():
+            out[value] = name
+    return out
 
 
 def has_line(style, side, names):
@@ -2455,7 +2643,7 @@ def has_line(style, side, names):
     except Exception:
         return False
     if line is None or line == DB.ElementId.InvalidElementId or \
-            id_value(line) < 0:
+            id_value(line) == -1:
         return False
     return u"invisible" not in norm(names.get(id_value(line), u""))
 
@@ -2589,8 +2777,10 @@ def lines_table(data, missing_only=True, outline=True,
                         u"under 'Inside lines' (styles in this project: {})"
                         .format(u", ".join(line_style_names()) or u"none"))
     names = line_names()
-    LINES_USED[0] = names.get(id_value(thin), u"?")
-    LINES_USED[1] = names.get(id_value(heavy), u"?")
+    catalog = line_catalog()
+    LINES_USED[0] = u"{} [{}]".format(*describe_line(id_value(thin), catalog))
+    LINES_USED[1] = u"{} [{}]".format(*describe_line(id_value(heavy),
+                                                     catalog))
     present = present_sections(data)
     done = 0
     for index, (name, section_type) in enumerate(present):
@@ -4047,6 +4237,7 @@ CF_XAML = u"""
                             Content="Thick outline round the whole table"/>
                   <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
                     <Button Content="Tick templates with missing lines" Click="lines_find_click"/>
+                    <Button Content="Line report" Click="lines_report_click"/>
                     <TextBlock x:Name="lines_found" Style="{StaticResource Note}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </StackPanel>
@@ -4202,7 +4393,8 @@ def process(element, data, s, prep):
         out[u"lines locked"] = LINES_LOCKED[0]
         out[u"lines styles"] = u"inside {}, outline {}".format(*LINES_USED)
         return out
-    if s.mode in (u"jr", u"copy", u"tidy", u"mdb"):
+    if s.mode in (u"jr", u"copy", u"tidy", u"mdb") and \
+            not (s.mode == u"copy" and s.groups == [u"Borders"]):
         space_table(data)
     if s.caps and s.mode in (u"jr", u"copy", u"tidy", u"mdb"):
         out[u"caps"] = caps_table(data)
@@ -4725,6 +4917,15 @@ class CopyFormatWindow(forms.WPFWindow):
         self._ready = True
         self.refresh()
 
+    def lines_report_click(self, sender, args):
+        """Print what the borders hold (nothing is changed)."""
+        del _LEARNED[:]
+        item = self.preview_item()
+        targets = [item] if item is not None else []
+        output.print_md(u"## Copy Format - line report - " + VERSION)
+        print_line_overview(targets)
+        self.status_text.Text = u"Line report written to the output window."
+
     def lines_find_click(self, sender, args):
         """Tick every shown template / schedule that has missing lines."""
         from System.Windows import Visibility
@@ -4988,6 +5189,7 @@ def apply_settings(items, targets, s):
     """Do it for real: one transaction, report in the output window.
     -> number of tables changed"""
     del KEPT[:]
+    del _LEARNED[:]
     # new rows / merges only reach a schedule when it is rebuilt from its
     # template - so the MDB layout always re-applies
     OPTIONS["reapply"] = s.reapply or s.mode == u"mdb"
@@ -5040,6 +5242,11 @@ def apply_settings(items, targets, s):
          for label, out in results],
         columns=[u"Table", u"Changes", u"Kept by Revit"])
     report_saved(regen)
+    if s.mode == u"lines":
+        try:
+            print_line_overview(targets)
+        except Exception:
+            output.print_code(traceback.format_exc())
     if s.mode == u"lines" and regen is None and \
             any(t.is_template for t in targets):
         output.print_md(u"**Placed panel schedules are not updated yet** - "
