@@ -61,7 +61,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v32 (Fix lines: schedules too)"
+VERSION = u"2026-12-13 v33 (Fix lines: real line check)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2404,7 +2404,15 @@ def line_names():
 
 
 def has_line(style, side, names):
-    """The cell side shows a line (a valid, visible line style)."""
+    """The cell side shows a line: its border is set on the cell (override
+    on) with a valid, visible line style. A line style read back without
+    the override is only the default and is NOT drawn by Revit."""
+    try:
+        options = style.GetCellStyleOverrideOptions()
+        if not getattr(options, "Border{}LineStyle".format(side)):
+            return False
+    except Exception:
+        pass
     try:
         line = getattr(style, "Border{}LineStyle".format(side))
     except Exception:
@@ -4818,6 +4826,10 @@ def summary_text(out):
         parts.append(u"{} cells styled".format(out[u"look"]))
     if out.get(u"lines") is not None:
         parts.append(u"{} cell lines added".format(out[u"lines"]))
+        if out.get(u"lines after") is not None:
+            parts.append(u"{} still missing after saving".format(
+                out[u"lines after"]) if out[u"lines after"]
+                else u"no lines missing after saving")
         if out.get(u"lines locked"):
             parts.append(u"{} cells locked by Revit (use Re-apply the "
                          u"template)".format(out[u"lines locked"]))
@@ -4900,6 +4912,12 @@ def apply_settings(items, targets, s):
                 data = get_table(element)
                 out = process(element, data, s, prep)
                 built = save_table(label, element, data, problems)
+                if s.mode == u"lines":
+                    try:
+                        out[u"lines after"] = missing_lines(
+                            element.GetTableData())
+                    except Exception:
+                        pass
                 if s.mode == u"mdb" and is_template(element):
                     problems.extend(rows_not_kept(label, element, built))
             except Exception as error:
