@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v42 (Shading: fills only, values checked)"
+VERSION = u"2026-12-13 v43 (Shading: spare rows)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2895,6 +2895,10 @@ SHADE_PRESETS = [u"Light grey  #D9D9D9", u"Pale grey  #F2F2F2",
                  u"Pale blue (JR)  #EAF1FA", u"Pale amber  #FFF7DD",
                  u"Tan  #E4D5BC"]
 SHADE_DEFAULT = SHADE_PRESETS[0]
+SPARE_PRESETS = [u"Pale yellow  #FFF2CC", u"Pale grey  #F2F2F2",
+                 u"Light grey  #D9D9D9", u"Pale blue  #EAF1FA",
+                 u"Pale amber  #FFF7DD"]
+SPARE_DEFAULT = SPARE_PRESETS[0]
 SHADE_TOTAL_KEYS = (u"tcl", u"df", u"mdl", u"odf", u"tdl", u"perphase")
 
 
@@ -2996,29 +3000,61 @@ def set_fill(section, r, c, color):
     return True
 
 
+def row_spare_kind(view, section, r):
+    """'spare' / 'space' when the circuit row of a placed schedule is a
+    spare or a space, else None."""
+    for c in cols(section):
+        try:
+            if view.IsSpace(r, c):
+                return u"space"
+            if view.IsSpare(r, c):
+                return u"spare"
+        except Exception:
+            pass
+        try:
+            circuit = view.GetCircuitByCell(r, c)
+            if circuit is not None:
+                kind = u"{}".format(circuit.CircuitType)
+                if kind in (u"Spare", u"Space"):
+                    return kind.lower()
+                return None
+        except Exception:
+            pass
+    return None
+
+
 def shade_table(data, s):
-    """-> {'shaded': n, 'white': n, 'locked': n}"""
+    """-> {'shaded': n, 'white': n, 'spare': n, 'locked': n}"""
     fill = to_color(parse_hex(s.shade_color) or u"#D9D9D9")
+    spare_fill = to_color(parse_hex(s.shade_spare_color) or u"#FFF2CC")
     white = to_color(JR_WHITE)
-    counts = {u"shaded": 0, u"white": 0, u"locked": 0}
+    view = getattr(data, "view", None)          # placed schedule (in place)
+    spares = view is not None and (s.shade_spares or s.shade_spaces)
+    counts = {u"shaded": 0, u"white": 0, u"spare": 0, u"locked": 0}
     for name, section_type in present_sections(data):
         section = data.GetSectionData(section_type)
         plan = shade_plan(name, section, s)
         for r in rows(section):
-            shade = plan.get(r) == u"shade"
-            if not shade and not s.shade_white_rest:
-                continue
+            if plan.get(r) == u"shade":
+                color, key = fill, u"shaded"
+            else:
+                kind = row_spare_kind(view, section, r) \
+                    if spares and name == "Body" else None
+                if (kind == u"spare" and s.shade_spares) or \
+                        (kind == u"space" and s.shade_spaces):
+                    color, key = spare_fill, u"spare"
+                elif s.shade_white_rest:
+                    color, key = white, u"white"
+                else:
+                    continue
             for c in cols(section):
                 if is_child(section, r, c):
                     continue
                 try:
-                    ok = set_fill(section, r, c, fill if shade else white)
+                    ok = set_fill(section, r, c, color)
                 except Exception:
                     ok = False
-                if not ok:
-                    counts[u"locked"] += 1
-                else:
-                    counts[u"shaded" if shade else u"white"] += 1
+                counts[key if ok else u"locked"] += 1
     return counts
 
 
@@ -4445,6 +4481,19 @@ CF_XAML = u"""
                             Content="Load summary heading row (LOAD CLASSIFICATION ...)"/>
                   <CheckBox x:Name="shade_white" Click="option_changed"
                             Content="Every other cell white (removes the tan / brown input shading)"/>
+                  <CheckBox x:Name="shade_spares" Click="option_changed" Margin="0,6,0,3"
+                            Content="Spare rows in placed schedules"/>
+                  <CheckBox x:Name="shade_spaces" Click="option_changed"
+                            Content="Space rows too"/>
+                  <DockPanel Margin="0,4,0,0">
+                    <TextBlock Text="Spare colour:" Width="120" VerticalAlignment="Center"/>
+                    <Border x:Name="shade_spare_swatch" DockPanel.Dock="Right" Width="28" Height="20"
+                            BorderBrush="#8A97AB" BorderThickness="1" Margin="6,0,0,0"/>
+                    <ComboBox x:Name="shade_spare_box" IsEditable="True"
+                              SelectionChanged="shade_color_changed" LostFocus="shade_color_changed"/>
+                  </DockPanel>
+                  <TextBlock Style="{StaticResource Note}" Margin="0,2,0,0"
+                             Text="Spares exist only in placed schedules: tick the schedules (untick 'Templates only') or tick 'Also the schedules that use the ticked templates'. Preview a schedule to see them."/>
                   <TextBlock Style="{StaticResource Note}" Margin="0,4,0,0"
                              Text="Only the fill colour changes - no value, text, parameter or formula. Placed schedules: tick 'Also the schedules that use the ticked templates' - they are shaded directly, nothing is rebuilt (Re-apply is off for Shading). The report checks every cell's value before and after."/>
                 </StackPanel>
@@ -4588,6 +4637,9 @@ class Settings(object):
         self.shade_totals = True
         self.shade_lc = False
         self.shade_white_rest = True
+        self.shade_spares = False
+        self.shade_spaces = False
+        self.shade_spare_color = SPARE_DEFAULT
         self.els_bind = True
         self.els_link = True
 
@@ -4974,6 +5026,13 @@ class CopyFormatWindow(forms.WPFWindow):
                                                           True))
         self.shade_lc.IsChecked = bool(cfg.get_option("shade_lc", False))
         self.shade_white.IsChecked = bool(cfg.get_option("shade_white", True))
+        self.shade_spares.IsChecked = bool(cfg.get_option("shade_spares",
+                                                          False))
+        self.shade_spaces.IsChecked = bool(cfg.get_option("shade_spaces",
+                                                          False))
+        self.shade_spare_box.ItemsSource = SPARE_PRESETS
+        self.shade_spare_box.Text = cfg.get_option("shade_spare_color",
+                                                   SPARE_DEFAULT)
         self.show_swatch()
         choices = [LINES_AUTO] + line_style_names()
         for box, key in ((self.lines_thin_box, "lines_thin"),
@@ -5044,6 +5103,9 @@ class CopyFormatWindow(forms.WPFWindow):
         s.shade_totals = bool(self.shade_totals.IsChecked)
         s.shade_lc = bool(self.shade_lc.IsChecked)
         s.shade_white_rest = bool(self.shade_white.IsChecked)
+        s.shade_spares = bool(self.shade_spares.IsChecked)
+        s.shade_spaces = bool(self.shade_spaces.IsChecked)
+        s.shade_spare_color = (self.shade_spare_box.Text or u"").strip()
         s.lines_thin = self.lines_thin_box.SelectedItem or LINES_AUTO
         s.lines_heavy = self.lines_heavy_box.SelectedItem or LINES_AUTO
         s.els_bind = bool(self.els_bind.IsChecked)
@@ -5069,8 +5131,11 @@ class CopyFormatWindow(forms.WPFWindow):
         if s.mode == u"shade":
             if not parse_hex(s.shade_color):
                 return u"Type a fill colour like #D9D9D9."
+            if (s.shade_spares or s.shade_spaces) and \
+                    not parse_hex(s.shade_spare_color):
+                return u"Type a spare colour like #FFF2CC."
             if not (s.shade_header or s.shade_totals or s.shade_lc or
-                    s.shade_white_rest):
+                    s.shade_white_rest or s.shade_spares or s.shade_spaces):
                 return u"Tick at least one shading option."
             return None
         if s.mode in (u"copy", u"rows") and s.source is None:
@@ -5200,18 +5265,20 @@ class CopyFormatWindow(forms.WPFWindow):
         self.refresh()
 
     def show_swatch(self):
-        color = parse_hex(self.shade_color_box.Text)
-        if color:
-            self.shade_swatch.Background = wpf_brush(
-                (int(color[1:3], 16), int(color[3:5], 16),
-                 int(color[5:7], 16)))
+        for box, swatch in ((self.shade_color_box, self.shade_swatch),
+                            (self.shade_spare_box, self.shade_spare_swatch)):
+            color = parse_hex(box.Text)
+            if color:
+                swatch.Background = wpf_brush(
+                    (int(color[1:3], 16), int(color[3:5], 16),
+                     int(color[5:7], 16)))
 
     def shade_color_changed(self, sender, args):
         if not self._ready:
             return
         if sender is not None and getattr(sender, "SelectedItem", None) \
                 and args is not None and hasattr(args, "AddedItems"):
-            self.shade_color_box.Text = sender.SelectedItem
+            sender.Text = sender.SelectedItem
         self.show_swatch()
         self.refresh()
 
@@ -5326,7 +5393,10 @@ class CopyFormatWindow(forms.WPFWindow):
         transaction = DB.Transaction(doc, u"Copy format preview")
         transaction.Start()
         try:
-            data = element.GetTableData()
+            # Shading of a placed schedule works on its live table (spares
+            # are found through the view)
+            data = get_table(element) if s.mode == u"shade" and \
+                not is_template(element) else element.GetTableData()
             out = process(element, data, s, prepare(s))
             self.preview_host.Content = draw_table(
                 data, None if is_template(element) else element)
@@ -5407,6 +5477,9 @@ class CopyFormatWindow(forms.WPFWindow):
             cfg.shade_color = s.shade_color
             cfg.shade_header, cfg.shade_totals = s.shade_header, s.shade_totals
             cfg.shade_lc, cfg.shade_white = s.shade_lc, s.shade_white_rest
+            cfg.shade_spares, cfg.shade_spaces = s.shade_spares, \
+                s.shade_spaces
+            cfg.shade_spare_color = s.shade_spare_color
         if s.mode == u"lines":
             cfg.lines_missing = s.lines_missing_only
             cfg.lines_outline = s.lines_outline
@@ -5429,8 +5502,10 @@ def summary_text(out):
                          out[u"values changed"]))
     if out.get(u"shade") is not None:
         shade = out[u"shade"]
-        parts.append(u"{} cells shaded, {} white{}".format(
+        parts.append(u"{} cells shaded, {} white{}{}".format(
             shade[u"shaded"], shade[u"white"],
+            u", {} spare / space cells".format(shade[u"spare"])
+            if shade.get(u"spare") else u"",
             u", {} locked by Revit".format(shade[u"locked"])
             if shade[u"locked"] else u""))
     if out.get(u"lines") is not None:
