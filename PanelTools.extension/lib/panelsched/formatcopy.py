@@ -61,7 +61,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v33 (Fix lines: real line check)"
+VERSION = u"2026-12-13 v34 (Fix lines: verify + live template)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2489,6 +2489,58 @@ def missing_lines(data, names=None):
     return count
 
 
+def template_views(template):
+    """Revit's own 'Edit Template' views of a template (live tables)."""
+    out = []
+    for view in DB.FilteredElementCollector(doc).OfClass(PanelScheduleView):
+        try:
+            if view.IsPanelScheduleTemplate() and \
+                    id_value(view.GetTemplate()) == id_value(template.Id):
+                out.append(view)
+        except Exception:
+            pass
+    return out
+
+
+def lines_verify(element, s, out, problems, label):
+    """Read the saved table back. Lines Revit did not keep are written
+    again straight into the template's live edit view (when Revit has one),
+    then counted once more."""
+    try:
+        doc.Regenerate()
+    except Exception:
+        pass
+    try:
+        before = missing_lines(get_table(element) if not is_template(element)
+                               else element.GetTableData())
+    except Exception as error:
+        problems.append(u"{}: could not read the lines back - {}".format(
+            label, error))
+        return
+    out[u"lines after"] = before
+    if not before or not is_template(element):
+        return
+    views = template_views(element)
+    for view in views:
+        try:
+            lines_table(LiveTable(view), s.lines_missing_only,
+                        s.lines_outline, s.lines_thin, s.lines_heavy)
+        except Exception as error:
+            problems.append(u"{}: live edit view - {}".format(label, error))
+    try:
+        doc.Regenerate()
+        out[u"lines after"] = missing_lines(element.GetTableData())
+    except Exception:
+        pass
+    if out[u"lines after"]:
+        problems.append(
+            u"{}: Revit did not keep {} of the lines in the template "
+            u"(live edit view {}). Open the template once with Manage > "
+            u"Panel Schedule Templates > Edit Template, close it, and run Fix "
+            u"lines again.".format(label, out[u"lines after"],
+                                   u"used" if views else u"not found"))
+
+
 def lines_table(data, missing_only=True, outline=True,
                 thin_name=LINES_AUTO, heavy_name=LINES_AUTO):
     """Add the border lines. -> number of cell sides set
@@ -4913,11 +4965,7 @@ def apply_settings(items, targets, s):
                 out = process(element, data, s, prep)
                 built = save_table(label, element, data, problems)
                 if s.mode == u"lines":
-                    try:
-                        out[u"lines after"] = missing_lines(
-                            element.GetTableData())
-                    except Exception:
-                        pass
+                    lines_verify(element, s, out, problems, label)
                 if s.mode == u"mdb" and is_template(element):
                     problems.extend(rows_not_kept(label, element, built))
             except Exception as error:
