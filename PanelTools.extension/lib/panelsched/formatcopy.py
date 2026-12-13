@@ -61,7 +61,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v34 (Fix lines: verify + live template)"
+VERSION = u"2026-12-13 v35 (Fix lines: styles in report)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2341,6 +2341,7 @@ MODE_LINES = u"Fix lines  (add missing cell border lines, thick outline)"
 LINE_SIDES = ("Top", "Bottom", "Left", "Right")
 LINES_AUTO = u"Auto"
 LINES_LOCKED = [0]          # cells Revit does not let the script change
+LINES_USED = [u"", u""]     # names of the inside / outline styles used
 _PROJECT_LINE = []          # cache: most used border line in all templates
 
 
@@ -2552,6 +2553,8 @@ def lines_table(data, missing_only=True, outline=True,
                         u"under 'Inside lines' (styles in this project: {})"
                         .format(u", ".join(line_style_names()) or u"none"))
     names = line_names()
+    LINES_USED[0] = names.get(id_value(thin), u"?")
+    LINES_USED[1] = names.get(id_value(heavy), u"?")
     present = present_sections(data)
     done = 0
     for index, (name, section_type) in enumerate(present):
@@ -4001,6 +4004,8 @@ CF_XAML = u"""
                              Text="Placed panel schedules keep their own copy of the template. To see the lines there too, tick 'Re-apply the template to its schedules' below (circuit data stays; cell text typed in a schedule is lost), or tick the schedules themselves in the list (untick 'Templates only')."/>
                   <CheckBox x:Name="lines_missing" Click="option_changed"
                             Content="Only add missing lines (keep the lines that are there)"/>
+                  <TextBlock Style="{StaticResource Note}" Margin="20,0,0,4"
+                             Text="Untick to REPLACE every line with the styles chosen above - e.g. when lines were drawn with a wrong / invisible style before."/>
                   <CheckBox x:Name="lines_outline" Click="option_changed"
                             Content="Thick outline round the whole table"/>
                   <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
@@ -4158,6 +4163,7 @@ def process(element, data, s, prep):
                                     s.lines_outline, s.lines_thin,
                                     s.lines_heavy)
         out[u"lines locked"] = LINES_LOCKED[0]
+        out[u"lines styles"] = u"inside {}, outline {}".format(*LINES_USED)
         return out
     if s.mode in (u"jr", u"copy", u"tidy", u"mdb"):
         space_table(data)
@@ -4877,7 +4883,8 @@ def summary_text(out):
     if out.get(u"look") is not None:
         parts.append(u"{} cells styled".format(out[u"look"]))
     if out.get(u"lines") is not None:
-        parts.append(u"{} cell lines added".format(out[u"lines"]))
+        parts.append(u"{} cell lines added ({})".format(
+            out[u"lines"], out.get(u"lines styles", u"")))
         if out.get(u"lines after") is not None:
             parts.append(u"{} still missing after saving".format(
                 out[u"lines after"]) if out[u"lines after"]
