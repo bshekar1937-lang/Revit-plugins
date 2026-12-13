@@ -160,6 +160,69 @@ def family_type_label(element):
     return name_of(element) or element.GetType().Name
 
 
+def classify_element(element):
+    """('model' | 'view' | 'type' | 'internal', label) for a dependent."""
+    category = element.Category
+    if category is None:
+        # No category: hidden Revit records (load-summary rows, schedule
+        # field data, ...). Never visible, never model geometry.
+        return "internal", element.GetType().Name
+    if isinstance(element, DB.ElementType):
+        return "type", category.Name + " type"
+    if (category.CategoryType == DB.CategoryType.Model
+            and not element.ViewSpecific):
+        return "model", category.Name
+    return "view", category.Name
+
+
+def dependents_of(element):
+    """{id value: (kind, label)} of what Revit deletes along with element.
+    Read BEFORE deleting, so the elements still exist (Revit 2018.1+)."""
+    result = {}
+    try:
+        ids = element.GetDependentElements(None)
+    except Exception:
+        return result
+    for element_id in ids:
+        if element_id == element.Id:
+            continue
+        dependent = doc.GetElement(element_id)
+        if dependent is not None:
+            result[element_id_value(element_id)] = classify_element(dependent)
+    return result
+
+
+def summarize_dependents(info, deleted_ids=None):
+    """Readable text of what goes with an item, model elements first."""
+    if deleted_ids is not None:
+        keys = [element_id_value(i) for i in deleted_ids]
+        info = dict((k, info.get(k, ("internal", "record"))) for k in keys)
+    if not info:
+        return ""
+    groups = {}
+    for kind, label in info.values():
+        groups[(kind, label)] = groups.get((kind, label), 0) + 1
+    parts = []
+    model = sum(n for (kind, _), n in groups.items() if kind == "model")
+    if model:
+        parts.append("{} MODEL ELEMENT(S): ".format(model) + ", ".join(
+            "{} {}".format(n, lbl) for (kind, lbl), n in groups.items()
+            if kind == "model"))
+    for kind in ("view", "type"):
+        for (k, lbl), n in groups.items():
+            if k == kind:
+                parts.append("{} {}".format(n, lbl))
+    internal = sum(n for (kind, _), n in groups.items() if kind == "internal")
+    if internal:
+        parts.append("{} hidden internal record(s) - not model elements"
+                     .format(internal))
+    return "; ".join(parts)
+
+
+def model_count(info):
+    return sum(1 for kind, _ in info.values() if kind == "model")
+
+
 def describe_elements(ids):
     """'2 Panel Schedule Graphics, 1 Views' for a list of ElementIds."""
     groups = {}
@@ -1119,10 +1182,11 @@ class CleanupWindow(forms.WPFWindow):
         for row in rows:
             element = page.element_for(row)
             if element is None or not element.IsValidObject:
-                results.append((row, False, "No longer exists", []))
+                results.append((row, False, "No longer exists", ([], {})))
                 continue
             # Each item is deleted (and committed, so Revit's own checks run)
             # inside its own group, which is then ALWAYS rolled back.
+            info = dependents_of(element)
             group = DB.TransactionGroup(doc, "Electrical Cleanup - dry run")
             group.Start()
             try:
@@ -1130,12 +1194,12 @@ class CleanupWindow(forms.WPFWindow):
             finally:
                 if group.HasStarted() and not group.HasEnded():
                     group.RollBack()
-            results.append((row, ok, message, others))
+            results.append((row, ok, message, (others, info)))
 
-        for row, ok, message, others in results:
+        for row, ok, message, (others, info) in results:
             if ok:
                 ok_count += 1
-                extra = describe_elements(others)
+                extra = summarize_dependents(info, others)
                 row["Check"] = ("OK - also removes: " + extra) if extra \
                     else "OK - deletes only itself"
             else:
@@ -1168,10 +1232,33 @@ class CleanupWindow(forms.WPFWindow):
         if protected:
             lines += ["", "{} protected item(s) will most likely be refused."
                       .format(len(protected))]
+        # What Revit would delete along with each item, read beforehand
+        infos = {}
+        for row in rows:
+            element = page.element_for(row)
+            if element is not None and element.IsValidObject:
+                infos[int(row["Id"])] = dependents_of(element)
+        risky = [r for r in rows if model_count(infos.get(int(r["Id"]), {}))]
+        if risky:
+            lines += ["", "DANGER: {} item(s) would ALSO DELETE MODEL "
+                      "ELEMENTS:".format(len(risky))]
+            lines += ["  - {}: {}".format(
+                r["Name"], summarize_dependents(infos[int(r["Id"])]))
+                for r in risky[:8]]
         lines += ["", "You can undo this with a single Ctrl+Z."]
         if not forms.alert("\n".join(lines), title=TITLE, yes=True, no=True,
-                           warn_icon=bool(in_use)):
+                           warn_icon=bool(in_use or risky)):
             return
+        if risky and forms.alert(
+                "Skip the {} item(s) that would delete model elements and "
+                "delete only the rest?\n\nYes = skip them (recommended)\n"
+                "No = delete them too, with their model elements"
+                .format(len(risky)), title=TITLE, yes=True, no=True,
+                warn_icon=True):
+            risky_ids = set(int(r["Id"]) for r in risky)
+            rows = [r for r in rows if int(r["Id"]) not in risky_ids]
+            if not rows:
+                return
 
         deleted, failed = [], []
         group = DB.TransactionGroup(doc, "Electrical Cleanup - delete {}"
@@ -1184,9 +1271,10 @@ class CleanupWindow(forms.WPFWindow):
                 if element is None or not element.IsValidObject:
                     deleted.append((name, id_value, "already removed"))
                     continue
+                info = infos.get(id_value) or dependents_of(element)
                 ok, message, others = delete_one(element.Id, name)
                 if ok:
-                    extra = "{} other element(s)".format(len(others)) \
+                    extra = summarize_dependents(info, others) \
                         if others else ""
                     deleted.append((name, id_value, extra))
                 else:
