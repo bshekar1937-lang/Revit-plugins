@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v28 (ELS rating fix: panel names)"
+VERSION = u"2026-12-13 v29 (Fix lines)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2333,6 +2333,158 @@ def run_tidy():
 
 
 # =============================================================================
+# Fix lines - every cell gets its border lines (missing ones only by
+# default), thick outline round the whole table. Merged cells get the lines
+# on all the cells along their edges, so Revit draws them the full length.
+# Nothing else changes (text, fills, formulas, widths).
+# =============================================================================
+MODE_LINES = u"Fix lines  (add missing cell border lines, thick outline)"
+LINE_SIDES = ("Top", "Bottom", "Left", "Right")
+
+
+def line_names():
+    """GraphicsStyle id value -> line style name"""
+    return dict((id_value(v), k) for k, v in line_styles().items())
+
+
+def has_line(style, side, names):
+    """The cell side shows a line (a valid, visible line style)."""
+    try:
+        line = getattr(style, "Border{}LineStyle".format(side))
+    except Exception:
+        return False
+    if line is None or line == DB.ElementId.InvalidElementId or \
+            id_value(line) < 0:
+        return False
+    return u"invisible" not in norm(names.get(id_value(line), u""))
+
+
+def is_heavy(style, side, names):
+    try:
+        line = getattr(style, "Border{}LineStyle".format(side))
+        return names.get(id_value(line), u"") in JR_HEAVY_LINES
+    except Exception:
+        return False
+
+
+def present_sections(data):
+    return [(n, t) for n, t in SECTIONS
+            if data.GetSectionData(t) is not None and
+            data.GetSectionData(t).NumberOfRows > 0]
+
+
+def outer_sides(section, index, count, area):
+    """Sides of a (merged) cell on the outline of the whole table."""
+    top, left, bottom, right = area
+    out = set()
+    if left == section.FirstColumnNumber:
+        out.add(u"Left")
+    if right == section.LastColumnNumber:
+        out.add(u"Right")
+    if index == 0 and top == section.FirstRowNumber:
+        out.add(u"Top")
+    if index == count - 1 and bottom == section.LastRowNumber:
+        out.add(u"Bottom")
+    return out
+
+
+def edge_cells(area):
+    """(r, c, sides) of every cell along the edges of a merged area."""
+    top, left, bottom, right = area
+    for r in range(top, bottom + 1):
+        for c in range(left, right + 1):
+            sides = []
+            if r == top:
+                sides.append(u"Top")
+            if r == bottom:
+                sides.append(u"Bottom")
+            if c == left:
+                sides.append(u"Left")
+            if c == right:
+                sides.append(u"Right")
+            if sides:
+                yield r, c, sides
+
+
+def missing_lines(data, names=None):
+    """Number of cell sides without a line (master cells only)."""
+    names = names if names is not None else line_names()
+    count = 0
+    for name, section_type in present_sections(data):
+        section = data.GetSectionData(section_type)
+        for r in rows(section):
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                try:
+                    style = section.GetTableCellStyle(r, c)
+                except Exception:
+                    continue
+                count += sum(1 for side in LINE_SIDES
+                             if not has_line(style, side, names))
+    return count
+
+
+def lines_table(data, missing_only=True, outline=True):
+    """Add the border lines. -> number of cell sides set"""
+    thin, heavy = jr_lines(data)
+    if thin is None:
+        raise Exception(u"no line style found for cell borders")
+    names = line_names()
+    present = present_sections(data)
+    done = 0
+    for index, (name, section_type) in enumerate(present):
+        section = data.GetSectionData(section_type)
+        for r0 in rows(section):
+            for c0 in cols(section):
+                if is_child(section, r0, c0):
+                    continue
+                area = merged_area(section, r0, c0)
+                outer = outer_sides(section, index, len(present), area) \
+                    if outline else set()
+                for r, c, sides in edge_cells(area):
+                    try:
+                        if not section.AllowOverrideCellStyle(r, c):
+                            continue
+                    except Exception:
+                        pass
+                    try:
+                        style = section.GetTableCellStyle(r, c)
+                        options = style.GetCellStyleOverrideOptions()
+                    except Exception:
+                        continue
+                    changed = 0
+                    for side in sides:
+                        want = heavy if side in outer else thin
+                        there = has_line(style, side, names)
+                        if missing_only and there and not (
+                                side in outer and
+                                not is_heavy(style, side, names)):
+                            continue           # keep the line that is there
+                        if there and is_heavy(style, side, names) and \
+                                side not in outer:
+                            continue           # keep thick title lines
+                        try:
+                            setattr(style, "Border{}LineStyle".format(side),
+                                    want)
+                            setattr(options,
+                                    "Border{}LineStyle".format(side), True)
+                            changed += 1
+                        except Exception:
+                            pass
+                    if not changed:
+                        continue
+                    try:
+                        style.SetCellStyleOverrideOptions(options)
+                        section.SetCellStyle(r, c, style)
+                        if (r, c) == (r0, c0):
+                            done += changed
+                    except Exception:
+                        pass
+    return done
+
+
+# =============================================================================
 # ELS rating - one value (e.g. 30 mA) on every circuit of DB / LDB / PDB / EDB panels
 # -----------------------------------------------------------------------------
 # A panel schedule column such as ELS RATING shows an instance parameter of
@@ -2873,6 +3025,33 @@ def apply_els(targets, s):
     return len([r for r in results if r[1] != u"-"])
 
 
+def run_lines_menu():
+    """Step-by-step Fix lines (when the window cannot open)."""
+    items = [i for i in all_items() if i.is_template]
+    names = line_names()
+    labels = []
+    for item in items:
+        try:
+            count = missing_lines(item.element.GetTableData(), names)
+        except Exception:
+            count = 0
+        labels.append((u"{}   - {} missing".format(item.display, count)
+                       if count else item.display, item, count))
+    chosen = forms.SelectFromList.show(
+        [l for l, _, n in labels if n] + [l for l, _, n in labels if not n],
+        multiselect=True, button_name=u"Fix lines",
+        title=u"Templates (missing lines first)")
+    if not chosen:
+        return
+    s = Settings()
+    s.mode = u"lines"
+    s.also = True
+    targets = [i for l, i, _ in labels if l in chosen]
+    done = apply_settings(all_items(), targets, s)
+    forms.alert(u"{} table(s) done. One undo step (Ctrl+Z).".format(done),
+                title=TITLE)
+
+
 def run_els_menu():
     """Step-by-step version (when the window cannot open)."""
     config = script.get_config()
@@ -3031,7 +3210,7 @@ def run():
 def run_menu():
     mode = forms.CommandSwitchWindow.show(
         [MODE_MDB, MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT,
-         MODE_ELS],
+         MODE_LINES, MODE_ELS],
         message=u"Copy Format - " + VERSION)
     if mode == MODE_MDB:
         run_jr(layout=True)
@@ -3045,6 +3224,8 @@ def run_menu():
         run_tidy()
     elif mode == MODE_FIT:
         run_fit()
+    elif mode == MODE_LINES:
+        run_lines_menu()
     elif mode == MODE_ELS:
         run_els_menu()
 
@@ -3440,7 +3621,8 @@ PREVIEW_WIDTH_PX = 860.0      # widest section is drawn this wide
 
 MODES = [  # key, radio button name
     (u"mdb", u"mode_mdb"), (u"jr", u"mode_jr"), (u"copy", u"mode_copy"), (u"rows", u"mode_rows"),
-    (u"tidy", u"mode_tidy"), (u"fit", u"mode_fit"), (u"els", u"mode_els")]
+    (u"tidy", u"mode_tidy"), (u"fit", u"mode_fit"), (u"lines", u"mode_lines"),
+    (u"els", u"mode_els")]
 MODE_NOTES = {
     u"mdb": u"MDB layout as the approved image: adds the title rows "
             u"(<Project Name> | <Project Code>, MAIN DISTRIBUTION BOARD "
@@ -3460,6 +3642,10 @@ MODE_NOTES = {
              u"e.g. footer totals labels in different sizes.",
     u"fit": u"Labels that wrap or run over the cell lines get a wider cell, "
             u"else slightly smaller text or a taller row.",
+    u"lines": u"Every cell gets its border lines - also blank, merged and "
+              u"title cells - with a thick outline round the table. 'Tick "
+              u"templates with missing lines' finds them for you. Text, "
+              u"colours and formulas are not changed.",
     u"els": u"DB / LDB / PDB / EDB panels only (by panel name - MDB / SMDB / ESMDB are "
             u"never changed): writes the value into the circuit parameter "
             u"of every circuit, so the whole ELS RATING column shows it. "
@@ -3606,6 +3792,8 @@ CF_XAML = u"""
                              Content="Tidy text (same size for labels of a kind)"/>
                 <RadioButton x:Name="mode_fit" GroupName="mode" Checked="mode_changed"
                              Content="Fit text only (labels that wrap)"/>
+                <RadioButton x:Name="mode_lines" GroupName="mode" Checked="mode_changed"
+                             Content="Fix lines (add missing border lines, thick outline)"/>
                 <RadioButton x:Name="mode_els" GroupName="mode" Checked="mode_changed"
                              Content="ELS rating for DB / LDB / PDB / EDB circuits (e.g. 30 mA every row)"/>
                 <TextBlock x:Name="mode_note" Style="{StaticResource Note}" Margin="0,6,0,0"/>
@@ -3667,6 +3855,17 @@ CF_XAML = u"""
                 <TextBlock Text="Options" Style="{StaticResource HeadText}"/>
               </StackPanel></Border>
               <StackPanel Margin="12,8">
+                <StackPanel x:Name="lines_panel" Margin="0,0,0,8">
+                  <TextBlock Text="Fix lines" FontWeight="SemiBold" Foreground="#1F3864"/>
+                  <CheckBox x:Name="lines_missing" Click="option_changed"
+                            Content="Only add missing lines (keep the lines that are there)"/>
+                  <CheckBox x:Name="lines_outline" Click="option_changed"
+                            Content="Thick outline round the whole table"/>
+                  <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                    <Button Content="Tick templates with missing lines" Click="lines_find_click"/>
+                    <TextBlock x:Name="lines_found" Style="{StaticResource Note}" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </StackPanel>
                 <StackPanel x:Name="els_panel" Margin="0,0,0,8">
                   <TextBlock Text="ELS rating - DB / LDB / PDB / EDB only" FontWeight="SemiBold" Foreground="#1F3864"/>
                   <Grid Margin="0,4,0,0">
@@ -3766,6 +3965,8 @@ class Settings(object):
         self.els_fill = False
         self.els_overwrite = True
         self.els_kinds = list(ELS_KINDS)
+        self.lines_missing_only = True
+        self.lines_outline = True
         self.els_bind = True
         self.els_link = True
 
@@ -3807,12 +4008,16 @@ def process(element, data, s, prep):
                                                s.groups))
     elif s.mode == u"tidy":
         out[u"look"] = tidy_table(data)
+    elif s.mode == u"lines":
+        out[u"lines"] = lines_table(data, s.lines_missing_only,
+                                    s.lines_outline)
+        return out
     if s.mode in (u"jr", u"copy", u"tidy", u"mdb"):
         space_table(data)
     if s.caps and s.mode in (u"jr", u"copy", u"tidy", u"mdb"):
         out[u"caps"] = caps_table(data)
     if s.fit or s.mode == u"fit":
-        out[u"fit"] = fit_table(element, data)
+        out[u"fit"] = fit_table(element, data)   # (lines mode returned above)
     return out
 
 
@@ -3923,6 +4128,12 @@ def draw_table(data, view=None):
     px_per_ft = PREVIEW_WIDTH_PX / (widest or 1.0)
     zoom = px_per_ft / 1152.0                    # 96 px per inch
     line = wpf_brush((150, 165, 190))
+    dark = wpf_brush((0, 0, 0))
+    pale = wpf_brush((225, 230, 238))
+    try:
+        names = line_names()
+    except Exception:
+        names = None
     labels = {"Header": u"HEADER", "Body": u"CIRCUIT TABLE",
               "Summary": u"LOAD SUMMARY", "Footer": u"FOOTER"}
     for name, section_type, section in sections:
@@ -3970,8 +4181,29 @@ def draw_table(data, view=None):
                 fill, ink = drawn_colors(style)
                 cell = Border()
                 cell.Background = wpf_brush(fill)
-                cell.BorderBrush = line
-                cell.BorderThickness = Thickness(0.5)
+                outer_cell = cell
+                if names is None:
+                    cell.BorderBrush = line
+                    cell.BorderThickness = Thickness(0.5)
+                else:
+                    # dark = line in Revit (thick = heavy), pale = missing
+                    widths = {}
+                    for side in LINE_SIDES:
+                        widths[side] = (1.8 if is_heavy(style, side, names)
+                                        else 0.8) \
+                            if has_line(style, side, names) else 0.0
+                    cell.BorderBrush = dark
+                    cell.BorderThickness = Thickness(
+                        widths["Left"], widths["Top"], widths["Right"],
+                        widths["Bottom"])
+                    outer_cell = Border()
+                    outer_cell.BorderBrush = pale
+                    outer_cell.BorderThickness = Thickness(
+                        0 if widths["Left"] else 0.5,
+                        0 if widths["Top"] else 0.5,
+                        0 if widths["Right"] else 0.5,
+                        0 if widths["Bottom"] else 0.5)
+                    outer_cell.Child = cell
                 text = TextBlock()
                 text.Text = shown_text(section, section_type, r, c, view)
                 text.Foreground = wpf_brush(ink)
@@ -3998,11 +4230,11 @@ def draw_table(data, view=None):
                 text.TextTrimming = TextTrimming.CharacterEllipsis
                 text.Margin = Thickness(2, 0, 2, 0)
                 cell.Child = text
-                Grid.SetRow(cell, r - first_r)
-                Grid.SetColumn(cell, c - first_c)
-                Grid.SetRowSpan(cell, max(1, min(bottom, last) - r + 1))
-                Grid.SetColumnSpan(cell, max(1, right - c + 1))
-                grid.Children.Add(cell)
+                Grid.SetRow(outer_cell, r - first_r)
+                Grid.SetColumn(outer_cell, c - first_c)
+                Grid.SetRowSpan(outer_cell, max(1, min(bottom, last) - r + 1))
+                Grid.SetColumnSpan(outer_cell, max(1, right - c + 1))
+                grid.Children.Add(outer_cell)
         panel.Children.Add(grid)
         if extra:
             more = TextBlock()
@@ -4089,6 +4321,10 @@ class CopyFormatWindow(forms.WPFWindow):
             self.els_kind_checks.append((check, kind))
             self.els_kinds_panel.Children.Add(check)
         self.els_bind.IsChecked = bool(cfg.get_option("els_bind", True))
+        self.lines_missing.IsChecked = bool(cfg.get_option("lines_missing",
+                                                           True))
+        self.lines_outline.IsChecked = bool(cfg.get_option("lines_outline",
+                                                           True))
         self.els_link.IsChecked = bool(cfg.get_option("els_link", True))
         self.mark_els()
         params = els_param_names(self.items)
@@ -4145,6 +4381,8 @@ class CopyFormatWindow(forms.WPFWindow):
         s.els_fill = bool(self.els_fill.IsChecked)
         s.els_overwrite = bool(self.els_overwrite.IsChecked)
         s.els_kinds = self.els_kinds()
+        s.lines_missing_only = bool(self.lines_missing.IsChecked)
+        s.lines_outline = bool(self.lines_outline.IsChecked)
         s.els_bind = bool(self.els_bind.IsChecked)
         s.els_link = bool(self.els_link.IsChecked)
         return s
@@ -4192,10 +4430,14 @@ class CopyFormatWindow(forms.WPFWindow):
         self.opt_caps.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
         self.opt_brown.IsEnabled = mode in (u"jr", u"mdb")
         self.opt_fit.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
+        self.opt_caps.IsEnabled = self.opt_caps.IsEnabled and \
+            mode != u"lines"
         for box in (self.opt_also, self.opt_reapply):
             box.IsEnabled = mode != u"els"
         self.els_panel.Visibility = Visibility.Visible if mode == u"els" \
             else Visibility.Collapsed
+        self.lines_panel.Visibility = Visibility.Visible \
+            if mode == u"lines" else Visibility.Collapsed
         self.templates_only.IsEnabled = mode != u"els"
         if mode == u"els":
             for check, item in self.target_checks:
@@ -4284,6 +4526,28 @@ class CopyFormatWindow(forms.WPFWindow):
             self.preview_box.SelectedIndex = 0
         self._ready = True
         self.refresh()
+
+    def lines_find_click(self, sender, args):
+        """Tick every shown template / schedule that has missing lines."""
+        from System.Windows import Visibility
+        names = line_names()
+        found = 0
+        for check, item in self.target_checks:
+            if check.Visibility != Visibility.Visible:
+                continue
+            try:
+                count = missing_lines(item.element.GetTableData(), names)
+            except Exception:
+                count = 0
+            check.IsChecked = count > 0
+            if count:
+                found += 1
+                check.Content = u"{}   - {} missing".format(item.display,
+                                                           count)
+            else:
+                check.Content = item.display
+        self.lines_found.Text = u"  {} with missing lines".format(found)
+        self.targets_changed(None, None)
 
     def els_kind_changed(self, sender, args):
         if not self._ready:
@@ -4442,6 +4706,9 @@ class CopyFormatWindow(forms.WPFWindow):
             cfg.els_spares, cfg.els_spaces = s.els_spares, s.els_spaces
             cfg.els_fill, cfg.els_overwrite = s.els_fill, s.els_overwrite
             cfg.els_kinds = u",".join(s.els_kinds)
+        if s.mode == u"lines":
+            cfg.lines_missing = s.lines_missing_only
+            cfg.lines_outline = s.lines_outline
             cfg.els_bind, cfg.els_link = s.els_bind, s.els_link
         script.save_config()
 
@@ -4453,6 +4720,8 @@ def summary_text(out):
     parts = []
     if out.get(u"look") is not None:
         parts.append(u"{} cells styled".format(out[u"look"]))
+    if out.get(u"lines") is not None:
+        parts.append(u"{} cell lines added".format(out[u"lines"]))
     if out.get(u"brown") is not None:
         parts.append(u"{} input cells brown".format(out[u"brown"]))
     if out.get(u"caps"):
@@ -4549,7 +4818,7 @@ def apply_settings(items, targets, s):
         raise
     titles = {u"mdb": u"MDB layout + JR standard", u"jr": u"JR standard look", u"copy": u"copy the look",
               u"rows": u"copy top rows", u"tidy": u"tidy text",
-              u"fit": u"fit text"}
+              u"fit": u"fit text", u"lines": u"fix lines"}
     output.print_md(u"## Copy Format - {} - {}".format(titles[s.mode],
                                                        VERSION))
     if s.source is not None and s.mode in (u"copy", u"rows"):
