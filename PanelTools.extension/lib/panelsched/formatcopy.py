@@ -61,7 +61,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v39 (lines: Revit style shown)"
+VERSION = u"2026-12-13 v40 (lines: merged cell outline)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2701,10 +2701,15 @@ def outer_sides(section, index, count, area):
 
 
 def edge_cells(area):
-    """(r, c, sides) of every cell along the edges of a merged area."""
+    """(r, c, sides) of every cell along the edges of a merged area. The
+    first (top-left) cell gets all four sides: Revit draws a merged cell's
+    outline from it (the right / bottom line was missing otherwise)."""
     top, left, bottom, right = area
     for r in range(top, bottom + 1):
         for c in range(left, right + 1):
+            if (r, c) == (top, left):
+                yield r, c, list(LINE_SIDES)
+                continue
             sides = []
             if r == top:
                 sides.append(u"Top")
