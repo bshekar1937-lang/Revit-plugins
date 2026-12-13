@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v31 (Fix lines: line style picker)"
+VERSION = u"2026-12-13 v32 (Fix lines: schedules too)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -125,8 +125,9 @@ JR_INPUT_PARAMS = (u"shortcircuit", u"faultduty", u"elcb", u"cabletype",
 JR_INPUT_INFO = (u"location", u"panellocation", u"spdtypeatincomer",
                  u"spdtype", u"faultrating")           # panel info labels
 JR_KEYS = (u"tcl", u"mdl", u"tdl", u"busbar", u"perphase")   # SAME_MEANING
-JR_THIN_LINES = (u"Thin Lines",)                         # inside lines
-JR_HEAVY_LINES = (u"Wide Lines", u"Medium Lines")        # outline, titles
+JR_THIN_LINES = (u"Thin Lines", u"<Thin Lines>")          # inside lines
+JR_HEAVY_LINES = (u"Wide Lines", u"Medium Lines",         # outline, titles
+                  u"<Wide Lines>", u"<Medium Lines>")
 JR_TITLES = ("incoming", "outgoing", "outgoingcircuits", "incomingcircuits",
              "loadsummary", "panelschedule", "distributionboard",
              "maindistributionboard", "loadschedule")
@@ -2347,6 +2348,7 @@ def run_tidy():
 MODE_LINES = u"Fix lines  (add missing cell border lines, thick outline)"
 LINE_SIDES = ("Top", "Bottom", "Left", "Right")
 LINES_AUTO = u"Auto"
+LINES_LOCKED = [0]          # cells Revit does not let the script change
 _PROJECT_LINE = []          # cache: most used border line in all templates
 
 
@@ -2512,6 +2514,8 @@ def lines_table(data, missing_only=True, outline=True,
                 for r, c, sides in edge_cells(area):
                     try:
                         if not section.AllowOverrideCellStyle(r, c):
+                            if (r, c) == (r0, c0):
+                                LINES_LOCKED[0] += 1
                             continue
                     except Exception:
                         pass
@@ -3713,7 +3717,8 @@ MODE_NOTES = {
               u"title cells - with a thick outline round the table. 'Tick "
               u"templates with missing lines' finds them for you. ONLY the "
               u"border lines change - text, font, size, colours, alignment, "
-              u"widths, rows and formulas stay exactly as they are.",
+              u"widths, rows and formulas stay exactly as they are. Tick "
+              u"'Re-apply the template' so placed schedules show them too.",
     u"els": u"DB / LDB / PDB / EDB panels only (by panel name - MDB / SMDB / ESMDB are "
             u"never changed): writes the value into the circuit parameter "
             u"of every circuit, so the whole ELS RATING column shows it. "
@@ -3940,6 +3945,8 @@ CF_XAML = u"""
                     <ComboBox x:Name="lines_heavy_box" Grid.Row="1" Grid.Column="1" Margin="0,4,0,0"
                               SelectionChanged="option_changed"/>
                   </Grid>
+                  <TextBlock Style="{StaticResource Note}" Margin="0,0,0,4"
+                             Text="Placed panel schedules keep their own copy of the template. To see the lines there too, tick 'Re-apply the template to its schedules' below (circuit data stays; cell text typed in a schedule is lost), or tick the schedules themselves in the list (untick 'Templates only')."/>
                   <CheckBox x:Name="lines_missing" Click="option_changed"
                             Content="Only add missing lines (keep the lines that are there)"/>
                   <CheckBox x:Name="lines_outline" Click="option_changed"
@@ -4094,9 +4101,11 @@ def process(element, data, s, prep):
     elif s.mode == u"tidy":
         out[u"look"] = tidy_table(data)
     elif s.mode == u"lines":
+        LINES_LOCKED[0] = 0
         out[u"lines"] = lines_table(data, s.lines_missing_only,
                                     s.lines_outline, s.lines_thin,
                                     s.lines_heavy)
+        out[u"lines locked"] = LINES_LOCKED[0]
         return out
     if s.mode in (u"jr", u"copy", u"tidy", u"mdb"):
         space_table(data)
@@ -4527,7 +4536,7 @@ class CopyFormatWindow(forms.WPFWindow):
         self.opt_caps.IsEnabled = self.opt_caps.IsEnabled and \
             mode != u"lines"
         self.opt_also.IsEnabled = mode != u"els"
-        self.opt_reapply.IsEnabled = mode not in (u"els", u"lines")
+        self.opt_reapply.IsEnabled = mode != u"els"
         self.els_panel.Visibility = Visibility.Visible if mode == u"els" \
             else Visibility.Collapsed
         self.lines_panel.Visibility = Visibility.Visible \
@@ -4817,6 +4826,9 @@ def summary_text(out):
         parts.append(u"{} cells styled".format(out[u"look"]))
     if out.get(u"lines") is not None:
         parts.append(u"{} cell lines added".format(out[u"lines"]))
+        if out.get(u"lines locked"):
+            parts.append(u"{} cells locked by Revit (use Re-apply the "
+                         u"template)".format(out[u"lines locked"]))
     if out.get(u"brown") is not None:
         parts.append(u"{} input cells brown".format(out[u"brown"]))
     if out.get(u"caps"):
@@ -4878,8 +4890,7 @@ def apply_settings(items, targets, s):
     del KEPT[:]
     # new rows / merges only reach a schedule when it is rebuilt from its
     # template - so the MDB layout always re-applies
-    OPTIONS["reapply"] = (s.reapply and s.mode != u"lines") or \
-        s.mode == u"mdb"           # Fix lines: borders only, no rebuild
+    OPTIONS["reapply"] = s.reapply or s.mode == u"mdb"
     if s.mode == u"mdb":
         targets = mdb_targets(items, targets)
     prep = prepare(s)
@@ -4927,6 +4938,12 @@ def apply_settings(items, targets, s):
          for label, out in results],
         columns=[u"Table", u"Changes", u"Kept by Revit"])
     report_saved(regen)
+    if s.mode == u"lines" and regen is None and \
+            any(t.is_template for t in targets):
+        output.print_md(u"**Placed panel schedules are not updated yet** - "
+                        u"they keep their own copy of the template. Run Fix "
+                        u"lines again with **Re-apply the template to its "
+                        u"schedules** ticked to show the lines there too.")
     if problems:
         output.print_md(u"### Not done")
         for line in problems:
