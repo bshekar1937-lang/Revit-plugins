@@ -61,7 +61,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v41 (Shading)"
+VERSION = u"2026-12-13 v42 (Shading: fills only, values checked)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2942,6 +2942,36 @@ def shade_plan(name, section, s):
     return plan
 
 
+def values_snapshot(data, view=None):
+    """Every cell's content - text, parameter, formula / combined parameter
+    and, for a placed schedule, the value shown - to prove Shading changed
+    no value."""
+    out = {}
+    for name, section_type in present_sections(data):
+        section = data.GetSectionData(section_type)
+        for r in rows(section):
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                item = cell_content(section, r, c)
+                shown = u""
+                if view is not None:
+                    try:
+                        shown = view.GetCellText(section_type, r, c) or u""
+                    except Exception:
+                        pass
+                out[(name, r, c)] = (
+                    item["kind"], item["text"],
+                    id_value(item["param"]) if item["param"] else None,
+                    id_value(item["cat"]) if item["cat"] else None, shown)
+    return out
+
+
+def values_changed(before, after):
+    return sum(1 for key, value in before.items()
+               if after.get(key) != value)
+
+
 def set_fill(section, r, c, color):
     """Cell fill only. -> False when Revit locks the cell"""
     try:
@@ -4407,6 +4437,8 @@ CF_XAML = u"""
                             Content="Load summary heading row (LOAD CLASSIFICATION ...)"/>
                   <CheckBox x:Name="shade_white" Click="option_changed"
                             Content="Every other cell white (removes the tan / brown input shading)"/>
+                  <TextBlock Style="{StaticResource Note}" Margin="0,4,0,0"
+                             Text="Only the fill colour changes - no value, text, parameter or formula. Placed schedules: tick 'Also the schedules that use the ticked templates' - they are shaded directly, nothing is rebuilt (Re-apply is off for Shading). The report checks every cell's value before and after."/>
                 </StackPanel>
                 <StackPanel x:Name="lines_panel" Margin="0,0,0,8">
                   <TextBlock Text="Fix lines" FontWeight="SemiBold" Foreground="#1F3864"/>
@@ -5063,7 +5095,7 @@ class CopyFormatWindow(forms.WPFWindow):
         self.opt_caps.IsEnabled = self.opt_caps.IsEnabled and \
             mode not in (u"lines", u"shade")
         self.opt_also.IsEnabled = mode != u"els"
-        self.opt_reapply.IsEnabled = mode != u"els"
+        self.opt_reapply.IsEnabled = mode not in (u"els", u"shade")
         self.els_panel.Visibility = Visibility.Visible if mode == u"els" \
             else Visibility.Collapsed
         self.lines_panel.Visibility = Visibility.Visible \
@@ -5382,6 +5414,11 @@ def summary_text(out):
     parts = []
     if out.get(u"look") is not None:
         parts.append(u"{} cells styled".format(out[u"look"]))
+    if out.get(u"values changed") is not None:
+        parts.append(u"values unchanged (checked)"
+                     if not out[u"values changed"] else
+                     u"WARNING {} values changed".format(
+                         out[u"values changed"]))
     if out.get(u"shade") is not None:
         shade = out[u"shade"]
         parts.append(u"{} cells shaded, {} white{}".format(
@@ -5461,7 +5498,10 @@ def apply_settings(items, targets, s):
     del _GS_IDS[:]
     # new rows / merges only reach a schedule when it is rebuilt from its
     # template - so the MDB layout always re-applies
-    OPTIONS["reapply"] = s.reapply or s.mode == u"mdb"
+    # Shading changes fills only - never rebuild schedules (that would drop
+    # values typed in schedule cells); placed schedules are shaded in place
+    OPTIONS["reapply"] = (s.reapply and s.mode != u"shade") or \
+        s.mode == u"mdb"
     if s.mode == u"mdb":
         targets = mdb_targets(items, targets)
     prep = prepare(s)
@@ -5477,8 +5517,22 @@ def apply_settings(items, targets, s):
                 continue
             try:
                 data = get_table(element)
+                view = None if is_template(element) else element
+                before = values_snapshot(data, view) \
+                    if s.mode == u"shade" else None
                 out = process(element, data, s, prep)
                 built = save_table(label, element, data, problems)
+                if before is not None:
+                    try:
+                        doc.Regenerate()
+                        after = values_snapshot(
+                            element.GetTableData() if view is None
+                            else get_table(element), view)
+                        out[u"values changed"] = values_changed(before,
+                                                                after)
+                    except Exception as error:
+                        problems.append(u"{}: values not checked - {}"
+                                        .format(label, error))
                 if s.mode == u"lines":
                     lines_verify(element, s, out, problems, label)
                 if s.mode == u"mdb" and is_template(element):
