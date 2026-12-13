@@ -2240,6 +2240,10 @@ def apply_style(section, r, c, settings, sides=()):
             prop, option = BORDER_PROPS[side]
             setattr(style, prop, settings["border"])
             setattr(options, option, True)
+        try:
+            options.BorderLineStyle = True     # master switch - sides need it
+        except Exception:
+            pass
     style.SetCellStyleOverrideOptions(options)
     section.SetCellStyle(r, c, style)
     return True

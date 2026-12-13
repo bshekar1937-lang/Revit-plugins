@@ -736,6 +736,10 @@ def paint(section, r, c, fill=None, text=None, bold=None, line=None):
                 setattr(options, "Border{}LineStyle".format(side), True)
             except Exception:
                 pass
+        try:
+            options.BorderLineStyle = True     # master switch - sides need it
+        except Exception:
+            pass
     style.SetCellStyleOverrideOptions(options)
     section.SetCellStyle(r, c, style)
     return True

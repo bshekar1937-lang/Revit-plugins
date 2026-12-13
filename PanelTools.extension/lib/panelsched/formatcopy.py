@@ -61,7 +61,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v35 (Fix lines: styles in report)"
+VERSION = u"2026-12-13 v36 (lines fix: border master override)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -145,6 +145,16 @@ MODE_JR = u"JR standard  (black on white, pale blue headings, amber key " \
           u"totals)"
 MODE_COPY = u"Copy the look of a template or schedule to others  (MDB -> " \
             u"DB / SMDB ...)"
+
+
+def border_override(options):
+    """Turn on Revit's master 'border line style' override of a cell.
+    The four side overrides are ignored without it - lines set then do
+    not show and the cell's old lines disappear."""
+    try:
+        options.BorderLineStyle = True
+    except Exception:
+        pass
 
 
 def bind():
@@ -493,6 +503,21 @@ def copy_style(source_style, section, r, c, groups):
                 setattr(options, flag, on)
             except Exception:
                 pass
+    if u"Borders" in groups:
+        try:
+            master = bool(src_options.BorderLineStyle)
+        except Exception:
+            master = False
+        if master:              # source lines come from the master switch
+            for _, prop in GROUPS[u"Borders"]:
+                try:
+                    setattr(target, prop, getattr(source_style, prop))
+                    setattr(options, prop, True)
+                except Exception:
+                    pass
+        if master or any(getattr(options, flag, False)
+                         for flag, _ in GROUPS[u"Borders"]):
+            border_override(options)
     target.SetCellStyleOverrideOptions(options)
     section.SetCellStyle(r, c, target)
     return True
@@ -745,6 +770,7 @@ def apply_look(section, r, c, look, groups, sizes, lines):
                 setattr(options, "Border{}LineStyle".format(side), True)
             except Exception:
                 pass
+        border_override(options)
     style.SetCellStyleOverrideOptions(options)
     section.SetCellStyle(r, c, style)
     return True
@@ -2405,12 +2431,14 @@ def line_names():
 
 
 def has_line(style, side, names):
-    """The cell side shows a line: its border is set on the cell (override
-    on) with a valid, visible line style. A line style read back without
-    the override is only the default and is NOT drawn by Revit."""
+    """The cell side shows a line: a valid, visible line style (set on the
+    cell or the template's default line). A side override WITHOUT Revit's
+    master border override (written by earlier versions) is not drawn -
+    counted as missing so Fix lines repairs it."""
     try:
         options = style.GetCellStyleOverrideOptions()
-        if not getattr(options, "Border{}LineStyle".format(side)):
+        if getattr(options, "Border{}LineStyle".format(side)) and \
+                not options.BorderLineStyle:
             return False
     except Exception:
         pass
@@ -2600,6 +2628,7 @@ def lines_table(data, missing_only=True, outline=True,
                             pass
                     if not changed:
                         continue
+                    border_override(options)
                     try:
                         style.SetCellStyleOverrideOptions(options)
                         section.SetCellStyle(r, c, style)
