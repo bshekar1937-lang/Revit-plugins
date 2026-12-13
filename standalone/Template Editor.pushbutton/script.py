@@ -2089,16 +2089,15 @@ BORDER_PROPS = {   # side -> (TableCellStyle property, override option)
 
 
 def line_styles():
-    """Line style name -> GraphicsStyle id (the project's Lines
+    """Line style name -> line subcategory id (the project's Lines
     subcategories, the same list as Manage > Additional Settings > Line
-    Styles). Cell borders take GraphicsStyle element ids."""
+    Styles). Panel schedule cell borders are stored by Revit as the
+    subcategory id - a GraphicsStyle id is kept but never drawn."""
     result = {}
     lines = DB.Category.GetCategory(doc, DB.BuiltInCategory.OST_Lines)
     for sub in lines.SubCategories:
         try:
-            style = sub.GetGraphicsStyle(DB.GraphicsStyleType.Projection)
-            if style is not None:
-                result[sub.Name] = style.Id
+            result[sub.Name] = sub.Id
         except Exception:
             pass
     return result

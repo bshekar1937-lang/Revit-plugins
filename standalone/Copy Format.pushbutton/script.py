@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v37 (lines: learn Revit setting + report)"
+VERSION = u"2026-12-13 v38 (lines stored as subcategory ids)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -698,26 +698,52 @@ def jr_look(name, section, r, c, kind, headings, left_cols):
 
 
 def line_styles():
-    """Line style name -> GraphicsStyle id (cell borders take these)."""
+    """Line style name -> line SUBCATEGORY id. Panel schedule cell borders
+    are stored by Revit as the line style's subcategory id (e.g. -2000042
+    for <Thin Lines>) - NOT the GraphicsStyle id the API help mentions;
+    a GraphicsStyle id is kept but never drawn (confirmed with the line
+    report, 2026-12-13)."""
     result = {}
     try:
         lines = DB.Category.GetCategory(doc, DB.BuiltInCategory.OST_Lines)
-        try:
-            style = lines.GetGraphicsStyle(DB.GraphicsStyleType.Projection)
-            if style is not None:
-                result[lines.Name] = style.Id
-        except Exception:
-            pass
+        result[lines.Name] = lines.Id
         for sub in lines.SubCategories:
             try:
-                style = sub.GetGraphicsStyle(DB.GraphicsStyleType.Projection)
-                if style is not None:
-                    result[sub.Name] = style.Id
+                result[sub.Name] = sub.Id
             except Exception:
                 pass
     except Exception:
         pass
     return result
+
+
+_GS_IDS = []                # cache: GraphicsStyle id values (not drawn)
+
+
+def graphics_style_ids():
+    """Id values of the line GraphicsStyles - borders stored with these
+    (by earlier versions of the scripts) are not drawn by Revit."""
+    if not _GS_IDS:
+        values = set()
+        try:
+            lines = DB.Category.GetCategory(doc,
+                                            DB.BuiltInCategory.OST_Lines)
+            for sub in [lines] + list(lines.SubCategories):
+                for gtype in (DB.GraphicsStyleType.Projection,
+                              DB.GraphicsStyleType.Cut):
+                    try:
+                        values.add(id_value(sub.GetGraphicsStyle(gtype).Id))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        _GS_IDS.append(values)
+    return _GS_IDS[0]
+
+
+def md_safe(text):
+    """Text for the output window: <Thin Lines> would vanish as HTML."""
+    return (text or u"").replace(u"<", u"&lt;").replace(u">", u"&gt;")
 
 
 def jr_lines(data):
@@ -2508,6 +2534,8 @@ def learned_line():
             name, kind = describe_line(value, catalog)
             if u"invisible" in norm(name) or u"hidden" in norm(name):
                 continue
+            if kind != u"subcategory":
+                continue            # GraphicsStyle ids are never drawn
             # set by hand in Revit (override on) counts most
             weight = 3 if (flag and master) else (2 if flag else 1)
             k = (value, kind, name, bool(master))
@@ -2518,7 +2546,7 @@ def learned_line():
 
 def same_kind(value, kind, catalog):
     """The id of the same line style in the kind Revit uses."""
-    if kind in (None, u"projection", u"unknown"):
+    if kind in (None, u"unknown"):
         return value
     name, _ = describe_line(value, catalog)
     return catalog.get(name, {}).get(kind, value)
@@ -2536,7 +2564,8 @@ def print_line_report(label, element, catalog=None):
         value, flag, master = key
         name, kind = (u"no line", u"-") if value in (None, -1) \
             else describe_line(value, catalog)
-        rows_out.append([name, kind, value, u"yes" if flag else u"no",
+        rows_out.append([md_safe(name), kind, value,
+                         u"yes" if flag else u"no",
                          {True: u"yes", False: u"no"}.get(master, u"?"), n])
     output.print_md(u"**Line report - {}**".format(label))
     output.print_table(rows_out, columns=[
@@ -2551,7 +2580,7 @@ def print_line_overview(targets):
     output.print_md(u"### Lines used")
     output.print_md(u"Learned from your templates (Revit's own setting): " + (
         u"**{}** stored as {} (id {}, master override {})".format(
-            learned[2], learned[1], learned[0],
+            md_safe(learned[2]), learned[1], learned[0],
             u"on" if learned[3] else u"off") if learned else
         u"**none found** - set the borders of ONE cell by hand in Revit "
         u"(Edit Template > select a cell > Borders > Thin Lines on all "
@@ -2561,7 +2590,7 @@ def print_line_overview(targets):
     names = [n for n in catalog if any(w in norm(n) for w in
                                        (u"thin", u"wide", u"medium"))]
     output.print_table(
-        [[n, catalog[n].get(u"projection"), catalog[n].get(u"cut"),
+        [[md_safe(n), catalog[n].get(u"projection"), catalog[n].get(u"cut"),
           catalog[n].get(u"subcategory")] for n in sorted(names)],
         columns=[u"Line style", u"Projection id", u"Cut id",
                  u"Subcategory id"])
@@ -2586,7 +2615,7 @@ def pick_lines(data, thin_name=LINES_AUTO, heavy_name=LINES_AUTO):
         return found
     learned = learned_line()
     catalog = line_catalog()
-    kind = learned[1] if learned else None
+    kind = learned[1] if learned else u"subcategory"
 
     def as_revit(element_id):
         """Same line style, stored the way Revit stores it here."""
@@ -2602,7 +2631,7 @@ def pick_lines(data, thin_name=LINES_AUTO, heavy_name=LINES_AUTO):
         return thin, heavy
     thin = as_revit(by_name(thin_name)) or as_revit(guess(
         JR_THIN_LINES, (u"thin",))) or \
-        common_line(data) or project_common_line() or \
+        as_revit(common_line(data)) or as_revit(project_common_line()) or \
         lower.get(u"lines") or next((v for k, v in sorted(lower.items())
                                      if u"invisible" not in k and
                                      u"hidden" not in k), None)
@@ -2645,6 +2674,8 @@ def has_line(style, side, names):
     if line is None or line == DB.ElementId.InvalidElementId or \
             id_value(line) == -1:
         return False
+    if id_value(line) in graphics_style_ids():
+        return False                # stored the wrong way - not drawn
     return u"invisible" not in norm(names.get(id_value(line), u""))
 
 
@@ -5190,6 +5221,7 @@ def apply_settings(items, targets, s):
     -> number of tables changed"""
     del KEPT[:]
     del _LEARNED[:]
+    del _GS_IDS[:]
     # new rows / merges only reach a schedule when it is rebuilt from its
     # template - so the MDB layout always re-applies
     OPTIONS["reapply"] = s.reapply or s.mode == u"mdb"
@@ -5236,7 +5268,7 @@ def apply_settings(items, targets, s):
         output.print_md(u"Source: **{}**".format(s.source.display))
     kept = dict((label, lost) for label, _, lost in KEPT)
     output.print_table(
-        [[label, summary_text(out),
+        [[label, md_safe(summary_text(out)),
           u"yes" if not kept.get(label) else
           u"NO - {} cells".format(kept[label])]
          for label, out in results],
