@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v38 (lines stored as subcategory ids)"
+VERSION = u"2026-12-13 v39 (lines: Revit style shown)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -4258,6 +4258,7 @@ CF_XAML = u"""
                     <ComboBox x:Name="lines_heavy_box" Grid.Row="1" Grid.Column="1" Margin="0,4,0,0"
                               SelectionChanged="option_changed"/>
                   </Grid>
+                  <TextBlock x:Name="lines_learned" Style="{StaticResource Note}" Margin="0,0,0,4"/>
                   <TextBlock Style="{StaticResource Note}" Margin="0,0,0,4"
                              Text="Placed panel schedules keep their own copy of the template. To see the lines there too, tick 'Re-apply the template to its schedules' below (circuit data stays; cell text typed in a schedule is lost), or tick the schedules themselves in the list (untick 'Templates only')."/>
                   <CheckBox x:Name="lines_missing" Click="option_changed"
@@ -4738,6 +4739,17 @@ class CopyFormatWindow(forms.WPFWindow):
                                                            True))
         self.lines_outline.IsChecked = bool(cfg.get_option("lines_outline",
                                                            True))
+        try:
+            learned = learned_line()
+        except Exception:
+            learned = None
+        self.lines_learned.Text = (
+            u"Revit's own lines in this project use '{}' - Auto uses it. "
+            u"Pick another style only if you know it shows in panel "
+            u"schedules.".format(learned[2]) if learned else
+            u"No line drawn by Revit found in this project's templates - "
+            u"set one cell's Borders by hand in Edit Template so Auto can "
+            u"copy it.")
         choices = [LINES_AUTO] + line_style_names()
         for box, key in ((self.lines_thin_box, "lines_thin"),
                          (self.lines_heavy_box, "lines_heavy")):
