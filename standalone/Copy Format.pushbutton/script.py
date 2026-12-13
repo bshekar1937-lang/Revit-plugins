@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v29 (Fix lines)"
+VERSION = u"2026-12-13 v30 (Fix lines: borders only)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -2426,7 +2426,9 @@ def missing_lines(data, names=None):
 
 
 def lines_table(data, missing_only=True, outline=True):
-    """Add the border lines. -> number of cell sides set"""
+    """Add the border lines. -> number of cell sides set
+    Only the Border*LineStyle values and their override flags are written;
+    every other setting of the cell is read and saved back unchanged."""
     thin, heavy = jr_lines(data)
     if thin is None:
         raise Exception(u"no line style found for cell borders")
@@ -3644,8 +3646,9 @@ MODE_NOTES = {
             u"else slightly smaller text or a taller row.",
     u"lines": u"Every cell gets its border lines - also blank, merged and "
               u"title cells - with a thick outline round the table. 'Tick "
-              u"templates with missing lines' finds them for you. Text, "
-              u"colours and formulas are not changed.",
+              u"templates with missing lines' finds them for you. ONLY the "
+              u"border lines change - text, font, size, colours, alignment, "
+              u"widths, rows and formulas stay exactly as they are.",
     u"els": u"DB / LDB / PDB / EDB panels only (by panel name - MDB / SMDB / ESMDB are "
             u"never changed): writes the value into the circuit parameter "
             u"of every circuit, so the whole ELS RATING column shows it. "
@@ -4432,8 +4435,8 @@ class CopyFormatWindow(forms.WPFWindow):
         self.opt_fit.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
         self.opt_caps.IsEnabled = self.opt_caps.IsEnabled and \
             mode != u"lines"
-        for box in (self.opt_also, self.opt_reapply):
-            box.IsEnabled = mode != u"els"
+        self.opt_also.IsEnabled = mode != u"els"
+        self.opt_reapply.IsEnabled = mode not in (u"els", u"lines")
         self.els_panel.Visibility = Visibility.Visible if mode == u"els" \
             else Visibility.Collapsed
         self.lines_panel.Visibility = Visibility.Visible \
@@ -4783,7 +4786,8 @@ def apply_settings(items, targets, s):
     del KEPT[:]
     # new rows / merges only reach a schedule when it is rebuilt from its
     # template - so the MDB layout always re-applies
-    OPTIONS["reapply"] = s.reapply or s.mode == u"mdb"
+    OPTIONS["reapply"] = (s.reapply and s.mode != u"lines") or \
+        s.mode == u"mdb"           # Fix lines: borders only, no rebuild
     if s.mode == u"mdb":
         targets = mdb_targets(items, targets)
     prep = prepare(s)
