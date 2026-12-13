@@ -3016,6 +3016,163 @@ def link_category_tag(link, category, tag_map):
     return None
 
 
+def why_not_visible(view, link, category):
+    """Why does none of the link's equipment of a category show in the view
+    (By host view: THIS view's settings decide)? -> list of findings.
+    The category switched off in the view is fixed on the spot."""
+    found = []
+    label = category.label
+    built_in = category.element_bic
+    category_id = DB.ElementId(built_in)
+    link_doc = link.link_doc
+    try:
+        elements = list(DB.FilteredElementCollector(link_doc)
+                        .OfCategory(built_in)
+                        .WhereElementIsNotElementType())
+    except Exception:
+        elements = []
+
+    # 1. closed worksets in the link -> elements not loaded at all
+    closed = []
+    try:
+        if link_doc.IsWorkshared:
+            for workset in DB.FilteredWorksetCollector(link_doc) \
+                    .OfKind(DB.WorksetKind.UserWorkset):
+                if not workset.IsOpen:
+                    closed.append(workset.Name)
+    except Exception:
+        pass
+    if not elements:
+        found.append("the link has NO {} loaded{}".format(
+            label, " - closed worksets in the link: " + ", ".join(closed) +
+            " (Manage Links > Reload From / Manage Worksets: open them)"
+            if closed else ""))
+        return found
+    if closed:
+        found.append("closed worksets in the link (some equipment may be "
+                     "missing): " + ", ".join(closed[:6]))
+
+    # 2. category off in the view / its template -> turned on now
+    holders = [view]
+    template = doc.GetElement(view.ViewTemplateId)
+    if template is not None:
+        holders.append(template)
+    for holder in holders:
+        try:
+            if holder.GetCategoryHidden(category_id):
+                holder.SetCategoryHidden(category_id, False)
+                found.append("{} was OFF in {} '{}' - turned on".format(
+                    label, "template" if holder.IsTemplate else "view",
+                    element_name(holder)))
+        except Exception:
+            pass
+
+    # 3. view filters switched off that catch the linked equipment
+    #    (with By host view this view's filters also act on the link)
+    for holder in holders:
+        try:
+            filter_ids = list(holder.GetFilters())
+        except Exception:
+            continue
+        for filter_id in filter_ids:
+            try:
+                if holder.GetFilterVisibility(filter_id):
+                    continue
+                parameter_filter = doc.GetElement(filter_id)
+                categories = set(element_id_value(i) for i in
+                                 parameter_filter.GetCategories())
+                if element_id_value(category_id) not in categories:
+                    continue
+                element_filter = parameter_filter.GetElementFilter()
+                if element_filter is None:
+                    caught = len(elements)
+                else:
+                    caught = DB.FilteredElementCollector(link_doc) \
+                        .OfCategory(built_in).WhereElementIsNotElementType() \
+                        .WherePasses(element_filter).GetElementCount()
+            except Exception:
+                continue
+            if caught:
+                found.append("view filter '{}' (visibility OFF in {} '{}') "
+                             "hides {} of the link's {} - tick it on, or "
+                             "change its rules so it only catches this "
+                             "model's elements".format(
+                                 parameter_filter.Name,
+                                 "template" if holder.IsTemplate else "view",
+                                 element_name(holder), caught, label))
+
+    # 4. the level / view range
+    level = view.GenLevel
+    if level is not None:
+        z0 = link.transform.Origin.Z
+        tolerance = mm_to_internal(300)
+        on_level = 0
+        for element in elements:
+            level_id = getattr(element, "LevelId", None)
+            if level_id is None or \
+                    level_id == DB.ElementId.InvalidElementId:
+                parameter = element.get_Parameter(
+                    DB.BuiltInParameter.FAMILY_LEVEL_PARAM)
+                level_id = parameter.AsElementId() if parameter else None
+            linked_level = link_doc.GetElement(level_id) \
+                if level_id is not None else None
+            if linked_level is not None and abs(
+                    linked_level.Elevation + z0 - level.Elevation) < tolerance:
+                on_level += 1
+        if on_level == 0:
+            found.append("the link has no {} on a level at this view's "
+                         "elevation ({}) - wrong level, or the link is not "
+                         "placed at the right height".format(
+                             label, level.Name))
+        else:
+            try:
+                view_range = view.GetViewRange()
+                top = doc.GetElement(view_range.GetLevelId(
+                    DB.PlanViewPlane.TopClipPlane))
+                depth = doc.GetElement(view_range.GetLevelId(
+                    DB.PlanViewPlane.ViewDepthPlane))
+                z_top = top.Elevation + view_range.GetOffset(
+                    DB.PlanViewPlane.TopClipPlane) if top else None
+                z_low = depth.Elevation + view_range.GetOffset(
+                    DB.PlanViewPlane.ViewDepthPlane) if depth else None
+                inside = 0
+                for element in elements:
+                    box = element.get_BoundingBox(None)
+                    if box is None:
+                        continue
+                    lo = link.transform.OfPoint(box.Min).Z
+                    hi = link.transform.OfPoint(box.Max).Z
+                    if (z_top is None or lo <= z_top) and \
+                            (z_low is None or hi >= z_low):
+                        inside += 1
+                if inside == 0:
+                    found.append("{} {} on this level but all outside the "
+                                 "view range (Top / View Depth)".format(
+                                     on_level, label))
+            except Exception:
+                pass
+
+    # 5. phase
+    try:
+        phase = doc.GetElement(view.get_Parameter(
+            DB.BuiltInParameter.VIEW_PHASE).AsElementId())
+        linked_phases = set()
+        for element in elements:
+            created = link_doc.GetElement(element.CreatedPhaseId)
+            if created is not None:
+                linked_phases.add(created.Name)
+        if phase is not None and linked_phases and \
+                phase.Name not in linked_phases:
+            found.append("phase: view is '{}', the link's {} are in {} - "
+                         "check the link's Phase Mapping (Manage Links / "
+                         "link type properties)".format(
+                             phase.Name, label,
+                             ", ".join(sorted(linked_phases))))
+    except Exception:
+        pass
+    return found
+
+
 def tag_view(view, values, report, tag_map):
     """Inside an open transaction (links already regenerated)."""
     if values["clear_tags"]:
@@ -3183,12 +3340,18 @@ def tag_view(view, values, report, tag_map):
         if not visible:
             wanted = [c.label for c, _ in values["categories"]
                       if c.label in link.tag_categories]
+            if wanted:
+                causes = []
+                for category, _ in values["categories"]:
+                    if category.label in link.tag_categories:
+                        causes.extend(why_not_visible(view, link, category))
+                note = "NOT VISIBLE in the view - " + (
+                    " | ".join(causes) if causes else
+                    "no cause found (check V/G > Revit Links for this link)")
+            else:
+                note = "no equipment category ticked for this link"
             report.append((view.Name, link.name, ", ".join(wanted) or "-",
-                           0, 0, 0,
-                           "none of this link's equipment is visible in the "
-                           "view (link hidden, category off, or plan "
-                           "range / phase)" if wanted else
-                           "no equipment category ticked for this link"))
+                           0, 0, 0, note))
         for label in sorted(stats):
             copied, centre, had, failed, note = stats[label]
             notes = []
