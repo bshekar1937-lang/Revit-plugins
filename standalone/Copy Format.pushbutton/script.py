@@ -69,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v30 (Fix lines: borders only)"
+VERSION = u"2026-12-13 v31 (Fix lines: line style picker)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -676,6 +676,12 @@ def line_styles():
     result = {}
     try:
         lines = DB.Category.GetCategory(doc, DB.BuiltInCategory.OST_Lines)
+        try:
+            style = lines.GetGraphicsStyle(DB.GraphicsStyleType.Projection)
+            if style is not None:
+                result[lines.Name] = style.Id
+        except Exception:
+            pass
         for sub in lines.SubCategories:
             try:
                 style = sub.GetGraphicsStyle(DB.GraphicsStyleType.Projection)
@@ -2340,6 +2346,62 @@ def run_tidy():
 # =============================================================================
 MODE_LINES = u"Fix lines  (add missing cell border lines, thick outline)"
 LINE_SIDES = ("Top", "Bottom", "Left", "Right")
+LINES_AUTO = u"Auto"
+_PROJECT_LINE = []          # cache: most used border line in all templates
+
+
+def project_common_line():
+    """Most used cell border line style of all templates / schedules."""
+    if _PROJECT_LINE:
+        return _PROJECT_LINE[0]
+    counts, looks = {}, {}
+    views = list(DB.FilteredElementCollector(doc).OfClass(
+        PanelScheduleTemplate)) + list(DB.FilteredElementCollector(doc)
+                                       .OfClass(PanelScheduleView))
+    for view in views:
+        try:
+            line = common_line(view.GetTableData())
+        except Exception:
+            line = None
+        if line is not None:
+            counts[id_value(line)] = counts.get(id_value(line), 0) + 1
+            looks[id_value(line)] = line
+    _PROJECT_LINE.append(looks[max(counts, key=counts.get)]
+                         if counts else None)
+    return _PROJECT_LINE[0]
+
+
+def pick_lines(data, thin_name=LINES_AUTO, heavy_name=LINES_AUTO):
+    """(thin, heavy) line style ids: the chosen names, else Thin / Wide
+    Lines by name, else any style called thin / wide / medium, else the
+    line this table or the project already uses, else the plain Lines."""
+    styles = line_styles()
+    lower = dict((norm(k), v) for k, v in styles.items())
+
+    def by_name(name):
+        return styles.get(name) if name and name != LINES_AUTO else None
+
+    def guess(names, words):
+        found = next((styles[n] for n in names if n in styles), None)
+        if found is None:
+            found = next((v for k, v in sorted(lower.items())
+                          if any(w in k for w in words) and
+                          u"invisible" not in k), None)
+        return found
+    thin = by_name(thin_name) or guess(JR_THIN_LINES, (u"thin",)) or \
+        common_line(data) or project_common_line() or \
+        lower.get(u"lines") or next((v for k, v in sorted(lower.items())
+                                     if u"invisible" not in k and
+                                     u"hidden" not in k), None)
+    heavy = by_name(heavy_name) or guess(JR_HEAVY_LINES,
+                                         (u"wide", u"medium", u"thick")) \
+        or thin
+    return thin, heavy
+
+
+def line_style_names():
+    return sorted(k for k in line_styles()
+                  if u"invisible" not in norm(k))
 
 
 def line_names():
@@ -2425,13 +2487,16 @@ def missing_lines(data, names=None):
     return count
 
 
-def lines_table(data, missing_only=True, outline=True):
+def lines_table(data, missing_only=True, outline=True,
+                thin_name=LINES_AUTO, heavy_name=LINES_AUTO):
     """Add the border lines. -> number of cell sides set
     Only the Border*LineStyle values and their override flags are written;
     every other setting of the cell is read and saved back unchanged."""
-    thin, heavy = jr_lines(data)
+    thin, heavy = pick_lines(data, thin_name, heavy_name)
     if thin is None:
-        raise Exception(u"no line style found for cell borders")
+        raise Exception(u"no line style found for cell borders - pick one "
+                        u"under 'Inside lines' (styles in this project: {})"
+                        .format(u", ".join(line_style_names()) or u"none"))
     names = line_names()
     present = present_sections(data)
     done = 0
@@ -3860,6 +3925,21 @@ CF_XAML = u"""
               <StackPanel Margin="12,8">
                 <StackPanel x:Name="lines_panel" Margin="0,0,0,8">
                   <TextBlock Text="Fix lines" FontWeight="SemiBold" Foreground="#1F3864"/>
+                  <Grid Margin="0,4,0,4">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="120"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="Inside lines:" VerticalAlignment="Center"/>
+                    <ComboBox x:Name="lines_thin_box" Grid.Column="1" SelectionChanged="option_changed"/>
+                    <TextBlock Grid.Row="1" Text="Outline:" VerticalAlignment="Center" Margin="0,4,0,0"/>
+                    <ComboBox x:Name="lines_heavy_box" Grid.Row="1" Grid.Column="1" Margin="0,4,0,0"
+                              SelectionChanged="option_changed"/>
+                  </Grid>
                   <CheckBox x:Name="lines_missing" Click="option_changed"
                             Content="Only add missing lines (keep the lines that are there)"/>
                   <CheckBox x:Name="lines_outline" Click="option_changed"
@@ -3970,6 +4050,8 @@ class Settings(object):
         self.els_kinds = list(ELS_KINDS)
         self.lines_missing_only = True
         self.lines_outline = True
+        self.lines_thin = LINES_AUTO
+        self.lines_heavy = LINES_AUTO
         self.els_bind = True
         self.els_link = True
 
@@ -4013,7 +4095,8 @@ def process(element, data, s, prep):
         out[u"look"] = tidy_table(data)
     elif s.mode == u"lines":
         out[u"lines"] = lines_table(data, s.lines_missing_only,
-                                    s.lines_outline)
+                                    s.lines_outline, s.lines_thin,
+                                    s.lines_heavy)
         return out
     if s.mode in (u"jr", u"copy", u"tidy", u"mdb"):
         space_table(data)
@@ -4328,6 +4411,12 @@ class CopyFormatWindow(forms.WPFWindow):
                                                            True))
         self.lines_outline.IsChecked = bool(cfg.get_option("lines_outline",
                                                            True))
+        choices = [LINES_AUTO] + line_style_names()
+        for box, key in ((self.lines_thin_box, "lines_thin"),
+                         (self.lines_heavy_box, "lines_heavy")):
+            box.ItemsSource = choices
+            last = cfg.get_option(key, LINES_AUTO)
+            box.SelectedIndex = choices.index(last) if last in choices else 0
         self.els_link.IsChecked = bool(cfg.get_option("els_link", True))
         self.mark_els()
         params = els_param_names(self.items)
@@ -4386,6 +4475,8 @@ class CopyFormatWindow(forms.WPFWindow):
         s.els_kinds = self.els_kinds()
         s.lines_missing_only = bool(self.lines_missing.IsChecked)
         s.lines_outline = bool(self.lines_outline.IsChecked)
+        s.lines_thin = self.lines_thin_box.SelectedItem or LINES_AUTO
+        s.lines_heavy = self.lines_heavy_box.SelectedItem or LINES_AUTO
         s.els_bind = bool(self.els_bind.IsChecked)
         s.els_link = bool(self.els_link.IsChecked)
         return s
@@ -4712,6 +4803,7 @@ class CopyFormatWindow(forms.WPFWindow):
         if s.mode == u"lines":
             cfg.lines_missing = s.lines_missing_only
             cfg.lines_outline = s.lines_outline
+            cfg.lines_thin, cfg.lines_heavy = s.lines_thin, s.lines_heavy
             cfg.els_bind, cfg.els_link = s.els_bind, s.els_link
         script.save_config()
 
