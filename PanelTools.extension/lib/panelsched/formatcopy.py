@@ -44,6 +44,9 @@
 #   lines                             thick black outline, thin inside
 #   Arial 7 pt (title rows 16 pt bold, 14 mm high, pale blue)
 # Colours and font are set in JR_* below.
+# UNITS sets the number format of the load cells per board type (e.g. kW /
+# kVA for MDB / SMDB, W / VA for DB / LDB) - project units stay. See
+# MODE_UNITS below.
 # ELS RATING (DB / LDB / PDB / EDB only) writes one value, e.g. 30 mA, into the ELS
 # Rating parameter of every circuit (and spare) of the ticked DB / LDB / PDB / EDB panel
 # schedules - so the whole ELS RATING column shows it. See MODE_ELS below.
@@ -61,7 +64,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v44 (Shading: spare rows)"
+VERSION = u"2026-12-13 v45 (Units: kW / W per board type)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -3074,6 +3077,486 @@ def run_shade_menu():
 
 
 # =============================================================================
+# Units - number format of the load cells per board type
+# -----------------------------------------------------------------------------
+# Project units stay as they are (e.g. kW). Each ticked template / schedule
+# gets its own number format on its load cells - "Format Unit" with "Use
+# project settings" unticked, done for you:
+#   MDB / SMDB boards           e.g. kW / kVA, 2 decimals
+#   DB / LDB / PDB / EDB boards e.g. W / VA, no decimals
+# Board type: from the template / panel name (MDB, SMDB, DB, LDB ...), else
+# from the panels whose schedules use the template, else the template type
+# (switchboard = MDB / SMDB, branch panel = DB). Shown in [ ] in the list.
+# Load cells: parameters with power (W / kW) or apparent load (VA / kVA)
+# values - True Load, Apparent Load, phase loads, TCL / TDL, your own kVA
+# parameters ... Text, parameters, lines, colours and the values themselves
+# stay; only how the number is shown changes (36 W <-> 0.036 kW).
+# Combined-parameter cells always use the project units (Revit has no
+# format for them) - the report lists them.
+# =============================================================================
+MODE_UNITS = u"Units  (kW / kVA for MDB / SMDB, W / VA for DB / LDB - " \
+             u"number format only)"
+UNIT_CHOICES = [  # key, label, (k prefix, decimals)
+    (u"leave", u"Leave as is", None),
+    (u"project", u"Project units (as Manage > Project Units)", None),
+    (u"kw2", u"kW / kVA - 2 decimals  (12.35)", (True, 0.01)),
+    (u"kw3", u"kW / kVA - 3 decimals  (0.036)", (True, 0.001)),
+    (u"kw1", u"kW / kVA - 1 decimal  (12.3)", (True, 0.1)),
+    (u"w0", u"W / VA - no decimals  (36)", (False, 1.0)),
+]
+UNIT_SYMBOLS = [(u"keep", u"As now"),
+                (u"hide", u"None - the heading says kW / kVA"),
+                (u"show", u"Show  (12.35 kW)")]
+UNIT_DEFAULTS = {u"big": u"kw2", u"small": u"w0", u"other": u"leave"}
+UNIT_KIND_TAGS = {u"big": u"MDB / SMDB", u"small": u"DB / LDB / PDB"}
+UNIT_SPECS = {u"power": (u"ElectricalPower", u"Wattage"),
+              u"apparent": (u"ApparentPower",)}
+UNIT_IDS = {u"power": (u"Watts", u"Kilowatts", u"Megawatts"),
+            u"apparent": (u"VoltAmperes", u"KilovoltAmperes",
+                          u"MegavoltAmperes")}
+UNIT_SYMBOL_TEXT = {(u"power", True): u"kW", (u"power", False): u"W",
+                    (u"apparent", True): u"kVA", (u"apparent", False): u"VA"}
+UNIT_BUILTINS = {   # when Revit does not tell a cell's data type
+    u"power": (u"RBS_ELEC_TRUE_LOAD", u"RBS_ELEC_TRUE_LOAD_PHASEA",
+               u"RBS_ELEC_TRUE_LOAD_PHASEB", u"RBS_ELEC_TRUE_LOAD_PHASEC"),
+    u"apparent": (u"RBS_ELEC_APPARENT_LOAD", u"RBS_ELEC_APPARENT_LOAD_PHASEA",
+                  u"RBS_ELEC_APPARENT_LOAD_PHASEB",
+                  u"RBS_ELEC_APPARENT_LOAD_PHASEC",
+                  u"RBS_ELEC_PANEL_TOTALLOAD_PARAM",
+                  u"RBS_ELEC_PANEL_TOTALESTLOAD_PARAM",
+                  u"RBS_ELEC_PANEL_BRANCH_CIRCUIT_APPARENT_LOAD_PHASEA",
+                  u"RBS_ELEC_PANEL_BRANCH_CIRCUIT_APPARENT_LOAD_PHASEB",
+                  u"RBS_ELEC_PANEL_BRANCH_CIRCUIT_APPARENT_LOAD_PHASEC")}
+UNIT_BIG_RE = re.compile(r"(^|[^A-Z])[A-Z]{0,2}M(DB|SB|CC)")
+_UNIT_KINDS = {}            # cache: element id -> (kind, how)
+_TEMPLATE_USERS = {}        # cache: template id -> [schedule views]
+
+
+def unit_choice(key):
+    for choice in UNIT_CHOICES:
+        if choice[0] == key:
+            return choice
+    return UNIT_CHOICES[0]
+
+
+def type_key(type_id):
+    """ForgeTypeId -> 'autodesk.spec.aec.electrical:apparentpower' (no
+    version), '' when empty."""
+    try:
+        text = type_id.TypeId or u""
+    except Exception:
+        return u""
+    return re.sub(r"-[0-9.]+$", u"", text).lower()
+
+
+def _keys(names, holder):
+    out = set()
+    for name in names:
+        value = getattr(holder, name, None)
+        if value is not None:
+            out.add(type_key(value))
+    out.discard(u"")
+    return out
+
+
+def family_of(type_id, table, holder):
+    key = type_key(type_id) if type_id is not None else u""
+    if not key:
+        return None
+    for family, names in table.items():
+        if key in _keys(names, holder):
+            return family
+    return None
+
+
+def builtin_family(param_value):
+    for family, names in UNIT_BUILTINS.items():
+        for name in names:
+            bip = getattr(DB.BuiltInParameter, name, None)
+            if bip is None:
+                continue
+            try:
+                number = int(bip)
+            except Exception:
+                try:
+                    number = int(bip.value__)
+                except Exception:
+                    continue
+            if number == param_value:
+                return family
+    return None
+
+
+def unit_family(section, r, c):
+    """'power' (W / kW), 'apparent' (VA / kVA), 'combined' (a combined
+    parameter - always project units) or None for any other cell."""
+    kind = cell_type(section, r, c)
+    if kind == u"CombinedParameter":
+        return u"combined"
+    if kind not in (u"Parameter", u"Inherited"):
+        return None
+    try:
+        family = family_of(section.GetCellSpec(r, c), UNIT_SPECS,
+                           DB.SpecTypeId)
+        if family:
+            return family
+    except Exception:
+        pass
+    pid = param_key(section, r, c)
+    if pid is None:
+        return None
+    try:
+        definition = doc.GetElement(section.GetCellParamId(r, c))
+        family = family_of(definition.GetDefinition().GetDataType(),
+                           UNIT_SPECS, DB.SpecTypeId)
+        if family:
+            return family
+    except Exception:
+        pass
+    family = builtin_family(pid)
+    if family:
+        return family
+    try:
+        options = section.GetCellFormatOptions(r, c, doc)
+        if not options.UseDefault:
+            return family_of(options.GetUnitTypeId(), UNIT_IDS,
+                             DB.UnitTypeId)
+    except Exception:
+        pass
+    return None
+
+
+def unit_spec(family):
+    return getattr(DB.SpecTypeId, UNIT_SPECS[family][0])
+
+
+def unit_id(family, kilo):
+    return getattr(DB.UnitTypeId, UNIT_IDS[family][1 if kilo else 0])
+
+
+def shows_symbol(options, family):
+    """Does the cell show a unit symbol now (its own or the project's)?"""
+    try:
+        if options.UseDefault:
+            options = doc.GetUnits().GetFormatOptions(unit_spec(family))
+        symbol = options.GetSymbolTypeId()
+        return symbol is not None and not symbol.Empty()
+    except Exception:
+        return False
+
+
+def pick_symbol(options, wanted):
+    """The symbol whose label is wanted ('kW'), else the first one."""
+    first = None
+    try:
+        symbols = list(options.GetValidSymbols())
+    except Exception:
+        return None
+    for symbol in symbols:
+        try:
+            if symbol is None or symbol.Empty():
+                continue
+        except Exception:
+            continue
+        try:
+            label = DB.LabelUtils.GetLabelForSymbol(symbol)
+        except Exception:
+            label = u""
+        if norm(label) == norm(wanted):
+            return symbol
+        if first is None:
+            first = symbol
+    return first
+
+
+def unit_matches(options, family, key):
+    """Is the cell already shown as the choice asks?"""
+    choice = unit_choice(key)
+    try:
+        if key == u"project":
+            return bool(options.UseDefault)
+        if options.UseDefault or choice[2] is None:
+            return False
+        kilo, accuracy = choice[2]
+        return type_key(options.GetUnitTypeId()) == \
+            type_key(unit_id(family, kilo)) and \
+            abs(options.Accuracy - accuracy) < 1e-9
+    except Exception:
+        return False
+
+
+def set_unit(section, r, c, family, key, symbol_mode):
+    """-> 'changed', 'same' or 'locked'"""
+    try:
+        if not section.IsCellFormattable(r, c):
+            return u"locked"
+    except Exception:
+        pass
+    options = section.GetCellFormatOptions(r, c, doc)
+    had_symbol = shows_symbol(options, family)
+    if key == u"project":
+        if options.UseDefault:
+            return u"same"
+        options = DB.FormatOptions()
+        options.UseDefault = True
+        section.SetCellFormatOptions(r, c, options)
+        return u"changed"
+    kilo, accuracy = unit_choice(key)[2]
+    show = had_symbol if symbol_mode == u"keep" else symbol_mode == u"show"
+    if unit_matches(options, family, key) and show == had_symbol:
+        return u"same"
+    options.UseDefault = False
+    options.SetUnitTypeId(unit_id(family, kilo))
+    try:
+        options.Accuracy = accuracy
+    except Exception:
+        pass
+    symbol = pick_symbol(options, UNIT_SYMBOL_TEXT[(family, kilo)]) \
+        if show else None
+    try:
+        options.SetSymbolTypeId(symbol if symbol is not None
+                                else DB.ForgeTypeId())
+    except Exception:
+        pass
+    section.SetCellFormatOptions(r, c, options)
+    return u"changed"
+
+
+def load_cells(data):
+    """(section, r, c, family) of every load cell in the table"""
+    out = []
+    for name, section_type in present_sections(data):
+        section = data.GetSectionData(section_type)
+        for r in rows(section):
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                family = unit_family(section, r, c)
+                if family:
+                    out.append((section, r, c, family))
+    return out
+
+
+def units_table(data, s, kind):
+    """-> {'kind', 'choice', 'changed', 'same', 'locked', 'failed',
+    'combined'}"""
+    key = units_key(s, kind)
+    counts = {u"kind": kind, u"choice": key, u"changed": 0, u"same": 0,
+              u"locked": 0, u"failed": 0, u"combined": 0}
+    if key == u"leave":
+        return counts
+    for section, r, c, family in load_cells(data):
+        if family == u"combined":
+            counts[u"combined"] += 1
+            continue
+        try:
+            result = set_unit(section, r, c, family, key, s.units_symbol)
+        except Exception:
+            result = u"failed"
+        counts[result] += 1
+    return counts
+
+
+def units_check(data, key):
+    """-> (cells shown as asked, load cells) - read back after saving"""
+    ok = total = 0
+    for section, r, c, family in load_cells(data):
+        if family == u"combined":
+            continue
+        total += 1
+        try:
+            if unit_matches(section.GetCellFormatOptions(r, c, doc),
+                            family, key):
+                ok += 1
+        except Exception:
+            pass
+    return ok, total
+
+
+def units_key(s, kind):
+    if kind == u"big":
+        return s.units_big
+    if kind == u"small":
+        return s.units_small
+    return s.units_other
+
+
+def board_size(name):
+    """'big' (MDB / SMDB / ESMDB / MSB / MCC ...), 'small' (DB / LDB / PDB /
+    EDB ...) or None, from a template / panel / schedule name."""
+    if not isinstance(name, basestring_types) or not name:
+        return None
+    upper = name.upper()
+    if UNIT_BIG_RE.search(upper) or u"SWITCHBOARD" in upper or \
+            u"MAIN DISTRIBUTION" in upper or u"SUBMAIN" in upper or \
+            u"SUB MAIN" in upper or u"SUB-MAIN" in upper:
+        return u"big"
+    if els_kind(name):
+        return u"small"
+    if re.search(r"(^|[^A-Z])(LIGHTING|BRANCH)", upper):
+        return u"small"
+    return None
+
+
+def schedule_size(view):
+    names = [els_panel_name(els_panel(view)), element_name(view)]
+    for name in names:
+        kind = board_size(name)
+        if kind:
+            return kind
+    return None
+
+
+def template_users(template):
+    """Placed schedules made from the template."""
+    if not _TEMPLATE_USERS:
+        _TEMPLATE_USERS[None] = []
+        for view in DB.FilteredElementCollector(doc).OfClass(
+                PanelScheduleView):
+            try:
+                if view.IsPanelScheduleTemplate():
+                    continue
+                key = id_value(view.GetTemplate())
+            except Exception:
+                continue
+            _TEMPLATE_USERS.setdefault(key, []).append(view)
+    return _TEMPLATE_USERS.get(id_value(template.Id), [])
+
+
+def _units_kind(element):
+    """-> (kind 'big' / 'small' / None, how 'name' / 'schedules' / 'mixed' /
+    'type' / '')"""
+    if not is_template(element):
+        kind = schedule_size(element)
+        if not kind:
+            try:
+                kind = board_size(element_name(
+                    doc.GetElement(element.GetTemplate())))
+            except Exception:
+                kind = None
+        return kind, u"name" if kind else u""
+    kind = board_size(element_name(element))
+    if kind:
+        return kind, u"name"
+    votes = {}
+    for view in template_users(element):
+        size = schedule_size(view)
+        if size:
+            votes[size] = votes.get(size, 0) + 1
+    if votes:
+        return max(votes, key=votes.get), \
+            u"mixed" if len(votes) > 1 else u"schedules"
+    try:
+        kind = u"{}".format(element.GetPanelScheduleType())
+    except Exception:
+        kind = u""
+    if u"Switchboard" in kind:
+        return u"big", u"type"
+    if u"Branch" in kind:
+        return u"small", u"type"
+    return None, u""
+
+
+def units_kind(element):
+    key = id_value(element.Id)
+    if key not in _UNIT_KINDS:
+        try:
+            _UNIT_KINDS[key] = _units_kind(element)
+        except Exception:
+            _UNIT_KINDS[key] = (None, u"")
+    return _UNIT_KINDS[key]
+
+
+def units_tag(element):
+    kind, how = units_kind(element)
+    tag = UNIT_KIND_TAGS.get(kind, u"board type unknown")
+    if how == u"type":
+        tag += u" - by template type"
+    elif how == u"mixed":
+        tag += u" - used by MDB and DB boards"
+    return tag
+
+
+def units_reset():
+    _UNIT_KINDS.clear()
+    _TEMPLATE_USERS.clear()
+
+
+def units_summary(out):
+    units = out[u"units"]
+    choice = unit_choice(units[u"choice"])
+    kind = UNIT_KIND_TAGS.get(units[u"kind"], u"board type unknown")
+    if units[u"choice"] == u"leave":
+        return u"units: {} - left as is".format(kind)
+    text = u"units: {} -> {}; {} load cells set{}{}".format(
+        kind, choice[1].split(u"  (")[0], units[u"changed"],
+        u", {} already so".format(units[u"same"]) if units[u"same"] else u"",
+        u", {} locked by Revit".format(units[u"locked"])
+        if units[u"locked"] else u"")
+    if units.get(u"failed"):
+        text += u", {} not possible (other data type)".format(
+            units[u"failed"])
+    if units[u"combined"]:
+        text += u", {} combined-parameter cells keep the project units" \
+            .format(units[u"combined"])
+    after = out.get(u"units after")
+    if after is not None:
+        text += u"; {} of {} shown as asked after saving".format(*after)
+    return text
+
+
+def units_verify(element, out, problems, label):
+    """Read the saved table back: are the load cells formatted as asked?"""
+    units = out.get(u"units") or {}
+    if units.get(u"choice", u"leave") == u"leave":
+        return
+    try:
+        doc.Regenerate()
+    except Exception:
+        pass
+    try:
+        data = element.GetTableData() if is_template(element) \
+            else get_table(element)
+        out[u"units after"] = units_check(data, units[u"choice"])
+    except Exception as error:
+        problems.append(u"{}: units not checked - {}".format(label, error))
+        return
+    ok, total = out[u"units after"]
+    if ok < total and not is_template(element):
+        problems.append(u"{}: {} of {} load cells did not take the format in "
+                        u"the placed schedule - run Units on its template "
+                        u"with 'Re-apply the template' ticked".format(
+                            label, total - ok, total))
+
+
+def run_units_menu():
+    """Step-by-step Units (when the window cannot open)."""
+    units_reset()
+    items = all_items()
+    labels = [(u"{}   [{}]".format(i.display, units_tag(i.element)), i)
+              for i in items if i.is_template]
+    chosen = forms.SelectFromList.show(
+        [l for l, _ in labels], multiselect=True, button_name=u"Next",
+        title=u"Templates - number format of load cells")
+    if not chosen:
+        return
+    s = Settings()
+    s.mode = u"units"
+    s.also = True
+    names = [c[1] for c in UNIT_CHOICES]
+    for attr, title in ((u"units_big", u"MDB / SMDB boards"),
+                        (u"units_small", u"DB / LDB / PDB / EDB boards")):
+        picked = forms.SelectFromList.show(
+            names, multiselect=False, button_name=u"Next", title=title)
+        if not picked:
+            return
+        setattr(s, attr, next(c[0] for c in UNIT_CHOICES if c[1] == picked))
+    done = apply_settings(items, [i for l, i in labels if l in chosen], s)
+    forms.alert(u"{} table(s) done. One undo step (Ctrl+Z). Project units "
+                u"are not changed.".format(done), title=TITLE)
+
+
+# =============================================================================
 # ELS rating - one value (e.g. 30 mA) on every circuit of DB / LDB / PDB / EDB panels
 # -----------------------------------------------------------------------------
 # A panel schedule column such as ELS RATING shows an instance parameter of
@@ -3799,7 +4282,7 @@ def run():
 def run_menu():
     mode = forms.CommandSwitchWindow.show(
         [MODE_MDB, MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT,
-         MODE_LINES, MODE_SHADE, MODE_ELS],
+         MODE_LINES, MODE_SHADE, MODE_UNITS, MODE_ELS],
         message=u"Copy Format - " + VERSION)
     if mode == MODE_MDB:
         run_jr(layout=True)
@@ -3817,6 +4300,8 @@ def run_menu():
         run_lines_menu()
     elif mode == MODE_SHADE:
         run_shade_menu()
+    elif mode == MODE_UNITS:
+        run_units_menu()
     elif mode == MODE_ELS:
         run_els_menu()
 
@@ -4213,7 +4698,7 @@ PREVIEW_WIDTH_PX = 860.0      # widest section is drawn this wide
 MODES = [  # key, radio button name
     (u"mdb", u"mode_mdb"), (u"jr", u"mode_jr"), (u"copy", u"mode_copy"), (u"rows", u"mode_rows"),
     (u"tidy", u"mode_tidy"), (u"fit", u"mode_fit"), (u"lines", u"mode_lines"),
-    (u"shade", u"mode_shade"),
+    (u"shade", u"mode_shade"), (u"units", u"mode_units"),
     (u"els", u"mode_els")]
 MODE_NOTES = {
     u"mdb": u"MDB layout as the approved image: adds the title rows "
@@ -4245,6 +4730,11 @@ MODE_NOTES = {
               u"(TCL / DF / MDL / ODF / TDL + note row); every other cell "
               u"white - the tan input shading goes too. ONLY the fill "
               u"changes: text, lines and formulas stay.",
+    u"units": u"Number format of the load cells (True Load, Apparent Load, "
+               u"phase loads, TCL / TDL ...) per board type - e.g. kW / kVA "
+               u"for MDB / SMDB, W / VA for DB / LDB. Project units stay "
+               u"kW. ONLY the number format changes: values, parameters, "
+               u"text, lines and colours stay.",
     u"els": u"DB / LDB / PDB / EDB panels only (by panel name - MDB / SMDB / ESMDB are "
             u"never changed): writes the value into the circuit parameter "
             u"of every circuit, so the whole ELS RATING column shows it. "
@@ -4395,6 +4885,8 @@ CF_XAML = u"""
                              Content="Fix lines (add missing border lines, thick outline)"/>
                 <RadioButton x:Name="mode_shade" GroupName="mode" Checked="mode_changed"
                              Content="Shading (header + totals block one colour, rest white)"/>
+                <RadioButton x:Name="mode_units" GroupName="mode" Checked="mode_changed"
+                             Content="Units (kW / kVA for MDB / SMDB, W / VA for DB / LDB)"/>
                 <RadioButton x:Name="mode_els" GroupName="mode" Checked="mode_changed"
                              Content="ELS rating for DB / LDB / PDB / EDB circuits (e.g. 30 mA every row)"/>
                 <TextBlock x:Name="mode_note" Style="{StaticResource Note}" Margin="0,6,0,0"/>
@@ -4456,6 +4948,36 @@ CF_XAML = u"""
                 <TextBlock Text="Options" Style="{StaticResource HeadText}"/>
               </StackPanel></Border>
               <StackPanel Margin="12,8">
+                <StackPanel x:Name="units_panel" Margin="0,0,0,8">
+                  <TextBlock Text="Units - number format of load cells" FontWeight="SemiBold" Foreground="#1F3864"/>
+                  <Grid Margin="0,4,0,4">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="150"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="MDB / SMDB boards:" VerticalAlignment="Center"/>
+                    <ComboBox x:Name="units_big_box" Grid.Column="1" SelectionChanged="option_changed"/>
+                    <TextBlock Grid.Row="1" Text="DB / LDB / PDB / EDB:" VerticalAlignment="Center" Margin="0,4,0,0"/>
+                    <ComboBox x:Name="units_small_box" Grid.Row="1" Grid.Column="1" Margin="0,4,0,0"
+                              SelectionChanged="option_changed"/>
+                    <TextBlock Grid.Row="2" Text="Board type unknown:" VerticalAlignment="Center" Margin="0,4,0,0"/>
+                    <ComboBox x:Name="units_other_box" Grid.Row="2" Grid.Column="1" Margin="0,4,0,0"
+                              SelectionChanged="option_changed"/>
+                    <TextBlock Grid.Row="3" Text="Unit symbol:" VerticalAlignment="Center" Margin="0,4,0,0"/>
+                    <ComboBox x:Name="units_symbol_box" Grid.Row="3" Grid.Column="1" Margin="0,4,0,0"
+                              SelectionChanged="option_changed"/>
+                  </Grid>
+                  <TextBlock Style="{StaticResource Note}" Margin="0,2,0,0"
+                             Text="Board type from the template name (MDB, SMDB, DB, LDB ...), else from the panels whose schedules use it, else the template type - shown in [ ] in the list. Project units are not changed."/>
+                  <TextBlock Style="{StaticResource Note}" Margin="0,4,0,0"
+                             Text="Only the number format of power (W / kW) and apparent load (VA / kVA) cells changes - values, parameters, text, lines and colours stay. Combined-parameter cells always use the project units (listed in the report). Placed schedules: tick 'Also the schedules that use the ticked templates' (changed in place); if the report says a schedule did not take it, run again with 'Re-apply the template'."/>
+                </StackPanel>
                 <StackPanel x:Name="shade_panel" Margin="0,0,0,8">
                   <TextBlock Text="Shading" FontWeight="SemiBold" Foreground="#1F3864"/>
                   <DockPanel Margin="0,4,0,4">
@@ -4632,6 +5154,10 @@ class Settings(object):
         self.shade_spares = False
         self.shade_spaces = False
         self.shade_spare_color = SPARE_DEFAULT
+        self.units_big = UNIT_DEFAULTS[u"big"]
+        self.units_small = UNIT_DEFAULTS[u"small"]
+        self.units_other = UNIT_DEFAULTS[u"other"]
+        self.units_symbol = u"keep"
         self.els_bind = True
         self.els_link = True
 
@@ -4675,6 +5201,9 @@ def process(element, data, s, prep):
         out[u"look"] = tidy_table(data)
     elif s.mode == u"shade":
         out[u"shade"] = shade_table(data, s)
+        return out
+    elif s.mode == u"units":
+        out[u"units"] = units_table(data, s, units_kind(element)[0])
         return out
     elif s.mode == u"lines":
         LINES_LOCKED[0] = 0
@@ -4994,6 +5523,7 @@ class CopyFormatWindow(forms.WPFWindow):
             self.els_kind_checks.append((check, kind))
             self.els_kinds_panel.Children.Add(check)
         self.els_bind.IsChecked = bool(cfg.get_option("els_bind", True))
+        units_reset()
         self.lines_missing.IsChecked = bool(cfg.get_option("lines_missing",
                                                            True))
         self.lines_outline.IsChecked = bool(cfg.get_option("lines_outline",
@@ -5022,6 +5552,21 @@ class CopyFormatWindow(forms.WPFWindow):
                                                           False))
         self.shade_spaces.IsChecked = bool(cfg.get_option("shade_spaces",
                                                           False))
+        for box, key, default in (
+                (self.units_big_box, "units_big", UNIT_DEFAULTS[u"big"]),
+                (self.units_small_box, "units_small", UNIT_DEFAULTS[u"small"]),
+                (self.units_other_box, "units_other",
+                 UNIT_DEFAULTS[u"other"])):
+            keys = [c[0] for c in UNIT_CHOICES]
+            box.ItemsSource = [c[1] for c in UNIT_CHOICES]
+            last = cfg.get_option(key, default)
+            box.SelectedIndex = keys.index(last) if last in keys else \
+                keys.index(default)
+        symbol_keys = [k for k, _ in UNIT_SYMBOLS]
+        self.units_symbol_box.ItemsSource = [l for _, l in UNIT_SYMBOLS]
+        last = cfg.get_option("units_symbol", u"keep")
+        self.units_symbol_box.SelectedIndex = symbol_keys.index(last) \
+            if last in symbol_keys else 0
         self.shade_spare_box.ItemsSource = SPARE_PRESETS
         self.shade_spare_box.Text = cfg.get_option("shade_spare_color",
                                                    SPARE_DEFAULT)
@@ -5098,6 +5643,15 @@ class CopyFormatWindow(forms.WPFWindow):
         s.shade_spares = bool(self.shade_spares.IsChecked)
         s.shade_spaces = bool(self.shade_spaces.IsChecked)
         s.shade_spare_color = (self.shade_spare_box.Text or u"").strip()
+        for attr, box in ((u"units_big", self.units_big_box),
+                          (u"units_small", self.units_small_box),
+                          (u"units_other", self.units_other_box)):
+            index = box.SelectedIndex
+            setattr(s, attr, UNIT_CHOICES[index][0]
+                    if 0 <= index < len(UNIT_CHOICES) else u"leave")
+        index = self.units_symbol_box.SelectedIndex
+        s.units_symbol = UNIT_SYMBOLS[index][0] \
+            if 0 <= index < len(UNIT_SYMBOLS) else u"keep"
         s.lines_thin = self.lines_thin_box.SelectedItem or LINES_AUTO
         s.lines_heavy = self.lines_heavy_box.SelectedItem or LINES_AUTO
         s.els_bind = bool(self.els_bind.IsChecked)
@@ -5117,9 +5671,29 @@ class CopyFormatWindow(forms.WPFWindow):
                 check.Content = item.display + (
                     u"   [{}]".format(item.els) if item.els else u"")
 
+    def mark_units(self, on):
+        """Board type in [ ] after each item while Units is chosen."""
+        for check, item in self.target_checks:
+            if on:
+                try:
+                    tag = units_tag(item.element)
+                except Exception:
+                    tag = u"board type unknown"
+                check.Content = u"{}   [{}]".format(item.display, tag)
+            elif item.is_template:
+                check.Content = item.display
+            else:
+                check.Content = item.display + (
+                    u"   [{}]".format(item.els)
+                    if getattr(item, "els", None) else u"")
+
     def problem(self, s):
         if s.mode == u"els":
             return els_problem(s)
+        if s.mode == u"units":
+            if s.units_big == s.units_small == s.units_other == u"leave":
+                return u"Pick a number format for at least one board type."
+            return None
         if s.mode == u"shade":
             if not parse_hex(s.shade_color):
                 return u"Type a fill colour like #D9D9D9."
@@ -5167,6 +5741,9 @@ class CopyFormatWindow(forms.WPFWindow):
             if mode == u"lines" else Visibility.Collapsed
         self.shade_panel.Visibility = Visibility.Visible \
             if mode == u"shade" else Visibility.Collapsed
+        self.units_panel.Visibility = Visibility.Visible \
+            if mode == u"units" else Visibility.Collapsed
+        self.mark_units(mode == u"units")
         self.templates_only.IsEnabled = mode != u"els"
         if mode == u"els":
             for check, item in self.target_checks:
@@ -5387,9 +5964,14 @@ class CopyFormatWindow(forms.WPFWindow):
         try:
             # Shading of a placed schedule works on its live table (spares
             # are found through the view)
-            data = get_table(element) if s.mode == u"shade" and \
-                not is_template(element) else element.GetTableData()
+            data = get_table(element) if s.mode in (u"shade", u"units") \
+                and not is_template(element) else element.GetTableData()
             out = process(element, data, s, prepare(s))
+            if s.mode == u"units" and not is_template(element):
+                try:
+                    doc.Regenerate()
+                except Exception:
+                    pass
             self.preview_host.Content = draw_table(
                 data, None if is_template(element) else element)
         finally:
@@ -5472,6 +6054,9 @@ class CopyFormatWindow(forms.WPFWindow):
             cfg.shade_spares, cfg.shade_spaces = s.shade_spares, \
                 s.shade_spaces
             cfg.shade_spare_color = s.shade_spare_color
+        if s.mode == u"units":
+            cfg.units_big, cfg.units_small = s.units_big, s.units_small
+            cfg.units_other, cfg.units_symbol = s.units_other, s.units_symbol
         if s.mode == u"lines":
             cfg.lines_missing = s.lines_missing_only
             cfg.lines_outline = s.lines_outline
@@ -5492,6 +6077,13 @@ def summary_text(out):
                      if not out[u"values changed"] else
                      u"WARNING {} values changed".format(
                          out[u"values changed"]))
+    if out.get(u"content changed") is not None:
+        parts.append(u"cell contents unchanged (checked)"
+                     if not out[u"content changed"] else
+                     u"WARNING {} cell contents changed".format(
+                         out[u"content changed"]))
+    if out.get(u"units") is not None:
+        parts.append(units_summary(out))
     if out.get(u"shade") is not None:
         shade = out[u"shade"]
         parts.append(u"{} cells shaded, {} white{}{}".format(
@@ -5571,6 +6163,7 @@ def apply_settings(items, targets, s):
     del KEPT[:]
     del _LEARNED[:]
     del _GS_IDS[:]
+    units_reset()
     # new rows / merges only reach a schedule when it is rebuilt from its
     # template - so the MDB layout always re-applies
     # Shading changes fills only - never rebuild schedules (that would drop
@@ -5593,8 +6186,12 @@ def apply_settings(items, targets, s):
             try:
                 data = get_table(element)
                 view = None if is_template(element) else element
-                before = values_snapshot(data, view) \
-                    if s.mode == u"shade" else None
+                # Shading: contents + shown values; Units: contents only
+                # (the shown number changes format on purpose: 36 W ->
+                # 0.036 kW)
+                shown = view if s.mode == u"shade" else None
+                before = values_snapshot(data, shown) \
+                    if s.mode in (u"shade", u"units") else None
                 out = process(element, data, s, prep)
                 built = save_table(label, element, data, problems)
                 if before is not None:
@@ -5602,12 +6199,15 @@ def apply_settings(items, targets, s):
                         doc.Regenerate()
                         after = values_snapshot(
                             element.GetTableData() if view is None
-                            else get_table(element), view)
-                        out[u"values changed"] = values_changed(before,
-                                                                after)
+                            else get_table(element), shown)
+                        out[u"values changed" if s.mode == u"shade" else
+                            u"content changed"] = values_changed(before,
+                                                                 after)
                     except Exception as error:
                         problems.append(u"{}: values not checked - {}"
                                         .format(label, error))
+                if s.mode == u"units":
+                    units_verify(element, out, problems, label)
                 if s.mode == u"lines":
                     lines_verify(element, s, out, problems, label)
                 if s.mode == u"mdb" and is_template(element):
@@ -5628,7 +6228,7 @@ def apply_settings(items, targets, s):
     titles = {u"mdb": u"MDB layout + JR standard", u"jr": u"JR standard look", u"copy": u"copy the look",
               u"rows": u"copy top rows", u"tidy": u"tidy text",
               u"fit": u"fit text", u"lines": u"fix lines",
-              u"shade": u"shading"}
+              u"shade": u"shading", u"units": u"units (number format)"}
     output.print_md(u"## Copy Format - {} - {}".format(titles[s.mode],
                                                        VERSION))
     if s.source is not None and s.mode in (u"copy", u"rows"):
@@ -5641,6 +6241,13 @@ def apply_settings(items, targets, s):
          for label, out in results],
         columns=[u"Table", u"Changes", u"Kept by Revit"])
     report_saved(regen)
+    if s.mode == u"units":
+        output.print_md(
+            u"Project units were not changed. Board type comes from the "
+            u"template / panel name - check the [ ] tag in the list if a "
+            u"board got the wrong format. Combined-parameter cells "
+            u"always show the project units: Revit has no number format "
+            u"for them - put the parameter in its own cell to format it.")
     if s.mode == u"lines":
         try:
             print_line_overview(targets)
