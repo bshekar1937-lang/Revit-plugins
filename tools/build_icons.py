@@ -196,7 +196,26 @@ def icon_cable_data(d, t):
                   fill=color)
 
 
+def icon_schematics(d, t):
+    # single-line diagram: busbar, three feeders with breaker and load box
+    for x in (18, 48, 78):
+        line(d, [(x, 70), (x, 64)], t["ink"], 3)
+        d.arc([px(x - 6), px(52), px(x + 6), px(64)], 270, 90,
+              fill=t["ink"], width=px(3))
+        line(d, [(x, 52), (x, 33)], t["ink"], 3)
+        box(d, x - 10, 10, x + 10, 33, fill=t["paper"], outline=t["ink"],
+            w=2.5)
+        d.line([px(x - 8), px(12), px(x + 8), px(31)], fill=t["ink"],
+               width=px(2))
+        d.line([px(x - 8), px(31), px(x + 8), px(12)], fill=t["ink"],
+               width=px(2))
+    line(d, [(6, 72), (90, 72)], BLUE, 7)
+    box(d, 8, 80, 52, 93, fill=t["paper"], outline=t["ink"], w=2.5)
+    line(d, [(13, 86.5), (44, 86.5)], GREEN, 3)
+
+
 ICONS = {
+    "Schematics": icon_schematics,
     "Cable Data": icon_cable_data,
     "Column Parameters": icon_column_params,
     "Copy Format": icon_copy_format,

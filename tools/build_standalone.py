@@ -62,6 +62,12 @@ SIMPLE = [
      "parameters of the circuits with that Load Name. Excel does not need "
      "to be installed. One undo step.",
      "formatcopy", "run_cable_import()"),
+    ("Schematics", "Schematics",
+     "Select boards (panels or their panel schedules) and run: the summary "
+     "sheet (summary-schematics-<date>.xlsx - feeder, pole, A, cable, ECC, "
+     "TCL, MDL, fed from, fault duty, busbar ...) and a single-line "
+     "schematic DXF per board for AutoCAD. Nothing in the model is changed.",
+     "schematic", "run()"),
     ("Batch Export", "Batch\\nExport",
      "JR Tools - one window: models (ACC or files), links, sheet sets, "
      "PDF / DWG / print, file names from parameters, live preview.",
