@@ -49,6 +49,12 @@ SIMPLE = [
      "Make DB / SMDB panel schedules look like your MDB one: fonts, text "
      "colours, fills, alignment, borders - contents and formulas unchanged.",
      "formatcopy", "run()"),
+    ("Column Parameters", "Column\\nParameters",
+     "Shared parameters like JAC_EL_LS_CableType for the BREAKER RATING, "
+     "NO OF RUNS, NO OF CORES, PHASE CABLE SIZE and ECC CABLE SIZE "
+     "columns, linked in the templates - values kept. FAULT DUTY / ELCB "
+     "are not touched.",
+     "formatcopy", "run_params_only()"),
     ("Batch Export", "Batch\\nExport",
      "JR Tools - one window: models (ACC or files), links, sheet sets, "
      "PDF / DWG / print, file names from parameters, live preview.",

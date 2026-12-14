@@ -164,7 +164,19 @@ def icon_copy_format(d, t):
     line(d, [(24, 66), (24, 84)], t["ink"], 5)
 
 
+def icon_column_params(d, t):
+    # schedule with three highlighted (linked) columns and a "+" tag
+    sheet(d, t, 6, 12, 82, 84, cols=5, rows=4)
+    for col in (1, 3, 4):
+        x0 = 6 + 76 / 5.0 * col
+        box(d, x0 + 2, 27, x0 + 76 / 5.0 - 2, 82, fill=GREEN)
+    box(d, 62, 58, 92, 88, fill=AMBER, outline=t["ink"], w=2.5, r=15)
+    line(d, [(77, 65), (77, 81)], t["ink"], 4)
+    line(d, [(69, 73), (85, 73)], t["ink"], 4)
+
+
 ICONS = {
+    "Column Parameters": icon_column_params,
     "Copy Format": icon_copy_format,
     "Panel Tools": icon_panel_tools,
     "Template Editor": icon_template_editor,

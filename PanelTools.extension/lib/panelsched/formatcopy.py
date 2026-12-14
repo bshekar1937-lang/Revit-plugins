@@ -68,7 +68,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v48 (Column parameters: + ECC cable size)"
+VERSION = u"2026-12-14 v49 (Column parameters: the five columns only)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -3569,10 +3569,10 @@ def run_units_menu():
 # the body cells of the template columns whose heading contains the words
 # (e.g. BREAKER RATING -> JAC_EL_LS_BreakerRating, NO OF RUNS ->
 # JAC_EL_LS_NoOfRuns, NO OF CORES -> JAC_EL_LS_NoOfCores, PHASE CABLE SIZE
-# -> JAC_EL_LS_PhaseCableSize, ECC SIZE -> JAC_EL_LS_ECCCableSize). A column
-# matches when its heading has every word (ECC SIZE finds "ECC CABLE SIZE
-# (mm2)" and "ECC SIZE"). Columns not listed (e.g. FAULT DUTY, ELCB REQ.)
-# are not touched.
+# -> JAC_EL_LS_PhaseCableSize, ECC CABLE SIZE -> JAC_EL_LS_ECCCableSize).
+# A column matches when its heading has every word. Columns not listed
+# (FAULT DUTY, ELCB REQ. and all others) are not touched.
+# The Column Parameters button (run_params_only) does exactly these five.
 #   1. what each matching column SHOWS now in every placed schedule is noted
 #      per circuit (e.g. 65kA)
 #   2. the parameter is created (in the shared parameter file group of the
@@ -3589,13 +3589,13 @@ MODE_PARAMS = u"Column parameters  (shared parameters like " \
               u"JAC_EL_LS_CableType for breaker rating, runs, cores, cable " \
               u"size ... columns)"
 PARAMS_MODEL = u"JAC_EL_LS_CableType"
-PARAMS_ROWS = 8
+PARAMS_ROWS = 5
 PARAMS_DEFAULTS = [(u"BREAKER RATING", u"JAC_EL_LS_BreakerRating"),
                    (u"NO OF RUNS", u"JAC_EL_LS_NoOfRuns"),
                    (u"NO OF CORES", u"JAC_EL_LS_NoOfCores"),
                    (u"PHASE CABLE SIZE", u"JAC_EL_LS_PhaseCableSize"),
-                   (u"ECC SIZE", u"JAC_EL_LS_ECCCableSize")]
-PARAMS_CONFIG = "params_columns_v48"   # saved column list (v48 defaults)
+                   (u"ECC CABLE SIZE", u"JAC_EL_LS_ECCCableSize")]
+PARAMS_CONFIG = "params_columns_v49"   # saved column list (v49 defaults)
 PARAMS_BAD_CHARS = u"\\:{}[]|;<>?`~"
 
 
@@ -4112,6 +4112,74 @@ def apply_params(items, targets, s):
     output.print_md(u"One undo step (Ctrl+Z) for the project. New "
                     u"definitions stay in the shared parameter file.")
     return changed
+
+
+def run_params_only():
+    """Column Parameters button: the five schedule columns only - BREAKER
+    RATING, NO OF RUNS, NO OF CORES, PHASE CABLE SIZE, ECC CABLE SIZE - as
+    shared parameters like JAC_EL_LS_CableType. FAULT DUTY, ELCB and every
+    other column are not touched."""
+    title = u"Column Parameters"
+    bind()
+    s = Settings()
+    s.mode = u"params"
+    s.params_model = PARAMS_MODEL
+    s.params_specs = list(PARAMS_DEFAULTS)
+    s.params_copy = s.params_reapply = True
+    trouble = params_problem(s)
+    if trouble:
+        forms.alert(trouble, title=title)
+        return
+    units_reset()
+    specs = params_specs(s)
+    items = all_items()
+    found_rows = []
+    for item in items:
+        if not item.is_template:
+            continue
+        try:
+            data = item.element.GetTableData()
+            found = [w for w, _ in specs if params_columns(data, w)]
+        except Exception:
+            found = []
+        if found:
+            found_rows.append((item, found))
+    if not found_rows:
+        forms.alert(u"No panel schedule template has these columns:\n" +
+                    u", ".join(w for w, _ in specs), title=title)
+        return
+    labels = [u"{}   - {} of {} columns".format(item.display, len(found),
+                                                len(specs))
+              for item, found in found_rows]
+    chosen = forms.SelectFromList.show(
+        labels, multiselect=True, button_name=u"Next",
+        title=u"Templates with BREAKER RATING / RUNS / CORES / CABLE SIZE "
+              u"columns")
+    if not chosen:
+        return
+    targets = [item for (item, _), label in zip(found_rows, labels)
+               if label in chosen]
+    message = (
+        u"Shared parameters with the same settings as {}:\n\n{}\n\n"
+        u"for {} template(s).\n\nWhat these columns show now is copied "
+        u"into the new parameters first (empty ones only), then the "
+        u"templates are re-applied to their schedules - text typed by hand "
+        u"into schedule cells is lost. FAULT DUTY, ELCB and all other "
+        u"columns are not touched.\n\nContinue?").format(
+            PARAMS_MODEL, u"\n".join(u"   {}  ->  {}".format(w, n)
+                                     for w, n in specs), len(targets))
+    if not forms.alert(message, title=title, yes=True, no=True):
+        return
+    try:
+        done = apply_params(items, targets, s)
+    except Exception as error:
+        output.print_md(u"### Column Parameters stopped with an error")
+        output.print_code(traceback.format_exc())
+        forms.alert(u"Stopped with an error - nothing was changed:\n\n{}"
+                    .format(error), title=title)
+        return
+    forms.alert(u"{} template(s) changed. Details in the output window. "
+                u"One undo step (Ctrl+Z).".format(done), title=title)
 
 
 def run_params_menu():
@@ -5567,9 +5635,6 @@ CF_XAML = u"""
                       <RowDefinition Height="Auto"/>
                       <RowDefinition Height="Auto"/>
                       <RowDefinition Height="Auto"/>
-                      <RowDefinition Height="Auto"/>
-                      <RowDefinition Height="Auto"/>
-                      <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <TextBlock Text="Column heading contains" FontWeight="SemiBold"/>
                     <TextBlock Grid.Column="1" Text="New shared parameter" FontWeight="SemiBold"/>
@@ -5583,12 +5648,6 @@ CF_XAML = u"""
                     <TextBox x:Name="params_name_4" Grid.Row="4" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
                     <TextBox x:Name="params_words_5" Grid.Row="5" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
                     <TextBox x:Name="params_name_5" Grid.Row="5" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
-                    <TextBox x:Name="params_words_6" Grid.Row="6" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
-                    <TextBox x:Name="params_name_6" Grid.Row="6" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
-                    <TextBox x:Name="params_words_7" Grid.Row="7" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
-                    <TextBox x:Name="params_name_7" Grid.Row="7" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
-                    <TextBox x:Name="params_words_8" Grid.Row="8" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
-                    <TextBox x:Name="params_name_8" Grid.Row="8" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
                   </Grid>
                   <CheckBox x:Name="params_copy" Click="option_changed" Margin="0,6,0,3"
                             Content="Copy what the columns show now into the new parameters (empty ones only) - no value is lost"/>
