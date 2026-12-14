@@ -68,7 +68,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v50 (Column parameters: circuits + equipment, heading search)"
+VERSION = u"2026-12-14 v51 (Cable Data: Excel feeder table -> circuit parameters)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -4333,6 +4333,519 @@ def run_params_menu():
                         s)
     forms.alert(u"{} template(s) changed. Details in the output window."
                 .format(done), title=TITLE)
+
+
+# =============================================================================
+# Cable data from Excel - the Cable sheet into the circuit parameters
+# -----------------------------------------------------------------------------
+# Reads a workbook (.xlsx / .xlsm, or .csv) with a CIRCUIT/FEEDER NO. column
+# and cable columns, finds every Revit circuit whose Load Name is that
+# feeder (BB-C1-05, MCC-C1-B01-02 ...) and writes the values into the
+# circuit parameters that the panel schedule columns show:
+#     PHASE CABLE SIZE  -> JAC_EL_LS_PhaseCableSize
+#     ECC CABLE SIZE    -> JAC_EL_LS_ECCCableSize
+#     CABLE TYPE        -> JAC_EL_LS_CableType
+#     NO OF RUNS        -> JAC_EL_LS_NoOfRuns
+#     NO OF CORES       -> JAC_EL_LS_NoOfCores    (when the sheet has it)
+#     BREAKER RATING    -> JAC_EL_LS_BreakerRating
+# Excel headings are matched by their words (case, spaces, (mm2) ignored);
+# load names ignoring case, spaces and dashes. Empty Excel cells never clear
+# a Revit value. Missing parameters can be added (same settings as
+# JAC_EL_LS_CableType, Electrical Circuits + Equipment). Read with plain zip
+# + XML - Excel itself is not needed. One undo step.
+# =============================================================================
+CABLE_COLUMNS = [(u"PHASE CABLE SIZE", u"JAC_EL_LS_PhaseCableSize"),
+                 (u"ECC CABLE SIZE", u"JAC_EL_LS_ECCCableSize"),
+                 (u"CABLE TYPE", u"JAC_EL_LS_CableType"),
+                 (u"NO OF RUNS", u"JAC_EL_LS_NoOfRuns"),
+                 (u"NO OF CORES", u"JAC_EL_LS_NoOfCores"),
+                 (u"BREAKER RATING", u"JAC_EL_LS_BreakerRating")]
+CABLE_KEYS = ((u"circuit", u"feeder"), (u"feeder", u"no"),
+              (u"circuit", u"no"), (u"load", u"name"))
+CABLE_SKIP_NAMES = (u"SPARE", u"SPACE", u"")
+CABLE_TITLE = u"Cable Data from Excel"
+_XL_CELL = re.compile(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', re.S)
+_XL_ATTR = re.compile(r'([\w:]+)="([^"]*)"')
+_XL_TEXT = re.compile(r'<t\b[^>]*>(.*?)</t>', re.S)
+
+
+def _xl_chr(code):
+    try:
+        return unichr(code)          # IronPython 2.7
+    except NameError:
+        return chr(code)
+
+
+def _xl_unescape(text):
+    text = re.sub(u"&#x([0-9a-fA-F]+);",
+                  lambda m: _xl_chr(int(m.group(1), 16)), text)
+    text = re.sub(u"&#([0-9]+);", lambda m: _xl_chr(int(m.group(1))), text)
+    return (text.replace(u"&lt;", u"<").replace(u"&gt;", u">")
+            .replace(u"&quot;", u'"').replace(u"&apos;", u"'")
+            .replace(u"&amp;", u"&"))
+
+
+def _xl_col(letters):
+    index = 0
+    for ch in letters.upper():
+        index = index * 26 + (ord(ch) - 64)
+    return index
+
+
+def _xl_text(archive, name):
+    """UTF-8 text of a file in the workbook. IronPython gives the raw bytes
+    as text, so decode always (else a degree sign comes out as two odd
+    characters)."""
+    data = archive.read(name)
+    try:
+        return data.decode("utf-8")
+    except (UnicodeError, AttributeError):
+        return data
+
+
+def _xl_cells(xml, shared):
+    """{(row, col): text} of one worksheet (1-based)"""
+    cells = {}
+    for match in _XL_CELL.finditer(xml):
+        attrs = dict(_XL_ATTR.findall(match.group(1)))
+        ref = attrs.get("r")
+        if not ref:
+            continue
+        letters = re.match(r"[A-Z]+", ref).group(0)
+        r, c = int(ref[len(letters):]), _xl_col(letters)
+        body = match.group(2) or u""
+        kind = attrs.get("t", "n")
+        if kind == "inlineStr":
+            value = u"".join(_xl_unescape(t) for t in _XL_TEXT.findall(body))
+        else:
+            v = re.search(r"<v>(.*?)</v>", body, re.S)
+            value = _xl_unescape(v.group(1)) if v else u""
+            if kind == "s" and value:
+                value = shared[int(value)]
+            elif kind in ("n", "") and value:
+                try:
+                    number = float(value)
+                    value = (u"{}".format(int(number))
+                             if number == int(number)
+                             else u"{}".format(round(number, 6)))
+                except ValueError:
+                    pass
+            elif kind == "b":
+                value = u"TRUE" if value == u"1" else u"FALSE"
+        cells[(r, c)] = value
+    return cells
+
+
+def read_workbook(path):
+    """{sheet name: {(row, col): text}} - .xlsx / .xlsm (zip + XML, no
+    Excel needed) or .csv (one sheet)."""
+    import io
+    import os
+    import zipfile
+    if path.lower().endswith(u".csv"):
+        import csv
+        with io.open(path, "r", encoding="utf-8-sig") as f:
+            text = f.read()
+        dialect = csv.excel
+        if text.count(u";") > text.count(u","):
+            class _Semi(csv.excel):
+                delimiter = ";"
+            dialect = _Semi
+        cells = {}
+        for r, line in enumerate(csv.reader(text.splitlines(), dialect), 1):
+            for c, value in enumerate(line, 1):
+                cells[(r, c)] = value
+        return {os.path.splitext(os.path.basename(path))[0]: cells}
+    archive = zipfile.ZipFile(path, "r")
+    try:
+        names = archive.namelist()
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            for si in re.findall(r"<si>(.*?)</si>",
+                                 _xl_text(archive, "xl/sharedStrings.xml"),
+                                 re.S):
+                shared.append(u"".join(_xl_unescape(t)
+                                       for t in _XL_TEXT.findall(si)))
+        workbook = _xl_text(archive, "xl/workbook.xml")
+        rels = _xl_text(archive, "xl/_rels/workbook.xml.rels")
+        targets = {}
+        for m in re.finditer(r"<Relationship\b([^>]*)/?>", rels):
+            attrs = dict(_XL_ATTR.findall(m.group(1)))
+            if "Id" in attrs and "Target" in attrs:
+                targets[attrs["Id"]] = attrs["Target"]
+        sheets = {}
+        for m in re.finditer(r"<sheet\b([^>]*)/>", workbook):
+            attrs = dict(_XL_ATTR.findall(m.group(1)))
+            rid = attrs.get("r:id") or next(
+                (v for k, v in attrs.items() if k.endswith("id") and
+                 v.startswith("rId")), None)
+            if rid not in targets:
+                continue
+            target = targets[rid].lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            if target not in names:
+                continue
+            sheets[_xl_unescape(attrs.get("name", target))] = _xl_cells(
+                _xl_text(archive, target), shared)
+    finally:
+        archive.close()
+    return sheets
+
+
+def cable_words_match(words, heading_key):
+    keys = [norm(w) for w in re.split(r"\s+", words) if norm(w)]
+    return bool(keys) and all(k in heading_key for k in keys)
+
+
+def cable_table(cells):
+    """The feeder table of one sheet -> dict or None:
+    {'header_row', 'key_col', 'key_text', 'columns': [(col, heading,
+    parameter)], 'rows': [(excel row, feeder, {parameter: value})],
+    'unused': [headings not used]}"""
+    if not cells:
+        return None
+    max_row = max(r for r, _ in cells)
+    for r in range(1, min(max_row, 30) + 1):
+        headings = dict((c, v) for (rr, c), v in cells.items()
+                        if rr == r and (v or u"").strip())
+        key_col = None
+        for c in sorted(headings):
+            key = norm(headings[c])
+            if any(all(w in key for w in words) for words in CABLE_KEYS):
+                key_col = c
+                break
+        if key_col is None:
+            continue
+        columns, used, unused = [], set(), []
+        for c in sorted(headings):
+            if c == key_col:
+                continue
+            key = norm(headings[c])
+            for words, name in CABLE_COLUMNS:
+                if name not in used and cable_words_match(words, key):
+                    columns.append((c, headings[c].strip(), name))
+                    used.add(name)
+                    break
+            else:
+                unused.append(headings[c].strip())
+        if not columns:
+            continue                 # a title line, not the heading row
+        data_rows, empty = [], 0
+        for rr in range(r + 1, max_row + 1):
+            feeder = (cells.get((rr, key_col)) or u"").strip()
+            if not feeder:
+                continue
+            values = {}
+            for c, _, name in columns:
+                value = (cells.get((rr, c)) or u"").replace(
+                    u"\r\n", u" ").replace(u"\n", u" ").strip()
+                if value:
+                    values[name] = value
+            if values:
+                data_rows.append((rr, feeder, values))
+            else:
+                empty += 1           # sub-title or feeder without data
+        return {u"header_row": r, u"key_col": key_col,
+                u"key_text": headings[key_col].strip(), u"columns": columns,
+                u"rows": data_rows, u"unused": unused, u"empty": empty}
+    return None
+
+
+def load_key(name):
+    """'MCC-C1-B01-02' / 'mcc c1 b01 02' -> 'MCCC1B0102'"""
+    return re.sub(r"[^A-Z0-9]", u"", (name or u"").upper())
+
+
+def circuits_by_load_name():
+    """{load key: [circuit]} of every circuit in the model"""
+    from Autodesk.Revit.DB.Electrical import ElectricalSystem
+    out = {}
+    for system in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
+        name = u""
+        try:
+            name = system.LoadName or u""
+        except Exception:
+            try:
+                name = system.get_Parameter(
+                    DB.BuiltInParameter.RBS_ELEC_CIRCUIT_NAME).AsString() or u""
+            except Exception:
+                pass
+        key = load_key(name)
+        if key and name.strip().upper() not in CABLE_SKIP_NAMES:
+            out.setdefault(key, []).append(system)
+    return out
+
+
+def circuit_label(system):
+    try:
+        return u"{} : {}".format(system.PanelName, system.CircuitNumber)
+    except Exception:
+        return u"circuit {}".format(id_value(system.Id))
+
+
+def circuit_param(system, name, guid):
+    param = None
+    if guid is not None:
+        try:
+            param = system.get_Parameter(guid)
+        except Exception:
+            param = None
+    return param or system.LookupParameter(name)
+
+
+def cable_set(param, text, overwrite):
+    """-> 'set', 'same', 'kept' (has a value, overwrite off)"""
+    kind = param.StorageType
+    if kind == DB.StorageType.String:
+        current = param.AsString() or u""
+        if current == text:
+            return u"same"
+        if current.strip() and not overwrite:
+            return u"kept"
+        param.Set(text)
+        return u"set"
+    if kind == DB.StorageType.Integer:
+        number = int(round(float(text.replace(u",", u"."))))
+        if param.HasValue and param.AsInteger() == number:
+            return u"same"
+        if param.HasValue and not overwrite:
+            return u"kept"
+        param.Set(number)
+        return u"set"
+    if kind == DB.StorageType.Double:
+        shown = param.AsValueString() or u""
+        if shown == text:
+            return u"same"
+        number = re.match(r"\s*(-?[0-9]+(?:[.,][0-9]+)?)", shown)
+        try:
+            if param.HasValue and number and abs(
+                    float(number.group(1).replace(u",", u".")) -
+                    float(text.replace(u",", u"."))) < 1e-6:
+                return u"same"
+        except ValueError:
+            pass
+        if param.HasValue and param.AsDouble() and not overwrite:
+            return u"kept"
+        if not param.SetValueString(text):
+            raise ValueError(u"Revit does not accept '{}'".format(text))
+        return u"set"
+    raise ValueError(u"parameter type not supported")
+
+
+def cable_import(tables, overwrite, add_params):
+    """Write every table into the circuits (inside its own transaction).
+    -> (results, notes)"""
+    names = []
+    for table in tables:
+        for _, _, name in table[u"columns"]:
+            if name not in names:
+                names.append(name)
+    notes, results = [], []
+    transaction = DB.Transaction(doc, u"Cable data from Excel")
+    transaction.Start()
+    try:
+        guids = {}
+        for name in names:
+            definition, _ = els_binding(name)
+            if definition is None and add_params:
+                definition, message = ensure_param_like(PARAMS_MODEL, name)
+                notes.append(u"**{}**: {}".format(name, message))
+            elif definition is None:
+                notes.append(u"**{}**: not in the project - its values are "
+                             u"skipped (tick 'Add missing parameters')"
+                             .format(name))
+            guids[name] = shared_guid(definition) if definition else None
+        doc.Regenerate()
+        circuits = circuits_by_load_name()
+        all_names = {}
+        for key, systems in circuits.items():
+            try:
+                all_names[key] = systems[0].LoadName
+            except Exception:
+                all_names[key] = key
+        seen = {}
+        for table in tables:
+            for row, feeder, _ in table[u"rows"]:
+                seen.setdefault(load_key(feeder), []).append(
+                    u"{} row {}".format(table[u"sheet"], row))
+        for table in tables:
+            for row, feeder, values in table[u"rows"]:
+                found = circuits.get(load_key(feeder), [])
+                twice = seen.get(load_key(feeder), [])
+                twice = (u"feeder also in " + u", ".join(
+                    w for w in twice
+                    if w != u"{} row {}".format(table[u"sheet"], row))
+                    + u" - the lower row wins") if len(twice) > 1 else u""
+                if not found:
+                    close = difflib.get_close_matches(
+                        load_key(feeder), list(circuits), n=2, cutoff=0.8)
+                    results.append((table[u"sheet"], row, feeder,
+                                    u"NOT FOUND" + (u" - closest: " + u", ".join(
+                                        all_names[k] for k in close)
+                                        if close else u""), u"-", twice))
+                    continue
+                counts = {u"set": 0, u"same": 0, u"kept": 0}
+                problems = [twice] if twice else []
+                for system in found:
+                    for name, value in values.items():
+                        param = circuit_param(system, name, guids.get(name))
+                        if param is None:
+                            problems.append(u"{} missing".format(name))
+                            continue
+                        if param.IsReadOnly:
+                            problems.append(u"{} read-only".format(name))
+                            continue
+                        try:
+                            counts[cable_set(param, value, overwrite)] += 1
+                        except Exception as error:
+                            problems.append(u"{} = '{}': {}".format(
+                                name, value, error))
+                results.append((
+                    table[u"sheet"], row, feeder,
+                    u", ".join(circuit_label(s) for s in found),
+                    u"{} written{}{}".format(
+                        counts[u"set"],
+                        u", {} same".format(counts[u"same"])
+                        if counts[u"same"] else u"",
+                        u", {} kept (had a value)".format(counts[u"kept"])
+                        if counts[u"kept"] else u""),
+                    u"; ".join(sorted(set(problems)))))
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    return results, notes
+
+
+def run_cable_import():
+    """Cable Data button: Excel feeder table -> circuit parameters."""
+    import os
+    bind()
+    config = script.get_config()
+    last = config.get_option("cable_excel", u"")
+    try:
+        path = forms.pick_file(
+            files_filter=u"Excel workbook (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|"
+                         u"CSV (*.csv)|*.csv",
+            init_dir=os.path.dirname(last) if last else u"",
+            title=u"Excel with the CIRCUIT/FEEDER NO. table")
+    except Exception:
+        path = forms.pick_file(file_ext="xlsx")
+    if not path:
+        return
+    if path.lower().endswith(u".xls"):
+        forms.alert(u"Old .xls file - open it in Excel and save as .xlsx "
+                    u"first.", title=CABLE_TITLE)
+        return
+    try:
+        sheets = read_workbook(path)
+    except Exception as error:
+        forms.alert(u"Could not read the file (close it in Excel and try "
+                    u"again):\n\n{}".format(error), title=CABLE_TITLE)
+        return
+    config.cable_excel = path
+    script.save_config()
+    tables = []
+    for sheet, cells in sheets.items():
+        table = cable_table(cells)
+        if table and table[u"columns"] and table[u"rows"]:
+            table[u"sheet"] = sheet
+            tables.append(table)
+    if not tables:
+        forms.alert(u"No sheet has a CIRCUIT/FEEDER NO. column with cable "
+                    u"columns (PHASE CABLE SIZE, ECC CABLE SIZE, CABLE TYPE, "
+                    u"NO OF RUNS, NO OF CORES, BREAKER RATING) below it."
+                    u"\n\nSheets: {}".format(u", ".join(sorted(sheets))),
+                    title=CABLE_TITLE)
+        return
+    order = sorted(tables, key=lambda t: (norm(t[u"sheet"]) != u"cable",
+                                          t[u"sheet"].lower()))
+    if len(order) > 1:
+        labels = [u"{}  - {} feeders, {} columns".format(
+            t[u"sheet"], len(t[u"rows"]), len(t[u"columns"])) for t in order]
+        has_cable = norm(order[0][u"sheet"]) == u"cable"
+        items = []
+        for index, label in enumerate(labels):
+            try:
+                items.append(forms.TemplateListItem(
+                    label, checked=index == 0 or not has_cable))
+            except Exception:
+                items.append(label)
+        chosen = forms.SelectFromList.show(
+            items, multiselect=True, button_name=u"Next",
+            title=u"Sheets to read (tick)", width=600, height=400)
+        if not chosen:
+            return
+        if not isinstance(chosen, (list, tuple)):
+            chosen = [chosen]
+        chosen = [getattr(c, "item", c) for c in chosen]
+        order = [t for t, label in zip(order, labels) if label in chosen]
+    circuits = circuits_by_load_name()
+    lines = []
+    for t in order:
+        found = sum(1 for _, feeder, _ in t[u"rows"]
+                    if load_key(feeder) in circuits)
+        lines.append(u"Sheet '{}': {} feeders with data, {} found in Revit "
+                     u"by Load Name".format(t[u"sheet"], len(t[u"rows"]),
+                                            found))
+        for _, heading, name in t[u"columns"]:
+            lines.append(u"   {}  ->  {}".format(heading, name))
+        if t[u"unused"]:
+            lines.append(u"   not used: " + u", ".join(t[u"unused"]))
+    overwrite_switch = u"Overwrite values already in Revit"
+    add_switch = u"Add missing parameters (like {}, Electrical Circuits + " \
+                 u"Equipment)".format(PARAMS_MODEL)
+    result = forms.CommandSwitchWindow.show(
+        [u"Write to the circuits"],
+        switches={overwrite_switch: bool(config.get_option(
+            "cable_overwrite", True)),
+            add_switch: bool(config.get_option("cable_add", True))},
+        message=u"\n".join(lines))
+    if not result:
+        return
+    choice, switches = result if isinstance(result, tuple) else (
+        result, {overwrite_switch: True, add_switch: True})
+    if not choice:
+        return
+    overwrite = bool(switches.get(overwrite_switch))
+    add_params = bool(switches.get(add_switch))
+    config.cable_overwrite, config.cable_add = overwrite, add_params
+    script.save_config()
+    try:
+        results, notes = cable_import(order, overwrite, add_params)
+    except Exception as error:
+        output.print_md(u"### Cable data stopped with an error")
+        output.print_code(traceback.format_exc())
+        forms.alert(u"Stopped with an error - nothing was changed:\n\n{}"
+                    .format(error), title=CABLE_TITLE)
+        return
+    output.print_md(u"## Cable data from Excel - {} - {}".format(
+        md_safe(os.path.basename(path)), VERSION))
+    for line in lines:
+        output.print_md(u"- " + md_safe(line.strip()))
+    for line in notes:
+        output.print_md(u"- " + md_safe(line))
+    output.print_table(
+        [[md_safe(u"{}".format(x)) for x in r] for r in results],
+        columns=[u"Sheet", u"Row", u"CIRCUIT/FEEDER NO.",
+                 u"Revit circuits (panel : no.)", u"Values", u"Problems"])
+    missing = [r for r in results if r[3].startswith(u"NOT FOUND")]
+    output.print_md(u"The panel schedules show the values where their "
+                    u"columns use these parameters (Column Parameters "
+                    u"button). One undo step (Ctrl+Z).")
+    written = 0
+    for r in results:
+        try:
+            written += int(r[4].split(u" ")[0])
+        except (ValueError, IndexError):
+            pass
+    forms.alert(u"{} Excel row(s) matched to Revit circuits, {} value(s) "
+                u"written.\n{} feeder(s) not found by Load Name.\n\nDetails "
+                u"in the output window.".format(
+                    len(results) - len(missing), written, len(missing)),
+                title=CABLE_TITLE)
 
 
 # =============================================================================

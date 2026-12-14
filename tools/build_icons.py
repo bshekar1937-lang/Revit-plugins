@@ -175,7 +175,29 @@ def icon_column_params(d, t):
     line(d, [(69, 73), (85, 73)], t["ink"], 4)
 
 
+def icon_cable_data(d, t):
+    # green Excel sheet, arrow -> cable cross-section (three cores + earth)
+    box(d, 4, 6, 60, 60, fill=t["paper"], outline=t["ink"], w=3, r=3)
+    box(d, 4, 6, 60, 19, fill=GREEN, r=3)
+    d.rectangle([px(4), px(15), px(60), px(19)], fill=GREEN)
+    for x in (22, 41):
+        d.line([px(x), px(19), px(x), px(60)], fill=t["line"], width=px(1.5))
+    for y in (33, 47):
+        d.line([px(4), px(y), px(60), px(y)], fill=t["line"], width=px(1.5))
+    box(d, 4, 6, 60, 60, outline=t["ink"], w=3, r=3)
+    line(d, [(10, 78), (44, 78)], AMBER, 6)
+    d.polygon([(px(57), px(78)), (px(43), px(69)), (px(43), px(87))],
+              fill=AMBER)
+    d.ellipse([px(60), px(58), px(94), px(92)], fill=t["paper"],
+              outline=t["ink"], width=px(3))
+    for cx, cy, color in ((71, 69, ORANGE), (83, 69, t["ink"]),
+                          (71, 81, t["line"]), (83, 81, GREEN)):
+        d.ellipse([px(cx - 5), px(cy - 5), px(cx + 5), px(cy + 5)],
+                  fill=color)
+
+
 ICONS = {
+    "Cable Data": icon_cable_data,
     "Column Parameters": icon_column_params,
     "Copy Format": icon_copy_format,
     "Panel Tools": icon_panel_tools,

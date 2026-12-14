@@ -55,6 +55,13 @@ SIMPLE = [
      "columns, linked in the templates - values kept. FAULT DUTY / ELCB "
      "are not touched.",
      "formatcopy", "run_params_only()"),
+    ("Cable Data", "Cable\\nData",
+     "Excel cable schedule -> circuits. Reads the CIRCUIT/FEEDER NO. table "
+     "(PHASE CABLE SIZE, CABLE TYPE, NO OF RUNS, NO OF CORES, ECC CABLE "
+     "SIZE, BREAKER RATING) and writes the values into the JAC_EL_LS_ "
+     "parameters of the circuits with that Load Name. Excel does not need "
+     "to be installed. One undo step.",
+     "formatcopy", "run_cable_import()"),
     ("Batch Export", "Batch\\nExport",
      "JR Tools - one window: models (ACC or files), links, sheet sets, "
      "PDF / DWG / print, file names from parameters, live preview.",
