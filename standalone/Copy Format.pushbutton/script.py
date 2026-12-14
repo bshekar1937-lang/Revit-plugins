@@ -55,6 +55,9 @@ __doc__ = "Make DB / SMDB panel schedules look like your MDB one: fonts, text co
 # UNITS sets the number format of the load cells per board type (e.g. kW /
 # kVA for MDB / SMDB, W / VA for DB / LDB) - project units stay. See
 # MODE_UNITS below.
+# COLUMN PARAMETERS makes shared parameters with the same settings as one
+# you use (e.g. JAC_EL_LS_CableType) for template columns such as FAULT
+# DUTY / ELCB REQ. and links them - see MODE_PARAMS below.
 # ELS RATING (DB / LDB / PDB / EDB only) writes one value, e.g. 30 mA, into the ELS
 # Rating parameter of every circuit (and spare) of the ticked DB / LDB / PDB / EDB panel
 # schedules - so the whole ELS RATING column shows it. See MODE_ELS below.
@@ -72,7 +75,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-13 v45 (Units: kW / W per board type)"
+VERSION = u"2026-12-14 v46 (Column parameters like JAC_EL_LS_CableType)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -3565,6 +3568,556 @@ def run_units_menu():
 
 
 # =============================================================================
+# Column parameters - new shared parameters for template columns
+# -----------------------------------------------------------------------------
+# Makes shared parameters with the SAME settings as one you already use
+# (default JAC_EL_LS_CableType): data type, instance / type, "group
+# parameter under", categories, values aligned / vary per group - and links
+# the body cells of the template columns whose heading contains the words
+# (e.g. FAULT DUTY -> JAC_EL_LS_FaultDuty, ELCB -> JAC_EL_LS_ELCBReq).
+#   1. what each matching column SHOWS now in every placed schedule is noted
+#      per circuit (e.g. 65kA)
+#   2. the parameter is created (in the shared parameter file group of the
+#      model parameter, else group 'JR Tools'; a read-only file -> the JR
+#      Tools file %APPDATA%\JR Tools\JR_Tools_Shared_Parameters.txt) and
+#      bound like the model (+ Electrical Circuits, which the column needs)
+#   3. the template column cells are linked to it
+#   4. the template is re-applied to its schedules (optional)
+#   5. the noted texts go into the new parameter - empty ones only, so
+#      nothing is lost
+# One undo step (the shared parameter file keeps the new definitions).
+# =============================================================================
+MODE_PARAMS = u"Column parameters  (shared parameters like " \
+              u"JAC_EL_LS_CableType for FAULT DUTY / ELCB ... columns)"
+PARAMS_MODEL = u"JAC_EL_LS_CableType"
+PARAMS_ROWS = 4
+PARAMS_DEFAULTS = [(u"FAULT DUTY", u"JAC_EL_LS_FaultDuty"),
+                   (u"ELCB", u"JAC_EL_LS_ELCBReq")]
+PARAMS_BAD_CHARS = u"\\:{}[]|;<>?`~"
+
+
+def params_specs(s):
+    """[(heading words, parameter name)] that are filled in"""
+    return [(w.strip(), n.strip()) for w, n in s.params_specs
+            if w and n and w.strip() and n.strip()]
+
+
+def params_specs_text(specs):
+    return u";".join(u"{}={}".format(w, n) for w, n in specs)
+
+
+def params_specs_parse(text):
+    out = []
+    for part in (text or u"").split(u";"):
+        if u"=" in part:
+            words, name = part.split(u"=", 1)
+            out.append((words.strip(), name.strip()))
+    return out
+
+
+def project_param_names():
+    names = []
+    iterator = doc.ParameterBindings.ForwardIterator()
+    iterator.Reset()
+    while iterator.MoveNext():
+        try:
+            names.append(iterator.Key.Name)
+        except Exception:
+            pass
+    prefix = PARAMS_MODEL.rsplit(u"_", 1)[0].lower()
+    return sorted(set(names), key=lambda n: (
+        n != PARAMS_MODEL, not n.lower().startswith(prefix), n.lower()))
+
+
+def shared_guid(definition):
+    """GUID of a shared project parameter, else None"""
+    try:
+        element = doc.GetElement(definition.Id)
+        return element.GuidValue
+    except Exception:
+        return None
+
+
+def def_spec(definition):
+    try:
+        return definition.GetDataType()
+    except Exception:
+        return DB.SpecTypeId.String.Text
+
+
+def def_group(definition):
+    for getter in (u"GetGroupTypeId", u"ParameterGroup"):
+        try:
+            value = getattr(definition, getter)
+            return value() if callable(value) else value
+        except Exception:
+            pass
+    return None
+
+
+def def_text(definition, binding):
+    """'Text, Instance, Electrical Engineering, Electrical Circuits +
+    Electrical Equipment'"""
+    parts = []
+    try:
+        parts.append(DB.LabelUtils.GetLabelForSpec(def_spec(definition)))
+    except Exception:
+        pass
+    parts.append(u"Instance" if isinstance(binding, DB.InstanceBinding)
+                 else u"Type")
+    group = def_group(definition)
+    for label in (u"GetLabelForGroup", u"GetLabelFor"):
+        try:
+            parts.append(getattr(DB.LabelUtils, label)(group))
+            break
+        except Exception:
+            pass
+    try:
+        cats = sorted(c.Name for c in binding.Categories)
+        parts.append(u" + ".join(cats))
+    except Exception:
+        pass
+    if shared_guid(definition) is not None:
+        parts.append(u"shared")
+    return u", ".join(parts)
+
+
+def insert_binding(definition, binding, group, again=False):
+    bindings = doc.ParameterBindings
+    method = bindings.ReInsert if again else bindings.Insert
+    if group is not None:
+        try:
+            if method(definition, binding, group):
+                return True
+        except Exception:
+            pass
+    try:
+        return bool(method(definition, binding))
+    except Exception:
+        return False
+
+
+def jr_shared_file():
+    import io
+    import os
+    folder = os.path.join(os.environ.get("APPDATA") or
+                          os.path.expanduser(u"~"), u"JR Tools")
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+    path = os.path.join(folder, ELS_SHARED_FILE)
+    if not os.path.isfile(path):
+        with io.open(path, "w", encoding="utf-16") as f:
+            f.write(u"")
+    return path
+
+
+def scan_shared(opened, name, model_guid):
+    """-> (definition called name, its group, group holding the model)"""
+    found = found_group = model_group = None
+    for group in opened.Groups:
+        for definition in group.Definitions:
+            if found is None and definition.Name == name:
+                found, found_group = definition, group
+            try:
+                if model_guid is not None and definition.GUID == model_guid:
+                    model_group = group
+            except Exception:
+                pass
+    return found, found_group, model_group
+
+
+def new_definition(group, name, spec):
+    try:
+        options = DB.ExternalDefinitionCreationOptions(name, spec)
+    except Exception:
+        options = DB.ExternalDefinitionCreationOptions(
+            name, DB.SpecTypeId.String.Text)
+    try:
+        options.Visible = True
+    except Exception:
+        pass
+    return group.Definitions.Create(options)
+
+
+def shared_definition_like(name, spec, model_guid):
+    """External definition called name: found in / added to Revit's shared
+    parameter file (the model's group), else the JR Tools file.
+    -> (definition, file, group name, 'found in' / 'added to')"""
+    import os
+    app = doc.Application
+    original = app.SharedParametersFilename or u""
+    try:
+        if original and os.path.isfile(original):
+            try:
+                opened = app.OpenSharedParameterFile()
+            except Exception:
+                opened = None
+            if opened is not None:
+                found, group, model_group = scan_shared(opened, name,
+                                                        model_guid)
+                if found is not None:
+                    return found, original, group.Name, u"found in"
+                try:
+                    group = model_group or \
+                        opened.Groups.get_Item(ELS_SHARED_GROUP) or \
+                        opened.Groups.Create(ELS_SHARED_GROUP)
+                    return new_definition(group, name, spec), original, \
+                        group.Name, u"added to"
+                except Exception:
+                    pass          # read-only file - use the JR Tools file
+        path = jr_shared_file()
+        app.SharedParametersFilename = path
+        opened = app.OpenSharedParameterFile()
+        found, group, _ = scan_shared(opened, name, model_guid)
+        if found is not None:
+            return found, path, group.Name, u"found in"
+        group = opened.Groups.get_Item(ELS_SHARED_GROUP) or \
+            opened.Groups.Create(ELS_SHARED_GROUP)
+        return new_definition(group, name, spec), path, group.Name, \
+            u"added to"
+    finally:
+        try:
+            app.SharedParametersFilename = original
+        except Exception:
+            pass
+
+
+def ensure_param_like(model_name, name):
+    """name as a project parameter with the model's settings.
+    -> (definition or None, message)"""
+    model, model_binding = els_binding(model_name)
+    if model is None:
+        return None, u"'{}' (the parameter to copy) is not in the " \
+            u"project".format(model_name)
+    circuits = els_circuit_category()
+    categories = doc.Application.Create.NewCategorySet()
+    for category in model_binding.Categories:
+        categories.Insert(category)
+    notes = []
+    if not categories.Contains(circuits):
+        categories.Insert(circuits)
+        notes.append(u"Electrical Circuits added - the column needs it")
+    if not isinstance(model_binding, DB.InstanceBinding):
+        notes.append(u"made an instance parameter - circuit columns need "
+                     u"one")
+    definition, binding = els_binding(name)
+    if definition is not None:
+        missing = [c for c in categories
+                   if not binding.Categories.Contains(c)]
+        if not missing:
+            return definition, u"already in the project"
+        if isinstance(binding, DB.TypeBinding):
+            return definition, u"already in the project as a TYPE " \
+                u"parameter - categories not changed"
+        for category in missing:
+            binding.Categories.Insert(category)
+        if insert_binding(definition, binding, def_group(definition),
+                          again=True):
+            return definition, u"already in the project - {} added".format(
+                u", ".join(c.Name for c in missing))
+        return definition, u"already in the project - could not add " \
+            u"{}".format(u", ".join(c.Name for c in missing))
+    external, path, group_name, how = shared_definition_like(
+        name, def_spec(model), shared_guid(model))
+    binding = doc.Application.Create.NewInstanceBinding(categories)
+    if not insert_binding(external, binding, def_group(model)):
+        return None, u"Revit did not add '{}' to the project".format(name)
+    definition, binding = els_binding(name)
+    try:
+        if model.VariesAcrossGroups:
+            definition.SetAllowVaryBetweenGroups(doc, True)
+    except Exception:
+        pass
+    message = u"new shared parameter like {} ({}) - {} {}, group '{}'" \
+        .format(model_name, def_text(definition, binding), how, path,
+                group_name)
+    return definition, message + (u"; " + u"; ".join(notes) if notes
+                                  else u"")
+
+
+def params_columns(data, words):
+    key = norm(words)
+    if not key:
+        return []
+    return sorted(c for c, heading in body_headings(data).items()
+                  if key in heading)
+
+
+def params_link(data, words, pid):
+    """Link the body cells of the matching columns to pid.
+    -> {'columns', 'linked', 'already', 'refused'}"""
+    out = {u"columns": 0, u"linked": 0, u"already": 0, u"refused": 0}
+    body = data.GetSectionData(DB.SectionType.Body)
+    if body is None or body.NumberOfRows == 0:
+        return out
+    columns = params_columns(data, words)
+    out[u"columns"] = len(columns)
+    category = DB.ElementId(DB.BuiltInCategory.OST_ElectricalCircuit)
+    for c in columns:
+        for r in rows(body):
+            if is_child(body, r, c) or row_kind(body, r) == u"heading":
+                continue
+            if param_key(body, r, c) == id_value(pid):
+                out[u"already"] += 1
+                continue
+            try:
+                acceptable = body.IsAcceptableParamIdAndCategoryId(
+                    r, pid, category)
+            except Exception:
+                acceptable = True
+            if not acceptable:
+                out[u"refused"] += 1
+                continue
+            try:
+                body.SetCellParamIdAndCategoryId(r, c, pid, category)
+                out[u"linked"] += 1
+            except Exception:
+                try:
+                    body.SetCellType(r, c, DB.CellType.Parameter)
+                    body.SetCellParamIdAndCategoryId(r, c, pid, category)
+                    out[u"linked"] += 1
+                except Exception:
+                    out[u"refused"] += 1
+    return out
+
+
+def params_snapshot(view, specs):
+    """{parameter name: {circuit id: text the column shows}}"""
+    out = {}
+    try:
+        data = view.GetTableData()
+        body = data.GetSectionData(DB.SectionType.Body)
+    except Exception:
+        return out
+    if body is None or body.NumberOfRows == 0:
+        return out
+    for words, name in specs:
+        values = out.setdefault(name, {})
+        for c in params_columns(data, words):
+            for r in rows(body):
+                try:
+                    text = (view.GetCellText(DB.SectionType.Body, r, c)
+                            or u"").strip()
+                    circuit = view.GetCircuitByCell(r, c) if text else None
+                except Exception:
+                    continue
+                if circuit is not None:
+                    values.setdefault(id_value(circuit.Id), text)
+    return out
+
+
+def params_fill(snapshot, definitions):
+    """Noted texts into the new parameters - empty ones only.
+    -> {'set', 'kept', 'skipped'}"""
+    counts = {u"set": 0, u"kept": 0, u"skipped": 0}
+    for name, values in snapshot.items():
+        definition = definitions.get(name)
+        if definition is None:
+            continue
+        guid = shared_guid(definition)
+        for circuit_id, text in values.items():
+            element = doc.GetElement(make_id(circuit_id))
+            if element is None:
+                continue
+            param = None
+            try:
+                param = element.get_Parameter(guid) if guid else None
+            except Exception:
+                param = None
+            if param is None:
+                param = element.LookupParameter(name)
+            if param is None or param.IsReadOnly or \
+                    param.StorageType != DB.StorageType.String:
+                counts[u"skipped"] += 1
+                continue
+            if (param.AsString() or u"").strip():
+                counts[u"kept"] += 1
+                continue
+            try:
+                param.Set(text)
+                counts[u"set"] += 1
+            except Exception:
+                counts[u"skipped"] += 1
+    return counts
+
+
+def params_problem(s):
+    specs = params_specs(s)
+    if not s.params_model:
+        return u"Pick the parameter whose settings to copy."
+    if els_binding(s.params_model)[0] is None:
+        return u"'{}' is not a parameter of this project - pick the one " \
+            u"to copy.".format(s.params_model)
+    if not specs:
+        return u"Fill in at least one column heading and parameter name."
+    for _, name in specs:
+        bad = [ch for ch in name if ch in PARAMS_BAD_CHARS]
+        if bad:
+            return u"'{}': Revit does not allow {} in parameter names." \
+                .format(name, u" ".join(bad))
+        if name == s.params_model:
+            return u"The new name '{}' is the parameter being copied." \
+                .format(name)
+    names = [n for _, n in specs]
+    if len(set(names)) < len(names):
+        return u"Each column needs its own parameter name."
+    return None
+
+
+def params_preview(element, s):
+    """What Apply would do to the template of element - read only."""
+    template = element if is_template(element) else \
+        doc.GetElement(element.GetTemplate())
+    if template is None:
+        return u"This schedule has no template."
+    data = template.GetTableData()
+    body = data.GetSectionData(DB.SectionType.Body)
+    lines = [u"Template: {}".format(element_name(template)),
+             u"Placed schedules using it: {}".format(
+                 len(template_users(template))), u""]
+    for words, name in params_specs(s):
+        columns = params_columns(data, words)
+        if not columns:
+            lines.append(u"'{}' - no column with this heading: nothing "
+                         u"changes".format(words))
+            continue
+        shows = set()
+        for c in columns:
+            for r in rows(body):
+                if is_child(body, r, c) or row_kind(body, r) == u"heading":
+                    continue
+                item = cell_content(body, r, c)
+                shows.add(describe(item) or u"(empty)")
+        exists = els_binding(name)[0] is not None
+        lines.append(u"'{}' - {} column(s), now showing {} -> {} ({})"
+                     .format(words, len(columns),
+                             u", ".join(sorted(shows)) or u"(empty)", name,
+                             u"already in the project" if exists else
+                             u"new, like " + s.params_model))
+    lines += [u"", u"Values the columns show now are copied into the new "
+              u"parameters first (empty ones only)." if s.params_copy else
+              u"Values are NOT copied (option off) - the columns will be "
+              u"empty until filled.",
+              u"Schedules are re-applied from the template (text typed by "
+              u"hand in schedule cells is lost)." if s.params_reapply else
+              u"Schedules are NOT re-applied - they show the new columns "
+              u"after the next template re-apply."]
+    return u"\n".join(lines)
+
+
+def apply_params(items, targets, s):
+    """Create / bind the parameters, link the template columns, re-apply,
+    copy the values. -> number of templates changed"""
+    specs = params_specs(s)
+    templates = mdb_targets(items, targets)
+    units_reset()
+    notes, results = [], []
+    changed = 0
+    transaction = DB.Transaction(doc, u"Column parameters")
+    transaction.Start()
+    try:
+        definitions = {}
+        for _, name in specs:
+            definition, message = ensure_param_like(s.params_model, name)
+            notes.append(u"**{}**: {}".format(name, message))
+            if definition is not None:
+                definitions[name] = definition
+        doc.Regenerate()
+        live = [(w, n) for w, n in specs if n in definitions]
+        for item in templates:
+            template = item.element
+            users = template_users(template)
+            snapshots = [params_snapshot(v, live) for v in users] \
+                if s.params_copy else []
+            data = template.GetTableData()
+            linked, parts = 0, []
+            for words, name in live:
+                found = params_link(data, words, definitions[name].Id)
+                linked += found[u"linked"]
+                if not found[u"columns"]:
+                    parts.append(u"{}: no column".format(words))
+                else:
+                    parts.append(u"{}: {} cells linked{}{}".format(
+                        words, found[u"linked"],
+                        u", {} already".format(found[u"already"])
+                        if found[u"already"] else u"",
+                        u", {} refused by Revit".format(found[u"refused"])
+                        if found[u"refused"] else u""))
+            if linked:
+                template.SetTableData(data)
+                changed += 1
+            reapplied = 0
+            if linked and s.params_reapply:
+                for view in users:
+                    try:
+                        view.GenerateInstanceFromTemplate(template.Id)
+                        reapplied += 1
+                    except Exception as error:
+                        notes.append(u"{}: not re-applied - {}".format(
+                            element_name(view), error))
+            doc.Regenerate()
+            copied = {u"set": 0, u"kept": 0, u"skipped": 0}
+            for snapshot in snapshots:
+                for key, value in params_fill(snapshot,
+                                              definitions).items():
+                    copied[key] += value
+            results.append((item.display, u"; ".join(parts),
+                            u"{} of {}".format(reapplied, len(users))
+                            if s.params_reapply else u"off",
+                            u"{} copied{}{}".format(
+                                copied[u"set"],
+                                u", {} had a value".format(copied[u"kept"])
+                                if copied[u"kept"] else u"",
+                                u", {} not possible".format(
+                                    copied[u"skipped"])
+                                if copied[u"skipped"] else u"")
+                            if s.params_copy else u"off"))
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    output.print_md(u"## Copy Format - column parameters like {} - {}"
+                    .format(s.params_model, VERSION))
+    for line in notes:
+        output.print_md(u"- " + md_safe(line))
+    output.print_table([list(r) for r in results],
+                       columns=[u"Template", u"Columns", u"Schedules "
+                                u"re-applied", u"Values copied"])
+    output.print_md(u"One undo step (Ctrl+Z) for the project. New "
+                    u"definitions stay in the shared parameter file.")
+    return changed
+
+
+def run_params_menu():
+    """Step-by-step Column parameters (when the window cannot open)."""
+    config = script.get_config()
+    s = Settings()
+    s.mode = u"params"
+    s.params_model = config.get_option("params_model", PARAMS_MODEL)
+    s.params_specs = params_specs_parse(config.get_option(
+        "params_specs", params_specs_text(PARAMS_DEFAULTS))) or \
+        list(PARAMS_DEFAULTS)
+    trouble = params_problem(s)
+    if trouble:
+        forms.alert(trouble, title=TITLE)
+        return
+    items = all_items()
+    templates = [i for i in items if i.is_template]
+    chosen = forms.SelectFromList.show(
+        [i.display for i in templates], multiselect=True,
+        button_name=u"Add parameters",
+        title=u"Templates - {} like {}".format(
+            u", ".join(n for _, n in params_specs(s)), s.params_model))
+    if not chosen:
+        return
+    done = apply_params(items, [i for i in templates if i.display in chosen],
+                        s)
+    forms.alert(u"{} template(s) changed. Details in the output window."
+                .format(done), title=TITLE)
+
+
+# =============================================================================
 # ELS rating - one value (e.g. 30 mA) on every circuit of DB / LDB / PDB / EDB panels
 # -----------------------------------------------------------------------------
 # A panel schedule column such as ELS RATING shows an instance parameter of
@@ -4290,7 +4843,7 @@ def run():
 def run_menu():
     mode = forms.CommandSwitchWindow.show(
         [MODE_MDB, MODE_JR, MODE_COPY, MODE_ROWS, MODE_TIDY, MODE_FIT,
-         MODE_LINES, MODE_SHADE, MODE_UNITS, MODE_ELS],
+         MODE_LINES, MODE_SHADE, MODE_UNITS, MODE_PARAMS, MODE_ELS],
         message=u"Copy Format - " + VERSION)
     if mode == MODE_MDB:
         run_jr(layout=True)
@@ -4310,6 +4863,8 @@ def run_menu():
         run_shade_menu()
     elif mode == MODE_UNITS:
         run_units_menu()
+    elif mode == MODE_PARAMS:
+        run_params_menu()
     elif mode == MODE_ELS:
         run_els_menu()
 
@@ -4707,7 +5262,7 @@ MODES = [  # key, radio button name
     (u"mdb", u"mode_mdb"), (u"jr", u"mode_jr"), (u"copy", u"mode_copy"), (u"rows", u"mode_rows"),
     (u"tidy", u"mode_tidy"), (u"fit", u"mode_fit"), (u"lines", u"mode_lines"),
     (u"shade", u"mode_shade"), (u"units", u"mode_units"),
-    (u"els", u"mode_els")]
+    (u"params", u"mode_params"), (u"els", u"mode_els")]
 MODE_NOTES = {
     u"mdb": u"MDB layout as the approved image: adds the title rows "
             u"(<Project Name> | <Project Code>, MAIN DISTRIBUTION BOARD "
@@ -4743,6 +5298,12 @@ MODE_NOTES = {
                u"for MDB / SMDB, W / VA for DB / LDB. Project units stay "
                u"kW. ONLY the number format changes: values, parameters, "
                u"text, lines and colours stay.",
+    u"params": u"New shared parameters with the same settings as one you "
+                u"use (e.g. JAC_EL_LS_CableType: Text, Instance, Electrical "
+                u"Engineering, same categories), linked to the template "
+                u"columns whose heading has the words - e.g. FAULT DUTY, "
+                u"ELCB REQ. What the columns show now is copied into them "
+                u"first, so no value is lost.",
     u"els": u"DB / LDB / PDB / EDB panels only (by panel name - MDB / SMDB / ESMDB are "
             u"never changed): writes the value into the circuit parameter "
             u"of every circuit, so the whole ELS RATING column shows it. "
@@ -4895,6 +5456,8 @@ CF_XAML = u"""
                              Content="Shading (header + totals block one colour, rest white)"/>
                 <RadioButton x:Name="mode_units" GroupName="mode" Checked="mode_changed"
                              Content="Units (kW / kVA for MDB / SMDB, W / VA for DB / LDB)"/>
+                <RadioButton x:Name="mode_params" GroupName="mode" Checked="mode_changed"
+                             Content="Column parameters (shared parameters like JAC_EL_LS_CableType for FAULT DUTY / ELCB)"/>
                 <RadioButton x:Name="mode_els" GroupName="mode" Checked="mode_changed"
                              Content="ELS rating for DB / LDB / PDB / EDB circuits (e.g. 30 mA every row)"/>
                 <TextBlock x:Name="mode_note" Style="{StaticResource Note}" Margin="0,6,0,0"/>
@@ -4956,6 +5519,48 @@ CF_XAML = u"""
                 <TextBlock Text="Options" Style="{StaticResource HeadText}"/>
               </StackPanel></Border>
               <StackPanel Margin="12,8">
+                <StackPanel x:Name="params_panel" Margin="0,0,0,8">
+                  <TextBlock Text="Column parameters" FontWeight="SemiBold" Foreground="#1F3864"/>
+                  <DockPanel Margin="0,4,0,2">
+                    <TextBlock Text="Same settings as:" Width="150" VerticalAlignment="Center"/>
+                    <ComboBox x:Name="params_model_box" IsEditable="True"
+                              SelectionChanged="params_model_changed" LostFocus="params_model_changed"/>
+                  </DockPanel>
+                  <TextBlock x:Name="params_model_note" Style="{StaticResource Note}" Margin="150,0,0,6"/>
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="Column heading contains" FontWeight="SemiBold"/>
+                    <TextBlock Grid.Column="1" Text="New shared parameter" FontWeight="SemiBold"/>
+                    <TextBox x:Name="params_words_1" Grid.Row="1" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_name_1" Grid.Row="1" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_words_2" Grid.Row="2" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_name_2" Grid.Row="2" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_words_3" Grid.Row="3" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_name_3" Grid.Row="3" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_words_4" Grid.Row="4" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_name_4" Grid.Row="4" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
+                  </Grid>
+                  <CheckBox x:Name="params_copy" Click="option_changed" Margin="0,6,0,3"
+                            Content="Copy what the columns show now into the new parameters (empty ones only) - no value is lost"/>
+                  <CheckBox x:Name="params_reapply" Click="option_changed"
+                            Content="Re-apply the templates to their schedules so they show the new columns"/>
+                  <TextBlock Style="{StaticResource Note}" Margin="20,0,0,4"
+                             Text="Circuit data stays; text typed by hand into schedule cells is lost (the column values are copied first)."/>
+                  <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                    <Button Content="Tick templates with these columns" Click="params_find_click"/>
+                    <TextBlock x:Name="params_found" Style="{StaticResource Note}" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </StackPanel>
                 <StackPanel x:Name="units_panel" Margin="0,0,0,8">
                   <TextBlock Text="Units - number format of load cells" FontWeight="SemiBold" Foreground="#1F3864"/>
                   <Grid Margin="0,4,0,4">
@@ -5166,6 +5771,10 @@ class Settings(object):
         self.units_small = UNIT_DEFAULTS[u"small"]
         self.units_other = UNIT_DEFAULTS[u"other"]
         self.units_symbol = u"keep"
+        self.params_model = PARAMS_MODEL
+        self.params_specs = list(PARAMS_DEFAULTS)
+        self.params_copy = True
+        self.params_reapply = True
         self.els_bind = True
         self.els_link = True
 
@@ -5532,6 +6141,24 @@ class CopyFormatWindow(forms.WPFWindow):
             self.els_kinds_panel.Children.Add(check)
         self.els_bind.IsChecked = bool(cfg.get_option("els_bind", True))
         units_reset()
+        try:
+            self.params_model_box.ItemsSource = project_param_names()
+        except Exception:
+            pass
+        self.params_model_box.Text = cfg.get_option("params_model",
+                                                    PARAMS_MODEL)
+        specs = params_specs_parse(cfg.get_option(
+            "params_specs", params_specs_text(PARAMS_DEFAULTS))) or \
+            list(PARAMS_DEFAULTS)
+        for i in range(PARAMS_ROWS):
+            words, name = specs[i] if i < len(specs) else (u"", u"")
+            getattr(self, "params_words_{}".format(i + 1)).Text = words
+            getattr(self, "params_name_{}".format(i + 1)).Text = name
+        self.params_copy.IsChecked = bool(cfg.get_option("params_copy",
+                                                         True))
+        self.params_reapply.IsChecked = bool(cfg.get_option("params_reapply",
+                                                            True))
+        self.show_params_model()
         self.lines_missing.IsChecked = bool(cfg.get_option("lines_missing",
                                                            True))
         self.lines_outline.IsChecked = bool(cfg.get_option("lines_outline",
@@ -5657,6 +6284,13 @@ class CopyFormatWindow(forms.WPFWindow):
             index = box.SelectedIndex
             setattr(s, attr, UNIT_CHOICES[index][0]
                     if 0 <= index < len(UNIT_CHOICES) else u"leave")
+        s.params_model = (self.params_model_box.Text or u"").strip()
+        s.params_specs = [
+            ((getattr(self, "params_words_{}".format(i + 1)).Text or u""),
+             (getattr(self, "params_name_{}".format(i + 1)).Text or u""))
+            for i in range(PARAMS_ROWS)]
+        s.params_copy = bool(self.params_copy.IsChecked)
+        s.params_reapply = bool(self.params_reapply.IsChecked)
         index = self.units_symbol_box.SelectedIndex
         s.units_symbol = UNIT_SYMBOLS[index][0] \
             if 0 <= index < len(UNIT_SYMBOLS) else u"keep"
@@ -5698,6 +6332,8 @@ class CopyFormatWindow(forms.WPFWindow):
     def problem(self, s):
         if s.mode == u"els":
             return els_problem(s)
+        if s.mode == u"params":
+            return params_problem(s)
         if s.mode == u"units":
             if s.units_big == s.units_small == s.units_other == u"leave":
                 return u"Pick a number format for at least one board type."
@@ -5741,8 +6377,8 @@ class CopyFormatWindow(forms.WPFWindow):
         self.opt_fit.IsEnabled = mode in (u"jr", u"copy", u"tidy", u"mdb")
         self.opt_caps.IsEnabled = self.opt_caps.IsEnabled and \
             mode not in (u"lines", u"shade")
-        self.opt_also.IsEnabled = mode != u"els"
-        self.opt_reapply.IsEnabled = mode not in (u"els", u"shade")
+        self.opt_also.IsEnabled = mode not in (u"els", u"params")
+        self.opt_reapply.IsEnabled = mode not in (u"els", u"shade", u"params")
         self.els_panel.Visibility = Visibility.Visible if mode == u"els" \
             else Visibility.Collapsed
         self.lines_panel.Visibility = Visibility.Visible \
@@ -5751,6 +6387,8 @@ class CopyFormatWindow(forms.WPFWindow):
             if mode == u"shade" else Visibility.Collapsed
         self.units_panel.Visibility = Visibility.Visible \
             if mode == u"units" else Visibility.Collapsed
+        self.params_panel.Visibility = Visibility.Visible \
+            if mode == u"params" else Visibility.Collapsed
         self.mark_units(mode == u"units")
         self.templates_only.IsEnabled = mode != u"els"
         if mode == u"els":
@@ -5890,6 +6528,41 @@ class CopyFormatWindow(forms.WPFWindow):
         self.lines_found.Text = u"  {} with missing lines".format(found)
         self.targets_changed(None, None)
 
+    def show_params_model(self):
+        name = (self.params_model_box.Text or u"").strip()
+        definition, binding = els_binding(name) if name else (None, None)
+        self.params_model_note.Text = def_text(definition, binding) \
+            if definition is not None else \
+            u"Not a parameter of this project - pick one from the list."
+
+    def params_model_changed(self, sender, args):
+        if not self._ready:
+            return
+        if sender is not None and getattr(sender, "SelectedItem", None) \
+                and args is not None and hasattr(args, "AddedItems"):
+            sender.Text = sender.SelectedItem
+        self.show_params_model()
+        self.refresh()
+
+    def params_find_click(self, sender, args):
+        """Tick every shown template that has one of the columns."""
+        from System.Windows import Visibility
+        specs = params_specs(self.settings())
+        found = 0
+        for check, item in self.target_checks:
+            if check.Visibility != Visibility.Visible or not item.is_template:
+                continue
+            try:
+                data = item.element.GetTableData()
+                hit = any(params_columns(data, w) for w, _ in specs)
+            except Exception:
+                hit = False
+            check.IsChecked = hit
+            found += 1 if hit else 0
+        self.params_found.Text = u"  {} template(s) with these columns" \
+            .format(found)
+        self.targets_changed(None, None)
+
     def els_kind_changed(self, sender, args):
         if not self._ready:
             return
@@ -5967,6 +6640,11 @@ class CopyFormatWindow(forms.WPFWindow):
         if s.mode == u"els":
             self.show_els_after(item, s)
             return
+        if s.mode == u"params":
+            self.preview_host.Content = message_block(
+                params_preview(element, s))
+            self.preview_note.Text = u"Nothing changes until Apply."
+            return
         transaction = DB.Transaction(doc, u"Copy format preview")
         transaction.Start()
         try:
@@ -6023,6 +6701,8 @@ class CopyFormatWindow(forms.WPFWindow):
         try:
             if s.mode == u"els":
                 done = apply_els(targets, s)
+            elif s.mode == u"params":
+                done = apply_params(self.items, targets, s)
             else:
                 done = apply_settings(self.items, targets, s)
         except Exception as error:
@@ -6062,6 +6742,11 @@ class CopyFormatWindow(forms.WPFWindow):
             cfg.shade_spares, cfg.shade_spaces = s.shade_spares, \
                 s.shade_spaces
             cfg.shade_spare_color = s.shade_spare_color
+        if s.mode == u"params":
+            cfg.params_model = s.params_model
+            cfg.params_specs = params_specs_text(params_specs(s))
+            cfg.params_copy, cfg.params_reapply = s.params_copy, \
+                s.params_reapply
         if s.mode == u"units":
             cfg.units_big, cfg.units_small = s.units_big, s.units_small
             cfg.units_other, cfg.units_symbol = s.units_other, s.units_symbol
