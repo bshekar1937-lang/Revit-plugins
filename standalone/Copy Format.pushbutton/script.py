@@ -57,7 +57,7 @@ __doc__ = "Make DB / SMDB panel schedules look like your MDB one: fonts, text co
 # MODE_UNITS below.
 # COLUMN PARAMETERS makes shared parameters with the same settings as one
 # you use (e.g. JAC_EL_LS_CableType) for template columns such as BREAKER
-# RATING, NO OF RUNS, NO OF CORES, PHASE CABLE SIZE and links them - see
+# RATING, NO OF RUNS, NO OF CORES, PHASE / ECC CABLE SIZE and links them - see
 # MODE_PARAMS below.
 # ELS RATING (DB / LDB / PDB / EDB only) writes one value, e.g. 30 mA, into the ELS
 # Rating parameter of every circuit (and spare) of the ticked DB / LDB / PDB / EDB panel
@@ -76,7 +76,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v47 (Column parameters: breaker, runs, cores, cable size)"
+VERSION = u"2026-12-14 v48 (Column parameters: + ECC cable size)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -3577,8 +3577,10 @@ def run_units_menu():
 # the body cells of the template columns whose heading contains the words
 # (e.g. BREAKER RATING -> JAC_EL_LS_BreakerRating, NO OF RUNS ->
 # JAC_EL_LS_NoOfRuns, NO OF CORES -> JAC_EL_LS_NoOfCores, PHASE CABLE SIZE
-# -> JAC_EL_LS_PhaseCableSize). Columns not listed (e.g. FAULT DUTY, ELCB
-# REQ.) are not touched.
+# -> JAC_EL_LS_PhaseCableSize, ECC SIZE -> JAC_EL_LS_ECCCableSize). A column
+# matches when its heading has every word (ECC SIZE finds "ECC CABLE SIZE
+# (mm2)" and "ECC SIZE"). Columns not listed (e.g. FAULT DUTY, ELCB REQ.)
+# are not touched.
 #   1. what each matching column SHOWS now in every placed schedule is noted
 #      per circuit (e.g. 65kA)
 #   2. the parameter is created (in the shared parameter file group of the
@@ -3599,8 +3601,9 @@ PARAMS_ROWS = 8
 PARAMS_DEFAULTS = [(u"BREAKER RATING", u"JAC_EL_LS_BreakerRating"),
                    (u"NO OF RUNS", u"JAC_EL_LS_NoOfRuns"),
                    (u"NO OF CORES", u"JAC_EL_LS_NoOfCores"),
-                   (u"PHASE CABLE SIZE", u"JAC_EL_LS_PhaseCableSize")]
-PARAMS_CONFIG = "params_columns"   # saved column list (v47 defaults)
+                   (u"PHASE CABLE SIZE", u"JAC_EL_LS_PhaseCableSize"),
+                   (u"ECC SIZE", u"JAC_EL_LS_ECCCableSize")]
+PARAMS_CONFIG = "params_columns_v48"   # saved column list (v48 defaults)
 PARAMS_BAD_CHARS = u"\\:{}[]|;<>?`~"
 
 
@@ -3865,11 +3868,12 @@ def params_known_names(model_name):
 
 
 def params_columns(data, words):
-    key = norm(words)
-    if not key:
+    """Body columns whose heading has every word (letters / digits)."""
+    keys = [norm(w) for w in re.split(r"\s+", words or u"") if norm(w)]
+    if not keys:
         return []
     return sorted(c for c, heading in body_headings(data).items()
-                  if key in heading)
+                  if all(k in heading for k in keys))
 
 
 def params_link(data, words, pid):
@@ -5331,7 +5335,8 @@ MODE_NOTES = {
                 u"use (e.g. JAC_EL_LS_CableType: Text, Instance, Electrical "
                 u"Engineering, same categories), linked to the template "
                 u"columns whose heading has the words - e.g. BREAKER RATING, "
-                u"NO OF RUNS, NO OF CORES, PHASE CABLE SIZE; other columns "
+                u"NO OF RUNS, NO OF CORES, PHASE / ECC CABLE SIZE; other "
+                u"columns "
                 u"are not touched. What the columns show now is copied "
                 u"into them "
                 u"first, so no value is lost.",
@@ -5488,7 +5493,7 @@ CF_XAML = u"""
                 <RadioButton x:Name="mode_units" GroupName="mode" Checked="mode_changed"
                              Content="Units (kW / kVA for MDB / SMDB, W / VA for DB / LDB)"/>
                 <RadioButton x:Name="mode_params" GroupName="mode" Checked="mode_changed"
-                             Content="Column parameters (shared parameters like JAC_EL_LS_CableType for breaker, runs, cores, cable size)"/>
+                             Content="Column parameters (shared parameters like JAC_EL_LS_CableType for breaker, runs, cores, phase / ECC size)"/>
                 <RadioButton x:Name="mode_els" GroupName="mode" Checked="mode_changed"
                              Content="ELS rating for DB / LDB / PDB / EDB circuits (e.g. 30 mA every row)"/>
                 <TextBlock x:Name="mode_note" Style="{StaticResource Note}" Margin="0,6,0,0"/>
