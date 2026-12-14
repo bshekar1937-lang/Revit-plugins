@@ -48,7 +48,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v6 (all boards on one sheet)"
+VERSION = u"2026-12-14 v7 (blocks file read fix for Revit)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1677,9 +1677,13 @@ FIELD_TESTS = [
 
 
 def fl(value, default=0.0):
+    """float or default (IronPython: float(None) is a .NET error, not a
+    TypeError - so None is checked first and every error caught)"""
+    if value is None:
+        return default
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except Exception:
         return default
 
 
@@ -1691,14 +1695,42 @@ class Raw(object):
         self.text = text
 
 
+def read_latin1(path):
+    """The file as text, one character per byte. Opened with sharing, so a
+    file that AutoCAD (or anything else) has open can still be read."""
+    try:
+        import System
+    except ImportError:
+        System = None
+    if System is not None:
+        try:
+            stream = System.IO.FileStream(
+                path, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete)
+            try:
+                memory = System.IO.MemoryStream()
+                stream.CopyTo(memory)
+                return System.Text.Encoding.GetEncoding(28591).GetString(
+                    memory.ToArray())
+            finally:
+                stream.Dispose()
+        except Exception as error:
+            try:
+                with io.open(path, "rb") as f:
+                    return f.read().decode("latin-1")
+            except Exception:
+                raise error
+    with io.open(path, "rb") as f:
+        return f.read().decode("latin-1")
+
+
 class DxfFile(object):
     """An ASCII DXF as code / value lines. The bytes are kept as they are
     (one character per byte): only what is read is decoded, only what is
     added is encoded - the rest of the file is written back unchanged."""
 
     def __init__(self, path):
-        with io.open(path, "rb") as f:
-            text = f.read().decode("latin-1")
+        text = read_latin1(path)
         if text.startswith(u"AutoCAD Binary DXF"):
             raise ValueError(u"this is a binary DXF - save it again as a "
                              u"normal (ASCII) DXF")
@@ -1710,7 +1742,7 @@ class DxfFile(object):
         for k in range(len(lines) // 2):
             try:
                 code = int(lines[2 * k])
-            except ValueError:
+            except Exception:
                 raise ValueError(u"not a DXF text file (line {}: {!r})"
                                  .format(2 * k + 1, lines[2 * k][:40]))
             codes.append(code)
@@ -1751,7 +1783,7 @@ class DxfFile(object):
             self.encoding = "cp" + found.group(1) if found else "cp1252"
             try:
                 u"a".encode(self.encoding)
-            except LookupError:
+            except Exception:
                 self.encoding = "cp1252"
 
     def v(self, k):
@@ -1774,12 +1806,12 @@ class DxfFile(object):
         text = u"{}".format(text)
         try:
             return text.encode(self.encoding).decode("latin-1")
-        except UnicodeError:
+        except Exception:
             out = []
             for ch in text:
                 try:
                     out.append(ch.encode(self.encoding).decode("latin-1"))
-                except UnicodeError:
+                except Exception:
                     out.append(u"\\U+%04X" % ord(ch))
             return u"".join(out)
 
@@ -2079,7 +2111,11 @@ class BlockLibrary(object):
             if kind == u"BLOCK":
                 d = first_values(dxf.pairs(k0, k1))
                 raw = (d.get(2) or d.get(3) or u"").strip()
-                block = LibBlock(raw.upper(), raw, dxf.decode(raw),
+                try:
+                    shown = dxf.decode(raw)
+                except Exception:
+                    shown = raw
+                block = LibBlock(raw.upper(), raw, shown,
                                  (fl(d.get(10)), fl(d.get(20))),
                                  int(fl(d.get(70))))
             elif kind == u"ENDBLK":
@@ -2115,12 +2151,12 @@ class BlockLibrary(object):
                 if code == 5 or code == 105:
                     try:
                         top = max(top, int(dxf.v(k).strip(), 16))
-                    except ValueError:
+                    except Exception:
                         pass
             try:
                 top = max(top, int(dxf.header_value(u"$HANDSEED") or u"0",
                                    16) - 1)
-            except ValueError:
+            except Exception:
                 pass
         self.next_handle = top + 1
         self._scan_model()
@@ -2195,7 +2231,10 @@ class BlockLibrary(object):
                 if i < count and entities[i][0] == u"SEQEND":
                     i += 1
             if kind == u"ATTDEF":
-                attdefs.append(Attdef(dxf, kind, k0, k1))
+                try:
+                    attdefs.append(Attdef(dxf, kind, k0, k1))
+                except Exception:
+                    pass                         # one odd attribute: skipped
                 continue
             try:
                 pairs = dxf.pairs(k0, k1)
@@ -2224,13 +2263,16 @@ class BlockLibrary(object):
         sub = self.geometry(key, depth + 1)[0]
         transform_prims(sub, insert_matrix(d, block.base), prims)
         for kind, k0, k1 in attribs:
-            a = first_values(self.dxf.pairs(k0, k1))
-            if int(fl(a.get(70))) & 1 or kind != u"ATTRIB":
-                continue
-            x, y, h, align, rot = text_anchor(a, u"ATTRIB",
-                                              fl(a.get(230), 1.0) < 0)
-            prims.append((u"t", x, y, h, plain_text(self.dxf.decode(
-                a.get(1, u""))), align, rot))
+            try:
+                a = first_values(self.dxf.pairs(k0, k1))
+                if int(fl(a.get(70))) & 1 or kind != u"ATTRIB":
+                    continue
+                x, y, h, align, rot = text_anchor(a, u"ATTRIB",
+                                                  fl(a.get(230), 1.0) < 0)
+                prims.append((u"t", x, y, h, plain_text(self.dxf.decode(
+                    a.get(1, u""))), align, rot))
+            except Exception:
+                pass
 
     # ---- your drawing (model space) -------------------------------------
     def _scan_model(self):
@@ -2246,41 +2288,48 @@ class BlockLibrary(object):
         start, end = dxf.sections.get(u"ENTITIES", (0, 0))
         self.entities_end = end if u"ENTITIES" in dxf.sections else None
         for kind, k0, k1 in dxf.records(start, end):
-            pairs = dxf.pairs(k0, k1)
-            d = first_values(pairs)
-            if (d.get(67) or u"0").strip() == u"1":
-                continue                         # paper space
-            if kind in (u"TEXT", u"MTEXT", u"ATTRIB"):
-                if fl(d.get(40)) > 0:
-                    heights.append(fl(d.get(40)))
-            if kind == u"INSERT":
-                key = (d.get(2) or u"").strip().upper()
-                refs[key] = refs.get(key, 0) + 1
-                scales.setdefault(key, []).append(abs(fl(d.get(41), 1.0)))
-                block = self.blocks.get(key)
-                inner = self.box(key) if block is not None else None
-                if inner is not None:
-                    m = insert_matrix(d, block.base)
-                    for x, y in ((inner[0], inner[1]), (inner[2], inner[1]),
-                                 (inner[2], inner[3]), (inner[0], inner[3])):
-                        grow(*matrix_apply(m, x, y))
-                    continue
-            mirror = fl(d.get(230), 1.0) < 0 and kind not in (
-                u"LINE", u"ELLIPSE", u"SPLINE", u"MTEXT", u"3DFACE",
-                u"LEADER", u"DIMENSION")
-            xs = [fl(v) for c, v in pairs if 10 <= c <= 18 and not (
-                c == 11 and kind in (u"ELLIPSE", u"MTEXT"))]
-            ys = [fl(v) for c, v in pairs if 20 <= c <= 28 and not (
-                c == 21 and kind in (u"ELLIPSE", u"MTEXT"))]
-            r = fl(d.get(40)) if kind in (u"CIRCLE", u"ARC") else 0.0
-            for x, y in zip(xs, ys):
-                x = -x if mirror else x
-                grow(x - r, y - r)
-                grow(x + r, y + r)
+            try:
+                self._scan_one(kind, k0, k1, grow, heights, scales, refs)
+            except Exception:
+                pass                             # one odd entity: skipped
         self.model_box = box if box[0] is not None else None
         self.model_heights = heights
         self.ref_count = refs
         self.ref_scales = scales
+
+    def _scan_one(self, kind, k0, k1, grow, heights, scales, refs):
+        dxf = self.dxf
+        pairs = dxf.pairs(k0, k1)
+        d = first_values(pairs)
+        if (d.get(67) or u"0").strip() == u"1":
+            return                               # paper space
+        if kind in (u"TEXT", u"MTEXT", u"ATTRIB"):
+            if fl(d.get(40)) > 0:
+                heights.append(fl(d.get(40)))
+        if kind == u"INSERT":
+            key = (d.get(2) or u"").strip().upper()
+            refs[key] = refs.get(key, 0) + 1
+            scales.setdefault(key, []).append(abs(fl(d.get(41), 1.0)))
+            block = self.blocks.get(key)
+            inner = self.box(key) if block is not None else None
+            if inner is not None:
+                m = insert_matrix(d, block.base)
+                for x, y in ((inner[0], inner[1]), (inner[2], inner[1]),
+                             (inner[2], inner[3]), (inner[0], inner[3])):
+                    grow(*matrix_apply(m, x, y))
+                return
+        mirror = fl(d.get(230), 1.0) < 0 and kind not in (
+            u"LINE", u"ELLIPSE", u"SPLINE", u"MTEXT", u"3DFACE",
+            u"LEADER", u"DIMENSION")
+        xs = [fl(v) for c, v in pairs if 10 <= c <= 18 and not (
+            c == 11 and kind in (u"ELLIPSE", u"MTEXT"))]
+        ys = [fl(v) for c, v in pairs if 20 <= c <= 28 and not (
+            c == 21 and kind in (u"ELLIPSE", u"MTEXT"))]
+        r = fl(d.get(40)) if kind in (u"CIRCLE", u"ARC") else 0.0
+        for x, y in zip(xs, ys):
+            x = -x if mirror else x
+            grow(x - r, y - r)
+            grow(x + r, y + r)
 
     def insert_scale(self, key):
         """the scale your drawing inserts this block at (most used), else 1"""
@@ -3455,7 +3504,13 @@ def run():
             try:
                 library = load_library(path)
             except Exception as error:
-                forms.alert(u"Could not read the blocks file:\n{}\n\n{}"
+                output.print_md(u"**Could not read the blocks file** "
+                                u"`{}`  \nVersion {}".format(path, VERSION))
+                output.print_code(traceback.format_exc())
+                forms.alert(u"Could not read the blocks file:\n{}\n\n{}\n\n"
+                            u"Save it in AutoCAD as an ASCII DXF "
+                            u"(SAVEAS > DXF) and choose it again. The "
+                            u"details are in the pyRevit output window."
                             .format(path, error), title=TITLE)
                 continue
             if not library.block_names():
