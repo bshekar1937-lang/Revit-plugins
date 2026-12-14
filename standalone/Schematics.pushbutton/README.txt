@@ -20,20 +20,28 @@ Use
      once from AutoCAD as DXF: SAVEAS -> file type "AutoCAD 2018 DXF"
      (same folder, same name - if you pick the .dwg, the .dxf next to it is
      used). The tool reads all blocks of the file and matches them to the
-     symbols by name:
-       MCCB / breaker      MCCB, MCB, ACB, BREAKER, CB ...
-       Isolator            ISOLATOR, ISO, SWITCH, DISCONNECT
-       DB                  DB, SMDB, PDB, PANEL, BOARD
-       MFM meter           MFM, METER, KWH, CT
-       SPD                 SPD, SURGE, ARREST
+     symbols by name and by how your drawing uses them (the texts next to
+     each block where it is inserted):
+       MCCB / breaker      MCCB, MCB, ACB, BREAKER, CB ... / "MCCB" beside it
+       Isolator (load end) ISOLATOR, ISO, SWITCH / "TCL" just above it
+       DB (load end)       DB, SMDB, PDB, PANEL, BOARD
+       MFM meter           MFM, METER, KWH, CT / "MFM", "PMD" beside it
+       SPD                 SPD, SURGE, ARREST / "SPD" beside it
        Indicator lamps     LAMP, INDICATOR, RYB
-       Earth bar           EARTH, GROUND, GND, EB
-     Click a symbol to change its block (the list shows every block with
-     its size, attributes and how often your drawing uses it; the likely
-     ones first) or set it back to "(built-in symbol)". The output window
-     then shows the symbols side by side. File and choices are remembered;
-     "Match my blocks to the symbols" changes them later, the switch
-     "Use my CAD blocks" turns them off.
+       Earth bar           EARTH, GROUND, GND, EB / "EARTH" beside it
+       Incomer group       INCOMER, INCOMING, MAIN / "FED FROM" under it -
+                           one block with MFM + MCCB + lamps; used on the
+                           incomer in place of the three symbols
+     A block with several symbols in it (e.g. your incomer group) is never
+     used as a single symbol. Blocks from dynamic blocks count where their
+     copies are used.
+     The output window shows all blocks of the file as pictures (most used
+     first, matched ones in blue). Click a symbol to change its block (the
+     list shows every block with its size, attributes and how often your
+     drawing uses it; the likely ones first) or set it back to
+     "(built-in symbol)". Only what you pick by hand is remembered - the
+     rest is matched again each time. "Match my blocks to the symbols"
+     changes them later, the switch "Use my CAD blocks" turns them off.
   4. Create. The output window shows a preview of every board's schematic
      and the summary rows. The folder gets:
        summary-schematics-<date>.xlsx   all boards on one sheet (Sheet1):
@@ -57,12 +65,21 @@ placed below your drawing:
     SPD / TYPE on the SPD -> Type 2. Text that went into an attribute is
     not written again; a load name too long for one line is written as
     text above the symbol instead;
-  - sized to your drawing's usual text height, in your text style
-    (Standard), on layers JR-SCH-*, the outline in your DASHED line type;
+  - sized to your drawing's usual text height, in the text style your
+    drawing uses most, on layers JR-SCH-*, the outline in the plain dashed
+    line type your drawing uses most (else DASHED / HIDDEN; dash-dot line
+    types are not taken);
   - your file's own drawing, layouts and settings stay as they are, and
     your blocks file itself is not changed.
 Tip: a DXF with only the blocks (model space empty) gives clean files.
 Symbols without a block of yours are drawn with the built-in symbol.
+
+Cable text: the cable on the left of each outgoing line, the ECC on the
+right (reading upwards), from the schedule columns NO OF RUNS / CORES /
+PHASE CABLE SIZE / ECC CABLE SIZE - fill them with "Cable Data" first.
+Spaces are drawn like spares (arrow and their MCCB).
+Busbar voltage: from the schedule header (e.g. 400/230V), else the board's
+distribution system, else its feeding circuit.
 
 Nothing in the Revit model is changed.
 

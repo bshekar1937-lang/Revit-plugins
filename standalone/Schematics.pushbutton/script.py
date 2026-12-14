@@ -23,20 +23,25 @@ Project Browser, or an open panel schedule) and run. For every board:
   too), then the next board;
 * <board> - schematic.dxf (and schematics-<date>.dxf with all boards
   stacked): busbar with one outgoing per way - MCCB with rating / poles,
-  MFM where the way has MFM = YES, cable and ECC text along the line,
-  isolator or DB symbol, load name and TCL at the top, spares with an
-  arrow; below the busbar the incomer (MFM, MCCB rating / poles / kA,
-  R Y B lamps, FED FROM ...), the SPD (Type 2), busbar text, board box
-  (TCL / MDL / FOS / LOC), earth bar and the dashed board outline.
+  MFM where the way has MFM = YES, cable (left) and ECC (right) text along
+  the line, isolator or DB symbol, load name and TCL at the top, spares
+  and spaces with an arrow; below the busbar the incomer (MFM, MCCB
+  rating / poles / kA, R Y B lamps - or your incomer group block -, FED
+  FROM ...), the SPD (Type 2), busbar text, board box (TCL / MDL / FOS /
+  LOC), earth bar and the dashed board outline.
 
 Symbols: built-in blocks (BLOCKS below), or YOUR blocks - 'Choose my CAD
 blocks file (DXF)': your schematic / blocks drawing saved as DXF (AutoCAD:
 SAVEAS -> AutoCAD 2018 DXF; Revit can not read a DWG). Its blocks are matched
-to the symbols by name (MCCB, ISOLATOR, DB, MFM, SPD, LAMP, EARTH ...), any
-match can be changed, and the DXF is then a copy of your file with the
-schematic below your drawing: your blocks (their attributes filled where the
-tag fits: RATING, POLES, TYPE, KA, NAME, TCL, CABLE, ECC, SPD ...), your
-text style, sized to your drawing's text height. Your file is not changed.
+to the symbols by name (MCCB, ISOLATOR, DB, MFM, SPD, LAMP, EARTH ...) and
+by how your drawing uses them (TCL above the load symbol, MCCB next to the
+breakers, FED FROM under the incomer); a block holding several symbols
+(MFM + MCCB + lamps) is only used as the incomer group. Any match can be
+changed, and the DXF is then a copy of your file with the schematic below
+your drawing: your blocks (their attributes filled where the tag fits:
+RATING, POLES, TYPE, KA, NAME, TCL, CABLE, ECC, SPD ...), your drawing's
+text style and dashed line type, sized to its text height. Your file is
+not changed.
 
 Values are read from what the panel schedule shows (columns found by their
 headings: BREAKER RATING, SP/TP, NO OF RUNS / NO. CABLES, CORES, SIZE,
@@ -56,7 +61,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v7 (blocks file read fix for Revit)"
+VERSION = u"2026-12-14 v8 (matches your drawing: blocks by use, incomer group, style)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -635,20 +640,55 @@ def api_rows(panel):
     return [(s, u"load", {}) for s in sorted(systems, key=slot)]
 
 
-def panel_voltage(panel, texts):
+def volts_in(text):
+    """400 from '400/230V', '400/230 V', '400V 3PH' ... else None"""
+    text = text or u""
+    found = re.match(r"^\s*(\d{2,4})\s*/\s*(\d{2,4})\s*V?\s*$", text,
+                     re.I) or re.search(r"(\d{3})\s*/\s*(\d{3})\s*V", text,
+                                        re.I)
+    if found:
+        return max(float(found.group(1)), float(found.group(2)))
+    found = re.search(r"\b(\d{3})\s*V\b", text, re.I)
+    return float(found.group(1)) if found else None
+
+
+def panel_voltage(panel, texts, supply=None):
+    """line-to-line volts: schedule header, the board's distribution
+    system (its voltage, else its name), else the feeding circuit"""
     for text in texts:
         found = re.match(r"^\s*(\d{2,4})\s*/\s*(\d{2,4})\s*V?\s*$", text,
-                         re.I)
+                         re.I) or re.search(r"(\d{3})\s*/\s*(\d{3})\s*V",
+                                            text, re.I)
         if found:
             return max(float(found.group(1)), float(found.group(2)))
+    system = None
     try:
         system = doc.GetElement(panel.get_Parameter(
             DB.BuiltInParameter.RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
             .AsElementId())
-        voltage = doc.GetElement(system.VoltageLineToLine)
-        return to_unit(voltage.ActualValue, u"Volts")
     except Exception:
-        return None
+        system = None
+    if system is not None:
+        try:
+            voltage = system.VoltageLineToLine   # a VoltageType (2024)
+            if isinstance(voltage, DB.ElementId):
+                voltage = doc.GetElement(voltage)
+            value = to_unit(voltage.ActualValue, u"Volts")
+            if value:
+                return value
+        except Exception:
+            pass
+        value = volts_in(element_name(system))
+        if value:
+            return value
+    if supply is not None:
+        try:
+            value = to_unit(supply.Voltage, u"Volts")
+            if value:
+                return value
+        except Exception:
+            pass
+    return None
 
 
 def panel_location(panel):
@@ -812,7 +852,7 @@ def read_board(panel, view):
         else SPD_DEFAULT
     board[u"fos"] = (find_param(panel, [u"form", u"separation"]) or
                      find_param(panel, [u"fos"]))
-    voltage = panel_voltage(panel, texts)
+    voltage = panel_voltage(panel, texts, supply)
     phase_system = u"TPN" if board[u"pole"] in (u"4P", u"") else (
         u"TP" if board[u"pole"] == u"3P" else u"SPN")
     board[u"busbar"] = u"{}A, {}V, {}, {} {}kA {}".format(
@@ -1326,17 +1366,16 @@ def draw_board(dxf, board, oy=0.0):
         x = i * way
         kind = row[u"kind"]
         rating = amps(row[u"rating"])
-        if kind != u"space":
-            used = dxf.insert(u"breaker", x, oy, symbol, {
-                u"type": row[u"breaker"], u"rating": rating,
-                u"poles": row[u"pole"], u"ka": kilo_amps(row.get(u"fault"))})
-            texts = [v for f, v in ((u"type", row[u"breaker"]),
-                                    (u"rating", rating),
-                                    (u"poles", row[u"pole"]))
-                     if f not in used]
-            y = free_text_y(sym, u"breaker", oy, oy + brk[3] + 0.6, used)
-            for k, value in enumerate(texts):
-                dxf.text(x + brk[2] + 0.8, y - k * 3.4, H_BRK, value, text)
+        used = dxf.insert(u"breaker", x, oy, symbol, {
+            u"type": row[u"breaker"], u"rating": rating,
+            u"poles": row[u"pole"], u"ka": kilo_amps(row.get(u"fault"))})
+        texts = [v for f, v in ((u"type", row[u"breaker"]),
+                                (u"rating", rating),
+                                (u"poles", row[u"pole"]))
+                 if f not in used and v]
+        y = free_text_y(sym, u"breaker", oy, oy + brk[3] + 0.6, used)
+        for k, value in enumerate(texts):
+            dxf.text(x + brk[2] + 0.8, y - k * 3.4, H_BRK, value, text)
         show_name = True
         if kind == u"load":
             dxf.line(x, oy + brk[3], x, oy + lay[u"symbol_y"], circuit)
@@ -1351,19 +1390,19 @@ def draw_board(dxf, board, oy=0.0):
                                   u"cable": row[u"cable"],
                                   u"ecc": row[u"ecc"], u"rating": rating,
                                   u"poles": row[u"pole"]})
-            if u"cable" not in used:
-                dxf.text(x - 3.6, oy + lay[u"dash_y"] + 4.0, H_CABLE,
-                         row[u"cable"], text, rotation=90.0)
-            if u"ecc" not in used:
+            if u"cable" not in used:             # left of the line
                 dxf.text(x - 0.9, oy + lay[u"dash_y"] + 4.0, H_CABLE,
-                         row[u"ecc"], text, rotation=90.0)
+                         row[u"cable"], text, rotation=90.0)
+            if u"ecc" not in used:               # right of the line
+                dxf.text(x + 0.9 + H_CABLE, oy + lay[u"dash_y"] + 4.0,
+                         H_CABLE, row[u"ecc"], text, rotation=90.0)
             label_y = oy + lay[u"symbol_y"] + lay[u"sym_top"] + 3.5
             if u"tcl" not in used:
                 dxf.text(x, label_y, H_LOAD, u"TCL : " + tcl, text,
                          align=u"center")
                 label_y += H_LOAD + 1.6
             show_name = u"name" not in used
-        elif kind == u"spare":                     # line with an arrow
+        elif kind in (u"spare", u"space"):         # line with an arrow
             top = oy + lay[u"symbol_y"]
             dxf.line(x, oy + brk[3], x, top + 2.0, circuit)
             dxf.solid([(x - 1.3, top + 2.0), (x + 1.3, top + 2.0),
@@ -1401,29 +1440,47 @@ def draw_board(dxf, board, oy=0.0):
     mfm, lamps = sym.box(u"mfm"), sym.box(u"lamps")
     spd, earth = sym.box(u"spd"), sym.box(u"earth")
     xi = max(-17.0 + box_w + 14.0, min(2, count - 1) * way + way * 0.6)
-    mfm_y = oy - max(8.0, mfm[3] + 1.5)
-    brk_y = min(oy - 26.4, mfm_y + mfm[1] - 2.0 - brk[3])
-    dxf.line(xi, oy, xi, brk_y + brk[3], circuit)
-    dxf.insert(u"mfm", xi, mfm_y, symbol, {})
     values = ((u"type", board[u"breaker"]), (u"rating", amps(board[u"rating"])),
               (u"poles", incomer_poles(board)),
               (u"ka", kilo_amps(board[u"fault"])))
-    used = dxf.insert(u"breaker", xi, brk_y, symbol, dict(values))
-    texts = [v for f, v in values if f not in used]
-    y = free_text_y(sym, u"breaker", brk_y, brk_y + brk[3] - 2.4, used)
-    for k, value in enumerate(texts):
-        dxf.text(xi + brk[2] + 0.8, y - k * 3.4, H_BRK, value, text)
-    lamps_y = brk_y - max(6.0, lamps[3] + 2.0)
-    dxf.insert(u"lamps", xi, lamps_y, symbol, {})
+    if sym.mapped(u"incomer"):                   # one block: MFM+MCCB+lamps
+        group = sym.box(u"incomer")
+        top_y = oy - 3.0
+        dxf.line(xi, oy, xi, top_y, circuit)
+        used = dxf.insert(u"incomer", xi, top_y, symbol, dict(values))
+        texts = [v for f, v in values if f not in used and v]
+        y = top_y + (group[1] + group[3]) / 2.0 + 1.7 * len(texts) - 2.4
+        for k, value in enumerate(texts):
+            dxf.text(xi + brk[2] + 0.8, y - k * 3.4, H_BRK, value, text)
+        brk_y = top_y + group[1]                 # the feed goes on from here
+        lamps_low = brk_y
+        right = group[2]
+    else:
+        mfm_y = oy - max(8.0, mfm[3] + 1.5)
+        brk_y = min(oy - 26.4, mfm_y + mfm[1] - 2.0 - brk[3])
+        dxf.line(xi, oy, xi, brk_y + brk[3], circuit)
+        dxf.insert(u"mfm", xi, mfm_y, symbol, {})
+        used = dxf.insert(u"breaker", xi, brk_y, symbol, dict(values))
+        texts = [v for f, v in values if f not in used and v]
+        y = free_text_y(sym, u"breaker", brk_y, brk_y + brk[3] - 2.4, used)
+        for k, value in enumerate(texts):
+            dxf.text(xi + brk[2] + 0.8, y - k * 3.4, H_BRK, value, text)
+        lamps_y = brk_y - max(6.0, lamps[3] + 2.0)
+        dxf.insert(u"lamps", xi, lamps_y, symbol, {})
+        lamps_low = lamps_y + lamps[1]
+        right = mfm[2]
     # SPD next to the incomer
-    xs = xi + max(way * 0.75, mfm[2] + 6.0 - spd[0], brk[2] + 14.0 - spd[0])
+    xs = xi + max(way * 0.75, right + 6.0 - spd[0], brk[2] + 14.0 - spd[0])
     used = dxf.insert(u"spd", xs, oy, symbol, {u"spd": board[u"spd"],
                                                u"type": board[u"spd"]})
     if not used:
-        dxf.text(xs + spd[2] + 1.1, oy + spd[1] * 0.75, H_BRK, board[u"spd"],
-                 text)
+        lines = [board[u"spd"]] if u"SPD" in (board[u"spd"] or u"").upper() \
+            else [u"SPD", board[u"spd"]]
+        for k, value in enumerate(lines):
+            dxf.text(xs + spd[2] + 1.1, oy + spd[1] * 0.6 - k * 3.4, H_BRK,
+                     value, text)
     # dashed board outline, earth bar, incoming feed below it
-    low = min(bottom, lamps_y + lamps[1] - 2.6, oy + spd[1] - 4.2) - 4.0
+    low = min(bottom, lamps_low - 2.6, oy + spd[1] - 4.2) - 4.0
     left, right = -22.0, max(last_x + 18.0, xs + spd[2] + 17.5)
     dxf.pline([(left, oy + lay[u"dash_y"]), (right, oy + lay[u"dash_y"]),
                (right, low), (left, low)], 0.0, u"JR-SCH-BOUNDARY",
@@ -1633,15 +1690,17 @@ def preview_svg(boards, symbols=None):
 # The schematic is written into a copy of that file and uses its blocks.
 # =============================================================================
 ROLE_ORDER = [u"breaker", u"isolator", u"db", u"mfm", u"spd", u"lamps",
-              u"earth"]
+              u"earth", u"incomer"]
 ROLE_LABELS = {u"breaker": u"MCCB / breaker",
                u"isolator": u"Isolator (load end)",
                u"db": u"DB (load end)",
                u"mfm": u"MFM meter",
                u"spd": u"SPD",
                u"lamps": u"Indicator lamps R Y B",
-               u"earth": u"Earth bar"}
+               u"earth": u"Earth bar",
+               u"incomer": u"Incomer group (MFM + MCCB + lamps)"}
 BUILTIN = u"(built-in symbol)"
+NO_GROUP = u"(none - MFM, MCCB, lamps drawn one by one)"
 ARROW_BLOCKS = set(u"_" + n.upper() for n in (
     u"ClosedBlank", u"Closed", u"Dot", u"ArchTick", u"Oblique", u"Open",
     u"Origin", u"Origin2", u"Open90", u"Open30", u"DotSmall", u"DotBlank",
@@ -1661,7 +1720,22 @@ ROLE_WORDS = [
     (u"isolator", (u"ISO", u"ISOL", u"DS", u"SW", u"ISOLATOR"),
      (u"ISOLAT", u"DISCONNECT", u"SWITCH")),
     (u"db", (u"PANEL", u"BOARD"), (u"PANEL", u"BOARD", u"DISTRIBUTION")),
+    (u"incomer", (u"INCOMER", u"INCOMING", u"INCOMMER", u"INC", u"MAIN"),
+     (u"INCOM",)),
 ]
+# texts next to a block in your drawing -> what the block is
+USAGE_TESTS = [
+    (u"breaker", re.compile(r"\b(MCCB|MCB|ACB|RCBO|RCCB|ELCB)S?\b")),
+    (u"load", re.compile(r"\bTCL\b")),
+    (u"spd", re.compile(r"\bSPD\b|SURGE")),
+    (u"earth", re.compile(r"EARTH")),
+    (u"mfm", re.compile(r"\b(MFM|PMD|KWH|METER)\b")),
+    (u"lamps", re.compile(r"\b(LAMPS?|RYB)\b|INDICATION")),
+    (u"incomer", re.compile(r"FED\s*FROM|INCOM")),
+]
+USAGE_OF_ROLE = {u"breaker": u"breaker", u"isolator": u"load", u"db": u"load",
+                 u"mfm": u"mfm", u"spd": u"spd", u"lamps": u"lamps",
+                 u"earth": u"earth", u"incomer": u"incomer"}
 # attribute tag (letters / digits, lower case) -> the value we put in it
 FIELD_TESTS = [
     (u"ecc", lambda t: u"ecc" in t),
@@ -2148,10 +2222,29 @@ class BlockLibrary(object):
             elif table is not None:
                 table[u"records"].append((kind, k0, k1))
         self.model_owner = None
+        self.rep_of = {}             # *U copy of a dynamic block -> its name
+        by_handle, copies = {}, []
         for kind, k0, k1 in self.table_records(u"BLOCK_RECORD"):
-            d = first_values(dxf.pairs(k0, k1))
-            if (d.get(2) or u"").strip().upper() == u"*MODEL_SPACE":
+            pairs = dxf.pairs(k0, k1)
+            d = first_values(pairs)
+            name = (d.get(2) or u"").strip().upper()
+            handle = (d.get(5) or u"").strip().upper()
+            if name == u"*MODEL_SPACE":
                 self.model_owner = (d.get(5) or u"").strip() or None
+            if handle:
+                by_handle[handle] = name
+            if name.startswith(u"*"):
+                tag = False
+                for code, value in pairs:
+                    if code == 1001:
+                        tag = value.strip() == u"AcDbBlockRepBTag"
+                    elif code == 1005 and tag:
+                        copies.append((name, value.strip().upper()))
+                        break
+        for name, handle in copies:
+            if by_handle.get(handle):
+                self.rep_of[name] = by_handle[handle]
+        self._box = {}
         self.handles = u"$HANDSEED" in dxf.header
         top = 0
         if self.handles:
@@ -2221,7 +2314,21 @@ class BlockLibrary(object):
         return self._geo[key]
 
     def box(self, key):
-        return prims_box(self.geometry(key)[0])
+        if key not in self._box:
+            self._box[key] = prims_box(self.geometry(key)[0])
+        return self._box[key]
+
+    def nested(self, key):
+        """(name, scale) of the blocks inside a block"""
+        block = self.blocks.get(key)
+        out = []
+        for kind, k0, k1 in (block.entities if block else []):
+            if kind == u"INSERT":
+                d = first_values(self.dxf.pairs(k0, k1))
+                name = (d.get(2) or u"").strip().upper()
+                out.append((self.rep_of.get(name, name),
+                            abs(fl(d.get(41), 1.0))))
+        return out
 
     def _flatten(self, entities, depth):
         dxf = self.dxf
@@ -2295,6 +2402,9 @@ class BlockLibrary(object):
             box[3] = y if box[3] is None else max(box[3], y)
         start, end = dxf.sections.get(u"ENTITIES", (0, 0))
         self.entities_end = end if u"ENTITIES" in dxf.sections else None
+        self.ref_boxes = {}          # block -> where it is in your drawing
+        self.model_texts = []        # (x, y, TEXT) of your drawing
+        self.style_use, self.ltype_use = {}, {}
         for kind, k0, k1 in dxf.records(start, end):
             try:
                 self._scan_one(kind, k0, k1, grow, heights, scales, refs)
@@ -2304,6 +2414,7 @@ class BlockLibrary(object):
         self.model_heights = heights
         self.ref_count = refs
         self.ref_scales = scales
+        self._usage = None
 
     def _scan_one(self, kind, k0, k1, grow, heights, scales, refs):
         dxf = self.dxf
@@ -2311,20 +2422,39 @@ class BlockLibrary(object):
         d = first_values(pairs)
         if (d.get(67) or u"0").strip() == u"1":
             return                               # paper space
+        ltype = (d.get(6) or u"").strip().upper()
+        if ltype:
+            self.ltype_use[ltype] = self.ltype_use.get(ltype, 0) + 1
         if kind in (u"TEXT", u"MTEXT", u"ATTRIB"):
             if fl(d.get(40)) > 0:
                 heights.append(fl(d.get(40)))
+            if kind != u"ATTRIB":
+                style = (d.get(7) or u"STANDARD").strip().upper()
+                self.style_use[style] = self.style_use.get(style, 0) + 1
+            value = u"".join(v for c, v in pairs if c == 3) + \
+                (d.get(1) or u"")
+            if value.strip():
+                self.model_texts.append((fl(d.get(10)), fl(d.get(20)),
+                                         value.upper()))
         if kind == u"INSERT":
             key = (d.get(2) or u"").strip().upper()
-            refs[key] = refs.get(key, 0) + 1
-            scales.setdefault(key, []).append(abs(fl(d.get(41), 1.0)))
+            usage = self.rep_of.get(key, key)
+            refs[usage] = refs.get(usage, 0) + 1
+            scales.setdefault(usage, []).append(abs(fl(d.get(41), 1.0)))
             block = self.blocks.get(key)
             inner = self.box(key) if block is not None else None
             if inner is not None:
                 m = insert_matrix(d, block.base)
-                for x, y in ((inner[0], inner[1]), (inner[2], inner[1]),
-                             (inner[2], inner[3]), (inner[0], inner[3])):
-                    grow(*matrix_apply(m, x, y))
+                corners = [matrix_apply(m, x, y) for x, y in (
+                    (inner[0], inner[1]), (inner[2], inner[1]),
+                    (inner[2], inner[3]), (inner[0], inner[3]))]
+                for x, y in corners:
+                    grow(x, y)
+                found = self.ref_boxes.setdefault(usage, [])
+                if len(found) < 60:
+                    xs = [c[0] for c in corners]
+                    ys = [c[1] for c in corners]
+                    found.append((min(xs), min(ys), max(xs), max(ys)))
                 return
         mirror = fl(d.get(230), 1.0) < 0 and kind not in (
             u"LINE", u"ELLIPSE", u"SPLINE", u"MTEXT", u"3DFACE",
@@ -2339,10 +2469,18 @@ class BlockLibrary(object):
             grow(x - r, y - r)
             grow(x + r, y + r)
 
-    def insert_scale(self, key):
-        """the scale your drawing inserts this block at (most used), else 1"""
+    def insert_scale(self, key, depth=0):
+        """the scale your drawing inserts this block at (most used); for a
+        block only used inside another block: that one's scale; else 1"""
         found = sorted(s for s in self.ref_scales.get(key, []) if s > 0)
-        return found[len(found) // 2] if found else 1.0
+        if found:
+            return found[len(found) // 2]
+        if depth < 4:
+            for parent in sorted(self.ref_scales):
+                for name, scale in self.nested(parent):
+                    if name == key and scale > 0:
+                        return scale * self.insert_scale(parent, depth + 1)
+        return 1.0
 
 
 def polyline_prims(dxf, d, vertices, out):
@@ -2505,20 +2643,114 @@ def role_score(role, name):
     return score
 
 
+def usage_scores(library):
+    """block key -> {test: share of its places in your drawing with such a
+    text next to it} - e.g. 'TCL' above the load end symbol, 'MCCB' next to
+    the breakers, 'FED FROM' under the incomer"""
+    if getattr(library, u"_usage", None) is not None:
+        return library._usage
+    out = {}
+    library._usage = out
+    texts = getattr(library, u"model_texts", None) or []
+    heights = sorted(h for h in library.model_heights if h > 0)
+    if not texts or not heights:
+        return out
+    th = heights[len(heights) // 2]
+    cell = th * 8.0
+    grid = {}
+    for i, (x, y, _) in enumerate(texts):
+        grid.setdefault((int(math.floor(x / cell)),
+                         int(math.floor(y / cell))), []).append(i)
+    for key, boxes in library.ref_boxes.items():
+        counts = {}
+        for x0, y0, x1, y1 in boxes:
+            m = max(x1 - x0, y1 - y0, th)
+            side = min(0.75 * m, 6.0 * th)
+            rx0, rx1 = x0 - side, x1 + side
+            ry0, ry1 = y0 - side, y1 + min(2.0 * m, 10.0 * th)
+            c0, c1 = int(math.floor(rx0 / cell)), int(math.floor(rx1 / cell))
+            r0, r1 = int(math.floor(ry0 / cell)), int(math.floor(ry1 / cell))
+            if (c1 - c0 + 1) * (r1 - r0 + 1) > 400:
+                break                            # a frame or a whole sheet
+            found = set()
+            for cx in range(c0, c1 + 1):
+                for cy in range(r0, r1 + 1):
+                    for i in grid.get((cx, cy), ()):
+                        x, y, value = texts[i]
+                        if not (rx0 <= x <= rx1 and ry0 <= y <= ry1):
+                            continue
+                        for test, pattern in USAGE_TESTS:
+                            if test not in found and pattern.search(value):
+                                found.add(test)
+            for test in found:
+                counts[test] = counts.get(test, 0) + 1
+        else:
+            out[key] = dict((t, c / float(len(boxes)))
+                            for t, c in counts.items())
+    return out
+
+
+def block_score(library, role, name):
+    """how well a block fits a role: its name, and the texts next to it
+    where your drawing uses it"""
+    score = float(role_score(role, name))
+    share = usage_scores(library).get(name.upper(), {}).get(
+        USAGE_OF_ROLE[role], 0.0)
+    if share >= 0.3:
+        score += round(6.0 * share, 1) + (0.5 if role == u"isolator"
+                                           else 0.0)
+    return score
+
+
+def drawn_size(library, name):
+    """largest side of a block as your drawing shows it"""
+    box = library.box(name.upper())
+    if box is None:
+        return 0.0
+    return max(box[2] - box[0], box[3] - box[1]) * \
+        library.insert_scale(name.upper())
+
+
 def auto_map(library):
-    """role -> block name, guessed from the block names"""
+    """role -> block name, from the block names and from how your drawing
+    uses the blocks. A group of symbols in one block (e.g. MFM + MCCB +
+    lamps) is only used as the incomer group, never as one symbol."""
+    names = library.block_names()
+    sizes = dict((n, drawn_size(library, n)) for n in names)
+    nested = dict((n, len(library.nested(n.upper()))) for n in names)
+    known = sorted(v for v in sizes.values() if v > 0)
+    median = known[len(known) // 2] if known else 0.0
     found = []
-    for name in library.block_names():
+    for name in names:
         for role in ROLE_ORDER:
-            score = role_score(role, name)
-            if score:
-                found.append((-score, len(name), name.lower(), role, name))
+            score = block_score(library, role, name)
+            if score > 0:
+                found.append((-score, -library.ref_count.get(name.upper(), 0),
+                              len(name), name.lower(), role, name))
     found.sort()
     mapping, used = {}, set()
-    for _, _, _, role, name in found:
-        if role not in mapping and name not in used:
-            mapping[role] = name
+    for item in found:                           # the breaker first
+        name = item[5]
+        if item[4] == u"breaker" and nested[name] < 3 and \
+                not (median and sizes[name] > 6.0 * median):
+            mapping[u"breaker"] = name
             used.add(name)
+            break
+    ref = sizes.get(mapping.get(u"breaker"), 0.0) or median
+
+    def group(name):
+        return nested[name] >= 3 or bool(ref and sizes[name] > 3.5 * ref)
+    for item in found:
+        role, name = item[4], item[5]
+        if role in mapping or name in used:
+            continue
+        if role == u"incomer":
+            if not (nested[name] >= 2 or (ref and sizes[name] > 2.0 * ref)):
+                continue
+        elif group(name):
+            continue
+        mapping[role] = name
+        used.add(name)
     return mapping
 
 
@@ -2606,7 +2838,7 @@ def find_anchor(role, prims, box, base):
 
     if role in (u"breaker", u"isolator", u"db"):
         return axis(y0), y0
-    if role in (u"spd", u"earth"):
+    if role in (u"spd", u"earth", u"incomer"):
         return axis(y1), y1
     if role == u"mfm":
         rings = [p[5] for p in prims if p[0] == u"p" and p[5] is not None]
@@ -2625,7 +2857,8 @@ BUILTIN_BOX = {u"breaker": (-0.8, 0.0, 3.0, 10.4),
                u"mfm": (-1.5, -2.4, 11.5, 2.4),
                u"spd": (-2.5, -17.8, 2.5, 0.0),
                u"lamps": (0.0, -1.4, 11.4, 1.4),
-               u"earth": (-6.0, -5.0, 6.0, 1.2)}
+               u"earth": (-6.0, -5.0, 6.0, 1.2),
+               u"incomer": (-2.0, -30.0, 13.0, 0.0)}   # only for the scale
 BUILTIN_HEIGHT = dict((r, b[3] - b[1]) for r, b in BUILTIN_BOX.items())
 
 
@@ -2661,7 +2894,7 @@ class Symbols(object):
             if role in self.blocks:
                 box = self.parts[role][2]
                 height = (box[3] - box[1]) * self.k[role]
-                if height > 0:
+                if height > 0 and BUILTIN_HEIGHT.get(role):
                     by_size = height / BUILTIN_HEIGHT[role]
                     break
         heights = sorted(self.library.model_heights)
@@ -2716,7 +2949,8 @@ class Symbols(object):
             return u"built-in symbols"
         used = [u"{} = {}".format(ROLE_LABELS[r], self.blocks[r].name)
                 for r in ROLE_ORDER if r in self.blocks]
-        rest = [ROLE_LABELS[r] for r in ROLE_ORDER if r not in self.blocks]
+        rest = [ROLE_LABELS[r] for r in ROLE_ORDER
+                if r not in self.blocks and r != u"incomer"]
         text = u"your blocks from {}: {}".format(
             os.path.basename(self.library.path), u", ".join(used) or u"none")
         if rest:
@@ -2868,15 +3102,7 @@ class LibraryDxf(object):
         table_lines = {}                         # pair index -> new lines
         replace = {}
         ltypes = lib.record_names(u"LTYPE")
-        dashed, pattern = None, 0.0
-        for name in sorted(ltypes):
-            if name == u"DASHED" or (dashed is None and (
-                    u"DASH" in name or u"HIDDEN" in name)):
-                dashed = ltypes[name][0]
-                d = first_values(dxf.pairs(ltypes[name][1], ltypes[name][2]))
-                pattern = fl(d.get(40))
-                if name == u"DASHED":
-                    break
+        dashed, pattern = pick_dashed(lib, ltypes)
         continuous = ltypes.get(u"CONTINUOUS", (u"CONTINUOUS", None,
                                                 None))[0]
         table = lib.tables.get(u"LTYPE")
@@ -2948,9 +3174,14 @@ class LibraryDxf(object):
             count_up(dxf, table, added, replace)
         styles = lib.record_names(u"STYLE")
         style = None
-        if u"STANDARD" in styles:
+        for name, _ in sorted(lib.style_use.items(),
+                              key=lambda item: (-item[1], item[0])):
+            if name in styles:                   # your drawing's usual one
+                style = Raw(styles[name][0])
+                break
+        if style is None and u"STANDARD" in styles:
             style = Raw(styles[u"STANDARD"][0])
-        elif styles:
+        elif style is None and styles:
             style = Raw(styles[sorted(styles)[0]][0])
         ltscale = fl(dxf.header_value(u"$LTSCALE", 40), 1.0) or 1.0
 
@@ -3101,6 +3332,31 @@ class LibraryDxf(object):
             f.write(u"\r\n".join(lines) + u"\r\n")
 
 
+def pick_dashed(lib, ltypes):
+    """(name, pattern length) of a plain dashed line type of your file -
+    the one your drawing uses most, else DASHED / HIDDEN - (None, 0) when
+    there is none (dash-dot, centre lines etc. are not taken)"""
+    found = []
+    for upper, (raw, k0, k1) in ltypes.items():
+        pairs = lib.dxf.pairs(k0, k1)
+        d = first_values(pairs)
+        dashes = [fl(v) for c, v in pairs if c == 49]
+        shapes = [v for c, v in pairs if c == 74 and fl(v) != 0]
+        plain = len(dashes) == 2 and dashes[0] > 0 and dashes[1] < 0 \
+            and not shapes
+        if not plain:
+            continue
+        rank = (-lib.ltype_use.get(upper, 0), upper != u"DASHED",
+                u"HIDDEN" not in upper, u"DASH" not in upper, len(upper),
+                upper)
+        found.append((rank, raw, fl(d.get(40)) or sum(abs(v)
+                                                     for v in dashes)))
+    if not found:
+        return None, 0.0
+    found.sort()
+    return found[0][1], found[0][2]
+
+
 def clean_record(pairs):
     """pairs of a table record / entity without its reactors, extension
     dictionary, embedded object and extended data"""
@@ -3176,10 +3432,12 @@ def blocks_preview(symbols):
     svg.SCALE = 5.0
     for role, draw in SYMBOLS:
         svg.define_block(role, draw)
-    boxes = dict((role, symbols.box(role)) for role in ROLE_ORDER)
+    roles = [r for r in ROLE_ORDER
+             if r != u"incomer" or symbols.mapped(r)]
+    boxes = dict((role, symbols.box(role)) for role in roles)
     low = min(b[1] for b in boxes.values()) - 6.0
     x = 0.0
-    for role in ROLE_ORDER:
+    for role in roles:
         x0, y0, x1, y1 = boxes[role]
         name = symbols.blocks[role].name if symbols.mapped(role) else BUILTIN
         width = max(x1 - x0, len(ROLE_LABELS[role]) * 2.2 * 0.62,
@@ -3244,15 +3502,18 @@ def describe_block(library, name):
     return u"{}   [{}]".format(name, u"; ".join(parts))
 
 
-def choose_blocks(library, mapping):
-    """click a symbol, pick its block (or the built-in symbol)"""
+def choose_blocks(library, mapping, manual=None):
+    """click a symbol, pick its block (or the built-in symbol); the roles
+    picked by hand go into manual"""
     names = library.block_names()
     mapping = dict(mapping)
+    manual = manual if manual is not None else set()
     while True:
         lookup, buttons = {}, []
         for role in ROLE_ORDER:
-            label = u"{}  =  {}".format(ROLE_LABELS[role],
-                                        mapping.get(role) or BUILTIN)
+            label = u"{}  =  {}".format(
+                ROLE_LABELS[role], mapping.get(role) or (
+                    NO_GROUP if role == u"incomer" else BUILTIN))
             lookup[label] = role
             buttons.append(label)
         done = u"Done - use these blocks"
@@ -3264,9 +3525,9 @@ def choose_blocks(library, mapping):
         role = lookup.get(picked)
         if role is None:
             return mapping
-        ranked = sorted(names, key=lambda n: (-role_score(role, n),
-                                              n.lower()))
-        options, labels = [BUILTIN], {}
+        ranked = sorted(names, key=lambda n: (
+            -block_score(library, role, n), n.lower()))
+        options, labels = [NO_GROUP if role == u"incomer" else BUILTIN], {}
         for name in ranked:
             label = describe_block(library, name)
             labels[label] = name
@@ -3277,6 +3538,88 @@ def choose_blocks(library, mapping):
             height=640)
         if chosen:
             mapping[role] = labels.get(chosen, u"")
+            manual.add(role)
+
+
+def catalogue_svg(library, mapping, limit=120):
+    """every block of your file as a small picture with its name, most
+    used first, and the symbol it was matched to"""
+    roles = dict((v.upper(), ROLE_LABELS[k].split(u" (")[0])
+                 for k, v in mapping.items() if v and k in ROLE_LABELS)
+    names = sorted(library.block_names(), key=lambda n: (
+        -library.ref_count.get(n.upper(), 0), n.lower()))[:limit]
+    cols, tw, th, pad, art = 8, 140.0, 124.0, 10.0, 70.0
+    rows = max(1, (len(names) + cols - 1) // cols)
+    back, ink, hot = Svg.BACK, Svg.INK, u"#7fd3ff"
+    out = [u'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %.0f %.0f" '
+           u'width="100%%" style="max-width:%.0fpx;background:%s">' % (
+               cols * tw, rows * th, cols * tw, back)]
+    for i, name in enumerate(names):
+        x0, y0 = (i % cols) * tw, (i // cols) * th
+        role = roles.get(name.upper())
+        out.append(u'<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" '
+                   u'fill="none" stroke="%s" stroke-width="%s"/>' % (
+                       x0 + 3, y0 + 3, tw - 6, th - 6, hot if role else
+                       u"#555c6b", u"2" if role else u"1"))
+        prims = library.geometry(name.upper())[0]
+        box = library.box(name.upper())
+        if box:
+            w, h = box[2] - box[0], box[3] - box[1]
+            fits_w = (tw - 2 * pad) / w if w > 0 else None
+            fits_h = art / h if h > 0 else None
+            k = min(v for v in (fits_w, fits_h) if v is not None)
+            ox = x0 + pad + ((tw - 2 * pad) - w * k) / 2.0
+            oy = y0 + pad + (art - h * k) / 2.0
+
+            def X(x):
+                return ox + (x - box[0]) * k
+
+            def Y(y):
+                return oy + (box[3] - y) * k
+            for p in prims[:600]:
+                if p[0] == u"p":
+                    points = u" ".join(u"%.1f,%.1f" % (X(px), Y(py))
+                                       for px, py in p[1])
+                    out.append(u'<%s points="%s" fill="%s" stroke="%s" '
+                               u'stroke-width="1"/>' % (
+                                   u"polygon" if p[2] else u"polyline",
+                                   points, ink if p[3] else u"none", ink))
+                elif p[4].strip():
+                    turn = (u' transform="rotate(%.0f %.1f %.1f)"' % (
+                        -p[6], X(p[1]), Y(p[2]))) if p[6] else u""
+                    out.append(u'<text x="%.1f" y="%.1f" font-family="Arial" '
+                               u'font-size="%.1f" fill="%s" text-anchor="%s"'
+                               u'%s>%s</text>' % (
+                                   X(p[1]), Y(p[2]), max(p[3] * k * 1.3, 4.0),
+                                   ink, {u"left": u"start",
+                                         u"center": u"middle",
+                                         u"right": u"end"}[p[5]], turn,
+                                   xml_escape(p[4])))
+        label = name if len(name) <= 24 else name[:23] + u"\u2026"
+        used = library.ref_count.get(name.upper(), 0)
+        out.append(u'<text x="%.1f" y="%.1f" font-family="Arial" '
+                   u'font-size="11" fill="%s" text-anchor="middle">%s</text>'
+                   % (x0 + tw / 2.0, y0 + th - 26, ink, xml_escape(label)))
+        out.append(u'<text x="%.1f" y="%.1f" font-family="Arial" '
+                   u'font-size="10" fill="%s" text-anchor="middle">%s</text>'
+                   % (x0 + tw / 2.0, y0 + th - 12, hot if role else
+                      u"#a9b0bd", xml_escape(role or (
+                          u"used {}x".format(used) if used else u"not used"))))
+    out.append(u'</svg>')
+    return u"".join(out)
+
+
+def show_catalogue(library, mapping):
+    names = library.block_names()
+    output.print_md(u"### Blocks in {} ({}, most used first)\nBlue = matched "
+                    u"to a symbol (from the block names and from the texts "
+                    u"next to them in your drawing, e.g. TCL above the load "
+                    u"symbol). Change any of them in the next window."
+                    .format(os.path.basename(library.path), len(names)))
+    try:
+        output.print_html(catalogue_svg(library, mapping))
+    except Exception:
+        output.print_code(traceback.format_exc())
 
 
 def show_blocks(symbols):
@@ -3443,6 +3786,10 @@ DXF_ALL = u"DXF - all boards in one file"
 
 
 def saved_mapping(config):
+    """the blocks you picked by hand (older versions saved their guesses
+    too - those are not kept, the matching is better now)"""
+    if (config.get_option("sch_blocks_v", 0) or 0) < 2:
+        return {}
     return parse_mapping(config.get_option("sch_blocks", u"") or u"")
 
 
@@ -3527,12 +3874,17 @@ def run():
                 continue
             same = os.path.normcase(os.path.abspath(path)) == \
                 os.path.normcase(os.path.abspath(library_path or u"."))
-            mapping = choose_blocks(library, resolve_mapping(
-                library, saved_mapping(config) if same else {}))
+            saved = saved_mapping(config) if same else {}
+            manual = set(saved)
+            show_catalogue(library, resolve_mapping(library, saved))
+            mapping = choose_blocks(library, resolve_mapping(library, saved),
+                                    manual)
             library_path = path
             config.sch_library = path
             config.sch_use_library = True
-            config.sch_blocks = mapping_text(mapping)
+            config.sch_blocks = mapping_text(dict(
+                (r, mapping.get(r) or u"") for r in manual))
+            config.sch_blocks_v = 2
             script.save_config()
             show_blocks(Symbols(library, mapping))
             continue
