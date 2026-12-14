@@ -68,7 +68,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v49 (Column parameters: the five columns only)"
+VERSION = u"2026-12-14 v50 (Column parameters: circuits + equipment, heading search)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -3597,6 +3597,22 @@ PARAMS_DEFAULTS = [(u"BREAKER RATING", u"JAC_EL_LS_BreakerRating"),
                    (u"ECC CABLE SIZE", u"JAC_EL_LS_ECCCableSize")]
 PARAMS_CONFIG = "params_columns_v49"   # saved column list (v49 defaults)
 PARAMS_BAD_CHARS = u"\\:{}[]|;<>?`~"
+PARAMS_CATEGORIES = ((u"OST_ElectricalCircuit", u"Electrical Circuits"),
+                     (u"OST_ElectricalEquipment", u"Electrical Equipment"))
+
+
+def params_categories():
+    """Electrical Circuits + Electrical Equipment (category objects)"""
+    out = []
+    for name, _ in PARAMS_CATEGORIES:
+        try:
+            category = doc.Settings.Categories.get_Item(
+                getattr(DB.BuiltInCategory, name))
+            if category is not None:
+                out.append(category)
+        except Exception:
+            pass
+    return out
 
 
 def params_specs(s):
@@ -3792,14 +3808,14 @@ def ensure_param_like(model_name, name):
     if model is None:
         return None, u"'{}' (the parameter to copy) is not in the " \
             u"project".format(model_name)
-    circuits = els_circuit_category()
     categories = doc.Application.Create.NewCategorySet()
     for category in model_binding.Categories:
         categories.Insert(category)
     notes = []
-    if not categories.Contains(circuits):
-        categories.Insert(circuits)
-        notes.append(u"Electrical Circuits added - the column needs it")
+    for category in params_categories():
+        if not categories.Contains(category):
+            categories.Insert(category)
+            notes.append(u"{} added".format(category.Name))
     if not isinstance(model_binding, DB.InstanceBinding):
         notes.append(u"made an instance parameter - circuit columns need "
                      u"one")
@@ -3859,13 +3875,97 @@ def params_known_names(model_name):
     return sorted(names)
 
 
+def heading_rows(data):
+    """(section name, section, row) of the column heading rows right above
+    the circuit rows: the Header's last text-only rows - up to a title row
+    (OUTGOING ...) or a row with values (the INCOMING table) - and the
+    text-only Body rows."""
+    out = []
+    header = data.GetSectionData(DB.SectionType.Header)
+    if header is not None and header.NumberOfRows:
+        for r in reversed(list(rows(header))):
+            kind = row_kind(header, r)
+            if kind == u"empty":
+                continue
+            if kind != u"heading" or title_row(header, r):
+                break
+            out.insert(0, (u"Header", header, r))
+    body = data.GetSectionData(DB.SectionType.Body)
+    if body is not None and body.NumberOfRows:
+        for r in rows(body):
+            if row_kind(body, r) == u"heading":
+                out.append((u"Body", body, r))
+    return out
+
+
+def column_headings(data):
+    """body column -> [(key, text)] of its headings, top to bottom (group
+    heading first, e.g. PHASE CABLE then SIZE (mm2))."""
+    body = data.GetSectionData(DB.SectionType.Body)
+    if body is None or body.NumberOfRows == 0:
+        return {}
+    body_x = column_x_ranges(body)
+    out = {}
+    for name, section, r in heading_rows(data):
+        x_ranges = column_x_ranges(section)
+        for c in cols(section):
+            if is_child(section, r, c):
+                continue
+            text = text_of(section, r, c).strip()
+            key = norm(text)
+            if not key:
+                continue
+            _, left, _, right = merged_area(section, r, c)
+            if name == u"Body":
+                columns = range(left, right + 1)
+            else:
+                x0, x1 = x_ranges[left][0], x_ranges[right][1]
+                columns = [bc for bc, (b0, b1) in body_x.items()
+                           if x0 < (b0 + b1) / 2.0 < x1]
+            for bc in columns:
+                found = out.setdefault(bc, [])
+                if key not in [k for k, _ in found]:
+                    found.append((key, text))
+    for bc, key in body_headings(data).items():      # lowest text too
+        found = out.setdefault(bc, [])
+        if key not in [k for k, _ in found]:
+            found.append((key, key))
+    return out
+
+
 def params_columns(data, words):
-    """Body columns whose heading has every word (letters / digits)."""
+    """Body columns whose heading has every word (letters / digits): one
+    heading cell first, else the column's headings together (PHASE CABLE +
+    SIZE (mm2))."""
     keys = [norm(w) for w in re.split(r"\s+", words or u"") if norm(w)]
     if not keys:
         return []
-    return sorted(c for c, heading in body_headings(data).items()
-                  if all(k in heading for k in keys))
+    headings = column_headings(data)
+    single = sorted(c for c, found in headings.items()
+                    if any(all(k in key for k in keys) for key, _ in found))
+    if single:
+        return single
+    return sorted(c for c, found in headings.items()
+                  if all(k in u"".join(key for key, _ in found)
+                         for k in keys))
+
+
+def params_heading_text(data):
+    """'C2: BREAKER RATING (A) | C3: FAULT DUTY KA ...' - for the report"""
+    headings = column_headings(data)
+    if not headings:
+        return u"no column headings found above the circuit rows"
+    return u" | ".join(u"C{}: {}".format(c, u" / ".join(
+        text.replace(u"\n", u" ") for _, text in found))
+        for c, found in sorted(headings.items()))
+
+
+def params_print_headings(items):
+    output.print_md(u"### Column headings found in the templates")
+    output.print_table(
+        [[item.display, md_safe(params_heading_text(
+            item.element.GetTableData()))] for item in items[:80]],
+        columns=[u"Template", u"Headings above the circuit columns"])
 
 
 def params_link(data, words, pid):
@@ -4056,11 +4156,13 @@ def apply_params(items, targets, s):
                 if s.params_copy else []
             data = template.GetTableData()
             linked, parts = 0, []
+            missing = False
             for words, name in live:
                 found = params_link(data, words, definitions[name].Id)
                 linked += found[u"linked"]
                 if not found[u"columns"]:
                     parts.append(u"{}: no column".format(words))
+                    missing = True
                 else:
                     parts.append(u"{}: {} cells linked{}{}".format(
                         words, found[u"linked"],
@@ -4068,6 +4170,12 @@ def apply_params(items, targets, s):
                         if found[u"already"] else u"",
                         u", {} refused by Revit".format(found[u"refused"])
                         if found[u"refused"] else u""))
+            if missing:
+                try:
+                    notes.append(u"{} - headings found: {}".format(
+                        item.display, params_heading_text(data)))
+                except Exception:
+                    pass
             if linked:
                 template.SetTableData(data)
                 changed += 1
@@ -4106,9 +4214,10 @@ def apply_params(items, targets, s):
                     .format(s.params_model, VERSION))
     for line in notes:
         output.print_md(u"- " + md_safe(line))
-    output.print_table([list(r) for r in results],
-                       columns=[u"Template", u"Columns", u"Schedules "
-                                u"re-applied", u"Values copied"])
+    if results:
+        output.print_table([list(r) for r in results],
+                           columns=[u"Template", u"Columns", u"Schedules "
+                                    u"re-applied", u"Values copied"])
     output.print_md(u"One undo step (Ctrl+Z) for the project. New "
                     u"definitions stay in the shared parameter file.")
     return changed
@@ -4132,6 +4241,7 @@ def run_params_only():
         return
     units_reset()
     specs = params_specs(s)
+    names = u"\n".join(u"   {}  ->  {}".format(w, n) for w, n in specs)
     items = all_items()
     found_rows = []
     for item in items:
@@ -4142,34 +4252,48 @@ def run_params_only():
             found = [w for w, _ in specs if params_columns(data, w)]
         except Exception:
             found = []
-        if found:
-            found_rows.append((item, found))
-    if not found_rows:
-        forms.alert(u"No panel schedule template has these columns:\n" +
-                    u", ".join(w for w, _ in specs), title=title)
-        return
-    labels = [u"{}   - {} of {} columns".format(item.display, len(found),
-                                                len(specs))
-              for item, found in found_rows]
-    chosen = forms.SelectFromList.show(
-        labels, multiselect=True, button_name=u"Next",
-        title=u"Templates with BREAKER RATING / RUNS / CORES / CABLE SIZE "
-              u"columns")
-    if not chosen:
-        return
-    targets = [item for (item, _), label in zip(found_rows, labels)
-               if label in chosen]
-    message = (
-        u"Shared parameters with the same settings as {}:\n\n{}\n\n"
-        u"for {} template(s).\n\nWhat these columns show now is copied "
-        u"into the new parameters first (empty ones only), then the "
-        u"templates are re-applied to their schedules - text typed by hand "
-        u"into schedule cells is lost. FAULT DUTY, ELCB and all other "
-        u"columns are not touched.\n\nContinue?").format(
-            PARAMS_MODEL, u"\n".join(u"   {}  ->  {}".format(w, n)
-                                     for w, n in specs), len(targets))
-    if not forms.alert(message, title=title, yes=True, no=True):
-        return
+        found_rows.append((item, found))
+    found_rows.sort(key=lambda x: (-len(x[1]), x[0].display.lower()))
+    only = u"Add the five shared parameters to Electrical Circuits and " \
+        u"Electrical Equipment now ({} settings), without changing any " \
+        u"template?\n\n{}".format(PARAMS_MODEL, names)
+    targets = []
+    if not any(found for _, found in found_rows):
+        params_print_headings([i for i, _ in found_rows])
+        if not forms.alert(u"No template has a column headed BREAKER RATING / "
+                           u"NO OF RUNS / NO OF CORES / PHASE CABLE SIZE / "
+                           u"ECC CABLE SIZE - the output window lists the "
+                           u"headings each template has.\n\n" + only,
+                           title=title, yes=True, no=True):
+            return
+    else:
+        labels = [u"{}   - {} of {} columns{}".format(
+            item.display, len(found), len(specs),
+            u" ({})".format(u", ".join(found)) if found and
+            len(found) < len(specs) else u"")
+            for item, found in found_rows]
+        chosen = forms.SelectFromList.show(
+            labels, multiselect=True, button_name=u"Next",
+            title=u"Templates - columns found (the parameters are added to "
+                  u"Electrical Circuits + Equipment either way)")
+        targets = [item for (item, _), label in zip(found_rows, labels)
+                   if chosen and label in chosen]
+        if not targets:
+            if not forms.alert(u"No template ticked.\n\n" + only,
+                               title=title, yes=True, no=True):
+                return
+        elif not forms.alert((
+                u"Shared parameters with the same settings as {}, on "
+                u"Electrical Circuits + Electrical Equipment:\n\n{}\n\n"
+                u"linked to these columns in {} template(s).\n\nWhat the "
+                u"columns show now is copied into the new parameters first "
+                u"(empty ones only), then the templates are re-applied to "
+                u"their schedules - text typed by hand into schedule cells is "
+                u"lost. FAULT DUTY, ELCB and all other columns are not "
+                u"touched.\n\nContinue?").format(PARAMS_MODEL, names,
+                                                 len(targets)),
+                title=title, yes=True, no=True):
+            return
     try:
         done = apply_params(items, targets, s)
     except Exception as error:
@@ -4178,8 +4302,9 @@ def run_params_only():
         forms.alert(u"Stopped with an error - nothing was changed:\n\n{}"
                     .format(error), title=title)
         return
-    forms.alert(u"{} template(s) changed. Details in the output window. "
-                u"One undo step (Ctrl+Z).".format(done), title=title)
+    forms.alert(u"Parameters added to Electrical Circuits + Equipment; {} "
+                u"template(s) changed. Details in the output window. One "
+                u"undo step (Ctrl+Z).".format(done), title=title)
 
 
 def run_params_menu():
