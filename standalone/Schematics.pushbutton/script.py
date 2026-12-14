@@ -37,6 +37,7 @@ LOAD), with the circuit / panel data as fallback. Nothing in the model is
 changed.
 """
 import io
+import math
 import os
 import re
 import traceback
@@ -46,7 +47,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v2 (incomer, MFM, SPD, lamps, earth bar, spares, stacked boards)"
+VERSION = u"2026-12-14 v3 (schematic preview in the output window)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1347,16 +1348,150 @@ def draw_board(dxf, board, oy=0.0):
     return feed_y - 6.0
 
 
-def write_dxf(boards, path):
-    """Boards stacked top to bottom in one drawing."""
-    dxf = Dxf()
+def make_drawing(boards, drawing):
+    """Draw the boards (stacked top to bottom) on a Dxf or an Svg."""
     for key, draw in SYMBOLS:
-        dxf.define_block(BLOCKS[key], draw)
+        drawing.define_block(BLOCKS[key], draw)
     oy = 0.0
     for board in boards:
-        low = draw_board(dxf, board, oy)
+        low = draw_board(drawing, board, oy)
         oy = low - BOARD_GAP - TOP_SPACE
-    dxf.save(path)
+    return drawing
+
+
+def write_dxf(boards, path):
+    make_drawing(boards, Dxf()).save(path)
+
+
+# ---- preview: the same drawing as SVG (output window / any browser) ----------
+class Svg(object):
+    """Takes the same calls as Dxf and gives an SVG picture of the drawing:
+    dark background, white lines - as on the AutoCAD screen."""
+    SCALE = 2.6                    # px per mm
+    MARGIN = 14.0                  # px
+    BACK, INK = u"#2b303b", u"#eef1f6"
+
+    def __init__(self):
+        self.items = []
+        self.blocks = {}
+        self.origin = None
+        self.box = [None, None, None, None]
+
+    def _at(self, x, y, target):
+        if target is not None and self.origin is not None:
+            x, y = x + self.origin[0], y + self.origin[1]
+        b = self.box
+        b[0] = x if b[0] is None else min(b[0], x)
+        b[1] = y if b[1] is None else min(b[1], y)
+        b[2] = x if b[2] is None else max(b[2], x)
+        b[3] = y if b[3] is None else max(b[3], y)
+        return float(x), float(y)
+
+    def define_block(self, name, draw):
+        self.blocks[name] = draw
+
+    def insert(self, name, x, y, layer):
+        self.origin = (x, y)
+        try:
+            self.blocks[name](self, self.items)
+        finally:
+            self.origin = None
+
+    def line(self, x1, y1, x2, y2, layer, ltype=None, target=None):
+        a, b = self._at(x1, y1, target), self._at(x2, y2, target)
+        self.items.append((u"poly", [a, b], False, 0.0,
+                           bool(ltype or u"BOUNDARY" in layer), False))
+
+    def circle(self, x, y, r, layer, target=None):
+        self.items.append((u"circle", self._at(x, y, target), r))
+
+    def arc(self, x, y, r, start, end, layer, target=None):
+        self.items.append((u"arc", self._at(x, y, target), r, start, end))
+
+    def solid(self, points, layer, target=None):
+        self.items.append((u"poly", [self._at(x, y, target)
+                                     for x, y in points], True, 0.0, False,
+                           True))
+
+    def pline(self, points, width, layer, closed=False, ltype=None):
+        self.items.append((u"poly", [self._at(x, y, None) for x, y in points],
+                           closed, width, bool(ltype), False))
+
+    def text(self, x, y, height, value, layer, align=u"left", rotation=0.0,
+             target=None):
+        value = re.sub(r"[\r\n]+", u" ", u"{}".format(value)).strip()
+        if not value:
+            return
+        x, y = self._at(x, y, target)
+        width = len(value) * height * 0.62
+        if rotation:
+            self._at(x - height, y + width, None)
+        else:
+            self._at(x + (width if align == u"left" else width / 2.0), y +
+                     height, None)
+            self._at(x - (width if align == u"right" else width / 2.0
+                          if align == u"center" else 0.0), y, None)
+        self.items.append((u"text", (x, y), height, value, align, rotation))
+
+    def markup(self):
+        x0, y0, x1, y1 = [v or 0.0 for v in self.box]
+        s, m = self.SCALE, self.MARGIN
+        w, h = (x1 - x0) * s + 2 * m, (y1 - y0) * s + 2 * m
+        px = lambda x: (x - x0) * s + m
+        py = lambda y: (y1 - y) * s + m
+        out = [u'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %.0f '
+               u'%.0f" width="100%%" style="max-width:%.0fpx;background:%s">'
+               % (w, h, w, self.BACK),
+               u'<rect x="0" y="0" width="%.0f" height="%.0f" fill="%s"/>'
+               % (w, h, self.BACK)]
+        ink = self.INK
+        for item in self.items:
+            kind = item[0]
+            if kind == u"poly":
+                _, pts, closed, width, dashed, filled = item
+                points = u" ".join(u"%.1f,%.1f" % (px(x), py(y))
+                                   for x, y in pts)
+                tag = u"polygon" if closed else u"polyline"
+                out.append(u'<%s points="%s" fill="%s" stroke="%s" '
+                           u'stroke-width="%.2f"%s/>' % (
+                               tag, points, ink if filled else u"none", ink,
+                               max(1.0, width * s),
+                               u' stroke-dasharray="14,7"' if dashed
+                               else u""))
+            elif kind == u"circle":
+                (x, y), r = item[1], item[2]
+                out.append(u'<circle cx="%.1f" cy="%.1f" r="%.1f" fill="none" '
+                           u'stroke="%s" stroke-width="1"/>' % (
+                               px(x), py(y), r * s, ink))
+            elif kind == u"arc":
+                (x, y), r, a0, a1 = item[1], item[2], item[3], item[4]
+                span = (a1 - a0) % 360.0
+                p0 = (x + r * math.cos(math.radians(a0)),
+                      y + r * math.sin(math.radians(a0)))
+                p1 = (x + r * math.cos(math.radians(a1)),
+                      y + r * math.sin(math.radians(a1)))
+                out.append(u'<path d="M %.1f %.1f A %.1f %.1f 0 %d 0 %.1f '
+                           u'%.1f" fill="none" stroke="%s" stroke-width="1"/>'
+                           % (px(p0[0]), py(p0[1]), r * s, r * s,
+                              1 if span > 180 else 0, px(p1[0]), py(p1[1]),
+                              ink))
+            elif kind == u"text":
+                (x, y), height, value, align, rotation = item[1:]
+                anchor = {u"left": u"start", u"center": u"middle",
+                          u"right": u"end"}[align]
+                turn = (u' transform="rotate(%.0f %.1f %.1f)"' % (
+                    -rotation, px(x), py(y))) if rotation else u""
+                out.append(u'<text x="%.1f" y="%.1f" font-family="Arial" '
+                           u'font-size="%.1f" fill="%s" text-anchor="%s"%s>'
+                           u'%s</text>' % (px(x), py(y), height * s / 0.72,
+                                           ink, anchor, turn,
+                                           xml_escape(value)))
+        out.append(u'</svg>')
+        return u"".join(out)
+
+
+def preview_svg(boards):
+    return make_drawing(boards, Svg()).markup()
 
 
 # =============================================================================
@@ -1548,6 +1683,19 @@ def run():
             board[u"name"], len(board[u"rows"]), board[u"fed"] or u"?"))
         for note in board[u"notes"]:
             output.print_md(u"- " + note)
+        try:
+            picture = preview_svg([board])
+            if config.sch_dxf:
+                path = free_path(os.path.join(folder, u"{} - preview.svg"
+                                              .format(safe_file_name(
+                                                  board[u"name"]))))
+                with io.open(path, "w", encoding="utf-8") as f:
+                    f.write(picture)
+                files.append(path)
+            output.print_html(picture)
+        except Exception:
+            problems.append((board[u"name"] + u" preview",
+                             traceback.format_exc()))
         output.print_table(
             [[u"" if v is None else fmt(v) if isinstance(v, float) else
               u"{}".format(v) for v in row] for row in sheet_rows(board)],
