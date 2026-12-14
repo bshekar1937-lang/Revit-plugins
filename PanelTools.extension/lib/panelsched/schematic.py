@@ -11,11 +11,14 @@ Project Browser, or an open panel schedule) and run. For every board:
   Busbar Detail | Breaker type | MFM | Starter | ELS
   - first row the board itself (incomer, totals, fed from, busbar), then
   one row per way in schedule order (spares and spaces too);
-* <board> - schematic.dxf: busbar with one outgoing per way - MCCB symbol
-  with rating / poles, cable and ECC text along the line, isolator or DB
-  symbol, load name and TCL at the top, board box (TCL / MDL / FOS / LOC)
-  and the dashed board outline. Symbols are blocks (JR_SCH_MCCB,
-  JR_SCH_ISOLATOR, JR_SCH_DB): pasted into a drawing that already has blocks
+* <board> - schematic.dxf (and schematics-<date>.dxf with all boards
+  stacked): busbar with one outgoing per way - MCCB with rating / poles,
+  MFM where the way has MFM = YES, cable and ECC text along the line,
+  isolator or DB symbol, load name and TCL at the top, spares with an
+  arrow; below the busbar the incomer (MFM, MCCB rating / poles / kA,
+  R Y B lamps, FED FROM ...), the SPD (Type 2), busbar text, board box
+  (TCL / MDL / FOS / LOC), earth bar and the dashed board outline. Symbols
+  are blocks (BLOCKS below): pasted into a drawing that already has blocks
   with those names, AutoCAD keeps that drawing's blocks.
 
 Values are read from what the panel schedule shows (columns found by their
@@ -35,7 +38,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v1 (summary sheet + DXF schematic)"
+VERSION = u"2026-12-14 v2 (incomer, MFM, SPD, lamps, earth bar, spares, stacked boards)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -50,8 +53,16 @@ BREAKER_TYPE = u"MCCB"
 BUSBAR_MATERIAL = u"CU BUSBAR"
 YES_NO_DEFAULT = u"NO"                 # MFM / Starter / ELS when not found
 DRAWING_LOAD_UNIT = u"kW"              # TCL / MDL on the schematic: kW or kVA
-BLOCKS = {u"breaker": u"JR_SCH_MCCB", u"isolator": u"JR_SCH_ISOLATOR",
-          u"db": u"JR_SCH_DB"}
+SPD_DEFAULT = u"Type 2"                # when the schedule says e.g. REFER TO SLD
+# block names in the DXF - give them the names of your own CAD blocks and a
+# paste / insert into your drawing uses your blocks (same insertion points)
+BLOCKS = {u"breaker": u"JR_SCH_MCCB",       # MCCB on the busbar, upwards
+          u"isolator": u"JR_SCH_ISOLATOR",  # load end: isolator
+          u"db": u"JR_SCH_DB",              # load end: distribution board
+          u"mfm": u"JR_SCH_MFM",            # CT on the line + meter box
+          u"spd": u"JR_SCH_SPD",            # surge protection + earth
+          u"lamps": u"JR_SCH_LAMPS",        # R / Y / B indicator lamps
+          u"earth": u"JR_SCH_EARTH"}        # earth bar
 SQ = u"mm²"
 
 HEADINGS = [u"Equipment/ Feeder Reference", u"Pole", u"A", u"Cable Size",
@@ -778,7 +789,9 @@ def read_board(panel, view):
     if fault is None:
         fault = num(find_param(panel, [u"fault"]))
     board[u"fault"] = fault
-    board[u"spd"] = label(u"spd") or find_param(panel, [u"spd"])
+    spd = label(u"spd") or find_param(panel, [u"spd"])
+    board[u"spd"] = spd if re.search(r"type|[0-9]", spd or u"", re.I) \
+        else SPD_DEFAULT
     board[u"fos"] = (find_param(panel, [u"form", u"separation"]) or
                      find_param(panel, [u"fos"]))
     voltage = panel_voltage(panel, texts)
@@ -1145,10 +1158,62 @@ def draw_db(dxf, out):
     dxf.solid([(-4.5, 0), (4.5, 0), (4.5, 4.5)], u"0", target=out)
 
 
+def draw_mfm(dxf, out):
+    """insertion point on the feeder line: CT ring + meter box right"""
+    dxf.circle(0, 0, 1.5, u"0", target=out)
+    dxf.line(1.5, 0, 4.0, 0, u"0", target=out)
+    for x1, y1, x2, y2 in ((4, -2.4, 11.5, -2.4), (11.5, -2.4, 11.5, 2.4),
+                           (11.5, 2.4, 4, 2.4), (4, 2.4, 4, -2.4)):
+        dxf.line(x1, y1, x2, y2, u"0", target=out)
+    dxf.text(7.75, -0.8, 1.6, u"MFM", u"0", align=u"center", target=out)
+
+
+def draw_spd(dxf, out):
+    """insertion point on the busbar, drawn downwards: SPD, fuse, earth"""
+    for x1, y1, x2, y2 in (
+            (0, 0, 0, -3), (-2.5, -3, 2.5, -3), (2.5, -3, 2.5, -9),
+            (2.5, -9, -2.5, -9), (-2.5, -9, -2.5, -3), (-1.6, -8, 1.4, -4.2),
+            (0, -9, 0, -10.5), (-1.3, -10.5, 1.3, -10.5),
+            (1.3, -10.5, 1.3, -14), (1.3, -14, -1.3, -14),
+            (-1.3, -14, -1.3, -10.5), (0, -14, 0, -16),
+            (-2.4, -16, 2.4, -16), (-1.5, -16.9, 1.5, -16.9),
+            (-0.6, -17.8, 0.6, -17.8)):
+        dxf.line(x1, y1, x2, y2, u"0", target=out)
+    dxf.solid([(1.4, -4.2), (0.2, -4.6), (1.0, -5.5)], u"0", target=out)
+
+
+def draw_lamps(dxf, out):
+    """insertion point on the incomer line: R / Y / B lamps to the right"""
+    dxf.line(0, 0, 2.6, 0, u"0", target=out)
+    for k, label in enumerate((u"R", u"Y", u"B")):
+        cx = 4.0 + k * 3.0
+        dxf.circle(cx, 0, 1.4, u"0", target=out)
+        dxf.text(cx, -0.55, 1.1, label, u"0", align=u"center", target=out)
+
+
+def draw_earth(dxf, out):
+    """earth bar: bar, then the earth symbol below the insertion point"""
+    dxf.line(-6, 0, 6, 0, u"0", target=out)
+    dxf.line(-6, 1.2, 6, 1.2, u"0", target=out)
+    dxf.line(-6, 0, -6, 1.2, u"0", target=out)
+    dxf.line(6, 0, 6, 1.2, u"0", target=out)
+    dxf.line(0, 0, 0, -3, u"0", target=out)
+    dxf.line(-3, -3, 3, -3, u"0", target=out)
+    dxf.line(-2, -4, 2, -4, u"0", target=out)
+    dxf.line(-1, -5, 1, -5, u"0", target=out)
+
+
+SYMBOLS = ((u"breaker", draw_breaker), (u"isolator", draw_isolator),
+           (u"db", draw_db), (u"mfm", draw_mfm), (u"spd", draw_spd),
+           (u"lamps", draw_lamps), (u"earth", draw_earth))
+
 # ---- layout (drawing units = mm, schematic at 1:1) --------------------------
 WAY = 36.0                 # distance between outgoing ways
 SYMBOL_Y = 86.0            # load symbol base above the busbar
 DASH_Y = 34.0              # dashed board outline crossing the feeders
+MFM_Y = 22.0               # MFM on an outgoing way
+TOP_SPACE = 115.0          # room above the busbar (labels)
+BOARD_GAP = 30.0           # between boards stacked in one drawing
 H_NAME, H_LOAD, H_BRK, H_CABLE, H_BUS, H_BOX = 2.5, 2.3, 2.3, 2.1, 2.4, 2.2
 
 
@@ -1168,46 +1233,57 @@ def load_text(kw, kva):
     return u"{} kW".format(fixed(kw))
 
 
-def draw_board(board, path):
-    dxf = Dxf()
-    dxf.define_block(BLOCKS[u"breaker"], draw_breaker)
-    dxf.define_block(BLOCKS[u"isolator"], draw_isolator)
-    dxf.define_block(BLOCKS[u"db"], draw_db)
+def incomer_poles(board):
+    return {u"4P": u"TP", u"3P": u"TP", u"2P": u"SP", u"1P": u"SP"}.get(
+        board[u"pole"], board[u"pole"] or u"TP")
+
+
+def draw_board(dxf, board, oy=0.0):
+    """One board with its busbar at y = oy. -> lowest y used."""
+    text, circuit, symbol = u"JR-SCH-TEXT", u"JR-SCH-CIRCUIT", \
+        u"JR-SCH-SYMBOL"
     ways = board[u"rows"]
     count = max(1, len(ways))
     last_x = (count - 1) * WAY
-    text, circuit = u"JR-SCH-TEXT", u"JR-SCH-CIRCUIT"
     for i, row in enumerate(ways):
         x = i * WAY
         kind = row[u"kind"]
         if kind != u"space":
-            dxf.insert(BLOCKS[u"breaker"], x, 0, u"JR-SCH-SYMBOL")
+            dxf.insert(BLOCKS[u"breaker"], x, oy, symbol)
             for k, value in enumerate((row[u"breaker"],
                                        (fmt(row[u"rating"]) + u"A")
                                        if row[u"rating"] is not None else u"",
                                        row[u"pole"])):
-                dxf.text(x + 3.8, 11.0 - k * 3.4, H_BRK, value, text)
-            dxf.line(x, BREAKER_TOP, x, SYMBOL_Y, circuit)
+                dxf.text(x + 3.8, oy + 11.0 - k * 3.4, H_BRK, value, text)
         if kind == u"load":
+            dxf.line(x, oy + BREAKER_TOP, x, oy + SYMBOL_Y, circuit)
+            if row[u"mfm"] == u"YES":
+                dxf.insert(BLOCKS[u"mfm"], x, oy + MFM_Y, symbol)
             dxf.insert(BLOCKS[u"db" if row[u"db"] else u"isolator"], x,
-                       SYMBOL_Y, u"JR-SCH-SYMBOL")
-            dxf.text(x - 3.6, DASH_Y + 4.0, H_CABLE, row[u"cable"], text,
+                       oy + SYMBOL_Y, symbol)
+            dxf.text(x - 3.6, oy + DASH_Y + 4.0, H_CABLE, row[u"cable"], text,
                      rotation=90.0)
-            dxf.text(x - 0.9, DASH_Y + 4.0, H_CABLE, row[u"ecc"], text,
+            dxf.text(x - 0.9, oy + DASH_Y + 4.0, H_CABLE, row[u"ecc"], text,
                      rotation=90.0)
-            label_y = SYMBOL_Y + 9.5
+            label_y = oy + SYMBOL_Y + 9.5
             dxf.text(x, label_y, H_LOAD, u"TCL : " + load_text(
                 row[u"kw"], row[u"kva"]), text, align=u"center")
             label_y += H_LOAD + 1.6
+        elif kind == u"spare":                     # line with an arrow
+            dxf.line(x, oy + BREAKER_TOP, x, oy + SYMBOL_Y + 2.0, circuit)
+            dxf.solid([(x - 1.3, oy + SYMBOL_Y + 2.0),
+                       (x + 1.3, oy + SYMBOL_Y + 2.0),
+                       (x, oy + SYMBOL_Y + 6.0)], circuit)
+            label_y = oy + SYMBOL_Y + 8.5
         else:
-            label_y = SYMBOL_Y + 3.0 if kind == u"spare" else 14.0
+            label_y = oy + 14.0
         for line_text in reversed(wrap(row[u"name"].upper())):
             dxf.text(x, label_y, H_NAME, line_text, text, align=u"center")
             label_y += H_NAME + 1.2
     # busbar and its text
-    dxf.pline([(-13.0, 0.0), (last_x + 13.0, 0.0)], 0.8, u"JR-SCH-BUSBAR")
-    dxf.text(-12.0, -4.6, H_BUS, board[u"busbar"], text)
-    dxf.text(-12.0, -8.2, H_BUS, BUSBAR_MATERIAL, text)
+    dxf.pline([(-13.0, oy), (last_x + 13.0, oy)], 0.8, u"JR-SCH-BUSBAR")
+    dxf.text(-12.0, oy - 4.6, H_BUS, board[u"busbar"], text)
+    dxf.text(-12.0, oy - 8.2, H_BUS, BUSBAR_MATERIAL, text)
     # board box
     lines = [board[u"name"],
              u"TCL = " + load_text(board[u"kw"], board[u"kva"]).replace(
@@ -1219,18 +1295,59 @@ def draw_board(board, path):
     if board.get(u"location"):
         lines.append(u"LOC : " + board[u"location"])
     box_w = max(46.0, max(len(t) for t in lines) * H_BOX * 0.68 + 4.0)
-    top = -14.0
+    top = oy - 14.0
     bottom = top - len(lines) * (H_BOX + 1.4) - 2.0
     dxf.pline([(-17.0, top), (-17.0 + box_w, top), (-17.0 + box_w, bottom),
                (-17.0, bottom)], 0.0, text, closed=True)
     for k, value in enumerate(lines):
         dxf.text(-15.5, top - 1.2 - (k + 1) * (H_BOX + 1.4) + 1.4, H_BOX,
                  value, text)
-    # dashed board outline
-    left, right = -22.0, max(last_x + 18.0, -17.0 + box_w + 5.0)
-    low = bottom - 4.0
-    dxf.pline([(left, DASH_Y), (right, DASH_Y), (right, low), (left, low)],
-              0.0, u"JR-SCH-BOUNDARY", closed=True, ltype=u"DASHED")
+    # incomer below the busbar: MFM, MCCB (rating / poles / kA), lamps, feed
+    xi = max(-17.0 + box_w + 14.0, min(2, count - 1) * WAY + WAY * 0.6)
+    brk_y = oy - 26.4
+    dxf.line(xi, oy, xi, brk_y + BREAKER_TOP, circuit)
+    dxf.insert(BLOCKS[u"mfm"], xi, oy - 8.0, symbol)
+    dxf.insert(BLOCKS[u"breaker"], xi, brk_y, symbol)
+    for k, value in enumerate((
+            board[u"breaker"],
+            (fmt(board[u"rating"]) + u"A") if board[u"rating"] is not None
+            else u"", incomer_poles(board),
+            (fmt(board[u"fault"]) + u"kA") if board[u"fault"] is not None
+            else u"")):
+        dxf.text(xi + 3.8, brk_y + 8.0 - k * 3.4, H_BRK, value, text)
+    lamps_y = brk_y - 6.0
+    dxf.insert(BLOCKS[u"lamps"], xi, lamps_y, symbol)
+    # SPD next to the incomer
+    xs = xi + WAY * 0.75
+    dxf.insert(BLOCKS[u"spd"], xs, oy, symbol)
+    dxf.text(xs + 3.6, oy - 13.4, H_BRK, board[u"spd"], text)
+    # dashed board outline, earth bar, incoming feed below it
+    low = min(bottom, lamps_y - 4.0, oy - 22.0) - 4.0
+    left, right = -22.0, max(last_x + 18.0, xs + 20.0)
+    dxf.pline([(left, oy + DASH_Y), (right, oy + DASH_Y), (right, low),
+               (left, low)], 0.0, u"JR-SCH-BOUNDARY", closed=True,
+              ltype=u"DASHED")
+    dxf.insert(BLOCKS[u"earth"], right - 12.0, low + 9.0, symbol)
+    dxf.text(right - 12.0, low + 11.6, H_BRK, u"EARTH BAR", text,
+             align=u"center")
+    feed_y = low - 4.0
+    dxf.line(xi, brk_y, xi, feed_y, circuit)
+    dxf.line(xi - 1.5, feed_y, xi + 1.5, feed_y, circuit)
+    if board.get(u"fed"):
+        dxf.text(xi, feed_y - 4.0, H_BRK, u"FED FROM " + board[u"fed"], text,
+                 align=u"center")
+    return feed_y - 6.0
+
+
+def write_dxf(boards, path):
+    """Boards stacked top to bottom in one drawing."""
+    dxf = Dxf()
+    for key, draw in SYMBOLS:
+        dxf.define_block(BLOCKS[key], draw)
+    oy = 0.0
+    for board in boards:
+        low = draw_board(dxf, board, oy)
+        oy = low - BOARD_GAP - TOP_SPACE
     dxf.save(path)
 
 
@@ -1406,10 +1523,18 @@ def run():
             path = free_path(os.path.join(folder, u"{} - schematic.dxf".format(
                 safe_file_name(board[u"name"]))))
             try:
-                draw_board(board, path)
+                write_dxf([board], path)
                 files.append(path)
             except Exception:
                 problems.append((board[u"name"], traceback.format_exc()))
+        if len(read) > 1:
+            path = free_path(os.path.join(
+                folder, u"schematics-{}.dxf".format(stamp)))
+            try:
+                write_dxf(read, path)
+                files.append(path)
+            except Exception:
+                problems.append((u"all boards", traceback.format_exc()))
     for board in read:
         output.print_md(u"### {} - {} ways, fed from {}".format(
             board[u"name"], len(board[u"rows"]), board[u"fed"] or u"?"))
