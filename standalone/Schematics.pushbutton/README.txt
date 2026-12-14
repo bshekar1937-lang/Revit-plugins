@@ -10,8 +10,11 @@ Install
 Use
   1. Select the boards: panels in a view, their panel schedules in the
      Project Browser, or just open one panel schedule.
-  2. Click Schematics. "Pick boards from a list" for others,
-     "Choose folder" for where the files go, then Create.
+  2. Click Schematics. "Pick boards from a list" for others: the drop-down
+     at the top shows All boards / SMDB / MDB / DB / Other (board type from
+     the name: SMDB, ESMDB | MDB, EMDB, MSB | DB, LDB, PDB, EDB, ELDB, EPDB);
+     ticks are kept when you switch it. "Choose folder" for where the files
+     go, then Create.
   3. The output window shows a preview of every board's schematic and the
      summary rows. The folder gets:
        summary-schematics-<date>.xlsx   one sheet per board

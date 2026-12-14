@@ -39,7 +39,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v3 (schematic preview in the output window)"
+VERSION = u"2026-12-14 v4 (board type drop-down: SMDB / MDB / DB)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1536,7 +1536,25 @@ def selected_boards(views):
     return out
 
 
+BOARD_TYPES = [u"SMDB", u"MDB", u"DB", u"Other"]
+
+
+def board_type(name):
+    """'SMDB' (SMDB, ESMDB), 'MDB' (MDB, EMDB, MSB), 'DB' (DB, LDB, PDB,
+    EDB, ELDB, EPDB ...) or 'Other' - from the board name."""
+    tokens = [t for t in re.split(r"[^A-Z0-9]+", (name or u"").upper()) if t]
+    for pattern, kind in ((r"^E?SMDB\d*$", u"SMDB"),
+                          (r"^E?(MDB|MSB|MSWB|LVSB)\d*$", u"MDB"),
+                          (r"^[A-Z]{0,3}DB\d*$", u"DB")):
+        for token in tokens:
+            if re.match(pattern, token):
+                return kind
+    return u"Other"
+
+
 def pick_boards(views, ticked=()):
+    """Tick boards in a list with a drop-down: All boards / SMDB / MDB /
+    DB / Other. Ticks are kept when switching the drop-down."""
     panels = []
     for element in DB.FilteredElementCollector(doc).OfCategory(
             DB.BuiltInCategory.OST_ElectricalEquipment)\
@@ -1544,25 +1562,49 @@ def pick_boards(views, ticked=()):
         if id_value(element.Id) in views:
             panels.append(element)
     panels.sort(key=lambda p: panel_name(p).lower())
-    labels = [panel_name(p) for p in panels]
     ticked_ids = set(id_value(p.Id) for p in ticked)
-    items = []
-    for panel, label in zip(panels, labels):
+    entries = []                                   # (item, panel)
+    for panel in panels:
+        label = panel_name(panel)
         try:
-            items.append(forms.TemplateListItem(
-                label, checked=id_value(panel.Id) in ticked_ids))
+            item = forms.TemplateListItem(
+                label, checked=id_value(panel.Id) in ticked_ids)
         except Exception:
-            items.append(label)
+            item = label
+        entries.append((item, panel))
+    if not entries:
+        forms.alert(u"No panel in this model has a panel schedule.",
+                    title=TITLE)
+        return []
+    groups, first = {}, None
+    all_name = u"All boards ({})".format(len(entries))
+    groups[all_name] = [item for item, _ in entries]
+    for kind in BOARD_TYPES:
+        members = [item for item, panel in entries
+                   if board_type(panel_name(panel)) == kind]
+        if members:
+            name = u"{} ({})".format(kind, len(members))
+            groups[name] = members
+            first = first or name
+    default = first if first and first.startswith(u"SMDB") else all_name
     chosen = forms.SelectFromList.show(
-        items, multiselect=True, button_name=u"Use ticked boards",
-        title=u"Boards for the schematics (panels with a schedule)",
-        width=520, height=600)
+        groups, multiselect=True, button_name=u"Use ticked boards",
+        title=u"Boards for the schematics - board type in the drop-down",
+        group_selector_title=u"Board type:", default_group=default,
+        width=560, height=640)
     if not chosen:
         return []
-    if not isinstance(chosen, (list, tuple)):
+    out, seen = [], set()
+    for item, panel in entries:                    # ticks of every group
+        if getattr(item, "checked", False) and id_value(panel.Id) not in seen:
+            seen.add(id_value(panel.Id))
+            out.append(panel)
+    if out:
+        return out
+    if not isinstance(chosen, (list, tuple)):      # plain names fallback
         chosen = [chosen]
-    chosen = set(getattr(c, "item", c) for c in chosen)
-    return [p for p, label in zip(panels, labels) if label in chosen]
+    names = set(getattr(c, "item", c) for c in chosen)
+    return [panel for _, panel in entries if panel_name(panel) in names]
 
 
 def safe_file_name(text):
