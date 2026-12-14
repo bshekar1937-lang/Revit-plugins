@@ -48,8 +48,9 @@
 # kVA for MDB / SMDB, W / VA for DB / LDB) - project units stay. See
 # MODE_UNITS below.
 # COLUMN PARAMETERS makes shared parameters with the same settings as one
-# you use (e.g. JAC_EL_LS_CableType) for template columns such as FAULT
-# DUTY / ELCB REQ. and links them - see MODE_PARAMS below.
+# you use (e.g. JAC_EL_LS_CableType) for template columns such as BREAKER
+# RATING, NO OF RUNS, NO OF CORES, PHASE CABLE SIZE and links them - see
+# MODE_PARAMS below.
 # ELS RATING (DB / LDB / PDB / EDB only) writes one value, e.g. 30 mA, into the ELS
 # Rating parameter of every circuit (and spare) of the ticked DB / LDB / PDB / EDB panel
 # schedules - so the whole ELS RATING column shows it. See MODE_ELS below.
@@ -67,7 +68,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v46 (Column parameters like JAC_EL_LS_CableType)"
+VERSION = u"2026-12-14 v47 (Column parameters: breaker, runs, cores, cable size)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -3566,7 +3567,10 @@ def run_units_menu():
 # (default JAC_EL_LS_CableType): data type, instance / type, "group
 # parameter under", categories, values aligned / vary per group - and links
 # the body cells of the template columns whose heading contains the words
-# (e.g. FAULT DUTY -> JAC_EL_LS_FaultDuty, ELCB -> JAC_EL_LS_ELCBReq).
+# (e.g. BREAKER RATING -> JAC_EL_LS_BreakerRating, NO OF RUNS ->
+# JAC_EL_LS_NoOfRuns, NO OF CORES -> JAC_EL_LS_NoOfCores, PHASE CABLE SIZE
+# -> JAC_EL_LS_PhaseCableSize). Columns not listed (e.g. FAULT DUTY, ELCB
+# REQ.) are not touched.
 #   1. what each matching column SHOWS now in every placed schedule is noted
 #      per circuit (e.g. 65kA)
 #   2. the parameter is created (in the shared parameter file group of the
@@ -3580,11 +3584,15 @@ def run_units_menu():
 # One undo step (the shared parameter file keeps the new definitions).
 # =============================================================================
 MODE_PARAMS = u"Column parameters  (shared parameters like " \
-              u"JAC_EL_LS_CableType for FAULT DUTY / ELCB ... columns)"
+              u"JAC_EL_LS_CableType for breaker rating, runs, cores, cable " \
+              u"size ... columns)"
 PARAMS_MODEL = u"JAC_EL_LS_CableType"
-PARAMS_ROWS = 4
-PARAMS_DEFAULTS = [(u"FAULT DUTY", u"JAC_EL_LS_FaultDuty"),
-                   (u"ELCB", u"JAC_EL_LS_ELCBReq")]
+PARAMS_ROWS = 8
+PARAMS_DEFAULTS = [(u"BREAKER RATING", u"JAC_EL_LS_BreakerRating"),
+                   (u"NO OF RUNS", u"JAC_EL_LS_NoOfRuns"),
+                   (u"NO OF CORES", u"JAC_EL_LS_NoOfCores"),
+                   (u"PHASE CABLE SIZE", u"JAC_EL_LS_PhaseCableSize")]
+PARAMS_CONFIG = "params_columns"   # saved column list (v47 defaults)
 PARAMS_BAD_CHARS = u"\\:{}[]|;<>?`~"
 
 
@@ -3825,6 +3833,27 @@ def ensure_param_like(model_name, name):
                 group_name)
     return definition, message + (u"; " + u"; ".join(notes) if notes
                                   else u"")
+
+
+def params_known_names(model_name):
+    """Names with the model's prefix (JAC_EL_LS_...) in the project and in
+    Revit's shared parameter file - to reuse existing ones."""
+    import os
+    prefix = model_name.rsplit(u"_", 1)[0] + u"_" if u"_" in model_name \
+        else model_name
+    names = set(n for n in project_param_names() if n.startswith(prefix))
+    try:
+        path = doc.Application.SharedParametersFilename or u""
+        if path and os.path.isfile(path):
+            opened = doc.Application.OpenSharedParameterFile()
+            for group in opened.Groups:
+                for definition in group.Definitions:
+                    if definition.Name.startswith(prefix):
+                        names.add(definition.Name)
+    except Exception:
+        pass
+    names.discard(model_name)
+    return sorted(names)
 
 
 def params_columns(data, words):
@@ -4088,7 +4117,7 @@ def run_params_menu():
     s.mode = u"params"
     s.params_model = config.get_option("params_model", PARAMS_MODEL)
     s.params_specs = params_specs_parse(config.get_option(
-        "params_specs", params_specs_text(PARAMS_DEFAULTS))) or \
+        PARAMS_CONFIG, params_specs_text(PARAMS_DEFAULTS))) or \
         list(PARAMS_DEFAULTS)
     trouble = params_problem(s)
     if trouble:
@@ -5293,8 +5322,10 @@ MODE_NOTES = {
     u"params": u"New shared parameters with the same settings as one you "
                 u"use (e.g. JAC_EL_LS_CableType: Text, Instance, Electrical "
                 u"Engineering, same categories), linked to the template "
-                u"columns whose heading has the words - e.g. FAULT DUTY, "
-                u"ELCB REQ. What the columns show now is copied into them "
+                u"columns whose heading has the words - e.g. BREAKER RATING, "
+                u"NO OF RUNS, NO OF CORES, PHASE CABLE SIZE; other columns "
+                u"are not touched. What the columns show now is copied "
+                u"into them "
                 u"first, so no value is lost.",
     u"els": u"DB / LDB / PDB / EDB panels only (by panel name - MDB / SMDB / ESMDB are "
             u"never changed): writes the value into the circuit parameter "
@@ -5449,7 +5480,7 @@ CF_XAML = u"""
                 <RadioButton x:Name="mode_units" GroupName="mode" Checked="mode_changed"
                              Content="Units (kW / kVA for MDB / SMDB, W / VA for DB / LDB)"/>
                 <RadioButton x:Name="mode_params" GroupName="mode" Checked="mode_changed"
-                             Content="Column parameters (shared parameters like JAC_EL_LS_CableType for FAULT DUTY / ELCB)"/>
+                             Content="Column parameters (shared parameters like JAC_EL_LS_CableType for breaker, runs, cores, cable size)"/>
                 <RadioButton x:Name="mode_els" GroupName="mode" Checked="mode_changed"
                              Content="ELS rating for DB / LDB / PDB / EDB circuits (e.g. 30 mA every row)"/>
                 <TextBlock x:Name="mode_note" Style="{StaticResource Note}" Margin="0,6,0,0"/>
@@ -5530,6 +5561,10 @@ CF_XAML = u"""
                       <RowDefinition Height="Auto"/>
                       <RowDefinition Height="Auto"/>
                       <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <TextBlock Text="Column heading contains" FontWeight="SemiBold"/>
                     <TextBlock Grid.Column="1" Text="New shared parameter" FontWeight="SemiBold"/>
@@ -5541,6 +5576,14 @@ CF_XAML = u"""
                     <TextBox x:Name="params_name_3" Grid.Row="3" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
                     <TextBox x:Name="params_words_4" Grid.Row="4" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
                     <TextBox x:Name="params_name_4" Grid.Row="4" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_words_5" Grid.Row="5" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_name_5" Grid.Row="5" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_words_6" Grid.Row="6" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_name_6" Grid.Row="6" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_words_7" Grid.Row="7" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_name_7" Grid.Row="7" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_words_8" Grid.Row="8" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
+                    <TextBox x:Name="params_name_8" Grid.Row="8" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
                   </Grid>
                   <CheckBox x:Name="params_copy" Click="option_changed" Margin="0,6,0,3"
                             Content="Copy what the columns show now into the new parameters (empty ones only) - no value is lost"/>
@@ -6140,7 +6183,7 @@ class CopyFormatWindow(forms.WPFWindow):
         self.params_model_box.Text = cfg.get_option("params_model",
                                                     PARAMS_MODEL)
         specs = params_specs_parse(cfg.get_option(
-            "params_specs", params_specs_text(PARAMS_DEFAULTS))) or \
+            PARAMS_CONFIG, params_specs_text(PARAMS_DEFAULTS))) or \
             list(PARAMS_DEFAULTS)
         for i in range(PARAMS_ROWS):
             words, name = specs[i] if i < len(specs) else (u"", u"")
@@ -6526,6 +6569,16 @@ class CopyFormatWindow(forms.WPFWindow):
         self.params_model_note.Text = def_text(definition, binding) \
             if definition is not None else \
             u"Not a parameter of this project - pick one from the list."
+        if definition is not None:
+            try:
+                known = params_known_names(name)
+            except Exception:
+                known = []
+            if known:
+                self.params_model_note.Text += (
+                    u"\nAlready there (type the same name to reuse one): " +
+                    u", ".join(known[:25]) +
+                    (u" ..." if len(known) > 25 else u""))
 
     def params_model_changed(self, sender, args):
         if not self._ready:
@@ -6736,7 +6789,7 @@ class CopyFormatWindow(forms.WPFWindow):
             cfg.shade_spare_color = s.shade_spare_color
         if s.mode == u"params":
             cfg.params_model = s.params_model
-            cfg.params_specs = params_specs_text(params_specs(s))
+            setattr(cfg, PARAMS_CONFIG, params_specs_text(params_specs(s)))
             cfg.params_copy, cfg.params_reapply = s.params_copy, \
                 s.params_reapply
         if s.mode == u"units":
