@@ -66,7 +66,8 @@ SIMPLE = [
      "Select boards (panels or their panel schedules) and run: the summary "
      "sheet (summary-schematics-<date>.xlsx - feeder, pole, A, cable, ECC, "
      "TCL, MDL, fed from, fault duty, busbar ...) and a single-line "
-     "schematic DXF per board for AutoCAD. Nothing in the model is changed.",
+     "schematic DXF per board for AutoCAD - with your own blocks from your "
+     "CAD file (saved as DXF). Nothing in the model is changed.",
      "schematic", "run()"),
     ("Batch Export", "Batch\\nExport",
      "JR Tools - one window: models (ACC or files), links, sheet sets, "
