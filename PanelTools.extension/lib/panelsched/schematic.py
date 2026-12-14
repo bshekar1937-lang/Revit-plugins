@@ -5,12 +5,14 @@ schematic (DXF for AutoCAD).
 Select the boards in Revit (panels in a view, panel schedules in the
 Project Browser, or an open panel schedule) and run. For every board:
 
-* a sheet in summary-schematics-<date>.xlsx with the columns
+* rows in summary-schematics-<date>.xlsx - all boards on one sheet
+  (Sheet1), columns
   Equipment/ Feeder Reference | Pole | A | Cable Size | ECC SIZE | TCL | MDL |
   Fed from/ Type of Outgoing | Location | Fault Duty | SPD Type |
   Busbar Detail | Breaker type | MFM | Starter | ELS
-  - first row the board itself (incomer, totals, fed from, busbar), then
-  one row per way in schedule order (spares and spaces too);
+  - per board first the board itself (incomer, totals, fed from, busbar;
+  bold, shaded), then one row per way in schedule order (spares and spaces
+  too), then the next board;
 * <board> - schematic.dxf (and schematics-<date>.dxf with all boards
   stacked): busbar with one outgoing per way - MCCB with rating / poles,
   MFM where the way has MFM = YES, cable and ECC text along the line,
@@ -46,7 +48,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v5 (your own CAD blocks from a DXF)"
+VERSION = u"2026-12-14 v6 (all boards on one sheet)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -862,7 +864,22 @@ def sheet_name(name, used):
     return clean
 
 
-def sheet_xml(table):
+SUMMARY_SHEET = u"Sheet1"
+
+
+def summary_table(boards):
+    """all boards on one sheet: header, then per board its row and its
+    ways. -> (table, row numbers of the board rows)"""
+    table, strong = [HEADINGS], set()
+    for board in boards:
+        rows_of_board = sheet_rows(board)
+        strong.add(len(table) + 1)
+        table += rows_of_board
+    return table, strong
+
+
+def sheet_xml(table, strong=()):
+    """strong: row numbers (1 = header) shown bold and shaded"""
     out = [u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
            u'<worksheet xmlns="http://schemas.openxmlformats.org/'
            u'spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId='
@@ -876,7 +893,7 @@ def sheet_xml(table):
         out.append(u'<row r="{}">'.format(r))
         for c, value in enumerate(values):
             ref = u"{}{}".format(col_letters(c), r)
-            style = 1 if r == 1 else 2
+            style = 1 if r == 1 else 3 if r in strong else 2
             if value is None or value == u"":
                 out.append(u'<c r="{}" s="{}"/>'.format(ref, style))
             elif isinstance(value, (int, float)) and \
@@ -898,29 +915,33 @@ STYLES_XML = (
     u'<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/'
     u'2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/>'
     u'</font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
-    u'<fills count="3"><fill><patternFill patternType="none"/></fill><fill>'
+    u'<fills count="4"><fill><patternFill patternType="none"/></fill><fill>'
     u'<patternFill patternType="gray125"/></fill><fill><patternFill '
     u'patternType="solid"><fgColor rgb="FFDDEBF7"/><bgColor indexed="64"/>'
-    u'</patternFill></fill></fills><borders count="2"><border><left/><right/>'
+    u'</patternFill></fill><fill><patternFill patternType="solid"><fgColor '
+    u'rgb="FFF2F2F2"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="2"><border><left/><right/>'
     u'<top/><bottom/><diagonal/></border><border><left style="thin"><color '
     u'rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/>'
     u'</right><top style="thin"><color rgb="FFBFBFBF"/></top><bottom '
     u'style="thin"><color rgb="FFBFBFBF"/></bottom><diagonal/></border>'
     u'</borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" '
-    u'fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf '
+    u'fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="4"><xf '
     u'numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf '
     u'numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" '
     u'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">'
     u'<alignment horizontal="center" vertical="center" wrapText="1"/></xf>'
     u'<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" '
-    u'applyBorder="1"/></cellXfs><cellStyles count="1"><cellStyle '
+    u'applyBorder="1"/><xf numFmtId="0" fontId="1" fillId="3" '
+    u'borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>'
+    u'</cellXfs><cellStyles count="1"><cellStyle '
     u'name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>')
 
 
 def write_xlsx(path, sheets):
-    """sheets: [(name, [[value]])] - header row first"""
+    """sheets: [(name, [[value]])] or [(name, [[value]], bold rows)] -
+    header row first"""
     used = set()
-    names = [sheet_name(name, used) for name, _ in sheets]
+    names = [sheet_name(sheet[0], used) for sheet in sheets]
     overrides = u"".join(
         u'<Override PartName="/xl/worksheets/sheet{}.xml" ContentType="'
         u'application/vnd.openxmlformats-officedocument.spreadsheetml.'
@@ -965,8 +986,9 @@ def write_xlsx(path, sheets):
             u'styles.xml"/></Relationships>'.format(len(sheets) + 1),
         "xl/styles.xml": STYLES_XML,
     }
-    for i, (_, table) in enumerate(sheets):
-        files["xl/worksheets/sheet{}.xml".format(i + 1)] = sheet_xml(table)
+    for i, sheet in enumerate(sheets):
+        files["xl/worksheets/sheet{}.xml".format(i + 1)] = sheet_xml(
+            sheet[1], sheet[2] if len(sheet) > 2 else ())
     archive = zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED)
     try:
         for name in sorted(files):
@@ -3482,8 +3504,8 @@ def run():
         path = free_path(os.path.join(
             folder, u"summary-schematics-{}.xlsx".format(stamp)))
         try:
-            write_xlsx(path, [(b[u"name"], [HEADINGS] + sheet_rows(b))
-                              for b in read])
+            table, strong = summary_table(read)
+            write_xlsx(path, [(SUMMARY_SHEET, table, strong)])
             files.append(path)
         except Exception:
             problems.append((u"Excel", traceback.format_exc()))

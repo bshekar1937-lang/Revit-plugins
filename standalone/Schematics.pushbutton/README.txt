@@ -36,7 +36,9 @@ Use
      "Use my CAD blocks" turns them off.
   4. Create. The output window shows a preview of every board's schematic
      and the summary rows. The folder gets:
-       summary-schematics-<date>.xlsx   one sheet per board
+       summary-schematics-<date>.xlsx   all boards on one sheet (Sheet1):
+                                        per board its row (bold) then
+                                        its ways, then the next board
        <board> - schematic.dxf          AutoCAD single-line schematic
        <board> - preview.svg            the preview (opens in a browser)
        schematics-<date>.dxf            all boards stacked (2+ boards)
