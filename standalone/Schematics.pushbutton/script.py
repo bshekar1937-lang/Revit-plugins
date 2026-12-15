@@ -24,7 +24,7 @@ Project Browser, or an open panel schedule) and run. For every board:
 * <board> - schematic.dxf (and schematics-<date>.dxf with all boards
   stacked): busbar with one outgoing per way - MCCB with rating / poles,
   MFM where the way has MFM = YES, cable (left) and ECC (right) text along
-  the line, isolator or DB symbol, load name and TCL at the top (the
+  the line (centred between the dashed outline and the load symbol), isolator or DB symbol, load name and TCL at the top (the
   schedule's name column = the circuit's Load Name - never the circuit
   number column), spares
   and spaces with an arrow; below the middle of the busbar the incomer
@@ -70,7 +70,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v11 (incomer + SPD in the middle; voltage fix)"
+VERSION = u"2026-12-15 v12 (incomer + SPD in the middle; cable texts centred; voltage fix)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1513,12 +1513,23 @@ def draw_board(dxf, board, oy=0.0):
                                   else None,
                                   u"tcl": tcl, u"cable": cable, u"ecc": ecc,
                                   u"rating": rating, u"poles": row[u"pole"]})
-            if u"cable" not in used:             # left of the line
-                dxf.text(x - 0.9, oy + lay[u"dash_y"] + 4.0, H[u"cable"],
-                         cable, text, rotation=90.0)
-            if u"ecc" not in used:               # right of the line
-                dxf.text(x + 0.9 + H[u"cable"], oy + lay[u"dash_y"] + 4.0,
-                         H[u"cable"], ecc, text, rotation=90.0)
+            # cable (left of the line) and ECC (right): in the middle of the
+            # line between the dashed outline and the load symbol
+            low = oy + lay[u"dash_y"]
+            high = oy + lay[u"symbol_y"] + min(0.0, sym.box(
+                u"db" if row[u"db"] else u"isolator")[1])
+            for key, value, tx in (
+                    (u"cable", cable, x - 0.9),
+                    (u"ecc", ecc, x + 0.9 + H[u"cable"])):
+                if key in used or not value:
+                    continue
+                length = len(value) * H[u"cable"] * 0.62
+                if length + 8.0 <= high - low:
+                    dxf.text(tx, (low + high) / 2.0, H[u"cable"], value,
+                             text, align=u"center", rotation=90.0)
+                else:                            # too long: from the bottom
+                    dxf.text(tx, low + 4.0, H[u"cable"], value, text,
+                             rotation=90.0)
             label_y = oy + lay[u"symbol_y"] + lay[u"sym_top"] + 3.5
             if u"tcl" not in used:
                 dxf.text(x, label_y, H[u"load"], u"TCL : " + tcl, text,

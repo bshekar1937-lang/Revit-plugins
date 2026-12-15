@@ -107,7 +107,8 @@ column (RYB1, R1, L1-3 ...) is never used as the name. The same name goes
 into the Excel "Equipment/ Feeder Reference" column.
 
 Cable text: the cable on the left of each outgoing line, the ECC on the
-right (reading upwards), from the schedule columns NO OF RUNS / CORES /
+right (reading upwards), centred on the line between the dashed outline and
+the load symbol, from the schedule columns NO OF RUNS / CORES /
 PHASE CABLE SIZE / ECC CABLE SIZE - fill them with "Cable Data" first.
 Spaces are drawn like spares (arrow and their MCCB).
 Busbar voltage: from the schedule header (e.g. 400/230V), else the board's
