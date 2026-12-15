@@ -51,7 +51,9 @@ __doc__ = (
 #      from a DB only once its dummy load is CONNECTED (a full DB gets its
 #      bulk load removed first and the connection retried - kept only if
 #      it works). A DB whose dummy cannot connect keeps its bulk load.
-#      Phase: the DB's distribution system decides (1-phase / 3-phase);
+#      Phase: TPN in the DB's TYPE name = 3-phase dummy, SPN = single-
+#      phase (family name, then the distribution system, only when the type
+#      name says neither). A DB without a system gets one of that phase;
 #      if Revit still refuses, the load is swapped 1PH <-> 3PH and retried.
 #      The log lists the bulk-load result per DB.
 #      NO DISTRIBUTION SYSTEM - Revit refuses every circuit on a DB without
@@ -183,6 +185,7 @@ DEFAULT_SETTINGS = {
     "db_prefix": "DB-",
     "db_reach_mm": "1500",
     "assign_dist": "1",
+    "fix_dist": "0",
     "dist_choice": AUTO_DIST,
     "offset_mm": "0",
     "load_param": "Apparent Load",
@@ -291,7 +294,7 @@ def guess_three_phase(labels):
 
 
 PHASE_RULES = (
-    "By the DB: 3-phase board (TPN) = 3-phase, single-phase (SPN) = 1-phase",
+    "By the DB type name: TPN = 3-phase, SPN = single-phase",
     "By the room name (words below)",
 )
 PHASE_BY_DB, PHASE_BY_ROOM = range(2)
@@ -300,34 +303,52 @@ DB_HINT_1 = re.compile(r"(SPN|SP\s*&\s*N|1\s*-?\s*PH|SINGLE\s*PHASE|230\s*V)")
 _db_phase_cache = {}
 
 
+def dist_phase(dist):
+    if dist is None:
+        return None
+    try:
+        return 3 if dist.ElectricalPhase == ElectricalPhase.ThreePhase else 1
+    except Exception:
+        return None
+
+
+def system_phase(panel):
+    """Phase of the DB's distribution system, None when it has none."""
+    try:
+        parameter = panel.get_Parameter(
+            DB.BuiltInParameter.RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
+        return dist_phase(doc.GetElement(parameter.AsElementId()))
+    except Exception:
+        return None
+
+
 def db_phase(panel):
     """3 or 1 for a DB, None if unknown:
-    1. the phase of its DISTRIBUTION SYSTEM - this is what Revit checks
-       when it connects a circuit, so it wins over the name;
-    2. else TPN / SPN (or 3PH / 1PH...) in its family or type name."""
+    1. TPN / SPN (or 3PH / 1PH, 400V / 230V...) in its family or type
+       name - the rule: TPN board = 3-phase load, SPN board = 1-phase;
+    2. else the phase of its distribution system."""
     if panel is None:
         return None
     key = element_id_value(panel.Id)
     if key in _db_phase_cache:
         return _db_phase_cache[key]
-    phase = None
-    try:
-        parameter = panel.get_Parameter(
-            DB.BuiltInParameter.RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
-        system = doc.GetElement(parameter.AsElementId())
-        if system is not None:
-            phase = 3 if system.ElectricalPhase == \
-                ElectricalPhase.ThreePhase else 1
-    except Exception:
-        phase = None
+    phase = name_phase(panel)
     if phase is None:
-        name = normalise(family_and_type(panel))
-        if DB_HINT_3.search(name):
-            phase = 3
-        elif DB_HINT_1.search(name):
-            phase = 1
+        phase = system_phase(panel)
     _db_phase_cache[key] = phase
     return phase
+
+
+def phase_source(panel):
+    if panel is None:
+        return u""
+    phase = name_phase(panel)
+    if phase is not None:
+        return u"TPN" if phase == 3 else u"SPN"
+    phase = system_phase(panel)
+    if phase is not None:
+        return u"3-ph system" if phase == 3 else u"1-ph system"
+    return u""
 
 
 def room_wants_three_phase(target, values):
@@ -363,7 +384,7 @@ def phase_label(target, values):
     label = u"3PH" if three else u"1PH"
     if values.get("phase_rule", PHASE_BY_DB) == PHASE_BY_DB and \
             target.panel is not None and db_phase(target.panel) is not None:
-        return label + (u" (3-ph DB)" if three else u" (1-ph DB)")
+        return label + u" ({})".format(phase_source(target.panel))
     return label
 
 
@@ -1535,39 +1556,67 @@ def dist_usage():
 
 
 def name_phase(panel):
-    name = normalise(family_and_type(panel))
-    if DB_HINT_3.search(name):
-        return 3
-    if DB_HINT_1.search(name):
-        return 1
+    """3 when the board's TYPE name says TPN (or 3PH / 400V...), 1 when it
+    says SPN (or 1PH / 230V...); the family name is only checked when the
+    type name says neither."""
+    symbol = getattr(panel, "Symbol", None)
+    names = []
+    if symbol is not None:
+        names.append(element_name(symbol))
+        names.append(symbol.Family.Name)
+    else:
+        names.append(family_and_type(panel))
+    for name in names:
+        name = normalise(name)
+        if DB_HINT_3.search(name):
+            return 3
+        if DB_HINT_1.search(name):
+            return 1
     return None
 
 
 def choose_dist_system(panel, values):
-    """The distribution system to give a DB that has none:
-    a fixed choice from the dialog, else the one most used by boards of
-    the same family type, else the most used one of the board's phase
-    (TPN = 3-ph, SPN = 1-ph), else the first system of that phase."""
+    """The distribution system to give a DB: it always has the phase the
+    board's NAME asks for (TPN = 3-ph, SPN = 1-ph) when the name says so.
+      1. the system chosen in the dialog (if its phase fits);
+      2. the one most used by boards of the same family type, of that
+         phase;
+      3. the most used one of that phase in the model;
+      4. the first system of that phase."""
+    wanted = name_phase(panel)
+
+    def fits(dist):
+        return dist is not None and (wanted is None or
+                                     dist_phase(dist) == wanted)
     fixed = values.get("dist_fixed")
-    if fixed is not None:
+    if fits(fixed):
         return fixed
     usage = dist_usage()
-    counts = usage["type"].get(element_id_value(panel.GetTypeId()))
-    if counts:
-        return doc.GetElement(element_id_from_value(
-            max(counts, key=counts.get)))
-    phase = name_phase(panel)
-    if phase is not None:
-        counts = usage["phase"].get(phase)
-        if counts:
-            return doc.GetElement(element_id_from_value(
-                max(counts, key=counts.get)))
+
+    def most_used(counts):
+        best = None
+        for key in sorted(counts, key=counts.get, reverse=True):
+            dist = doc.GetElement(element_id_from_value(key))
+            if fits(dist):
+                best = dist
+                break
+        return best
+    found = most_used(usage["type"].get(
+        element_id_value(panel.GetTypeId()), {}))
+    if found is None and wanted is not None:
+        found = most_used(usage["phase"].get(wanted, {}))
+    if found is None and wanted is not None:
         for dist in all_dist_systems():
-            dist_phase = 3 if dist.ElectricalPhase == \
-                ElectricalPhase.ThreePhase else 1
-            if dist_phase == phase:
-                return dist
-    return None
+            if dist_phase(dist) == wanted:
+                found = dist
+                break
+    return found
+
+
+def phase_conflict(panel):
+    """Name says TPN but the system is 1-ph (or the reverse)."""
+    named, system = name_phase(panel), system_phase(panel)
+    return named is not None and system is not None and named != system
 
 
 def element_id_from_value(value):
@@ -1582,6 +1631,16 @@ def element_id_from_value(value):
 def dist_plan_text(panel, values):
     """Preview note for a DB without a distribution system."""
     if panel_dist_system(panel) is not None:
+        if phase_conflict(panel):
+            named = u"TPN" if name_phase(panel) == 3 else u"SPN"
+            if values.get("fix_dist") and values.get("assign_dist", True):
+                dist = choose_dist_system(panel, values)
+                if dist is not None:
+                    return u"  - {} board on a {}-ph system -> will get " \
+                        u"'{}'".format(named, system_phase(panel),
+                                       element_name(dist))
+            return u"  - WARNING: {} board but its system is {}-phase".format(
+                named, system_phase(panel))
         return u""
     if not values.get("assign_dist", True):
         return u"  - NO distribution system (cannot connect)"
@@ -2195,6 +2254,8 @@ __HEADER__
               <CheckBox x:Name="chkAssignDist"
                         Content="Give DBs without a distribution system one (else Revit cannot connect)"/>
               <ComboBox x:Name="cbDist" Margin="0,6,0,0"/>
+              <CheckBox x:Name="chkFixDist"
+                        Content="Also correct DBs whose system does not match TPN / SPN in their name"/>
               <CheckBox x:Name="chkOnePerPanel"
                         Content="One dummy load per DB when a room has several DBs"/>
               <CheckBox x:Name="chkSkipExisting"
@@ -2549,6 +2610,7 @@ class DummyLoadForm(forms.WPFWindow):
         self.tbDbReach.Text = settings["db_reach_mm"]
         self.dist_systems = all_dist_systems()
         self.chkAssignDist.IsChecked = settings["assign_dist"] == "1"
+        self.chkFixDist.IsChecked = settings["fix_dist"] == "1"
         self.cbDist.SelectedIndex = self._fill(
             self.cbDist, [AUTO_DIST] + [element_name(d)
                                         for d in self.dist_systems],
@@ -2652,6 +2714,7 @@ class DummyLoadForm(forms.WPFWindow):
         self.tbDbReach.IsEnabled = same_room
         self.chkAssignDist.IsEnabled = self.cbCircuit.SelectedItem != NO_PANEL
         self.cbDist.IsEnabled = self.chkAssignDist.IsEnabled
+        self.chkFixDist.IsEnabled = self.chkAssignDist.IsEnabled
         self.chkRemoveBulk.IsEnabled = \
             self.cbCircuit.SelectedItem != NO_PANEL
         self.tbBulkKeyword.IsEnabled = self.chkRemoveBulk.IsEnabled
@@ -2790,6 +2853,14 @@ class DummyLoadForm(forms.WPFWindow):
             new = [t for t in targets if t.existing is None]
             text = "{} room(s) found, {} dummy load(s) to place".format(
                 rooms, len(new))
+            if values.get("symbol3") is None:
+                text += " - NO 3-phase family chosen (card 3): all loads " \
+                    "will be single-phase"
+            else:
+                three = len([t for t in new
+                             if is_three_phase_room(t, values)])
+                text += " ({} x 3-phase, {} x single-phase)".format(
+                    three, len(new) - three)
             if len(new) < len(targets):
                 text += " ({} DB(s) already have one - skipped)".format(
                     len(targets) - len(new))
@@ -2888,6 +2959,7 @@ class DummyLoadForm(forms.WPFWindow):
             "loaded_spares_only": bool(self.chkLoadedSpares.IsChecked),
             "skip_existing": bool(self.chkSkipExisting.IsChecked),
             "assign_dist": bool(self.chkAssignDist.IsChecked),
+            "fix_dist": bool(self.chkFixDist.IsChecked),
             "dist_fixed": (self.dist_systems[self.cbDist.SelectedIndex - 1]
                            if self.cbDist.SelectedIndex > 0 else None),
             "db_reach_mm": parse_float(self.tbDbReach.Text or "0",
@@ -2938,6 +3010,7 @@ class DummyLoadForm(forms.WPFWindow):
             "db_prefix": self.tbDbPrefix.Text,
             "db_reach_mm": self.tbDbReach.Text,
             "assign_dist": "1" if self.chkAssignDist.IsChecked else "0",
+            "fix_dist": "1" if self.chkFixDist.IsChecked else "0",
             "dist_choice": self.cbDist.SelectedItem or AUTO_DIST,
             "offset_mm": self.tbOffset.Text,
             "load_param": self.tbLoadParam.Text,
@@ -3329,8 +3402,11 @@ def assign_distribution_systems(targets, values, report):
     chosen from the DB's real system."""
     panels = {}
     for target in targets:
-        if target.panel is not None and \
-                panel_dist_system(target.panel) is None:
+        if target.panel is None:
+            continue
+        missing = panel_dist_system(target.panel) is None
+        wrong = values.get("fix_dist") and phase_conflict(target.panel)
+        if missing or wrong:
             panels[element_id_value(target.panel.Id)] = target.panel
     if not panels:
         return
