@@ -14,7 +14,8 @@ Project Browser, or an open panel schedule) and run. For every board:
   bold, shaded), then one row per way in schedule order (spares and spaces
   too), then the next board;
 * <board> - schematic.dxf (and schematics-<date>.dxf with all boards
-  stacked): busbar with one outgoing per way - MCCB with rating / poles,
+  stacked): busbar with one outgoing per way - MCCB with rating / poles
+  (in the middle between the busbar and the dashed outline),
   MFM where the way has MFM = YES, cable (left) and ECC (right) text along
   the line (centred between the dashed outline and the load symbol), isolator or DB symbol, load name and TCL at the top (the
   schedule's name column = the circuit's Load Name - never the circuit
@@ -62,7 +63,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v12 (incomer + SPD in the middle; cable texts centred; voltage fix)"
+VERSION = u"2026-12-15 v13 (breakers, incomer + SPD, cable texts centred; voltage fix)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1475,26 +1476,38 @@ def draw_board(dxf, board, oy=0.0):
     ways = board[u"rows"]
     count = max(1, len(ways))
     last_x = (count - 1) * way
+    # the breakers (with the MFMs above them, when the board has any) in
+    # the middle between the busbar and the dashed outline - all at one
+    # height
+    mfm_box = sym.box(u"mfm")
+    if any(r[u"kind"] == u"load" and r.get(u"mfm") == u"YES" for r in ways):
+        stack_top = lay[u"mfm_y"] + mfm_box[3]
+    else:
+        stack_top = brk[3]
+    lift = max(0.0, (lay[u"dash_y"] - brk[1] - stack_top) / 2.0)
+    by = oy + lift                               # breaker insertion point
     for i, row in enumerate(ways):
         x = i * way
         kind = row[u"kind"]
         rating = amps(row[u"rating"])
-        used = dxf.insert(u"breaker", x, oy, symbol, {
+        if lift > 0 and by + brk[1] > oy:        # busbar up to the breaker
+            dxf.line(x, oy, x, by + brk[1], circuit)
+        used = dxf.insert(u"breaker", x, by, symbol, {
             u"type": row[u"breaker"], u"rating": rating,
             u"poles": row[u"pole"], u"ka": kilo_amps(row.get(u"fault"))})
         texts = [v for f, v in ((u"type", row[u"breaker"]),
                                 (u"rating", rating),
                                 (u"poles", row[u"pole"]))
                  if f not in used and v]
-        y = free_text_y(sym, u"breaker", oy, oy + brk[3] + 0.6, used)
+        y = free_text_y(sym, u"breaker", by, by + brk[3] + 0.6, used)
         for k, value in enumerate(texts):
             dxf.text(x + brk[2] + 0.8, y - k * step(H[u"brk"]), H[u"brk"],
                      value, text)
         show_name = True
         if kind == u"load":
-            dxf.line(x, oy + brk[3], x, oy + lay[u"symbol_y"], circuit)
+            dxf.line(x, by + brk[3], x, oy + lay[u"symbol_y"], circuit)
             if row[u"mfm"] == u"YES":
-                dxf.insert(u"mfm", x, oy + lay[u"mfm_y"], symbol, {})
+                dxf.insert(u"mfm", x, by + lay[u"mfm_y"], symbol, {})
             tcl = load_text(row[u"kw"], row[u"kva"])
             cable = drawing_cable(sym, board, row, u"cable")
             ecc = drawing_cable(sym, board, row, u"ecc")
@@ -1530,12 +1543,12 @@ def draw_board(dxf, board, oy=0.0):
             show_name = u"name" not in used
         elif kind in (u"spare", u"space"):         # line with an arrow
             top = oy + lay[u"symbol_y"]
-            dxf.line(x, oy + brk[3], x, top + 2.0, circuit)
+            dxf.line(x, by + brk[3], x, top + 2.0, circuit)
             dxf.solid([(x - 1.3, top + 2.0), (x + 1.3, top + 2.0),
                        (x, top + 6.0)], circuit)
             label_y = top + 8.5
         else:
-            label_y = oy + brk[3] + 3.6
+            label_y = by + brk[3] + 3.6
         if show_name:
             for line_text in reversed(wrap(row[u"name"].upper())):
                 dxf.text(x, label_y, H[u"name"], line_text, text,
