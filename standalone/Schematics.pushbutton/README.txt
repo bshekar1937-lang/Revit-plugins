@@ -61,7 +61,7 @@ placed below your drawing:
     left of the lamps), so the base point need not be on the line;
   - their attributes filled where the tag fits: RATING / AMP / TRIP ->
     100A, POLE -> TP, TYPE -> MCCB, KA / FAULT -> 36kA, NAME / LOAD / DESC
-    -> load name, TCL / KW / KVA -> 23.41 kW, CABLE -> cable, ECC -> ECC,
+    -> load name, TCL / KW / KVA -> 23.41 kVA, CABLE -> cable, ECC -> ECC,
     SPD / TYPE on the SPD -> Type 2. Text that went into an attribute is
     not written again; a load name too long for one line is written as
     text above the symbol instead;
@@ -172,5 +172,9 @@ Nothing in the Revit model is changed.
 Without a blocks file the symbols are the built-in AutoCAD blocks:
 JR_SCH_MCCB, JR_SCH_ISOLATOR, JR_SCH_DB, JR_SCH_MFM, JR_SCH_SPD,
 JR_SCH_LAMPS, JR_SCH_EARTH.
-Text conventions (60Hz, Cu/XLPE/LSZH, Cu/LSZH ECC, MCCB, Type 2, kW on the
-drawing) are settings at the top of script.py.
+TCL / MDL on the drawing (TCL : 9.30 kVA above each load, TCL = / MDL =
+in the board box): in kVA - the switch "TCL / MDL on the drawing in kVA
+(off: kW)" in the dialog gives kW instead. A load with no kVA value shows
+its kW (and the other way round). The Excel sheet is in kVA either way.
+Text conventions (60Hz, Cu/XLPE/LSZH, Cu/LSZH ECC, MCCB, Type 2) are
+settings at the top of script.py.

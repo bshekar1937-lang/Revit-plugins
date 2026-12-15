@@ -80,7 +80,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v16 (MFM / Starter / ELS by the outgoing criteria, starter + ELS boxes)"
+VERSION = u"2026-12-15 v17 (TCL / MDL on the drawing in kVA; MFM / Starter / ELS criteria)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -120,7 +120,8 @@ KITCHEN_WORDS = (u"KITCHEN", u"OVEN", u"STEAMER", u"FRYER", u"GRIDDLE",
                  u"INDUCTION", u"COOKER", u"HOB", u"REFRIGERAT", u"FREEZER",
                  u"SLICER", u"CUTTER", u"BAIN", u"ICE", u"HOOD", u"BLENDER",
                  u"DISHWASH", u"RANGE", u"GRILL", u"BOILING", u"PASTA")
-DRAWING_LOAD_UNIT = u"kW"              # TCL / MDL on the schematic: kW or kVA
+DRAWING_LOAD_UNIT = u"kVA"             # TCL / MDL on the schematic: kVA or kW
+                                       # (the dialog switch sets it)
 SPD_DEFAULT = u"Type 2"                # when the schedule says e.g. REFER TO SLD
 # block names in the DXF - give them the names of your own CAD blocks and a
 # paste / insert into your drawing uses your blocks (same insertion points)
@@ -1761,9 +1762,13 @@ def wrap(text, width=14):
 
 
 def load_text(kw, kva):
-    if DRAWING_LOAD_UNIT.lower() == u"kva":
-        return u"{} kVA".format(fixed(kva))
-    return u"{} kW".format(fixed(kw))
+    """'9.30 kVA' (or kW, as DRAWING_LOAD_UNIT; the other one when the
+    load has no value in that unit)"""
+    if DRAWING_LOAD_UNIT.lower() == u"kva" and (kva or not kw):
+        return u"{} kVA".format(fixed(kva or 0.0))
+    if kw or not kva:
+        return u"{} kW".format(fixed(kw or 0.0))
+    return u"{} kVA".format(fixed(kva))
 
 
 def incomer_poles(board):
@@ -5131,6 +5136,15 @@ def ask_demand(config):
     script.save_config()
 
 
+LOADS_KVA = u"TCL / MDL on the drawing in kVA (off: kW)"
+
+
+def set_load_unit(config):
+    global DRAWING_LOAD_UNIT
+    DRAWING_LOAD_UNIT = u"kVA" if config.get_option("sch_kva", True) \
+        else u"kW"
+
+
 DXF_EACH = u"DXF - one file per board"
 DXF_ALL = u"DXF - all boards in one file"
 
@@ -5165,6 +5179,7 @@ def run():
             u"Excel summary sheet": bool(config.get_option("sch_excel", True)),
             DXF_EACH: bool(config.get_option("sch_dxf", True)),
             DXF_ALL: bool(config.get_option("sch_dxf_all", True)),
+            LOADS_KVA: bool(config.get_option("sch_kva", True)),
             u"Open the folder when done":
                 bool(config.get_option("sch_open", True))}
         if has_library:
@@ -5190,6 +5205,8 @@ def run():
         config.sch_dxf = bool(switches.get(DXF_EACH))
         config.sch_dxf_all = bool(switches.get(DXF_ALL))
         config.sch_open = bool(switches.get(u"Open the folder when done"))
+        config.sch_kva = bool(switches.get(LOADS_KVA))
+        set_load_unit(config)
         if has_library:
             config.sch_use_library = bool(switches.get(USE_LIBRARY))
         script.save_config()
@@ -5259,6 +5276,7 @@ def run():
         return
     use_library = bool(library_path) and os.path.isfile(library_path) and \
         bool(config.get_option("sch_use_library", True))
+    set_load_unit(config)
     output.print_md(u"## Schematics - {}".format(VERSION))
     read, problems = [], []
     symbols = Symbols()
