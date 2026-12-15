@@ -192,6 +192,10 @@ the board's power factor (its loads' kW / kVA from Revit) - the output
 window says so. When Revit gives the same kVA as kW (power factor 1 on the
 loads) the output window says that too: set the loads' power factor in
 Revit for a kVA that differs from kW.
+The panel schedule always comes first: TOTAL CONNECTED LOAD (TCL), DEMAND
+FACTOR and MAXIMUM DEMAND LOAD (MDL) are drawn as the schedule shows them.
+The Demand factor setting is only used for boards whose schedule shows no
+DEMAND FACTOR / MDL.
 TCL / MDL of the board come from the panel schedule in kVA: a value right
 of its label (TCL : 36.60 kVA) or under its heading (TCL(KVA) / MDL (KVA) /
 TOTAL (kVA) with the number in the row below). A kVA value is used before

@@ -86,7 +86,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v20 (TCL / MDL kVA read from the schedule - also values under the headings: TOTAL (kVA), TCL(KVA), MDL (KVA))"
+VERSION = u"2026-12-15 v21 (TCL / DF / MDL from the panel schedule first - the Demand factor setting only where the schedule shows none)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -829,10 +829,10 @@ def factor_setting(text, board_name=u""):
 
 
 def demand_factor(totals, panel, tcl_kva, setting=None, board_name=u""):
-    """-> (factor, where it came from); (1.0, None) when nothing says"""
-    typed = factor_setting(setting, board_name)
-    if typed is not None:
-        return typed, u"your Demand factor setting"
+    """-> (factor, where it came from); (1.0, None) when nothing says.
+    The panel schedule comes first (its DEMAND FACTOR, else MDL / TCL);
+    your Demand factor setting only for a board whose schedule shows
+    neither."""
     if u"df" in totals:
         return totals[u"df"][0], u"the schedule ({})".format(totals[u"df"][1])
     if u"mdl" in totals and tcl_kva:
@@ -840,6 +840,9 @@ def demand_factor(totals, panel, tcl_kva, setting=None, board_name=u""):
         if ratio is not None:
             return ratio, u"the schedule ({} / TCL)".format(
                 totals[u"mdl"][1])
+    typed = factor_setting(setting, board_name)
+    if typed is not None:
+        return typed, u"your Demand factor setting"
     own = panel_number(panel, (u"demandfactor", u"df"),
                        avoid=(u"overall", u"diversity", u"totaldemand",
                               u"odf"))
@@ -1365,12 +1368,16 @@ def read_board(panel, view, df_setting=None):
     tcl_kva = totals[u"tcl"][0] if u"tcl" in totals else sum_kva
     df, where = demand_factor(totals, panel, tcl_kva, df_setting, name)
     mdl_kva = tcl_kva * df
-    if u"mdl" in totals and where and where.startswith(u"the schedule") \
-            and abs(totals[u"mdl"][0] - mdl_kva) <= 0.01 * max(mdl_kva, 1):
-        mdl_kva = totals[u"mdl"][0]          # as shown (rounding)
+    if u"mdl" in totals:                     # the schedule's MDL as shown
+        mdl_kva = totals[u"mdl"][0]
+        if tcl_kva and abs(mdl_kva - tcl_kva * df) > 0.01 * max(mdl_kva, 1):
+            notes.append(u"MDL {} kVA as the schedule shows it ({}); TCL x "
+                         u"demand factor would give {} kVA".format(
+                             fmt(mdl_kva), totals[u"mdl"][1],
+                             fmt(tcl_kva * df)))
     if where:
-        board[u"demand"] = u"MDL = TCL x {} = {} kVA (demand factor from " \
-            u"{})".format(fmt(df, 3), fmt(mdl_kva), where)
+        board[u"demand"] = u"TCL {} kVA, MDL {} kVA (demand factor {} " \
+            u"from {})".format(fmt(tcl_kva), fmt(mdl_kva), fmt(df, 3), where)
     else:
         board[u"demand"] = u"MDL = TCL x 1 (no demand factor found)"
         notes.append(u"no demand factor found (no DEMAND FACTOR / MDL in the "
@@ -5367,9 +5374,11 @@ def ask_demand(config):
     value = forms.ask_for_string(
         default=demand_setting(config), title=TITLE,
         prompt=u"Demand factor for MDL = TCL x demand factor.\n"
-               u"Empty = as each board's panel schedule shows it (DEMAND "
-               u"FACTOR, or MDL / TCL), else a demand factor parameter, "
-               u"else Revit's own (load classifications).\n"
+               u"The panel schedule always comes first: a board whose "
+               u"schedule shows DEMAND FACTOR / MDL uses those values.\n"
+               u"This setting is only for boards whose schedule shows "
+               u"neither (empty = a demand factor parameter, else Revit's "
+               u"own).\n"
                u"Or one for all boards: 0.8 (or 80%)\n"
                u"Or by the start of the board name: SMDB=0.6; DB=0.8; MDB=0.7")
     if value is None:
