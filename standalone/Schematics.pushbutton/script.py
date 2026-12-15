@@ -62,8 +62,14 @@ Values are read from what the panel schedule shows (columns found by their
 headings: BREAKER RATING, SP/TP, NO OF RUNS / NO. CABLES, CORES, SIZE,
 ECC SIZE, FAULT DUTY, TCL (KW), TCL (KVA) ...; labels BUSBAR RATING,
 FAULT RATING, SPD TYPE, TOTAL CONNECTED LOAD, DEMAND FACTOR, MAXIMUM DEMAND
-LOAD), with the circuit / panel data as fallback. Nothing in the model is
-changed.
+LOAD), with the circuit / panel data as fallback: a cable size, runs,
+cores or ECC size the schedule does not show (empty cell, or the template
+has no such column) is read from the circuit's own parameter
+(JAC_EL_LS_PhaseCableSize, _NoOfRuns, _NoOfCores, _ECCCableSize - what
+Cable Data fills); a breaker rating shown below 2 A (e.g. 1) or not shown
+from JAC_EL_LS_BreakerRating, else the circuit's Rating ('1 x 40A' reads
+40). The output window says per board which ways still have no cable /
+ECC size and why. Nothing in the model is changed.
 
 MDL = TCL x demand factor, for the board and for every way. The demand
 factor: the 'Demand factor' setting when it is set (one number for all
@@ -88,7 +94,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v17 (TCL / MDL on the drawing in kVA; MFM / Starter / ELS criteria)"
+VERSION = u"2026-12-15 v18 (cable / ECC / rating from the circuit when the schedule shows none)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -104,6 +110,8 @@ BUSBAR_MATERIAL = u"CU BUSBAR"
 # ---- outgoing criteria: MFM / Starter / ELS ---------------------------------
 # A load's tags are the letter groups of its name (FAHU-01 -> FAHU,
 # SEF-B1-02 -> SEF, B); a tag must match exactly (CSEF is not SEF).
+MIN_RATING = 2.0                       # a breaker rating below (e.g. 1 A)
+                                       # is not believed: the circuit's
 MFM_ABOVE_KW = 10.0                    # MFM = YES when TCL > 10 kW
 DOL_UP_TO_KW = 3.7                     # motors up to 3.7 kW DOL, above STAR-DELTA
 VFD_TAGS = (u"FAHU", u"AHU", u"MAHU", u"CHWP", u"KEU", u"SPF", u"HWP")
@@ -634,13 +642,26 @@ def schedule_totals(view, data):
     return dict((k, (v[1], v[2])) for k, v in best.items())
 
 
-def panel_number(panel, ends, avoid=()):
-    """(number, text, name) of a panel parameter whose name (letters /
-    digits) is or ends with one of ends - e.g. JAC_EL_DemandFactor"""
+def panel_number(panel, ends, avoid=(), numeric=True):
+    """(number, text, name) of a parameter of a panel / circuit whose name
+    (letters / digits) is or ends with one of ends - e.g.
+    JAC_EL_DemandFactor, JAC_EL_LS_PhaseCableSize. ends are tried in
+    order. numeric=False: any text."""
+    if panel is None:
+        return None
     try:
         params = list(panel.Parameters)
     except Exception:
         return None
+    for end in ends:
+        found = _param_ending(params, end, avoid, numeric)
+        if found is not None:
+            return found
+    return None
+
+
+def _param_ending(params, end, avoid, numeric):
+    ends = (end,)
     for param in params:
         try:
             name = param.Definition.Name or u""
@@ -652,9 +673,23 @@ def panel_number(panel, ends, avoid=()):
             continue
         text = param_text(param)
         value = load_num(text)
-        if value is not None:
+        if value is not None or (not numeric and text):
             return value, text, name
     return None
+
+
+def param_number(element, ends, avoid=()):
+    found = panel_number(element, ends, avoid)
+    return found[0] if found else None
+
+
+def amps_in(text):
+    """breaker rating in a cell: '40 A' / '1 x 40A' -> 40, '40' -> 40"""
+    text = u"{}".format(text or u"")
+    found = re.findall(r"([0-9]+(?:[.,][0-9]+)?)\s*A(?![A-Za-z])", text)
+    if found:
+        return num(found[-1])
+    return num(text)
 
 
 def builtin_double(panel, name):
@@ -1035,6 +1070,55 @@ def panel_location(panel):
     return u""
 
 
+# circuit parameters read when the schedule shows no value (name ends with)
+CABLE_PARAMS = {
+    u"size": (u"phasecablesize", u"phasesize", u"cablesize"),
+    u"runs": (u"noofruns", u"numberofruns", u"noofsets", u"runs"),
+    u"cores": (u"noofcores", u"numberofcores", u"cores"),
+    u"ecc": (u"ecccablesize", u"eccsize", u"ecc")}
+
+
+def short_list(names, size=8):
+    names = list(names)
+    return u", ".join(names[:size]) + (u" and {} more".format(
+        len(names) - size) if len(names) > size else u"")
+
+
+def cable_notes(notes, roles, keys, no_cable, no_ecc, odd_rating,
+                kept_rating, from_params):
+    """why ways have no cable / ECC text or another rating - for the output
+    window"""
+    def column(role):
+        c = roles.get(role) if roles else None
+        if c is None:
+            return u"the schedule has no {} column".format(
+                {u"size": u"PHASE CABLE SIZE", u"ecc": u"ECC CABLE SIZE",
+                 u"rating": u"BREAKER RATING"}.get(role, role))
+        return u"its column C{} ({}) is empty there".format(
+            c, keys.get(c, u"?"))
+    if from_params:
+        notes.append(u"cable size from the circuit parameters (the "
+                     u"schedule shows none) for: " + short_list(from_params))
+    if no_cable:
+        notes.append(u"no cable size for {} way(s): {} - {}, and the "
+                     u"circuits have no JAC_EL_LS_PhaseCableSize value: fill "
+                     u"it with Cable Data (feeder names as the Load Names)"
+                     .format(len(no_cable), short_list(no_cable),
+                             column(u"size")))
+    if no_ecc and set(no_ecc) != set(no_cable):
+        notes.append(u"no ECC size for: {} - {}".format(
+            short_list(no_ecc), column(u"ecc")))
+    if odd_rating:
+        notes.append(u"breaker rating as the schedule shows it is below "
+                     u"{} A ({}) - the circuit's rating used: {}".format(
+                         fmt(MIN_RATING), column(u"rating").replace(
+                             u" is empty there", u""), short_list(odd_rating)))
+    if kept_rating:
+        notes.append(u"breaker rating looks wrong (below {} A) and the "
+                     u"circuit has no other: {}".format(
+                         fmt(MIN_RATING), short_list(kept_rating)))
+
+
 def read_board(panel, view, df_setting=None):
     """-> board dict (see module doc) with 'rows' and 'notes'; df_setting:
     the 'Demand factor' setting (empty = as the schedule / Revit says)"""
@@ -1073,6 +1157,8 @@ def read_board(panel, view, df_setting=None):
     # ---- outgoing ways --------------------------------------------------
     sum_kva = sum_kw = 0.0
     out_rows = []
+    no_cable, no_ecc, odd_rating, kept_rating, from_params = \
+        [], [], [], [], []
     for circuit, kind, cells in lines:
         api = circuit_values(circuit)
         row = {u"kind": kind}
@@ -1084,9 +1170,19 @@ def read_board(panel, view, df_setting=None):
         pole_text = cells.get(u"poles", u"").upper().strip()
         row[u"pole"] = pole_text if pole_text not in (u"", u"-") else \
             api[u"pole"]
-        rating = num(cells.get(u"rating"))
-        if rating is None and kind != u"space":
-            rating = api[u"rating"]
+        rating = amps_in(cells.get(u"rating"))
+        if kind != u"space" and (rating is None or rating < MIN_RATING):
+            better = param_number(circuit, (u"breakerrating",))
+            if better is None or better < MIN_RATING:
+                better = api[u"rating"]
+            if better is not None and better >= MIN_RATING:
+                if rating is not None:
+                    odd_rating.append(u"{} ({} -> {})".format(
+                        row[u"name"], fmt(rating), fmt(better)))
+                rating = better
+            elif rating is not None and kind == u"load":
+                kept_rating.append(u"{} ({})".format(row[u"name"],
+                                                     fmt(rating)))
         row[u"rating"] = None if kind == u"space" else rating
         kva = num(cells.get(u"kva"))
         kw = num(cells.get(u"kw"))
@@ -1101,12 +1197,33 @@ def read_board(panel, view, df_setting=None):
         sum_kva += row[u"kva"]
         sum_kw += row[u"kw"]
         if kind == u"load":
-            row[u"cable_parts"] = (num(cells.get(u"runs")),
-                                   cells.get(u"cores", u""),
-                                   num(cells.get(u"size")))
+            # what the schedule shows; an empty cell (or no such column):
+            # the circuit's own parameter (JAC_EL_LS_... from Cable Data)
+            runs = num(cells.get(u"runs"))
+            cores = (cells.get(u"cores") or u"").strip()
+            size = num(cells.get(u"size"))
+            ecc = num(cells.get(u"ecc"))
+            if size is None:
+                size = param_number(circuit, CABLE_PARAMS[u"size"],
+                                    avoid=(u"ecc", u"earth", u"wire"))
+                if size is not None:
+                    from_params.append(row[u"name"])
+            if runs is None:
+                runs = param_number(circuit, CABLE_PARAMS[u"runs"])
+            if not cores or cores in (u"-", u"--"):
+                found = panel_number(circuit, CABLE_PARAMS[u"cores"],
+                                     numeric=False)
+                cores = found[1] if found else u""
+            if ecc is None:
+                ecc = param_number(circuit, CABLE_PARAMS[u"ecc"])
+            row[u"cable_parts"] = (runs, cores, size)
             row[u"cable"] = cable_text(*row[u"cable_parts"])
-            row[u"ecc_size"] = num(cells.get(u"ecc"))
+            row[u"ecc_size"] = ecc
             row[u"ecc"] = ecc_text(row[u"ecc_size"])
+            if size is None:
+                no_cable.append(row[u"name"])
+            if ecc is None:
+                no_ecc.append(row[u"name"])
             fault = num(cells.get(u"fault"))
             if fault is None:
                 fault = num(find_param(circuit, [u"fault"]))
@@ -1122,6 +1239,9 @@ def read_board(panel, view, df_setting=None):
             find_param(circuit, [u"remark"])
         out_rows.append(row)
     board[u"rows"] = out_rows
+    cable_notes(notes, data is not None and lines and roles or {}, keys
+                if data is not None else {}, no_cable, no_ecc, odd_rating,
+                kept_rating, from_params)
     board[u"kind"] = board_kind(name, panel_location(panel), out_rows)
     for row in out_rows:
         row[u"mfm"], row[u"starter"], row[u"els"] = way_criteria(

@@ -158,6 +158,16 @@ Cable text: the cable on the left of each outgoing line, the ECC on the
 right (reading upwards), centred on the line between the dashed outline and
 the load symbol, from the schedule columns NO OF RUNS / CORES /
 PHASE CABLE SIZE / ECC CABLE SIZE - fill them with "Cable Data" first.
+When a board's schedule shows no value there (empty cell, or its template
+has no such column - e.g. an MCC template), the circuit's own parameters
+are read: JAC_EL_LS_PhaseCableSize, JAC_EL_LS_NoOfRuns,
+JAC_EL_LS_NoOfCores, JAC_EL_LS_ECCCableSize. Ways that still have no cable
+size are listed in the output window with the reason (the schedule column
+is empty / missing and the circuit has no value - then the feeder is not
+in your Cable Data Excel, or its name there differs from the Load Name).
+Breaker rating (A column): what the schedule shows ('1 x 40A' reads 40);
+not shown or below 2 A (e.g. 1) -> JAC_EL_LS_BreakerRating, else the
+circuit's Rating; the output window lists the ways where that happened.
 Spaces are drawn like spares (arrow and their MCCB).
 Busbar voltage: from the schedule header (e.g. 400/230V), else the board's
 distribution system, else its feeding circuit.
