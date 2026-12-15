@@ -301,7 +301,32 @@ def icon_linked_levels(d, t):
                             width=px(5))
 
 
+
+def icon_load_data(d, t):
+    # green Excel sheet -> board with a kVA gauge
+    box(d, 4, 6, 52, 56, fill=t["paper"], outline=t["ink"], w=3, r=3)
+    box(d, 4, 6, 52, 18, fill=GREEN, r=3)
+    d.rectangle([px(4), px(14), px(52), px(18)], fill=GREEN)
+    for x in (20, 36):
+        d.line([px(x), px(18), px(x), px(56)], fill=t["line"], width=px(1.5))
+    for y in (31, 44):
+        d.line([px(4), px(y), px(52), px(y)], fill=t["line"], width=px(1.5))
+    box(d, 4, 6, 52, 56, outline=t["ink"], w=3, r=3)
+    line(d, [(14, 72), (40, 72)], AMBER, 6)
+    d.polygon([(px(52), px(72)), (px(38), px(63)), (px(38), px(81))],
+              fill=AMBER)
+    box(d, 56, 34, 92, 92, fill=t["paper"], outline=t["ink"], w=3, r=4)
+    d.pieslice([px(60), px(46), px(88), px(74)], 180, 360,
+               fill=t["line"])
+    d.pieslice([px(60), px(46), px(88), px(74)], 180, 290, fill=BLUE)
+    line(d, [(74, 60), (83, 51)], RED, 3)
+    for k in range(2):
+        y = 70 + k * 9
+        box(d, 62, y, 86, y + 5, fill=ORANGE if k == 0 else t["line"], r=1)
+
+
 ICONS = {
+    "Load Data": icon_load_data,
     "Schematics": icon_schematics,
     "Cable Data": icon_cable_data,
     "Column Parameters": icon_column_params,

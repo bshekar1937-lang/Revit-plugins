@@ -76,7 +76,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v51 (Cable Data: Excel feeder table -> circuit parameters)"
+VERSION = u"2026-12-15 v52 (Load Data: Excel TCL / DF / MDL -> circuits + equipment)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -7712,6 +7712,360 @@ def apply_settings(items, targets, s):
         for line in problems:
             output.print_md(u"- " + line)
     return len(results)
+
+
+# =============================================================================
+# Load Data from Excel - TCL / DEMAND FACTOR / MDL -> circuits + equipment
+# -----------------------------------------------------------------------------
+# Reads a workbook with a name column (EQUIPMENT/ FEEDER REFERENCE, FEEDER
+# NO., LOAD NAME, PANEL NAME ...) and load columns (TCL, MDL, DEMAND
+# FACTOR - kVA or kW) - e.g. the summary sheet the Schematics button writes,
+# corrected by hand - and writes the values into:
+#   * the electrical equipment whose Panel Name is that name (the board's
+#     own TCL / DF / MDL - from its board row: a row with a busbar / SPD /
+#     demand factor value, else any row of that name)
+#   * the circuits whose Load Name is that name (the feeder's values - from
+#     a way row, else any row of that name)
+# Parameters (added when missing - text, like JAC_EL_LS_CableType, on
+# Electrical Circuits + Equipment; an existing number parameter of that
+# name is filled as a number):
+# =============================================================================
+LOAD_COLUMNS = [
+    # (heading words, words the heading must NOT have, parameter)
+    (u"tcl kva", (), u"JAC_EL_TCL_kVA"),
+    (u"total connected kva", (), u"JAC_EL_TCL_kVA"),
+    (u"tcl kw", (u"kva",), u"JAC_EL_TCL_kW"),
+    (u"total connected kw", (u"kva",), u"JAC_EL_TCL_kW"),
+    (u"tcl", (u"kw",), u"JAC_EL_TCL_kVA"),               # plain TCL = kVA
+    (u"total connected", (u"kw",), u"JAC_EL_TCL_kVA"),
+    (u"mdl kva", (), u"JAC_EL_MDL_kVA"),
+    (u"maximum demand kva", (), u"JAC_EL_MDL_kVA"),
+    (u"mdl kw", (u"kva",), u"JAC_EL_MDL_kW"),
+    (u"maximum demand kw", (u"kva",), u"JAC_EL_MDL_kW"),
+    (u"mdl", (u"kw",), u"JAC_EL_MDL_kVA"),               # plain MDL = kVA
+    (u"maximum demand", (u"kw",), u"JAC_EL_MDL_kVA"),
+    (u"demand factor", (u"overall", u"diversity"), u"JAC_EL_DemandFactor"),
+]
+LOAD_KEYS = ((u"equipment", u"reference"), (u"feeder", u"reference"),
+             (u"circuit", u"feeder"), (u"feeder", u"no"), (u"circuit", u"no"),
+             (u"load", u"name"), (u"panel", u"name"), (u"board", u"name"),
+             (u"equipment",), (u"feeder",))
+LOAD_BOARD_MARKS = (u"busbar", u"spd", u"demandfactor")   # board-row columns
+LOAD_TITLE = u"Load Data from Excel"
+
+
+def load_heading_param(key, used):
+    for words, avoid, name in LOAD_COLUMNS:
+        if name in used:
+            continue
+        if cable_words_match(words, key) and not any(a in key for a in avoid):
+            return name
+    return None
+
+
+def load_table(cells):
+    """The load table of one sheet -> dict or None (as cable_table, rows
+    are (excel row, name, {parameter: value}, board row?))"""
+    if not cells:
+        return None
+    max_row = max(r for r, _ in cells)
+    for r in range(1, min(max_row, 30) + 1):
+        headings = dict((c, v) for (rr, c), v in cells.items()
+                        if rr == r and (v or u"").strip())
+        key_col = None
+        for words in LOAD_KEYS:
+            for c in sorted(headings):
+                if all(w in norm(headings[c]) for w in words):
+                    key_col = c
+                    break
+            if key_col is not None:
+                break
+        if key_col is None:
+            continue
+        columns, used, unused, marks = [], set(), [], []
+        for c in sorted(headings):
+            if c == key_col:
+                continue
+            key = norm(headings[c])
+            name = load_heading_param(key, used)
+            if name:
+                columns.append((c, headings[c].strip(), name))
+                used.add(name)
+            else:
+                unused.append(headings[c].strip())
+            if any(m in key for m in LOAD_BOARD_MARKS):
+                marks.append(c)
+        if not columns:
+            continue
+        data_rows = []
+        for rr in range(r + 1, max_row + 1):
+            name = (cells.get((rr, key_col)) or u"").strip()
+            if not name or name.upper() in CABLE_SKIP_NAMES:
+                continue
+            values = {}
+            for c, _, param in columns:
+                value = (cells.get((rr, c)) or u"").strip()
+                number = re.match(r"^\s*(-?[0-9]+(?:[.,][0-9]+)?)", value)
+                if number:                 # '142.44 kVA' -> '142.44'
+                    values[param] = number.group(1).replace(u",", u".")
+            board = any((cells.get((rr, c)) or u"").strip() not in
+                        (u"", u"-", u"--") for c in marks)
+            if values:
+                data_rows.append((rr, name, values, board))
+        return {u"header_row": r, u"key_col": key_col,
+                u"key_text": headings[key_col].strip(), u"columns": columns,
+                u"rows": data_rows, u"unused": unused}
+    return None
+
+
+def equipment_by_panel_name():
+    """{load key: [electrical equipment]} by Panel Name"""
+    out = {}
+    collector = DB.FilteredElementCollector(doc).OfCategory(
+        DB.BuiltInCategory.OST_ElectricalEquipment).WhereElementIsNotElementType()
+    for element in collector:
+        try:
+            param = element.get_Parameter(
+                DB.BuiltInParameter.RBS_ELEC_PANEL_NAME)
+            name = param.AsString() if param is not None else u""
+        except Exception:
+            name = u""
+        key = load_key(name)
+        if key:
+            out.setdefault(key, []).append(element)
+    return out
+
+
+def equipment_label(element):
+    try:
+        return element.get_Parameter(
+            DB.BuiltInParameter.RBS_ELEC_PANEL_NAME).AsString() or u""
+    except Exception:
+        return u"equipment {}".format(id_value(element.Id))
+
+
+def load_pick_rows(tables):
+    """{name key: {'board': (sheet, row, name, values), 'way': (...)}} -
+    the last board row / way row of every name"""
+    picked = {}
+    for table in tables:
+        for row, name, values, board in table[u"rows"]:
+            slot = picked.setdefault(load_key(name), {})
+            slot[u"board" if board else u"way"] = (table[u"sheet"], row,
+                                                   name, values)
+    return picked
+
+
+def load_write(element, values, guids, overwrite, counts, problems):
+    for name, value in sorted(values.items()):
+        param = circuit_param(element, name, guids.get(name))
+        if param is None:
+            problems.append(u"{} missing".format(name))
+            continue
+        if param.IsReadOnly:
+            problems.append(u"{} read-only".format(name))
+            continue
+        try:
+            counts[cable_set(param, value, overwrite)] += 1
+        except Exception as error:
+            problems.append(u"{} = '{}': {}".format(name, value, error))
+
+
+def load_import(tables, overwrite, add_params, targets):
+    """Write the values (one transaction). targets: 'circuits' /
+    'equipment' in it. -> (results, notes)"""
+    names = []
+    for table in tables:
+        for _, _, name in table[u"columns"]:
+            if name not in names:
+                names.append(name)
+    notes, results = [], []
+    transaction = DB.Transaction(doc, u"Load data from Excel")
+    transaction.Start()
+    try:
+        guids = {}
+        for name in names:
+            definition, _ = els_binding(name)
+            if definition is None and add_params:
+                definition, message = ensure_param_like(PARAMS_MODEL, name)
+                notes.append(u"**{}**: {}".format(name, message))
+            elif definition is None:
+                notes.append(u"**{}**: not in the project - its values are "
+                             u"skipped (tick 'Add missing parameters')"
+                             .format(name))
+            guids[name] = shared_guid(definition) if definition else None
+        doc.Regenerate()
+        circuits = circuits_by_load_name() if u"circuits" in targets else {}
+        boards = equipment_by_panel_name() if u"equipment" in targets else {}
+        known = list(set(circuits) | set(boards))
+        for key, slot in sorted(load_pick_rows(tables).items()):
+            any_row = slot.get(u"board") or slot.get(u"way")
+            sheet, row, name, _ = any_row
+            done = []
+            problems = []
+            counts = {u"set": 0, u"same": 0, u"kept": 0}
+            for element in boards.get(key, []):
+                source = slot.get(u"board") or slot.get(u"way")
+                load_write(element, source[3], guids, overwrite, counts,
+                           problems)
+                done.append(u"board {} (row {})".format(
+                    equipment_label(element), source[1]))
+            for system in circuits.get(key, []):
+                source = slot.get(u"way") or slot.get(u"board")
+                load_write(system, source[3], guids, overwrite, counts,
+                           problems)
+                done.append(u"circuit {} (row {})".format(
+                    circuit_label(system), source[1]))
+            if not done:
+                close = difflib.get_close_matches(key, known, n=2,
+                                                  cutoff=0.8)
+                results.append((sheet, row, name, u"NOT FOUND" + (
+                    u" - closest: " + u", ".join(close) if close else u""),
+                    u"-", u""))
+                continue
+            results.append((
+                sheet, row, name, u"; ".join(done),
+                u"{} written{}{}".format(
+                    counts[u"set"],
+                    u", {} same".format(counts[u"same"])
+                    if counts[u"same"] else u"",
+                    u", {} kept (had a value)".format(counts[u"kept"])
+                    if counts[u"kept"] else u""),
+                u"; ".join(sorted(set(problems)))))
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    return results, notes
+
+
+def run_load_import():
+    """Load Data button: Excel TCL / DF / MDL -> circuits + equipment."""
+    import os
+    bind()
+    config = script.get_config()
+    last = config.get_option("load_excel", u"")
+    try:
+        path = forms.pick_file(
+            files_filter=u"Excel workbook (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|"
+                         u"CSV (*.csv)|*.csv",
+            init_dir=os.path.dirname(last) if last else u"",
+            title=u"Excel with TCL / DEMAND FACTOR / MDL per board / feeder")
+    except Exception:
+        path = forms.pick_file(file_ext="xlsx")
+    if not path:
+        return
+    if path.lower().endswith(u".xls"):
+        forms.alert(u"Old .xls file - open it in Excel and save as .xlsx "
+                    u"first.", title=LOAD_TITLE)
+        return
+    try:
+        sheets = read_workbook(path)
+    except Exception as error:
+        forms.alert(u"Could not read the file (close it in Excel and try "
+                    u"again):\n\n{}".format(error), title=LOAD_TITLE)
+        return
+    config.load_excel = path
+    script.save_config()
+    tables = []
+    for sheet, cells in sorted(sheets.items()):
+        table = load_table(cells)
+        if table and table[u"rows"]:
+            table[u"sheet"] = sheet
+            tables.append(table)
+    if not tables:
+        forms.alert(u"No sheet has a name column (EQUIPMENT/ FEEDER "
+                    u"REFERENCE, FEEDER NO., LOAD NAME, PANEL NAME) with TCL "
+                    u"/ MDL / DEMAND FACTOR columns next to it.\n\nSheets: {}"
+                    .format(u", ".join(sorted(sheets))), title=LOAD_TITLE)
+        return
+    if len(tables) > 1:
+        labels = [u"{}  - {} rows, {} columns".format(
+            t[u"sheet"], len(t[u"rows"]), len(t[u"columns"])) for t in tables]
+        chosen = forms.SelectFromList.show(
+            labels, multiselect=True, button_name=u"Next",
+            title=u"Sheets to read (tick)", width=600, height=400)
+        if not chosen:
+            return
+        if not isinstance(chosen, (list, tuple)):
+            chosen = [chosen]
+        tables = [t for t, label in zip(tables, labels) if label in chosen]
+    circuits = circuits_by_load_name()
+    boards = equipment_by_panel_name()
+    lines = []
+    for t in tables:
+        keys = set(load_key(n) for _, n, _, _ in t[u"rows"])
+        lines.append(u"Sheet '{}' ({} column): {} names - {} boards, {} "
+                     u"circuit names found in Revit".format(
+                         t[u"sheet"], t[u"key_text"], len(keys),
+                         len([k for k in keys if k in boards]),
+                         len([k for k in keys if k in circuits])))
+        for _, heading, name in t[u"columns"]:
+            lines.append(u"   {}  ->  {}".format(heading, name))
+    switch_circuits = u"Write to circuits (by Load Name)"
+    switch_boards = u"Write to electrical equipment (by Panel Name)"
+    switch_over = u"Overwrite values already in Revit"
+    switch_add = u"Add missing parameters (like {}, Electrical Circuits + " \
+                 u"Equipment)".format(PARAMS_MODEL)
+    result = forms.CommandSwitchWindow.show(
+        [u"Write the values"],
+        switches={
+            switch_circuits: bool(config.get_option("load_circuits", True)),
+            switch_boards: bool(config.get_option("load_boards", True)),
+            switch_over: bool(config.get_option("load_overwrite", True)),
+            switch_add: bool(config.get_option("load_add", True))},
+        message=u"\n".join(lines))
+    if not result:
+        return
+    choice, switches = result if isinstance(result, tuple) else (
+        result, {switch_circuits: True, switch_boards: True,
+                 switch_over: True, switch_add: True})
+    if not choice:
+        return
+    targets = []
+    if switches.get(switch_circuits):
+        targets.append(u"circuits")
+    if switches.get(switch_boards):
+        targets.append(u"equipment")
+    config.load_circuits = u"circuits" in targets
+    config.load_boards = u"equipment" in targets
+    config.load_overwrite = bool(switches.get(switch_over))
+    config.load_add = bool(switches.get(switch_add))
+    script.save_config()
+    if not targets:
+        forms.alert(u"Tick circuits and / or electrical equipment.",
+                    title=LOAD_TITLE)
+        return
+    try:
+        results, notes = load_import(tables, config.load_overwrite,
+                                     config.load_add, targets)
+    except Exception as error:
+        output.print_md(u"### Load data stopped with an error")
+        output.print_code(traceback.format_exc())
+        forms.alert(u"Stopped with an error - nothing was changed:\n\n{}"
+                    .format(error), title=LOAD_TITLE)
+        return
+    output.print_md(u"## Load data from Excel - {} - {}".format(
+        md_safe(os.path.basename(path)), VERSION))
+    for line in lines + notes:
+        output.print_md(u"- " + md_safe(line.strip()))
+    output.print_table(
+        [[md_safe(u"{}".format(x)) for x in r] for r in results],
+        columns=[u"Sheet", u"Row", u"Name", u"Written to", u"Values",
+                 u"Problems"])
+    missing = [r for r in results if r[3].startswith(u"NOT FOUND")]
+    written = 0
+    for r in results:
+        try:
+            written += int(r[4].split(u" ")[0])
+        except (ValueError, IndexError):
+            pass
+    forms.alert(u"{} name(s) matched in Revit, {} value(s) written.\n{} "
+                u"name(s) not found (no Panel Name / Load Name like it)."
+                u"\n\nDetails in the output window. One undo step (Ctrl+Z)."
+                .format(len(results) - len(missing), written, len(missing)),
+                title=LOAD_TITLE)
 
 
 run()
