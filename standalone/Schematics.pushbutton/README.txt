@@ -65,14 +65,38 @@ placed below your drawing:
     SPD / TYPE on the SPD -> Type 2. Text that went into an attribute is
     not written again; a load name too long for one line is written as
     text above the symbol instead;
-  - sized to your drawing's usual text height, in the text style your
-    drawing uses most, on layers JR-SCH-*, the outline in the plain dashed
-    line type your drawing uses most (else DASHED / HIDDEN; dash-dot line
-    types are not taken);
+  - drawn like your drawing - taken from a finished schematic in it:
+      busbar        the line your breakers sit on: its layer, colour,
+                    lineweight and width (a plain line if yours is one)
+      feeder lines  the lines going up from your breakers: layer etc.
+      board outline the dashed closed polyline around your breakers:
+                    layer, linetype, colour
+      texts         the layer and colour of your TCL / MCCB / FED FROM
+                    texts; the font most used (also a font set inside
+                    MTEXT); each text's height (TCL, MCCB, cable, busbar,
+                    board box, FED FROM) and width factor
+      cable wording e.g. "1 x 4C x 25 SQ.MM CU/XLPE/LSZH CABLE" and
+                    "1C x 16 SQ.MM CU ECC" - the same pattern with this
+                    way's runs / cores / sizes; "Fire Rated" wording only
+                    on emergency boards (EMCC, EMDB, ESMDB, EDB ...)
+      labels        your SPD MCB text (e.g. "63A, 3P MCB") and earth bar
+                    text (e.g. "TO EARTH BAR", below it)
+      symbols       each block on the layer your drawing puts it
+    What was taken is listed in the output window ("Taken from your
+    drawing"). Where your drawing has none of it: layers JR-SCH-*, the
+    plain dashed line type your drawing uses most (else DASHED / HIDDEN),
+    the text style your drawing uses most;
   - your file's own drawing, layouts and settings stay as they are, and
     your blocks file itself is not changed.
-Tip: a DXF with only the blocks (model space empty) gives clean files.
+Tip: keep one finished schematic of yours in the file - its busbar,
+outline, texts and cable wording are what gets copied.
 Symbols without a block of yours are drawn with the built-in symbol.
+
+Names at the top of each way: the Panel Name of the board the circuit
+feeds; for other loads an isolator / equipment name or tag parameter, else
+the Mark of the equipment or isolator it feeds; else the circuit's Load
+Name. A circuit number (RYB1, R1, L1-3 ...) is never used as the name.
+The same name goes into the Excel "Equipment/ Feeder Reference" column.
 
 Cable text: the cable on the left of each outgoing line, the ECC on the
 right (reading upwards), from the schedule columns NO OF RUNS / CORES /

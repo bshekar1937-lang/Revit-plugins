@@ -16,7 +16,9 @@ Project Browser, or an open panel schedule) and run. For every board:
 * <board> - schematic.dxf (and schematics-<date>.dxf with all boards
   stacked): busbar with one outgoing per way - MCCB with rating / poles,
   MFM where the way has MFM = YES, cable (left) and ECC (right) text along
-  the line, isolator or DB symbol, load name and TCL at the top, spares
+  the line, isolator or DB symbol, name and TCL at the top (the Panel
+  Name of the board it feeds, or the isolator / equipment name or Mark;
+  else the circuit's Load Name - never the circuit number), spares
   and spaces with an arrow; below the busbar the incomer (MFM, MCCB
   rating / poles / kA, R Y B lamps - or your incomer group block -, FED
   FROM ...), the SPD (Type 2), busbar text, board box (TCL / MDL / FOS /
@@ -31,9 +33,13 @@ breakers, FED FROM under the incomer); a block holding several symbols
 (MFM + MCCB + lamps) is only used as the incomer group. Any match can be
 changed, and the DXF is then a copy of your file with the schematic below
 your drawing: your blocks (their attributes filled where the tag fits:
-RATING, POLES, TYPE, KA, NAME, TCL, CABLE, ECC, SPD ...), your drawing's
-text style and dashed line type, sized to its text height. Your file is
-not changed.
+RATING, POLES, TYPE, KA, NAME, TCL, CABLE, ECC, SPD ...), and drawn like
+your drawing: its busbar, feeder lines, board outline and texts on the same
+layers with the same colour / linetype / lineweight / width, its font,
+text heights and cable / ECC wording ('1 x 4C x 25 SQ.MM CU/XLPE ...', fire
+rated wording on emergency boards only), its SPD MCB and earth bar labels.
+The scale comes from its text height / block sizes. Your file is not
+changed.
 
 Values are read from what the panel schedule shows (columns found by their
 headings: BREAKER RATING, SP/TP, NO OF RUNS / NO. CABLES, CORES, SIZE,
@@ -42,6 +48,7 @@ FAULT RATING, SPD TYPE, TOTAL CONNECTED LOAD, DEMAND FACTOR, MAXIMUM DEMAND
 LOAD), with the circuit / panel data as fallback. Nothing in the model is
 changed.
 """
+import bisect
 import io
 import math
 import os
@@ -53,7 +60,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v8 (matches your drawing: blocks by use, incomer group, style)"
+VERSION = u"2026-12-15 v9 (your drawing's layers, fonts, cable wording; panel / isolator names)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -410,6 +417,9 @@ ROLES = [
     (u"kw", lambda last, joined: u"kw" in last and (
         u"tcl" in last or u"total" in last or u"load" in last or
         last == u"kw")),
+    (u"number", lambda last, joined: re.match(
+        r"^(circuit|ckt|cct|way)(no|nos|number|num)?$|^(sno|slno|no)$",
+        last) is not None),
     (u"load", lambda last, joined: u"circuit" in joined or
      u"feeder" in joined or u"loadname" in joined or
      u"description" in joined or u"equipment" in joined),
@@ -502,6 +512,10 @@ def circuit_values(circuit):
     except Exception:
         pass
     try:
+        out[u"number"] = circuit.CircuitNumber or u""
+    except Exception:
+        out[u"number"] = u""
+    try:
         out[u"pole"] = POLE_NAMES.get(circuit.PolesNumber, u"")
     except Exception:
         pass
@@ -526,6 +540,87 @@ def circuit_values(circuit):
     except Exception:
         pass
     return out
+
+
+# a circuit number shown in the name column: RYB1, R1, L1-3, 1,3,5
+CIRCUIT_NO_RX = re.compile(
+    r"^(?:[RYB]{1,3}|L[123]?-?|P)?\s*\d+"
+    r"(?:\s*[-,/]\s*(?:[RYB]{1,3}|L[123]?-?)?\d+)*$", re.I)
+
+
+def way_name(shown, api):
+    """the schedule's name cell, unless it shows the circuit number -
+    then the circuit's Load Name"""
+    shown = (shown or u"").strip()
+    number = (api.get(u"number") or u"").strip()
+    if not shown or CIRCUIT_NO_RX.match(shown) or \
+            (number and norm(shown) == norm(number)):
+        return (api.get(u"name") or u"").strip() or shown
+    return shown
+
+
+MARK_WORDS = (u"ISOLAT", u"DISCONNECT", u"DOL", u"STARTER", u"VFD",
+              u"SWITCH")
+
+
+def fed_name(circuit):
+    """name of the panel or isolator a circuit feeds: its Panel Name, else
+    an isolator / equipment name or tag parameter, else (equipment and
+    isolators only) its Mark. '' when the circuit feeds several things with
+    different names (e.g. lights) or none is set."""
+    if circuit is None:
+        return u""
+    try:
+        elements = list(circuit.Elements)
+    except Exception:
+        return u""
+    names = set()
+    for element in elements:
+        name = u""
+        try:
+            param = element.get_Parameter(
+                DB.BuiltInParameter.RBS_ELEC_PANEL_NAME)
+            name = (param.AsString() or u"").strip() if param else u""
+        except Exception:
+            name = u""
+        for words in ([u"isolator", u"name"], [u"isolator", u"tag"],
+                      [u"equipment", u"name"], [u"equipment", u"tag"]):
+            if name:
+                break
+            name = (find_param(element, words, avoid=(
+                u"visib", u"show", u"type", u"rating", u"size", u"count",
+                u"offset", u"height")) or u"").strip()
+            if norm(name) in (u"yes", u"no", u"true", u"false") or \
+                    num(name) is not None and re.match(r"^[\d.\s]+$", name):
+                name = u""
+        if not name:
+            kinds = u""
+            try:
+                kinds = u" ".join([element_name(element.Symbol.Family),
+                                   element_name(element.Symbol)]).upper()
+            except Exception:
+                pass
+            equipment = False
+            try:
+                category = id_value(element.Category.Id)
+                equipment = category in [
+                    int(getattr(DB.BuiltInCategory, n)) for n in
+                    (u"OST_ElectricalEquipment", u"OST_MechanicalEquipment")
+                    if hasattr(DB.BuiltInCategory, n)]
+            except Exception:
+                pass
+            if equipment or any(w in kinds for w in MARK_WORDS):
+                try:
+                    param = element.get_Parameter(
+                        DB.BuiltInParameter.ALL_MODEL_MARK)
+                    name = (param.AsString() or u"").strip() if param else \
+                        u""
+                except Exception:
+                    name = u""
+        if not name:
+            return u""
+        names.add(name)
+    return names.pop() if len(names) == 1 else u""
 
 
 def cable_text(runs, cores, size):
@@ -737,8 +832,9 @@ def read_board(panel, view):
     for circuit, kind, cells in lines:
         api = circuit_values(circuit)
         row = {u"kind": kind}
-        row[u"name"] = (cells.get(u"load") or api[u"name"] or
-                        kind.upper()).strip()
+        row[u"circuit"] = way_name(cells.get(u"load"), api) or kind.upper()
+        fed = fed_name(circuit) if kind == u"load" else u""
+        row[u"name"] = fed or row[u"circuit"]
         if kind in (u"spare", u"space") and \
                 norm(row[u"name"]) not in (u"spare", u"space"):
             row[u"name"] = kind.upper()
@@ -762,10 +858,12 @@ def read_board(panel, view):
         sum_kva += row[u"kva"]
         sum_kw += row[u"kw"]
         if kind == u"load":
-            row[u"cable"] = cable_text(num(cells.get(u"runs")),
-                                       cells.get(u"cores", u""),
-                                       num(cells.get(u"size")))
-            row[u"ecc"] = ecc_text(num(cells.get(u"ecc")))
+            row[u"cable_parts"] = (num(cells.get(u"runs")),
+                                   cells.get(u"cores", u""),
+                                   num(cells.get(u"size")))
+            row[u"cable"] = cable_text(*row[u"cable_parts"])
+            row[u"ecc_size"] = num(cells.get(u"ecc"))
+            row[u"ecc"] = ecc_text(row[u"ecc_size"])
             fault = num(cells.get(u"fault"))
             if fault is None:
                 fault = num(find_param(circuit, [u"fault"]))
@@ -1285,6 +1383,8 @@ MFM_Y = 22.0               # MFM on an outgoing way
 TOP_SPACE = 115.0          # room above the busbar (labels)
 BOARD_GAP = 30.0           # between boards stacked in one drawing
 H_NAME, H_LOAD, H_BRK, H_CABLE, H_BUS, H_BOX = 2.5, 2.3, 2.3, 2.1, 2.4, 2.2
+TEXT_H = {u"name": H_NAME, u"load": H_LOAD, u"brk": H_BRK, u"cable": H_CABLE,
+          u"bus": H_BUS, u"box": H_BOX, u"fed": H_BRK}
 
 
 def wrap(text, width=14):
@@ -1350,6 +1450,12 @@ def draw_board(dxf, board, oy=0.0):
         u"JR-SCH-SYMBOL"
     sym = dxf.symbols
     lay = layout(dxf)
+    H = dict(TEXT_H)                             # text heights: yours / ours
+    H.update(getattr(sym, u"heights", None) or {})
+    labels = getattr(sym, u"labels", None) or {}
+
+    def step(height):                            # line to line
+        return max(3.4, height * 1.47)
     way, brk = lay[u"way"], lay[u"brk"]
     ways = board[u"rows"]
     count = max(1, len(ways))
@@ -1367,32 +1473,34 @@ def draw_board(dxf, board, oy=0.0):
                  if f not in used and v]
         y = free_text_y(sym, u"breaker", oy, oy + brk[3] + 0.6, used)
         for k, value in enumerate(texts):
-            dxf.text(x + brk[2] + 0.8, y - k * 3.4, H_BRK, value, text)
+            dxf.text(x + brk[2] + 0.8, y - k * step(H[u"brk"]), H[u"brk"],
+                     value, text)
         show_name = True
         if kind == u"load":
             dxf.line(x, oy + brk[3], x, oy + lay[u"symbol_y"], circuit)
             if row[u"mfm"] == u"YES":
                 dxf.insert(u"mfm", x, oy + lay[u"mfm_y"], symbol, {})
             tcl = load_text(row[u"kw"], row[u"kva"])
+            cable = drawing_cable(sym, board, row, u"cable")
+            ecc = drawing_cable(sym, board, row, u"ecc")
             used = dxf.insert(u"db" if row[u"db"] else u"isolator", x,
                               oy + lay[u"symbol_y"], symbol, {
                                   u"name": row[u"name"] if fits(
-                                      row[u"name"], way - 6.0) else None,
-                                  u"tcl": tcl,
-                                  u"cable": row[u"cable"],
-                                  u"ecc": row[u"ecc"], u"rating": rating,
-                                  u"poles": row[u"pole"]})
+                                      row[u"name"], way - 6.0, H[u"name"])
+                                  else None,
+                                  u"tcl": tcl, u"cable": cable, u"ecc": ecc,
+                                  u"rating": rating, u"poles": row[u"pole"]})
             if u"cable" not in used:             # left of the line
-                dxf.text(x - 0.9, oy + lay[u"dash_y"] + 4.0, H_CABLE,
-                         row[u"cable"], text, rotation=90.0)
+                dxf.text(x - 0.9, oy + lay[u"dash_y"] + 4.0, H[u"cable"],
+                         cable, text, rotation=90.0)
             if u"ecc" not in used:               # right of the line
-                dxf.text(x + 0.9 + H_CABLE, oy + lay[u"dash_y"] + 4.0,
-                         H_CABLE, row[u"ecc"], text, rotation=90.0)
+                dxf.text(x + 0.9 + H[u"cable"], oy + lay[u"dash_y"] + 4.0,
+                         H[u"cable"], ecc, text, rotation=90.0)
             label_y = oy + lay[u"symbol_y"] + lay[u"sym_top"] + 3.5
             if u"tcl" not in used:
-                dxf.text(x, label_y, H_LOAD, u"TCL : " + tcl, text,
+                dxf.text(x, label_y, H[u"load"], u"TCL : " + tcl, text,
                          align=u"center")
-                label_y += H_LOAD + 1.6
+                label_y += H[u"load"] * 3.9 / 2.3
             show_name = u"name" not in used
         elif kind in (u"spare", u"space"):         # line with an arrow
             top = oy + lay[u"symbol_y"]
@@ -1404,12 +1512,15 @@ def draw_board(dxf, board, oy=0.0):
             label_y = oy + brk[3] + 3.6
         if show_name:
             for line_text in reversed(wrap(row[u"name"].upper())):
-                dxf.text(x, label_y, H_NAME, line_text, text, align=u"center")
-                label_y += H_NAME + 1.2
-    # busbar and its text
-    dxf.pline([(-13.0, oy), (last_x + 13.0, oy)], 0.8, u"JR-SCH-BUSBAR")
-    dxf.text(-12.0, oy - 4.6, H_BUS, board[u"busbar"], text)
-    dxf.text(-12.0, oy - 8.2, H_BUS, BUSBAR_MATERIAL, text)
+                dxf.text(x, label_y, H[u"name"], line_text, text,
+                         align=u"center")
+                label_y += H[u"name"] * 1.48
+    # busbar (as wide as yours, else 0.8) and its text
+    dxf.pline([(-13.0, oy), (last_x + 13.0, oy)], sym.busbar_width()
+              if hasattr(sym, u"busbar_width") else 0.8, u"JR-SCH-BUSBAR")
+    dxf.text(-12.0, oy - 2.2 - H[u"bus"], H[u"bus"], board[u"busbar"], text)
+    bus_y = oy - 2.2 - H[u"bus"] * 2.5            # 2nd line: oy - 8.2
+    dxf.text(-12.0, bus_y, H[u"bus"], BUSBAR_MATERIAL, text)
     # board box
     lines = [board[u"name"],
              u"TCL = " + load_text(board[u"kw"], board[u"kva"]).replace(
@@ -1420,13 +1531,14 @@ def draw_board(dxf, board, oy=0.0):
         lines.append(u"FOS= " + board[u"fos"])
     if board.get(u"location"):
         lines.append(u"LOC : " + board[u"location"])
-    box_w = max(46.0, max(len(t) for t in lines) * H_BOX * 0.68 + 4.0)
-    top = oy - 14.0
-    bottom = top - len(lines) * (H_BOX + 1.4) - 2.0
+    hb = H[u"box"]
+    box_w = max(46.0, max(len(t) for t in lines) * hb * 0.68 + 4.0)
+    top = bus_y - 5.8
+    bottom = top - len(lines) * (hb + 1.4) - 2.0
     dxf.pline([(-17.0, top), (-17.0 + box_w, top), (-17.0 + box_w, bottom),
                (-17.0, bottom)], 0.0, text, closed=True)
     for k, value in enumerate(lines):
-        dxf.text(-15.5, top - 1.2 - (k + 1) * (H_BOX + 1.4) + 1.4, H_BOX,
+        dxf.text(-15.5, top - 1.2 - (k + 1) * (hb + 1.4) + 1.4, hb,
                  value, text)
     # incomer below the busbar: MFM, MCCB (rating / poles / kA), lamps, feed
     mfm, lamps = sym.box(u"mfm"), sym.box(u"lamps")
@@ -1443,7 +1555,8 @@ def draw_board(dxf, board, oy=0.0):
         texts = [v for f, v in values if f not in used and v]
         y = top_y + (group[1] + group[3]) / 2.0 + 1.7 * len(texts) - 2.4
         for k, value in enumerate(texts):
-            dxf.text(xi + brk[2] + 0.8, y - k * 3.4, H_BRK, value, text)
+            dxf.text(xi + brk[2] + 0.8, y - k * step(H[u"brk"]), H[u"brk"],
+                     value, text)
         brk_y = top_y + group[1]                 # the feed goes on from here
         lamps_low = brk_y
         right = group[2]
@@ -1456,7 +1569,8 @@ def draw_board(dxf, board, oy=0.0):
         texts = [v for f, v in values if f not in used and v]
         y = free_text_y(sym, u"breaker", brk_y, brk_y + brk[3] - 2.4, used)
         for k, value in enumerate(texts):
-            dxf.text(xi + brk[2] + 0.8, y - k * 3.4, H_BRK, value, text)
+            dxf.text(xi + brk[2] + 0.8, y - k * step(H[u"brk"]), H[u"brk"],
+                     value, text)
         lamps_y = brk_y - max(6.0, lamps[3] + 2.0)
         dxf.insert(u"lamps", xi, lamps_y, symbol, {})
         lamps_low = lamps_y + lamps[1]
@@ -1469,8 +1583,11 @@ def draw_board(dxf, board, oy=0.0):
         lines = [board[u"spd"]] if u"SPD" in (board[u"spd"] or u"").upper() \
             else [u"SPD", board[u"spd"]]
         for k, value in enumerate(lines):
-            dxf.text(xs + spd[2] + 1.1, oy + spd[1] * 0.6 - k * 3.4, H_BRK,
-                     value, text)
+            dxf.text(xs + spd[2] + 1.1, oy + spd[1] * 0.6 - k * step(
+                H[u"brk"]), H[u"brk"], value, text)
+        if u"spd_mcb" in labels:                 # e.g. 63A, 3P MCB
+            dxf.text(xs + spd[2] + 1.1, oy + spd[1] * 0.25, H[u"brk"],
+                     labels[u"spd_mcb"][0], text)
     # dashed board outline, earth bar, incoming feed below it
     low = min(bottom, lamps_low - 2.6, oy + spd[1] - 4.2) - 4.0
     left, right = -22.0, max(last_x + 18.0, xs + spd[2] + 17.5)
@@ -1479,17 +1596,21 @@ def draw_board(dxf, board, oy=0.0):
               closed=True, ltype=u"DASHED")
     earth_top = low + max(10.2, earth[3] - earth[1] + 1.0)
     xe = right - max(12.0, earth[2] + 4.0)
+    earth_label, below = labels.get(u"earth") or (u"EARTH BAR", False)
     used = dxf.insert(u"earth", xe, earth_top - earth[3], symbol,
-                      {u"name": u"EARTH BAR"})
-    if not used:
-        dxf.text(xe, earth_top + 1.4, H_BRK, u"EARTH BAR", text,
+                      {u"name": earth_label})
+    if not used and below:                       # as in your drawing
+        dxf.text(xe, low - 2.0 - H[u"brk"], H[u"brk"], earth_label, text,
+                 align=u"center")
+    elif not used:
+        dxf.text(xe, earth_top + 1.4, H[u"brk"], earth_label, text,
                  align=u"center")
     feed_y = low - 4.0
     dxf.line(xi, brk_y, xi, feed_y, circuit)
     dxf.line(xi - 1.5, feed_y, xi + 1.5, feed_y, circuit)
     if board.get(u"fed"):
-        dxf.text(xi, feed_y - 4.0, H_BRK, u"FED FROM " + board[u"fed"], text,
-                 align=u"center")
+        dxf.text(xi, feed_y - 1.7 - H[u"fed"], H[u"fed"],
+                 u"FED FROM " + board[u"fed"], text, align=u"center")
     return feed_y - 6.0
 
 
@@ -2395,8 +2516,11 @@ class BlockLibrary(object):
         start, end = dxf.sections.get(u"ENTITIES", (0, 0))
         self.entities_end = end if u"ENTITIES" in dxf.sections else None
         self.ref_boxes = {}          # block -> where it is in your drawing
-        self.model_texts = []        # (x, y, TEXT) of your drawing
+        self.ref_layers = {}         # block -> {layer: count}
+        self.model_texts = []        # (x, y, TEXT ...) of your drawing
         self.style_use, self.ltype_use = {}, {}
+        self.segments = []           # straight lines: ("h"|"v", at, a0, a1, look)
+        self.closed = []             # closed polylines: (box, look)
         for kind, k0, k1 in dxf.records(start, end):
             try:
                 self._scan_one(kind, k0, k1, grow, heights, scales, refs)
@@ -2426,12 +2550,44 @@ class BlockLibrary(object):
             value = u"".join(v for c, v in pairs if c == 3) + \
                 (d.get(1) or u"")
             if value.strip():
-                self.model_texts.append((fl(d.get(10)), fl(d.get(20)),
-                                         value.upper()))
+                self.model_texts.append((
+                    fl(d.get(10)), fl(d.get(20)), value.upper(), value, kind,
+                    fl(d.get(40)), (d.get(7) or u"STANDARD").strip().upper(),
+                    fl(d.get(41), 1.0) if kind == u"TEXT" else 1.0,
+                    (d.get(8) or u"0").strip(), (d.get(62) or u"").strip()))
+        if kind in (u"LINE", u"LWPOLYLINE"):
+            look = entity_look(d)
+            if kind == u"LINE":
+                points = [(fl(d.get(10)), fl(d.get(20))),
+                          (fl(d.get(11)), fl(d.get(21)))]
+                closed = False
+            else:
+                xs = [fl(v) for c, v in pairs if c == 10]
+                ys = [fl(v) for c, v in pairs if c == 20]
+                points = list(zip(xs, ys))
+                closed = bool(int(fl(d.get(70))) & 1)
+            ends = points + ([points[0]] if closed and points else [])
+            for (x1, y1), (x2, y2) in zip(ends, ends[1:]):
+                if abs(y1 - y2) <= 1e-6 * max(1.0, abs(x2 - x1)) and \
+                        x1 != x2:
+                    self.segments.append((u"h", y1, min(x1, x2),
+                                          max(x1, x2), look))
+                elif abs(x1 - x2) <= 1e-6 * max(1.0, abs(y2 - y1)) and \
+                        y1 != y2:
+                    self.segments.append((u"v", x1, min(y1, y2),
+                                          max(y1, y2), look))
+            if closed and len(points) >= 4:
+                xs = [pt[0] for pt in points]
+                ys = [pt[1] for pt in points]
+                self.closed.append(((min(xs), min(ys), max(xs), max(ys)),
+                                    look))
         if kind == u"INSERT":
             key = (d.get(2) or u"").strip().upper()
             usage = self.rep_of.get(key, key)
             refs[usage] = refs.get(usage, 0) + 1
+            layer = (d.get(8) or u"0").strip()
+            found = self.ref_layers.setdefault(usage, {})
+            found[layer] = found.get(layer, 0) + 1
             scales.setdefault(usage, []).append(abs(fl(d.get(41), 1.0)))
             block = self.blocks.get(key)
             inner = self.box(key) if block is not None else None
@@ -2650,7 +2806,8 @@ def usage_scores(library):
     th = heights[len(heights) // 2]
     cell = th * 8.0
     grid = {}
-    for i, (x, y, _) in enumerate(texts):
+    for i, item in enumerate(texts):
+        x, y = item[0], item[1]
         grid.setdefault((int(math.floor(x / cell)),
                          int(math.floor(y / cell))), []).append(i)
     for key, boxes in library.ref_boxes.items():
@@ -2668,7 +2825,7 @@ def usage_scores(library):
             for cx in range(c0, c1 + 1):
                 for cy in range(r0, r1 + 1):
                     for i in grid.get((cx, cy), ()):
-                        x, y, value = texts[i]
+                        x, y, value = texts[i][:3]
                         if not (rx0 <= x <= rx1 and ry0 <= y <= ry1):
                             continue
                         for test, pattern in USAGE_TESTS:
@@ -2744,6 +2901,300 @@ def auto_map(library):
         mapping[role] = name
         used.add(name)
     return mapping
+
+
+# ---- the texts of your drawing: font, sizes, cable wording, labels --------
+TEXT_ROLES = [
+    (u"load", re.compile(r"^TCL\s*:")),
+    (u"brk", re.compile(r"^(MCCB|MCB|ACB|RCBO)S?$")),
+    (u"cable", re.compile(r"\d\s*(MM|SQ).*(CABLE|ECC|XLPE|LSZH|CU/|PVC)")),
+    (u"bus", re.compile(r"BUSBAR|^\d+\s*A\s*,\s*\d+(/\d+)?\s*V\b")),
+    (u"box", re.compile(r"^(TCL|MDL)\s*=")),
+    (u"fed", re.compile(r"^FED\s+FROM")),
+]
+UNIT_RX = u"(mm\u00b2|mm2|mm\\^2|sq\\.?\\s*mm|mm)"
+SEP_RX = u"(\\s*[/,\\-xX\u00d7]\\s*|\\s+)"
+# 1 x 4C/25 mm2 ...: runs, ' x ', cores, 'C', '/', size, unit (with the
+# space before it), rest
+CABLE_RX = re.compile(u"^\\s*(\\d+)(\\s*[xX\u00d7]\\s*)(\\d+)\\s*([cC])" +
+                      SEP_RX + u"(\\d+(?:\\.\\d+)?)(\\s*" + UNIT_RX +
+                      u")\\s*(.*?)\\s*$", re.I)
+# 1C/16 mm2 ... ECC: 'C', '/', size, unit, rest
+ECC_RX = re.compile(u"^\\s*1\\s*([cC])" + SEP_RX + u"(\\d+(?:\\.\\d+)?)(\\s*" +
+                    UNIT_RX + u")\\s*(.*?)\\s*$", re.I)
+
+
+def font_key(name):
+    name = (name or u"").strip().lower().replace(u"\\", u"/").split(u"/")[-1]
+    name = re.sub(r"\.(ttf|ttc|otf|shx)$", u"", name)
+    return name.replace(u" ", u"")
+
+
+def style_fonts(library):
+    """style (upper) -> (font key, font name, TrueType?, width, height)"""
+    out = {}
+    for upper, (raw, k0, k1) in library.record_names(u"STYLE").items():
+        pairs = library.dxf.pairs(k0, k1)
+        d = first_values(pairs)
+        if int(fl(d.get(70))) & 1:
+            continue                             # shape file
+        family, acad = None, False
+        for code, value in pairs:
+            if code == 1001:
+                acad = value.strip().upper() == u"ACAD"
+            elif code == 1000 and acad and value.strip():
+                family = value.strip()
+                break
+        file_name = (d.get(3) or u"").strip()
+        shown = family or file_name or u"txt"
+        ttf = bool(family) or bool(re.search(r"\.(ttf|ttc|otf)$",
+                                             file_name, re.I))
+        out[upper] = (font_key(shown), shown, ttf, fl(d.get(41), 1.0) or 1.0,
+                      fl(d.get(40)))
+    return out
+
+
+def rough_plain(upper):
+    return re.sub(r"\\[A-Z][^;\\]*;|[{}]", u"", upper).replace(
+        u"\\P", u" ").strip()
+
+
+def item_plain(library, item):
+    """a model text (as kept by the scan) as plain text, decoded"""
+    try:
+        value = library.dxf.decode(item[3])
+    except Exception:
+        value = item[3]
+    if item[4] == u"MTEXT":
+        return mtext_plain(value).replace(u"\n", u" ").strip()
+    return plain_text(value).strip()
+
+
+def most(counts):
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0] \
+        if counts else None
+
+
+def learn_text(library):
+    """how your drawing writes its texts: font (style, or the font set inside
+    MTEXT), width factor, height of each kind of text (TCL, MCCB, cable,
+    busbar, board box, FED FROM) and the cable / ECC wording"""
+    if getattr(library, u"_look", None) is not None:
+        return library._look
+    look = {u"heights": {}, u"style": None, u"font": None, u"width": 1.0,
+            u"cable": None, u"ecc": None}
+    library._look = look
+    fonts = style_fonts(library)
+    counts, shown, widths = {}, {}, {}
+    samples = dict((role, []) for role, _ in TEXT_ROLES)
+    forms = {u"cable": {}, u"ecc": {}}
+    suffixes = {u"cable": {}, u"ecc": {}}
+    for item in getattr(library, u"model_texts", None) or []:
+        upper, raw, kind, height, style, width = item[2:8]
+        if kind != u"ATTRIB":
+            found = re.search(r"\\([fF])([^|;\\]+)", raw) \
+                if kind == u"MTEXT" else None
+            if found:
+                ttf = found.group(1) == u"f"
+                key = font_key(found.group(2))
+                shown.setdefault(key, (found.group(2).strip(), ttf))
+            elif style in fonts:
+                key = fonts[style][0]
+                shown.setdefault(key, (fonts[style][1], fonts[style][2]))
+            else:
+                key = None
+            if key:
+                counts[key] = counts.get(key, 0) + 1
+                if kind == u"TEXT":
+                    widths.setdefault(key, []).append(width)
+        plain = rough_plain(upper)
+        for role, pattern in TEXT_ROLES:
+            if height > 0 and pattern.search(plain):
+                samples[role].append(height)
+        if u"MM" in plain and (u"X" in plain or u"ECC" in plain):
+            text = item_plain(library, item)
+            m = CABLE_RX.match(text)
+            if m:
+                form = (m.group(2), m.group(4), m.group(5), m.group(7))
+                forms[u"cable"][form] = forms[u"cable"].get(form, 0) + 1
+                suffixes[u"cable"][m.group(9)] = \
+                    suffixes[u"cable"].get(m.group(9), 0) + 1
+                continue
+            m = ECC_RX.match(text)
+            if m and u"ECC" in m.group(6).upper():
+                form = (m.group(1), m.group(2), m.group(4))
+                forms[u"ecc"][form] = forms[u"ecc"].get(form, 0) + 1
+                suffixes[u"ecc"][m.group(6)] = \
+                    suffixes[u"ecc"].get(m.group(6), 0) + 1
+    for role, found in samples.items():
+        if found:
+            found.sort()
+            look[u"heights"][role] = found[len(found) // 2]
+    best = most(counts)
+    if best:
+        used = getattr(library, u"style_use", {})
+        styles = sorted((s for s, f in fonts.items()
+                         if f[0] == best and f[4] <= 0),
+                        key=lambda s: (-used.get(s, 0), s != u"STANDARD", s))
+        if styles:
+            look[u"style"] = styles[0]
+        else:
+            look[u"font"] = shown[best]
+        found = sorted(widths.get(best, []))
+        if found:
+            look[u"width"] = found[len(found) // 2]
+        elif styles:
+            look[u"width"] = fonts[styles[0]][3]
+    for kind in (u"cable", u"ecc"):
+        if forms[kind]:
+            fire = dict((k, v) for k, v in suffixes[kind].items()
+                        if u"FIRE" in k.upper())
+            normal = dict((k, v) for k, v in suffixes[kind].items()
+                          if u"FIRE" not in k.upper())
+            look[kind] = {u"form": most(forms[kind]), u"fire": most(fire),
+                          u"normal": most(normal)}
+    return look
+
+
+def entity_look(d):
+    """(layer, linetype, colour, lineweight, linetype scale, width) of an
+    entity, as written in the file ('' = not set / by layer)"""
+    return ((d.get(8) or u"0").strip(), (d.get(6) or u"").strip(),
+            (d.get(62) or u"").strip(), (d.get(370) or u"").strip(),
+            (d.get(48) or u"").strip(), fl(d.get(43)))
+
+
+def learn_drawing(library, breaker_key):
+    """the look of your busbar (the line your breakers sit on), feeder lines
+    (from the breaker tops), board outline (the smallest closed polyline
+    around the breakers, dashed preferred), label texts and each block's
+    layer - None where your drawing has none"""
+    out = {u"busbar": None, u"circuit": None, u"boundary": None,
+           u"text": None, u"blocks": {}, u"symbol": None}
+    every = {}
+    for key, layers in getattr(library, u"ref_layers", {}).items():
+        out[u"blocks"][key] = most(layers)
+        for layer, count in layers.items():
+            every[layer] = every.get(layer, 0) + count
+    out[u"symbol"] = most(every)           # for the built-in symbols
+    texts = {}
+    for item in getattr(library, u"model_texts", None) or []:
+        if len(item) > 9 and item[4] != u"ATTRIB":
+            plain = rough_plain(item[2])
+            if any(p.search(plain) for _, p in TEXT_ROLES):
+                look = (item[8], item[9])
+                texts[look] = texts.get(look, 0) + 1
+    out[u"text"] = most(texts)
+    boxes = library.ref_boxes.get(breaker_key or u"", [])
+    if not boxes:
+        return out
+    heights = sorted(b[3] - b[1] for b in boxes)
+    tol = max(heights[len(heights) // 2] * 0.15, 1e-6)
+    width = sorted(b[2] - b[0] for b in boxes)[len(boxes) // 2]
+    edges = sorted([(b[1], (b[0] + b[2]) / 2.0) for b in boxes] +
+                   [(b[3], (b[0] + b[2]) / 2.0) for b in boxes])
+    keys = [e[0] for e in edges]
+    bus, feeders = {}, {}
+    for kind, at, a0, a1, look in getattr(library, u"segments", []):
+        if kind == u"h" and a1 - a0 >= 2.0 * width:
+            i = bisect.bisect_left(keys, at - tol)
+            hits = 0
+            while i < len(edges) and edges[i][0] <= at + tol:
+                if a0 - tol <= edges[i][1] <= a1 + tol:
+                    hits += 1
+                i += 1
+            if hits >= 2:
+                bus[look] = bus.get(look, 0) + hits
+        elif kind == u"v":
+            for b in boxes:
+                if b[0] <= at <= b[2] and abs(a0 - b[3]) <= tol:
+                    feeders[look] = feeders.get(look, 0) + 1
+                    break
+    out[u"busbar"] = most(bus)
+    out[u"circuit"] = most(feeders)
+    centres = [((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0) for b in boxes]
+    layer_types = {}
+    for upper, (raw, k0, k1) in library.record_names(u"LAYER").items():
+        d = first_values(library.dxf.pairs(k0, k1))
+        layer_types[upper] = (d.get(6) or u"").strip().upper()
+    found = []
+    for (x0, y0, x1, y1), look in getattr(library, u"closed", []):
+        inside = sum(1 for cx, cy in centres
+                     if x0 <= cx <= x1 and y0 <= cy <= y1)
+        if inside < 2:
+            continue
+        ltype = look[1].upper()
+        if ltype in (u"", u"BYLAYER"):
+            ltype = layer_types.get(look[0].upper(), u"")
+        if ltype not in (u"", u"BYLAYER", u"BYBLOCK", u"CONTINUOUS"):
+            found.append(((x1 - x0) * (y1 - y0), look))  # dashed only
+    if found:
+        found.sort(key=lambda f: f[0])
+        out[u"boundary"] = found[0][1]
+    return out
+
+
+def labels_near(library, key, pattern):
+    """plain texts next to where your drawing uses a block (most common
+    first) with True when the text is below the block"""
+    texts = getattr(library, u"model_texts", None) or []
+    heights = sorted(h for h in library.model_heights if h > 0)
+    if not texts or not heights:
+        return []
+    th = heights[len(heights) // 2]
+    counts = {}
+    for x0, y0, x1, y1 in library.ref_boxes.get(key, [])[:20]:
+        m = max(x1 - x0, y1 - y0, th)
+        side = min(0.75 * m, 6.0 * th)
+        for item in texts:
+            x, y = item[0], item[1]
+            if x0 - side <= x <= x1 + side and \
+                    y0 - side <= y <= y1 + side and \
+                    pattern.search(rough_plain(item[2])):
+                text = item_plain(library, item)
+                if text:
+                    found = (text, y < y0)
+                    counts[found] = counts.get(found, 0) + 1
+    return [k for k, _ in sorted(counts.items(),
+                                 key=lambda kv: (-kv[1], kv[0]))]
+
+
+def emergency_board(name):
+    """EMCC, EMDB, ESMDB, EDB, ELDB, EPDB ... (fire rated cables)"""
+    return bool(re.match(r"^E[A-Z]*(DB|MCC|MSB|PP|LP)",
+                         re.sub(r"[^A-Z]", u"", (name or u"").upper())))
+
+
+def drawing_cable(symbols, board, row, kind):
+    """cable / ECC text for the schematic, worded like your drawing (its
+    format; fire rated wording only on emergency boards) - else the summary
+    sheet's text"""
+    look = getattr(symbols, u"look", None) or {}
+    learned = look.get(kind)
+    default = row.get(kind) or u""
+    if not learned or not default:
+        return default
+    fire = emergency_board(board.get(u"name"))
+    suffix = (learned[u"fire"] if fire else None) or learned[u"normal"] or (
+        PHASE_CABLE if kind == u"cable" else ECC_CABLE)
+    if kind == u"ecc":
+        size = row.get(u"ecc_size")
+        if size is None:
+            return default
+        c, sep, unit = learned[u"form"]
+        return u"1{}{}{}{} {}".format(c, sep, fmt(size), unit,
+                                       suffix).strip()
+    parts = row.get(u"cable_parts")
+    if not parts or parts[2] is None:
+        return default
+    runs, cores, size = parts
+    digits = num(cores) if cores else None
+    if cores and digits is None:
+        return default
+    x_part, c, sep, unit = learned[u"form"]
+    middle = (fmt(digits) + c + sep) if digits else u""
+    return u"{}{}{}{}{} {}".format(fmt(runs) if runs else u"1", x_part,
+                                   middle, fmt(size), unit, suffix).strip()
 
 
 def parse_mapping(text):
@@ -2864,6 +3315,8 @@ class Symbols(object):
         self.library = library
         self.blocks, self.parts, self.anchor, self.k = {}, {}, {}, {}
         self.scale = 1.0
+        self.look, self.heights, self.labels = {}, {}, {}
+        self.drawing = {}
         if library is None:
             return
         for role in ROLE_ORDER:
@@ -2879,6 +3332,45 @@ class Symbols(object):
             self.k[role] = library.insert_scale(block.key)
             self.anchor[role] = find_anchor(role, prims, box, block.base)
         self.scale = self._scale()
+        try:
+            self._learn_text()
+        except Exception:
+            self.look, self.heights, self.labels = {}, {}, {}
+            self.drawing = {}
+
+    def busbar_width(self):
+        """your busbar's width (schematic units): 0 for a plain line; 0.8
+        when your drawing shows none"""
+        bus = (self.drawing or {}).get(u"busbar")
+        if bus is None or self.scale <= 0:
+            return 0.8
+        return bus[5] / self.scale
+
+    def _learn_text(self):
+        """text sizes / font / wording of your drawing (schematic units)"""
+        self.look = learn_text(self.library)
+        learned = self.look[u"heights"]
+        pairs = ((u"name", u"load"), (u"load", u"load"), (u"brk", u"brk"),
+                 (u"cable", u"cable"), (u"bus", u"bus"), (u"box", u"box"),
+                 (u"fed", u"fed"))
+        for ours, theirs in pairs:
+            if theirs in learned and self.scale > 0:
+                h = learned[theirs] / self.scale
+                if 0.4 * TEXT_H[ours] <= h <= 2.5 * TEXT_H[ours]:
+                    self.heights[ours] = h
+        if u"fed" not in self.heights and u"brk" in self.heights:
+            self.heights[u"fed"] = self.heights[u"brk"]
+        breaker = self.blocks.get(u"breaker")
+        self.drawing = learn_drawing(self.library,
+                                     breaker.key if breaker else None)
+        for role, key, pattern in (
+                (u"spd", u"spd_mcb", re.compile(r"\bMCC?B\b")),
+                (u"earth", u"earth", re.compile(r"EARTH"))):
+            if role in self.blocks:
+                found = labels_near(self.library, self.blocks[role].key,
+                                    pattern)
+                if found:
+                    self.labels[key] = found[0]
 
     def _scale(self):
         by_size = None
@@ -2935,6 +3427,65 @@ class Symbols(object):
         ax, ay = self.anchor[role]
         f = self.k[role] / self.scale
         return ((x0 - ax) * f, (y0 - ay) * f, (x1 - ax) * f, (y1 - ay) * f)
+
+    def describe_text(self):
+        """what was taken over from your drawing's texts"""
+        if self.library is None or not self.look:
+            return u""
+        look, parts = self.look, []
+        if look.get(u"style"):
+            parts.append(u"text style {}".format(look[u"style"]))
+        elif look.get(u"font"):
+            parts.append(u"font {} (new text style JR_SCH_TEXT)".format(
+                look[u"font"][0]))
+        if abs((look.get(u"width") or 1.0) - 1.0) > 0.01:
+            parts.append(u"width factor {}".format(fmt(look[u"width"], 2)))
+        names = {u"load": u"TCL", u"brk": u"MCCB", u"cable": u"cable",
+                 u"bus": u"busbar", u"box": u"board box", u"fed": u"FED FROM"}
+        sizes = [u"{} {}".format(names[k], fmt(look[u"heights"][k], 2))
+                 for k in (u"load", u"brk", u"cable", u"bus", u"box", u"fed")
+                 if k in look[u"heights"]]
+        if sizes:
+            parts.append(u"text heights " + u", ".join(sizes))
+        for kind, sample in ((u"cable", ({u"name": u"EMCC"}, {
+                u"cable": u"x", u"cable_parts": (1, u"4", 25.0)})),
+                (u"ecc", ({u"name": u"EMCC"}, {u"ecc": u"x",
+                                               u"ecc_size": 16.0}))):
+            if look.get(kind):
+                fire = drawing_cable(self, sample[0], sample[1], kind)
+                normal = drawing_cable(self, {u"name": u"SMDB"}, sample[1],
+                                       kind)
+                parts.append(u"{} text '{}'".format(kind, normal) + (
+                    u" (emergency boards: '{}')".format(fire)
+                    if fire != normal else u""))
+        for key, label in ((u"spd_mcb", u"SPD MCB"), (u"earth", u"earth")):
+            if key in self.labels:
+                parts.append(u"{} label '{}'".format(label,
+                                                     self.labels[key][0]))
+        drawing = self.drawing or {}
+        for key, label in ((u"busbar", u"busbar"), (u"circuit",
+                                                     u"feeder lines"),
+                           (u"boundary", u"board outline"),
+                           (u"text", u"texts")):
+            look = drawing.get(key)
+            if not look:
+                continue
+            bits = [u"layer " + look[0]]
+            if key == u"text":
+                if look[1]:
+                    bits.append(u"colour " + look[1])
+            elif len(look) > 1 and look[1]:
+                bits.append(u"linetype " + look[1])
+            if key != u"text" and len(look) > 2 and look[2]:
+                bits.append(u"colour " + look[2])
+            if key != u"text" and len(look) > 3 and look[3] and \
+                    look[3] not in (u"-1", u"-2", u"-3"):
+                bits.append(u"lineweight {} mm".format(
+                    fmt((num(look[3]) or 0) / 100.0, 2)))
+            if key == u"busbar" and len(look) > 5:
+                bits.append(u"width {}".format(fmt(look[5] or 0.0, 2)))
+            parts.append(u"{}: {}".format(label, u", ".join(bits)))
+        return u"; ".join(parts)
 
     def describe(self):
         if self.library is None:
@@ -3130,8 +3681,21 @@ class LibraryDxf(object):
         source = existing.get(u"0") or (list(existing.values())[0]
                                         if existing else None)
         added = 0
+        learned = getattr(sym, u"drawing", None) or {}
+        looks = {u"JR-SCH-BUSBAR": learned.get(u"busbar"),
+                 u"JR-SCH-BOUNDARY": learned.get(u"boundary"),
+                 u"JR-SCH-CIRCUIT": learned.get(u"circuit")}
+        text_look = learned.get(u"text")
+        theirs = dict((k, v[0]) for k, v in looks.items() if v)
+        if text_look:
+            theirs[u"JR-SCH-TEXT"] = text_look[0]
+        if learned.get(u"symbol"):
+            theirs[u"JR-SCH-SYMBOL"] = learned[u"symbol"]
         mark = len(out)
         for name, color, ltype in self.LAYERS:
+            if theirs.get(name, u"").upper() in existing:
+                layers[name] = Raw(existing[theirs[name].upper()][0])
+                continue                         # your drawing's layer
             if name.upper() in existing:
                 layers[name] = Raw(existing[name.upper()][0])
                 continue
@@ -3166,23 +3730,80 @@ class LibraryDxf(object):
             count_up(dxf, table, added, replace)
         styles = lib.record_names(u"STYLE")
         style = None
-        for name, _ in sorted(lib.style_use.items(),
-                              key=lambda item: (-item[1], item[0])):
-            if name in styles:                   # your drawing's usual one
-                style = Raw(styles[name][0])
-                break
+        look = getattr(sym, u"look", None) or {}
+        width_factor = look.get(u"width") or 1.0
+        if look.get(u"style") in styles:         # your texts' font
+            style = Raw(styles[look[u"style"]][0])
+        elif look.get(u"font") and styles and u"STYLE" in lib.tables:
+            if u"JR_SCH_TEXT" in styles:
+                style = Raw(styles[u"JR_SCH_TEXT"][0])
+            else:                                # a style with that font
+                shown, ttf = look[u"font"]
+                src = styles.get(u"STANDARD") or list(styles.values())[0]
+                mark = len(out)
+                for code, raw in clean_record(dxf.pairs(src[1], src[2])):
+                    if code == 5:
+                        pair(5, Raw(lib.new_handle()))
+                    elif code == 2:
+                        pair(2, u"JR_SCH_TEXT")
+                    elif code == 70:
+                        pair(70, 0)
+                    elif code == 40:
+                        pair(40, 0.0)
+                    elif code == 41:
+                        pair(41, float(width_factor))
+                    elif code == 3:
+                        pair(3, font_file(shown, ttf))
+                    elif code == 4:
+                        pair(4, u"")
+                    else:
+                        pair(code, Raw(raw))
+                if ttf and modern and u"ACAD" in lib.record_names(u"APPID"):
+                    pair(1001, Raw(u"ACAD"))
+                    pair(1000, shown)
+                    pair(1071, 34)
+                new, out[mark:] = out[mark:], []
+                table = lib.tables[u"STYLE"]
+                table_lines.setdefault(table[u"end"], [])
+                table_lines[table[u"end"]] += new
+                count_up(dxf, table, 1, replace)
+                style = u"JR_SCH_TEXT"
+        if style is None:
+            for name, _ in sorted(lib.style_use.items(),
+                                  key=lambda item: (-item[1], item[0])):
+                if name in styles:               # your drawing's usual one
+                    style = Raw(styles[name][0])
+                    break
         if style is None and u"STANDARD" in styles:
             style = Raw(styles[u"STANDARD"][0])
         elif style is None and styles:
             style = Raw(styles[sorted(styles)[0]][0])
         ltscale = fl(dxf.header_value(u"$LTSCALE", 40), 1.0) or 1.0
 
+        def look_pairs(layer):
+            """linetype / colour / lineweight / linetype scale as yours"""
+            found = looks.get(layer)
+            if layer == u"JR-SCH-TEXT" and text_look and text_look[1]:
+                return [(62, Raw(text_look[1]))]
+            if not found:
+                return []
+            extra = []
+            if found[1] and found[1].upper() in ltypes:
+                extra.append((6, Raw(found[1])))
+            if found[2]:
+                extra.append((62, Raw(found[2])))
+            if modern and found[3]:
+                extra.append((370, Raw(found[3])))
+            if modern and found[4]:
+                extra.append((48, Raw(found[4])))
+            return extra
+
         # ---- the schematic -------------------------------------------------
         for item in self.items:
             kind = item[0]
             if kind == u"line":
                 _, p1, p2, layer, ltype = item
-                head(u"LINE", layer)
+                head(u"LINE", layer, look_pairs(layer))
                 if modern:
                     pair(100, Raw(u"AcDbLine"))
                 xy(10, world(p1))
@@ -3215,8 +3836,10 @@ class LibraryDxf(object):
                     xy(10 + i, world(point))
             elif kind == u"pline":
                 _, pts, width, layer, closed, ltype = item
-                extra = []
-                if ltype and dashed:
+                extra = look_pairs(layer)
+                if extra or layer in theirs:
+                    pass                         # as your drawing has it
+                elif ltype and dashed:
                     extra.append((6, Raw(dashed)))
                     if modern and pattern > 0:
                         extra.append((48, 9.0 * s / (pattern * ltscale)))
@@ -3244,7 +3867,7 @@ class LibraryDxf(object):
             elif kind == u"text":
                 _, p, height, value, layer, align, rotation = item
                 h = {u"left": 0, u"center": 1, u"right": 2}[align]
-                head(u"TEXT", layer)
+                head(u"TEXT", layer, look_pairs(layer))
                 if modern:
                     pair(100, Raw(u"AcDbText"))
                 xy(10, world(p))
@@ -3252,6 +3875,8 @@ class LibraryDxf(object):
                 pair(1, value)
                 if rotation:
                     pair(50, float(rotation))
+                if abs(width_factor - 1.0) > 0.01:
+                    pair(41, float(width_factor))
                 if style is not None:
                     pair(7, style)
                 if h:
@@ -3270,6 +3895,9 @@ class LibraryDxf(object):
                 iy = wy - (ay - block.base[1]) * k
                 live = [(a, t) for a, t in zip(attdefs, texts)
                         if not a.constant]
+                mine = learned.get(u"blocks", {}).get(block.key)
+                if mine and mine.upper() in existing:
+                    layer = Raw(existing[mine.upper()][0])  # its usual layer
                 head(u"INSERT", layer)
                 if modern:
                     pair(100, Raw(u"AcDbBlockReference"))
@@ -3322,6 +3950,16 @@ class LibraryDxf(object):
             lines[2 * k:2 * k] = additions[k]
         with io.open(path, "w", encoding="latin-1", newline=u"") as f:
             f.write(u"\r\n".join(lines) + u"\r\n")
+
+
+def font_file(name, ttf):
+    """font file for a style: 'Arial' -> arial.ttf, 'romans' -> romans.shx"""
+    name = (name or u"").strip()
+    if re.search(r"\.(ttf|ttc|otf|shx)$", name, re.I):
+        return name
+    if ttf:
+        return name.lower().replace(u" ", u"") + u".ttf"
+    return name + u".shx"
 
 
 def pick_dashed(lib, ltypes):
@@ -3620,6 +4258,9 @@ def show_blocks(symbols):
         output.print_md(u"Scale: 1 schematic unit = {} of your drawing "
                         u"(from its text height / the block sizes).".format(
                             fmt(symbols.scale, 4)))
+        learned = symbols.describe_text()
+        if learned:
+            output.print_md(u"Taken from your drawing: " + learned)
     try:
         output.print_html(blocks_preview(symbols))
     except Exception:
@@ -3900,6 +4541,9 @@ def run():
             problems.append((u"CAD blocks file " + library_path,
                              traceback.format_exc()))
     output.print_md(u"Symbols: " + symbols.describe())
+    if symbols.library is not None and symbols.describe_text():
+        output.print_md(u"Taken from your drawing: " +
+                        symbols.describe_text())
     for panel in boards:
         try:
             read.append(read_board(panel, views.get(id_value(panel.Id))))
@@ -3961,7 +4605,9 @@ def run():
             output.print_md(
                 u"DXF: a copy of {} with the schematic below your drawing, "
                 u"drawn with your blocks (attributes filled where the tag "
-                u"fits), your text style and layers JR-SCH-*. Your own file "
+                u"fits), your drawing's layers, font, text sizes and cable "
+                u"wording (layers JR-SCH-* only where your drawing has "
+                u"none). Your own file "
                 u"is not changed.".format(
                     os.path.basename(symbols.library.path)))
         else:
