@@ -1707,11 +1707,42 @@ def uses_comment_label(element):
 
 def display_name(element):
     """What a destination is called in the lists, tree and exports: its
-    Comments, else its name. The Revit name and ID are kept in their own
-    columns so two items with the same Comments can still be told apart."""
+    Comments, else its name; an isolator also gets its circuit Load Name.
+    The Revit name and ID are kept in their own columns."""
     if not uses_comment_label(element):
         return get_name(element)
-    return get_comments(element) or get_name(element)
+    label = get_comments(element) or get_name(element)
+    if is_isolator(element):
+        label = with_load_name(label, element)
+    return label
+
+
+def get_load_name(element):
+    """The Load Name of the circuit the element is on. An isolator wired
+    behind equipment (not on a circuit itself) takes the Load Name of the
+    equipment's circuit."""
+    key = element_id_value(element.Id)
+    text = LOAD_NAMES.get(key, u"")
+    if text or not is_isolator(element):
+        return text
+    try:
+        wired = _wired_elements(element)
+    except Exception:
+        wired = []
+    for other in wired:
+        text = LOAD_NAMES.get(element_id_value(other.Id), u"")
+        if text:
+            return text
+    return u""
+
+
+def with_load_name(label, element):
+    """label - Load Name (left out when it is empty or already in the
+    label)."""
+    load_name = get_load_name(element)
+    if not load_name or load_name.lower() in (label or u"").lower():
+        return label
+    return u"{} - {}".format(label, load_name)
 
 
 # -----------------------------------------------------------------------------
@@ -1759,7 +1790,7 @@ def identity_details(element):
     """[(what, text)] that may tell this element from others like it."""
     key = element_id_value(element.Id)
     return [
-        (u"load name", LOAD_NAMES.get(key, u"")),
+        (u"load name", get_load_name(element)),
         (u"mark", _clean_text(_parameter_text(_builtin_parameter(
             element, BuiltInParameter.ALL_MODEL_MARK)))),
         (u"equipment", _wired_text(element)),
@@ -1785,7 +1816,7 @@ def unique_labels(items):
             values = [row[index][1] for row in details]
             if all(values) and len(set(value.lower() for value in values)) \
                     == len(values) and not any(
-                        value.lower() == (group[0][1] or u"").lower()
+                        value.lower() in (group[0][1] or u"").lower()
                         for value in values):
                 chosen = index
                 break
@@ -1797,7 +1828,7 @@ def unique_labels(items):
                 # with its ID
                 extra = u" / ".join(text for what, text in row[:-1]
                                     if text and text.lower()
-                                    != (label or u"").lower())
+                                    not in (label or u"").lower())
                 extra = u"{} / {}".format(extra, row[-1][1]) if extra \
                     else row[-1][1]
             result[key] = u"{} - {}".format(label, extra)
@@ -3113,6 +3144,7 @@ def make_route(source, destination, circuit, measurement, joins):
         "destination_name": display_name(destination),
         "destination_revit_name": get_name(destination),
         "destination_id": element_id_value(destination.Id),
+        "load_name": get_load_name(destination),
         "type": TYPE_LABELS.get(destination_type(destination), "Device"),
         "circuit": circuit or "",
         "source_level": get_level_name(source),
@@ -3710,7 +3742,8 @@ def legs_text(legs, bands, run_word=u"tray"):
 EXPORT_HEADER = (
     "Source panel", "Source level", "Destination", "Destination level",
     "Type", "Destination comments", "Comments taken from",
-    "Destination Revit name", "Destination ID", "Destination type comments",
+    "Destination Revit name", "Destination ID", "Circuit load name",
+    "Destination type comments",
     "Destination family : type", "Circuit", "Tray route (m)",
     "Level difference / riser (m)", "Branch to equipment (m)",
     "Vertical drops (m)",
@@ -3726,7 +3759,7 @@ def export_rows(routes):
             route["destination_name"], route["destination_level"],
             route["type"], route["comments"], route["comments_from"],
             route["destination_revit_name"], route["destination_id"],
-            route["type_comments"],
+            route["load_name"], route["type_comments"],
             route["family_type"], route["circuit"],
             round(metres(route["tray"]), 2),
             round(metres(route["riser"]), 2),
@@ -5816,7 +5849,10 @@ class TreeNode(object):
             text = u""
             if self.kind in ("isolator", "load"):
                 text = get_comments(self.element)
-            self._name = text or get_name(self.element)
+            text = text or get_name(self.element)
+            if self.kind == "isolator":
+                text = with_load_name(text, self.element)
+            self._name = text
         return self._name
 
     def ancestors(self):
@@ -6062,6 +6098,7 @@ TREE_HEADER = (
     u"Cable length (m)", u"Note",
     u"Level change", u"Route (level by level)",
     u"Comments taken from", u"Revit name", u"Element ID",
+    u"Circuit load name",
 )
 
 
@@ -6089,6 +6126,7 @@ def tree_rows(nodes):
             comment_source(node.element),
             get_name(node.element),
             element_id_value(node.element.Id),
+            get_load_name(node.element),
         ))
     return rows
 
@@ -6345,8 +6383,8 @@ def write_xlsx(path, sheets):
 
 def write_routes_xlsx(path, routes, bands=None):
     """The routes table in an Excel file."""
-    widths = [22, 10, 26, 10, 12, 30, 20, 26, 11, 24, 30, 9, 11, 13, 12, 11,
-              12, 50, 90]
+    widths = [22, 10, 26, 10, 12, 30, 20, 26, 11, 26, 24, 30, 9, 11, 13, 12,
+              11, 12, 50, 90]
     write_xlsx(path, [(u"Cable routes", tuple(EXPORT_HEADER),
                        export_rows(routes), widths, ())])
     return None
@@ -7189,7 +7227,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     if busbar_line:
         summary_lines.append(busbar_line)
     widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 50, 22, 90,
-              20, 30, 11)
+              20, 30, 11, 30)
     bold = set(index for index, node in enumerate(nodes)
                if node.kind != "isolator")
     sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
