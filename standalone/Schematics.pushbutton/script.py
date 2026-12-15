@@ -24,9 +24,9 @@ Project Browser, or an open panel schedule) and run. For every board:
 * <board> - schematic.dxf (and schematics-<date>.dxf with all boards
   stacked): busbar with one outgoing per way - MCCB with rating / poles,
   MFM where the way has MFM = YES, cable (left) and ECC (right) text along
-  the line, isolator or DB symbol, name and TCL at the top (the Panel
-  Name of the board it feeds, or the isolator / equipment name or Mark;
-  else the circuit's Load Name - never the circuit number), spares
+  the line, isolator or DB symbol, load name and TCL at the top (the
+  schedule's name column = the circuit's Load Name - never the circuit
+  number column), spares
   and spaces with an arrow; below the busbar the incomer (MFM, MCCB
   rating / poles / kA, R Y B lamps - or your incomer group block -, FED
   FROM ...), the SPD (Type 2), busbar text, board box (TCL / MDL / FOS /
@@ -42,8 +42,10 @@ breakers, FED FROM under the incomer); a block holding several symbols
 changed, and the DXF is then a copy of your file with the schematic below
 your drawing: your blocks (their attributes filled where the tag fits:
 RATING, POLES, TYPE, KA, NAME, TCL, CABLE, ECC, SPD ...), and drawn like
-your drawing: its busbar, feeder lines, board outline and texts on the same
-layers with the same colour / linetype / lineweight / width, its font,
+your drawing: its busbar (line, polyline with its width, outlined or
+filled bar - or the 'Busbar width' you set), feeder lines, board outline
+and texts on the same layers with the same colour / linetype / lineweight,
+its font,
 text heights and cable / ECC wording ('1 x 4C x 25 SQ.MM CU/XLPE ...', fire
 rated wording on emergency boards only), its SPD MCB and earth bar labels.
 The scale comes from its text height / block sizes. Your file is not
@@ -56,7 +58,6 @@ FAULT RATING, SPD TYPE, TOTAL CONNECTED LOAD, DEMAND FACTOR, MAXIMUM DEMAND
 LOAD), with the circuit / panel data as fallback. Nothing in the model is
 changed.
 """
-import bisect
 import io
 import math
 import os
@@ -68,7 +69,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v9 (your drawing's layers, fonts, cable wording; panel / isolator names)"
+VERSION = u"2026-12-15 v10 (load names; busbar width as yours / your setting)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -572,10 +573,10 @@ MARK_WORDS = (u"ISOLAT", u"DISCONNECT", u"DOL", u"STARTER", u"VFD",
 
 
 def fed_name(circuit):
-    """name of the panel or isolator a circuit feeds: its Panel Name, else
-    an isolator / equipment name or tag parameter, else (equipment and
-    isolators only) its Mark. '' when the circuit feeds several things with
-    different names (e.g. lights) or none is set."""
+    """only when a circuit has no Load Name: the name of the panel or
+    isolator it feeds - its Panel Name, else an isolator / equipment name or
+    tag parameter, else (equipment and isolators only) its Mark. '' when
+    the circuit feeds several things with different names or none is set."""
     if circuit is None:
         return u""
     try:
@@ -840,9 +841,8 @@ def read_board(panel, view):
     for circuit, kind, cells in lines:
         api = circuit_values(circuit)
         row = {u"kind": kind}
-        row[u"circuit"] = way_name(cells.get(u"load"), api) or kind.upper()
-        fed = fed_name(circuit) if kind == u"load" else u""
-        row[u"name"] = fed or row[u"circuit"]
+        row[u"name"] = way_name(cells.get(u"load"), api) or (
+            fed_name(circuit) if kind == u"load" else u"") or kind.upper()
         if kind in (u"spare", u"space") and \
                 norm(row[u"name"]) not in (u"spare", u"space"):
             row[u"name"] = kind.upper()
@@ -1523,9 +1523,20 @@ def draw_board(dxf, board, oy=0.0):
                 dxf.text(x, label_y, H[u"name"], line_text, text,
                          align=u"center")
                 label_y += H[u"name"] * 1.48
-    # busbar (as wide as yours, else 0.8) and its text
-    dxf.pline([(-13.0, oy), (last_x + 13.0, oy)], sym.busbar_width()
-              if hasattr(sym, u"busbar_width") else 0.8, u"JR-SCH-BUSBAR")
+    # busbar (the setting, else as wide as yours, else 0.8) and its text
+    bus_w = sym.busbar_width() if hasattr(sym, u"busbar_width") else 0.8
+    shape = sym.busbar_shape() if hasattr(sym, u"busbar_shape") else u"line"
+    bx0, bx1, by0, by1 = -13.0, last_x + 13.0, oy - bus_w / 2.0, \
+        oy + bus_w / 2.0
+    if shape == u"rect" and bus_w > 0:
+        dxf.pline([(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)], 0.0,
+                  u"JR-SCH-BUSBAR", closed=True)
+    elif shape == u"solid" and bus_w > 0:            # DXF corner order
+        dxf.solid([(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)],
+                  u"JR-SCH-BUSBAR")
+    else:
+        dxf.pline([(-13.0, oy), (last_x + 13.0, oy)], bus_w,
+                  u"JR-SCH-BUSBAR")
     dxf.text(-12.0, oy - 2.2 - H[u"bus"], H[u"bus"], board[u"busbar"], text)
     bus_y = oy - 2.2 - H[u"bus"] * 2.5            # 2nd line: oy - 8.2
     dxf.text(-12.0, bus_y, H[u"bus"], BUSBAR_MATERIAL, text)
@@ -1720,6 +1731,9 @@ class Svg(object):
         self.items.append((u"arc", self._at(x, y, target), r, start, end))
 
     def solid(self, points, layer, target=None):
+        points = list(points)
+        if len(points) == 4:                     # DXF corner order
+            points = [points[0], points[1], points[3], points[2]]
         self.items.append((u"poly", [self._at(x, y, target)
                                      for x, y in points], True, 0.0, False,
                            True))
@@ -2529,7 +2543,20 @@ class BlockLibrary(object):
         self.style_use, self.ltype_use = {}, {}
         self.segments = []           # straight lines: ("h"|"v", at, a0, a1, look)
         self.closed = []             # closed polylines: (box, look)
+        self.solids = []             # SOLIDs: (box, look)
+        heavy = None
         for kind, k0, k1 in dxf.records(start, end):
+            if heavy is not None:
+                if kind == u"VERTEX":
+                    heavy[1].append((k0, k1))
+                else:
+                    try:
+                        self._scan_heavy(heavy[0], heavy[1])
+                    except Exception:
+                        pass
+                    heavy = None
+            if kind == u"POLYLINE":
+                heavy = ((k0, k1), [])
             try:
                 self._scan_one(kind, k0, k1, grow, heights, scales, refs)
             except Exception:
@@ -2564,31 +2591,24 @@ class BlockLibrary(object):
                     fl(d.get(41), 1.0) if kind == u"TEXT" else 1.0,
                     (d.get(8) or u"0").strip(), (d.get(62) or u"").strip()))
         if kind in (u"LINE", u"LWPOLYLINE"):
-            look = entity_look(d)
             if kind == u"LINE":
+                look = entity_look(d)
                 points = [(fl(d.get(10)), fl(d.get(20))),
                           (fl(d.get(11)), fl(d.get(21)))]
                 closed = False
             else:
+                look = entity_look(d, poly_width(pairs, d))
                 xs = [fl(v) for c, v in pairs if c == 10]
                 ys = [fl(v) for c, v in pairs if c == 20]
                 points = list(zip(xs, ys))
                 closed = bool(int(fl(d.get(70))) & 1)
-            ends = points + ([points[0]] if closed and points else [])
-            for (x1, y1), (x2, y2) in zip(ends, ends[1:]):
-                if abs(y1 - y2) <= 1e-6 * max(1.0, abs(x2 - x1)) and \
-                        x1 != x2:
-                    self.segments.append((u"h", y1, min(x1, x2),
-                                          max(x1, x2), look))
-                elif abs(x1 - x2) <= 1e-6 * max(1.0, abs(y2 - y1)) and \
-                        y1 != y2:
-                    self.segments.append((u"v", x1, min(y1, y2),
-                                          max(y1, y2), look))
-            if closed and len(points) >= 4:
-                xs = [pt[0] for pt in points]
-                ys = [pt[1] for pt in points]
-                self.closed.append(((min(xs), min(ys), max(xs), max(ys)),
-                                    look))
+            self._add_path(points, closed, look)
+        if kind == u"SOLID":
+            xs = [fl(d.get(c)) for c in (10, 11, 12, 13) if d.get(c)]
+            ys = [fl(d.get(c)) for c in (20, 21, 22, 23) if d.get(c)]
+            if xs and ys:
+                self.solids.append(((min(xs), min(ys), max(xs), max(ys)),
+                                    entity_look(d, 0.0)))
         if kind == u"INSERT":
             key = (d.get(2) or u"").strip().upper()
             usage = self.rep_of.get(key, key)
@@ -2624,6 +2644,41 @@ class BlockLibrary(object):
             x = -x if mirror else x
             grow(x - r, y - r)
             grow(x + r, y + r)
+
+    def _add_path(self, points, closed, look):
+        """straight horizontal / vertical pieces and closed outlines of a
+        line or polyline of your drawing"""
+        ends = points + ([points[0]] if closed and points else [])
+        for (x1, y1), (x2, y2) in zip(ends, ends[1:]):
+            if abs(y1 - y2) <= 1e-6 * max(1.0, abs(x2 - x1)) and x1 != x2:
+                self.segments.append((u"h", y1, min(x1, x2), max(x1, x2),
+                                      look))
+            elif abs(x1 - x2) <= 1e-6 * max(1.0, abs(y2 - y1)) and \
+                    y1 != y2:
+                self.segments.append((u"v", x1, min(y1, y2), max(y1, y2),
+                                      look))
+        if closed and len(points) >= 4:
+            xs = [pt[0] for pt in points]
+            ys = [pt[1] for pt in points]
+            self.closed.append(((min(xs), min(ys), max(xs), max(ys)), look))
+
+    def _scan_heavy(self, head, vertices):
+        """an old-style POLYLINE (POLYLINE + VERTEX ... SEQEND)"""
+        dxf = self.dxf
+        pairs = dxf.pairs(head[0], head[1])
+        d = first_values(pairs)
+        flags = int(fl(d.get(70)))
+        if (d.get(67) or u"0").strip() == u"1" or flags & (16 | 64):
+            return                               # paper space / mesh
+        points, widths = [], [fl(d.get(40)), fl(d.get(41))]
+        for k0, k1 in vertices:
+            v = first_values(dxf.pairs(k0, k1))
+            if int(fl(v.get(70))) & 16:
+                continue                         # spline frame point
+            points.append((fl(v.get(10)), fl(v.get(20))))
+            widths += [fl(v.get(40)), fl(v.get(41))]
+        self._add_path(points, bool(flags & 1),
+                       entity_look(d, max(widths) if widths else 0.0))
 
     def insert_scale(self, key, depth=0):
         """the scale your drawing inserts this block at (most used); for a
@@ -3064,12 +3119,22 @@ def learn_text(library):
     return look
 
 
-def entity_look(d):
+def entity_look(d, width=None):
     """(layer, linetype, colour, lineweight, linetype scale, width) of an
     entity, as written in the file ('' = not set / by layer)"""
     return ((d.get(8) or u"0").strip(), (d.get(6) or u"").strip(),
             (d.get(62) or u"").strip(), (d.get(370) or u"").strip(),
-            (d.get(48) or u"").strip(), fl(d.get(43)))
+            (d.get(48) or u"").strip(),
+            fl(d.get(43)) if width is None else width)
+
+
+def poly_width(pairs, d):
+    """a polyline's width: its constant width (43), else the widest of its
+    start / end widths (40 / 41)"""
+    if fl(d.get(43)) > 0:
+        return fl(d.get(43))
+    widths = [fl(v) for c, v in pairs if c in (40, 41)]
+    return max(widths) if widths else 0.0
 
 
 def learn_drawing(library, breaker_key):
@@ -3077,8 +3142,8 @@ def learn_drawing(library, breaker_key):
     (from the breaker tops), board outline (the smallest closed polyline
     around the breakers, dashed preferred), label texts and each block's
     layer - None where your drawing has none"""
-    out = {u"busbar": None, u"circuit": None, u"boundary": None,
-           u"text": None, u"blocks": {}, u"symbol": None}
+    out = {u"busbar": None, u"busbar_shape": None, u"circuit": None,
+           u"boundary": None, u"text": None, u"blocks": {}, u"symbol": None}
     every = {}
     for key, layers in getattr(library, u"ref_layers", {}).items():
         out[u"blocks"][key] = most(layers)
@@ -3098,43 +3163,65 @@ def learn_drawing(library, breaker_key):
         return out
     heights = sorted(b[3] - b[1] for b in boxes)
     tol = max(heights[len(heights) // 2] * 0.15, 1e-6)
+    near = max(heights[len(heights) // 2] * 0.6, tol)
     width = sorted(b[2] - b[0] for b in boxes)[len(boxes) // 2]
-    edges = sorted([(b[1], (b[0] + b[2]) / 2.0) for b in boxes] +
-                   [(b[3], (b[0] + b[2]) / 2.0) for b in boxes])
-    keys = [e[0] for e in edges]
-    bus, feeders = {}, {}
+    layer_types = {}
+    for upper, (raw, k0, k1) in library.record_names(u"LAYER").items():
+        d = first_values(library.dxf.pairs(k0, k1))
+        layer_types[upper] = (d.get(6) or u"").strip().upper()
+
+    def dashed(look):
+        ltype = look[1].upper()
+        if ltype in (u"", u"BYLAYER"):
+            ltype = layer_types.get(look[0].upper(), u"")
+        return ltype not in (u"", u"BYLAYER", u"BYBLOCK", u"CONTINUOUS")
+
+    def breakers_on(at, a0, a1, reach):
+        """breakers whose box is on / just beside the line y = at"""
+        hits = 0
+        for b in boxes:
+            if not a0 - width <= (b[0] + b[2]) / 2.0 <= a1 + width:
+                continue
+            gap = 0.0 if b[1] <= at <= b[3] else min(abs(at - b[1]),
+                                                     abs(at - b[3]))
+            if gap <= reach:
+                hits += 1
+        return hits
+
+    bus, feeders = [], {}
     for kind, at, a0, a1, look in getattr(library, u"segments", []):
-        if kind == u"h" and a1 - a0 >= 2.0 * width:
-            i = bisect.bisect_left(keys, at - tol)
-            hits = 0
-            while i < len(edges) and edges[i][0] <= at + tol:
-                if a0 - tol <= edges[i][1] <= a1 + tol:
-                    hits += 1
-                i += 1
+        if kind == u"h" and a1 - a0 >= 2.0 * width and not dashed(look):
+            hits = breakers_on(at, a0, a1, near + look[5] / 2.0)
             if hits >= 2:
-                bus[look] = bus.get(look, 0) + hits
+                bus.append((hits, 0, a1 - a0, look, u"line"))
         elif kind == u"v":
             for b in boxes:
                 if b[0] <= at <= b[2] and abs(a0 - b[3]) <= tol:
                     feeders[look] = feeders.get(look, 0) + 1
                     break
-    out[u"busbar"] = most(bus)
+    # a busbar drawn as a long thin rectangle or a filled bar (SOLID)
+    for shape, items in ((u"rect", getattr(library, u"closed", [])),
+                         (u"solid", getattr(library, u"solids", []))):
+        for (x0, y0, x1, y1), look in items:
+            thick = y1 - y0
+            if x1 - x0 < 2.0 * width or not 0 < thick <= near or \
+                    dashed(look):
+                continue
+            hits = breakers_on((y0 + y1) / 2.0, x0, x1, near + thick / 2.0)
+            if hits >= 2:
+                bus.append((hits, 1, x1 - x0, look[:5] + (thick,), shape))
+    if bus:
+        bus.sort(key=lambda b: (-b[0], -b[1], -b[2]))
+        out[u"busbar"], out[u"busbar_shape"] = bus[0][3], bus[0][4]
     out[u"circuit"] = most(feeders)
     centres = [((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0) for b in boxes]
-    layer_types = {}
-    for upper, (raw, k0, k1) in library.record_names(u"LAYER").items():
-        d = first_values(library.dxf.pairs(k0, k1))
-        layer_types[upper] = (d.get(6) or u"").strip().upper()
     found = []
     for (x0, y0, x1, y1), look in getattr(library, u"closed", []):
         inside = sum(1 for cx, cy in centres
                      if x0 <= cx <= x1 and y0 <= cy <= y1)
         if inside < 2:
             continue
-        ltype = look[1].upper()
-        if ltype in (u"", u"BYLAYER"):
-            ltype = layer_types.get(look[0].upper(), u"")
-        if ltype not in (u"", u"BYLAYER", u"BYBLOCK", u"CONTINUOUS"):
+        if dashed(look):
             found.append(((x1 - x0) * (y1 - y0), look))  # dashed only
     if found:
         found.sort(key=lambda f: f[0])
@@ -3346,13 +3433,26 @@ class Symbols(object):
             self.look, self.heights, self.labels = {}, {}, {}
             self.drawing = {}
 
+    bus_setting = None          # 'Busbar width' (your drawing's units)
+
     def busbar_width(self):
-        """your busbar's width (schematic units): 0 for a plain line; 0.8
-        when your drawing shows none"""
+        """the busbar's width (schematic units): the 'Busbar width' setting,
+        else your drawing's busbar (0 = a plain line), else 0.8"""
+        scale = self.scale if self.library is not None and \
+            self.scale > 0 else 1.0
+        if self.bus_setting is not None:
+            return self.bus_setting / scale
         bus = (self.drawing or {}).get(u"busbar")
-        if bus is None or self.scale <= 0:
+        if bus is None:
             return 0.8
-        return bus[5] / self.scale
+        return bus[5] / scale
+
+    def busbar_shape(self):
+        """'line' (a polyline that wide), 'rect' (an outlined bar) or
+        'solid' (a filled bar) - as your drawing draws its busbar"""
+        if self.bus_setting is not None:
+            return u"line"
+        return (self.drawing or {}).get(u"busbar_shape") or u"line"
 
     def _learn_text(self):
         """text sizes / font / wording of your drawing (schematic units)"""
@@ -3471,6 +3571,12 @@ class Symbols(object):
                 parts.append(u"{} label '{}'".format(label,
                                                      self.labels[key][0]))
         drawing = self.drawing or {}
+        if self.bus_setting is not None:
+            parts.append(u"busbar width {} (your setting)".format(
+                fmt(self.bus_setting, 4)))
+        elif not drawing.get(u"busbar"):
+            parts.append(u"busbar: NOT found in your drawing - drawn 0.8 "
+                         u"wide; set it with 'Busbar width'")
         for key, label in ((u"busbar", u"busbar"), (u"circuit",
                                                      u"feeder lines"),
                            (u"boundary", u"board outline"),
@@ -3491,7 +3597,12 @@ class Symbols(object):
                 bits.append(u"lineweight {} mm".format(
                     fmt((num(look[3]) or 0) / 100.0, 2)))
             if key == u"busbar" and len(look) > 5:
-                bits.append(u"width {}".format(fmt(look[5] or 0.0, 2)))
+                bits.append(u"width {}".format(fmt(look[5] or 0.0, 3)))
+                shape = drawing.get(u"busbar_shape")
+                if shape in (u"rect", u"solid"):
+                    bits.append(u"drawn as " + (u"an outlined bar" if
+                                                shape == u"rect" else
+                                                u"a filled bar"))
             parts.append(u"{}: {}".format(label, u", ".join(bits)))
         return u"; ".join(parts)
 
@@ -3837,7 +3948,7 @@ class LibraryDxf(object):
             elif kind == u"solid":
                 _, pts, layer = item
                 pts = list(pts) + [pts[-1]] * (4 - len(pts))
-                head(u"SOLID", layer)
+                head(u"SOLID", layer, look_pairs(layer))
                 if modern:
                     pair(100, Raw(u"AcDbTrace"))
                 for i, point in enumerate(pts):
@@ -4422,6 +4533,30 @@ def free_path(path):
 CHOOSE_LIBRARY = u"Choose my CAD blocks file (DXF)"
 MATCH_BLOCKS = u"Match my blocks to the symbols"
 USE_LIBRARY = u"Use my CAD blocks"
+BUS_WIDTH = u"Busbar width"
+
+
+def bus_setting(config):
+    """the 'Busbar width' setting: a number, or None = as your drawing"""
+    return num(config.get_option("sch_bus_width", u"") or u"")
+
+
+def ask_bus_width(config):
+    current = config.get_option("sch_bus_width", u"") or u""
+    value = forms.ask_for_string(
+        default=current, title=TITLE,
+        prompt=u"Busbar width, as AutoCAD shows it for your busbar "
+               u"(Properties > Global width), in your drawing's units "
+               u"(without a blocks file: mm).\n"
+               u"Empty = as your drawing (else 0.8). 0 = a plain line.")
+    if value is None:
+        return
+    value = value.strip()
+    if value and num(value) is None:
+        forms.alert(u"Not a number: " + value, title=TITLE)
+        return
+    config.sch_bus_width = fmt(num(value), 4) if value else u""
+    script.save_config()
 DXF_EACH = u"DXF - one file per board"
 DXF_ALL = u"DXF - all boards in one file"
 
@@ -4460,8 +4595,11 @@ def run():
                 bool(config.get_option("sch_open", True))}
         if has_library:
             switches[USE_LIBRARY] = use_library
+        width = bus_setting(config)
         buttons = [u"Pick boards from a list", u"Choose folder",
-                   CHOOSE_LIBRARY]
+                   CHOOSE_LIBRARY,
+                   u"{} ({})".format(BUS_WIDTH, u"as my drawing" if width is
+                                     None else fmt(width, 4))]
         if has_library:
             buttons.append(MATCH_BLOCKS)
         if boards and folder and os.path.isdir(folder):
@@ -4481,6 +4619,9 @@ def run():
         script.save_config()
         if picked == u"Pick boards from a list":
             boards = pick_boards(views, boards) or boards
+            continue
+        if picked.startswith(BUS_WIDTH):
+            ask_bus_width(config)
             continue
         if picked == u"Choose folder":
             chosen = forms.pick_folder(title=u"Folder for the summary sheet "
@@ -4527,7 +4668,9 @@ def run():
                 (r, mapping.get(r) or u"") for r in manual))
             config.sch_blocks_v = 2
             script.save_config()
-            show_blocks(Symbols(library, mapping))
+            symbols = Symbols(library, mapping)
+            symbols.bus_setting = bus_setting(config)
+            show_blocks(symbols)
             continue
         break
     dxf_each, dxf_all = config.sch_dxf, config.sch_dxf_all
@@ -4548,6 +4691,7 @@ def run():
         except Exception:
             problems.append((u"CAD blocks file " + library_path,
                              traceback.format_exc()))
+    symbols.bus_setting = bus_setting(config)
     output.print_md(u"Symbols: " + symbols.describe())
     if symbols.library is not None and symbols.describe_text():
         output.print_md(u"Taken from your drawing: " +

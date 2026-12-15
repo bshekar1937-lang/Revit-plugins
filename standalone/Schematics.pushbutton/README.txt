@@ -67,7 +67,9 @@ placed below your drawing:
     text above the symbol instead;
   - drawn like your drawing - taken from a finished schematic in it:
       busbar        the line your breakers sit on: its layer, colour,
-                    lineweight and width (a plain line if yours is one)
+                    lineweight and width (a plain line if yours is one;
+                    a polyline with its width; an outlined or filled bar
+                    drawn the same way)
       feeder lines  the lines going up from your breakers: layer etc.
       board outline the dashed closed polyline around your breakers:
                     layer, linetype, colour
@@ -92,11 +94,17 @@ Tip: keep one finished schematic of yours in the file - its busbar,
 outline, texts and cable wording are what gets copied.
 Symbols without a block of yours are drawn with the built-in symbol.
 
-Names at the top of each way: the Panel Name of the board the circuit
-feeds; for other loads an isolator / equipment name or tag parameter, else
-the Mark of the equipment or isolator it feeds; else the circuit's Load
-Name. A circuit number (RYB1, R1, L1-3 ...) is never used as the name.
-The same name goes into the Excel "Equipment/ Feeder Reference" column.
+Busbar width: the button "Busbar width (as my drawing)" sets it by hand -
+type the width AutoCAD shows for your busbar (Properties > Global width),
+in your drawing's units (without a blocks file: mm); 0 = a plain line;
+empty = as your drawing again. The output window says what was used
+("busbar: ... width ..." or "busbar width ... (your setting)"); when your
+drawing's busbar is not found it says so and 0.8 is used.
+
+Names at the top of each way: the schedule's name column
+(CIRCUIT/FEEDER/SMDB/DB No. = the circuit's Load Name). The CIRCUIT NO.
+column (RYB1, R1, L1-3 ...) is never used as the name. The same name goes
+into the Excel "Equipment/ Feeder Reference" column.
 
 Cable text: the cable on the left of each outgoing line, the ECC on the
 right (reading upwards), from the schedule columns NO OF RUNS / CORES /
