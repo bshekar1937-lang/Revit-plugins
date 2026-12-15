@@ -68,7 +68,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v52 (Load Data: Excel TCL / DF / MDL -> circuits + equipment)"
+VERSION = u"2026-12-15 v53 (Cable Data: board rows to the board incomer, merged Excel cells, two-row headings, several tables per sheet; Load Data)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -4433,7 +4433,25 @@ def _xl_cells(xml, shared):
             elif kind == "b":
                 value = u"TRUE" if value == u"1" else u"FALSE"
         cells[(r, c)] = value
+    # merged cells: Excel keeps the text in the top-left cell only - give
+    # every cell of the range that text (a CABLE TYPE merged over several
+    # feeders, a heading merged over two heading rows)
+    for ref in re.findall(r'<mergeCell\b[^>]*\bref="([A-Z]+[0-9]+):'
+                          r'([A-Z]+[0-9]+)"', xml):
+        (r0, c0), (r1, c1) = [_xl_ref(x) for x in ref]
+        value = cells.get((r0, c0), u"")
+        if not (value or u"").strip():
+            continue
+        for rr in range(r0, r1 + 1):
+            for cc in range(c0, c1 + 1):
+                if not (cells.get((rr, cc)) or u"").strip():
+                    cells[(rr, cc)] = value
     return cells
+
+
+def _xl_ref(ref):
+    letters = re.match(r"[A-Z]+", ref).group(0)
+    return int(ref[len(letters):]), _xl_col(letters)
 
 
 def read_workbook(path):
@@ -4498,58 +4516,97 @@ def cable_words_match(words, heading_key):
     return bool(keys) and all(k in heading_key for k in keys)
 
 
-def cable_table(cells):
-    """The feeder table of one sheet -> dict or None:
-    {'header_row', 'key_col', 'key_text', 'columns': [(col, heading,
-    parameter)], 'rows': [(excel row, feeder, {parameter: value})],
-    'unused': [headings not used]}"""
-    if not cells:
+def cable_heading_row(cells, r, max_col):
+    """{col: heading} of row r - an empty cell takes the heading above it
+    (a heading written in the upper of two heading rows)"""
+    out = {}
+    for c in range(1, max_col + 1):
+        text = (cells.get((r, c)) or u"").strip()
+        if not text and r > 1:
+            text = (cells.get((r - 1, c)) or u"").strip()
+        if text:
+            out[c] = text
+    return out
+
+
+def cable_heading_match(headings):
+    """(key column, [(col, heading, parameter)], [unused]) or None"""
+    key_col = None
+    for c in sorted(headings):
+        key = norm(headings[c])
+        if any(all(w in key for w in words) for words in CABLE_KEYS):
+            key_col = c
+            break
+    if key_col is None:
         return None
-    max_row = max(r for r, _ in cells)
-    for r in range(1, min(max_row, 30) + 1):
-        headings = dict((c, v) for (rr, c), v in cells.items()
-                        if rr == r and (v or u"").strip())
-        key_col = None
-        for c in sorted(headings):
-            key = norm(headings[c])
-            if any(all(w in key for w in words) for words in CABLE_KEYS):
-                key_col = c
-                break
-        if key_col is None:
+    columns, used, unused = [], set(), []
+    for c in sorted(headings):
+        if c == key_col:
             continue
-        columns, used, unused = [], set(), []
-        for c in sorted(headings):
-            if c == key_col:
-                continue
-            key = norm(headings[c])
-            for words, name in CABLE_COLUMNS:
-                if name not in used and cable_words_match(words, key):
-                    columns.append((c, headings[c].strip(), name))
-                    used.add(name)
-                    break
-            else:
-                unused.append(headings[c].strip())
-        if not columns:
-            continue                 # a title line, not the heading row
+        key = norm(headings[c])
+        for words, name in CABLE_COLUMNS:
+            if name not in used and cable_words_match(words, key):
+                columns.append((c, headings[c], name))
+                used.add(name)
+                break
+        else:
+            unused.append(headings[c])
+    return (key_col, columns, unused) if columns else None
+
+
+def cable_tables(cells):
+    """Every feeder table of one sheet (INCOMING / OUTGOING, several boards
+    one under the other) -> [dict]: {'header_row', 'key_col', 'key_text',
+    'columns': [(col, heading, parameter)], 'rows': [(excel row, feeder,
+    {parameter: value})], 'unused', 'empty'}. Of two heading rows one over
+    the other the lower one (the sub headings) is used."""
+    if not cells:
+        return []
+    max_row = max(r for r, _ in cells)
+    max_col = max(c for _, c in cells)
+    heads = []
+    for r in range(1, max_row + 1):
+        if not any((cells.get((r, c)) or u"").strip()
+                   for c in range(1, max_col + 1)):
+            continue
+        found = cable_heading_match(cable_heading_row(cells, r, max_col))
+        if found is None:
+            continue
+        if heads and heads[-1][0] == r - 1 and \
+                len(found[1]) >= len(heads[-1][1][1]):
+            heads[-1] = (r, found)           # the sub heading row below
+        else:
+            heads.append((r, found))
+    tables = []
+    for index, (r, (key_col, columns, unused)) in enumerate(heads):
+        end = heads[index + 1][0] - 1 if index + 1 < len(heads) else max_row
         data_rows, empty = [], 0
-        for rr in range(r + 1, max_row + 1):
+        for rr in range(r + 1, end + 1):
             feeder = (cells.get((rr, key_col)) or u"").strip()
-            if not feeder:
+            if not feeder or norm(feeder) in (u"incoming", u"outgoing"):
                 continue
             values = {}
             for c, _, name in columns:
                 value = (cells.get((rr, c)) or u"").replace(
                     u"\r\n", u" ").replace(u"\n", u" ").strip()
-                if value:
+                if value and value not in (u"-", u"--", u"\u2013"):
                     values[name] = value
             if values:
                 data_rows.append((rr, feeder, values))
             else:
                 empty += 1           # sub-title or feeder without data
-        return {u"header_row": r, u"key_col": key_col,
-                u"key_text": headings[key_col].strip(), u"columns": columns,
-                u"rows": data_rows, u"unused": unused, u"empty": empty}
-    return None
+        tables.append({u"header_row": r, u"key_col": key_col,
+                       u"key_text": cells.get((r, key_col)) or
+                       cells.get((r - 1, key_col)) or u"",
+                       u"columns": columns, u"rows": data_rows,
+                       u"unused": unused, u"empty": empty})
+    return tables
+
+
+def cable_table(cells):
+    """The first feeder table of one sheet (see cable_tables) or None"""
+    tables = cable_tables(cells)
+    return tables[0] if tables else None
 
 
 def load_key(name):
@@ -4633,9 +4690,10 @@ def cable_set(param, text, overwrite):
     raise ValueError(u"parameter type not supported")
 
 
-def cable_import(tables, overwrite, add_params):
-    """Write every table into the circuits (inside its own transaction).
-    -> (results, notes)"""
+def cable_import(tables, overwrite, add_params, boards_too=True):
+    """Write every table into the circuits (inside its own transaction) -
+    and, boards_too, a row named like a board (MDB-C1-B02-01: its incomer)
+    into that electrical equipment. -> (results, notes)"""
     names = []
     for table in tables:
         for _, _, name in table[u"columns"]:
@@ -4648,9 +4706,12 @@ def cable_import(tables, overwrite, add_params):
         guids = {}
         for name in names:
             definition, _ = els_binding(name)
-            if definition is None and add_params:
-                definition, message = ensure_param_like(PARAMS_MODEL, name)
-                notes.append(u"**{}**: {}".format(name, message))
+            if add_params and (definition is None or boards_too):
+                # new, or on Electrical Equipment too (board incomers)
+                made, message = ensure_param_like(PARAMS_MODEL, name)
+                definition = made or definition
+                if message != u"already in the project":
+                    notes.append(u"**{}**: {}".format(name, message))
             elif definition is None:
                 notes.append(u"**{}**: not in the project - its values are "
                              u"skipped (tick 'Add missing parameters')"
@@ -4658,6 +4719,7 @@ def cable_import(tables, overwrite, add_params):
             guids[name] = shared_guid(definition) if definition else None
         doc.Regenerate()
         circuits = circuits_by_load_name()
+        boards = equipment_by_panel_name() if boards_too else {}
         all_names = {}
         for key, systems in circuits.items():
             try:
@@ -4672,12 +4734,13 @@ def cable_import(tables, overwrite, add_params):
         for table in tables:
             for row, feeder, values in table[u"rows"]:
                 found = circuits.get(load_key(feeder), [])
+                panels = boards.get(load_key(feeder), [])
                 twice = seen.get(load_key(feeder), [])
                 twice = (u"feeder also in " + u", ".join(
                     w for w in twice
                     if w != u"{} row {}".format(table[u"sheet"], row))
                     + u" - the lower row wins") if len(twice) > 1 else u""
-                if not found:
+                if not found and not panels:
                     close = difflib.get_close_matches(
                         load_key(feeder), list(circuits), n=2, cutoff=0.8)
                     results.append((table[u"sheet"], row, feeder,
@@ -4687,7 +4750,7 @@ def cable_import(tables, overwrite, add_params):
                     continue
                 counts = {u"set": 0, u"same": 0, u"kept": 0}
                 problems = [twice] if twice else []
-                for system in found:
+                for system in found + panels:
                     for name, value in values.items():
                         param = circuit_param(system, name, guids.get(name))
                         if param is None:
@@ -4703,7 +4766,9 @@ def cable_import(tables, overwrite, add_params):
                                 name, value, error))
                 results.append((
                     table[u"sheet"], row, feeder,
-                    u", ".join(circuit_label(s) for s in found),
+                    u", ".join([circuit_label(s) for s in found] +
+                               [u"board {} (incomer)".format(
+                                   equipment_label(e)) for e in panels]),
                     u"{} written{}{}".format(
                         counts[u"set"],
                         u", {} same".format(counts[u"same"])
@@ -4749,8 +4814,20 @@ def run_cable_import():
     script.save_config()
     tables = []
     for sheet, cells in sheets.items():
-        table = cable_table(cells)
-        if table and table[u"columns"] and table[u"rows"]:
+        parts = [t for t in cable_tables(cells)
+                 if t[u"columns"] and t[u"rows"]]
+        if len(parts) > 1:                   # one table per sheet entry
+            merged = dict(parts[0])
+            merged[u"rows"] = [row for t in parts for row in t[u"rows"]]
+            seen = []
+            for t in parts:
+                for col in t[u"columns"]:
+                    if col[2] not in [x[2] for x in seen]:
+                        seen.append(col)
+            merged[u"columns"] = seen
+            merged[u"tables"] = len(parts)
+            parts = [merged]
+        for table in parts:
             table[u"sheet"] = sheet
             tables.append(table)
     if not tables:
@@ -4787,9 +4864,11 @@ def run_cable_import():
     for t in order:
         found = sum(1 for _, feeder, _ in t[u"rows"]
                     if load_key(feeder) in circuits)
-        lines.append(u"Sheet '{}': {} feeders with data, {} found in Revit "
-                     u"by Load Name".format(t[u"sheet"], len(t[u"rows"]),
-                                            found))
+        lines.append(u"Sheet '{}': {} feeders with data{}, {} found in "
+                     u"Revit by Load Name".format(
+                         t[u"sheet"], len(t[u"rows"]),
+                         u" ({} tables)".format(t[u"tables"])
+                         if t.get(u"tables") else u"", found))
         for _, heading, name in t[u"columns"]:
             lines.append(u"   {}  ->  {}".format(heading, name))
         if t[u"unused"]:
@@ -4797,24 +4876,31 @@ def run_cable_import():
     overwrite_switch = u"Overwrite values already in Revit"
     add_switch = u"Add missing parameters (like {}, Electrical Circuits + " \
                  u"Equipment)".format(PARAMS_MODEL)
+    boards_switch = u"Board rows (MDB-C1-B02-01 ...) also to that board's " \
+                    u"equipment - its INCOMING row"
     result = forms.CommandSwitchWindow.show(
         [u"Write to the circuits"],
         switches={overwrite_switch: bool(config.get_option(
             "cable_overwrite", True)),
-            add_switch: bool(config.get_option("cable_add", True))},
+            add_switch: bool(config.get_option("cable_add", True)),
+            boards_switch: bool(config.get_option("cable_boards", True))},
         message=u"\n".join(lines))
     if not result:
         return
     choice, switches = result if isinstance(result, tuple) else (
-        result, {overwrite_switch: True, add_switch: True})
+        result, {overwrite_switch: True, add_switch: True,
+                 boards_switch: True})
     if not choice:
         return
     overwrite = bool(switches.get(overwrite_switch))
     add_params = bool(switches.get(add_switch))
+    boards_too = bool(switches.get(boards_switch))
     config.cable_overwrite, config.cable_add = overwrite, add_params
+    config.cable_boards = boards_too
     script.save_config()
     try:
-        results, notes = cable_import(order, overwrite, add_params)
+        results, notes = cable_import(order, overwrite, add_params,
+                                      boards_too)
     except Exception as error:
         output.print_md(u"### Cable data stopped with an error")
         output.print_code(traceback.format_exc())
