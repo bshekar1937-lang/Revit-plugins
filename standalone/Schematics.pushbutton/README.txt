@@ -108,6 +108,23 @@ empty = as your drawing again. The output window says what was used
 ("busbar: ... width ..." or "busbar width ... (your setting)"); when your
 drawing's busbar is not found it says so and 0.8 is used.
 
+MDL (Excel and the board box): MDL = TCL x demand factor. The demand
+factor is, in this order:
+  1. the button "Demand factor (as the schedule)" when you set it - one
+     number for all boards (0.8 or 80%), or by the start of the board
+     name: SMDB=0.6; DB=0.8; MDB=0.7 (a board matching none of them uses
+     2. - 4.); empty = as the schedule again;
+  2. what the panel schedule shows next to DEMAND FACTOR / DF (also when a
+     ':' or unit cell is between), or else MDL / TCL as it shows them
+     (MAXIMUM DEMAND LOAD (MDL), Total Est. Demand / TOTAL CONNECTED LOAD
+     (TCL), Total Conn. Load; VA / W turned into kVA / kW);
+  3. a demand factor or MDL parameter of the board (JAC_EL_DemandFactor,
+     JAC_EL_MDL_kVA ...; not the overall diversity factor);
+  4. Revit's own Total Demand Factor (from the load classifications).
+When none gives a demand factor below 1, MDL = TCL and the output window
+says so. For each board the output window shows "MDL = TCL x 0.6 = ...
+(demand factor from ...)".
+
 Names at the top of each way: the schedule's name column
 (CIRCUIT/FEEDER/SMDB/DB No. = the circuit's Load Name). The CIRCUIT NO.
 column (RYB1, R1, L1-3 ...) is never used as the name. The same name goes

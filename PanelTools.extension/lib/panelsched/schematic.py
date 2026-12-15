@@ -54,6 +54,18 @@ ECC SIZE, FAULT DUTY, TCL (KW), TCL (KVA) ...; labels BUSBAR RATING,
 FAULT RATING, SPD TYPE, TOTAL CONNECTED LOAD, DEMAND FACTOR, MAXIMUM DEMAND
 LOAD), with the circuit / panel data as fallback. Nothing in the model is
 changed.
+
+MDL = TCL x demand factor, for the board and for every way. The demand
+factor: the 'Demand factor' setting when it is set (one number for all
+boards, or by the start of the board name: SMDB=0.6; DB=0.8), else what the
+schedule shows next to DEMAND FACTOR / DF (past ':' or unit cells; 0.8 or
+80 %), else MDL / TCL as the schedule shows them (MAXIMUM DEMAND LOAD, MDL,
+Total Est. Demand / TOTAL CONNECTED LOAD, TCL, Total Conn. Load - VA / W
+converted), else a demand factor or MDL parameter of the board (e.g.
+JAC_EL_DemandFactor, JAC_EL_MDL_kVA), else Revit's own Total Demand Factor /
+Total Estimated Demand. When none gives one, MDL = TCL and the output
+window says so. The output window shows for each board where it came
+from.
 """
 import io
 import math
@@ -66,7 +78,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v14 (earth bar, outline and SPD texts placed as in your drawing)"
+VERSION = u"2026-12-15 v15 (MDL = TCL x demand factor - read properly, Demand factor setting)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -498,6 +510,209 @@ def header_texts(view, data):
     return out
 
 
+# ---- board totals: TCL / demand factor / MDL ---------------------------------
+# A label cell (letters / digits only, lower case) means the key when it has
+# every word of a pattern and none of its avoid words; first pattern wins.
+TOTAL_LABELS = (
+    (u"df", (u"demandfactor",), (u"overall", u"diversity")),
+    (u"df", (u"df",), ()),
+    (u"mdl", (u"maximumdemand",), (u"current", u"diversi")),
+    (u"mdl", (u"maxdemand",), (u"current", u"diversi")),
+    (u"mdl", (u"totalestdemand",), (u"current",)),      # Revit's wording
+    (u"mdl", (u"totalestimateddemand",), (u"current",)),
+    (u"mdl", (u"mdl",), (u"current", u"shallinclude")),
+    (u"tcl", (u"totalconn",), (u"current",)),           # Total Conn. Load
+    (u"tcl", (u"tcl",), (u"current", u"shallinclude")))
+UNIT_WORDS = (u"kva", u"kw", u"va", u"w", u"a", u"kvar", u"pf")
+VALUE_RX = re.compile(r"^\s*-?[0-9]+(?:[.,][0-9]+)*\s*(?:%|k?va|k?w|kvar|a|"
+                      r"amps?|watts?)?\s*$", re.I)
+
+
+def total_key(text):
+    key = norm(text)
+    if not key:
+        return None, 0
+    for rank, (name, words, avoid) in enumerate(TOTAL_LABELS):
+        if words == (u"df",):
+            if key == u"df":
+                return name, rank
+            continue
+        if all(w in key for w in words) and not any(a in key for a in avoid):
+            return name, rank
+    return None, 0
+
+
+def value_right(view, name, section, r, c):
+    """number shown right of a label cell, past ':' / unit cells; None when
+    the next thing on the row is another text (a heading row)."""
+    label = shown(view, name, r, c)
+    inside = re.search(r"[:=]\s*(-?[0-9]+(?:[.,][0-9]+)?\s*%?)\s*"
+                       r"[a-zA-Z]*\s*$", label)
+    if inside:
+        return label[inside.start(1):]
+    right = merged_area(section, r, c)[3]
+    for cc in range(right + 1, section.LastColumnNumber + 1):
+        if is_child(section, r, cc):
+            continue
+        text = shown(view, name, r, cc)
+        if not text or re.match(r"^[\s:=.\-\u2013]*$", text):
+            continue
+        if VALUE_RX.match(text):
+            return text
+        if norm(text) in UNIT_WORDS or text.strip() == u"%":
+            continue
+        return None
+    return None
+
+
+def load_num(text):
+    """num() for loads: '395,060 VA' -> 395060 (thousands commas)"""
+    text = u"{}".format(text or u"")
+    if re.search(r"[0-9],[0-9]{3}(?![0-9])", text) and not re.search(
+            r"[0-9],(?:[0-9]{1,2}|[0-9]{4,})(?![0-9])", text):
+        text = text.replace(u",", u"")
+    return num(text)
+
+
+def kilo(value, text, label):
+    """a load as the schedule shows it -> kVA / kW ('12340 VA' -> 12.34)"""
+    for t in (text, label):
+        low = (t or u"").lower()
+        if re.search(r"\bk(va|w)\b", low):
+            return value
+        if re.search(r"\b(va|w|watts?)\b", low) or u"(w)" in low:
+            return value / 1000.0
+    return value
+
+
+def factor(value, text=u""):
+    """0.8 / 80 / '80 %' -> 0.8; None when not a usable demand factor"""
+    if value is None:
+        return None
+    if u"%" in (text or u"") or 1.5 < value <= 100:
+        value = value / 100.0
+    return value if 0 < value <= 1.0001 else None
+
+
+def schedule_totals(view, data):
+    """{'tcl' / 'mdl': (kVA, label), 'df': (factor, label)} as the schedule
+    shows them (Header, Summary, Footer)."""
+    best = {}
+    if data is None:
+        return {}
+    for name in (u"Header", u"Summary", u"Footer"):
+        try:
+            section = data.GetSectionData(section_type(name))
+        except Exception:
+            section = None
+        if section is None or section.NumberOfRows == 0:
+            continue
+        for r in rows(section):
+            for c in cols(section):
+                if is_child(section, r, c):
+                    continue
+                key, rank = total_key(shown(view, name, r, c))
+                if key is None or (key in best and best[key][0] <= rank):
+                    continue
+                text = value_right(view, name, section, r, c)
+                value = load_num(text)
+                label = shown(view, name, r, c)
+                if key == u"df":
+                    value = factor(value, text)
+                elif value is not None:
+                    value = kilo(value, text, label) if value > 0 else None
+                if value is not None:
+                    best[key] = (rank, value, label.rstrip(u" :=").strip())
+    return dict((k, (v[1], v[2])) for k, v in best.items())
+
+
+def panel_number(panel, ends, avoid=()):
+    """(number, text, name) of a panel parameter whose name (letters /
+    digits) is or ends with one of ends - e.g. JAC_EL_DemandFactor"""
+    try:
+        params = list(panel.Parameters)
+    except Exception:
+        return None
+    for param in params:
+        try:
+            name = param.Definition.Name or u""
+        except Exception:
+            continue
+        key = norm(name)
+        if not key or any(a in key for a in avoid) or \
+                not any(key == e or key.endswith(e) for e in ends):
+            continue
+        text = param_text(param)
+        value = load_num(text)
+        if value is not None:
+            return value, text, name
+    return None
+
+
+def builtin_double(panel, name):
+    bip = getattr(DB.BuiltInParameter, name, None)
+    if bip is None:
+        return None
+    try:
+        param = panel.get_Parameter(bip)
+        if param is not None and param.HasValue:
+            return param.AsDouble()
+    except Exception:
+        pass
+    return None
+
+
+def factor_setting(text, board_name=u""):
+    """the 'Demand factor' setting for one board: '0.8' (all boards) or
+    'SMDB=0.6; DB=0.8' (by the start of the board name, longest first)"""
+    found = None
+    upper = (board_name or u"").upper()
+    for start, value in re.findall(
+            r"(?:([A-Za-z][A-Za-z0-9_\-]*)\s*[=:]\s*)?"
+            r"([0-9]+(?:[.,][0-9]+)?\s*%?)", text or u""):
+        if start and not upper.startswith(start.upper()):
+            continue
+        size = len(start)
+        if found is None or size > found[0]:
+            found = (size, factor(num(value), value))
+    return found[1] if found else None
+
+
+def demand_factor(totals, panel, tcl_kva, setting=None, board_name=u""):
+    """-> (factor, where it came from); (1.0, None) when nothing says"""
+    typed = factor_setting(setting, board_name)
+    if typed is not None:
+        return typed, u"your Demand factor setting"
+    if u"df" in totals:
+        return totals[u"df"][0], u"the schedule ({})".format(totals[u"df"][1])
+    if u"mdl" in totals and tcl_kva:
+        ratio = factor(totals[u"mdl"][0] / tcl_kva)
+        if ratio is not None:
+            return ratio, u"the schedule ({} / TCL)".format(
+                totals[u"mdl"][1])
+    own = panel_number(panel, (u"demandfactor", u"df"),
+                       avoid=(u"overall", u"diversity", u"totaldemand",
+                              u"odf"))
+    if own is not None and factor(own[0], own[1]) is not None:
+        return factor(own[0], own[1]), u"parameter " + own[2]
+    own = panel_number(panel, (u"mdl", u"mdlkva", u"maximumdemandload",
+                               u"maxdemandload", u"maximumdemand"))
+    if own is not None and tcl_kva:
+        ratio = factor(kilo(own[0], own[1], own[2]) / tcl_kva)
+        if ratio is not None:
+            return ratio, u"parameter {} / TCL".format(own[2])
+    revit = builtin_double(panel, u"RBS_ELEC_PANEL_TOTAL_DEMAND_FACTOR_PARAM")
+    if factor(revit) is not None and factor(revit) < 0.9999:
+        return factor(revit), u"Revit's Total Demand Factor"
+    est = builtin_double(panel, u"RBS_ELEC_PANEL_TOTALESTLOAD_PARAM")
+    conn = builtin_double(panel, u"RBS_ELEC_PANEL_TOTALLOAD_PARAM")
+    if est and conn:
+        ratio = factor(est / conn)
+        if ratio is not None and ratio < 0.9999:
+            return ratio, u"Revit's Total Estimated Demand / Total Connected"
+    return 1.0, None
+
+
 # =============================================================================
 # One board
 # =============================================================================
@@ -812,8 +1027,9 @@ def panel_location(panel):
     return u""
 
 
-def read_board(panel, view):
-    """-> board dict (see module doc) with 'rows' and 'notes'"""
+def read_board(panel, view, df_setting=None):
+    """-> board dict (see module doc) with 'rows' and 'notes'; df_setting:
+    the 'Demand factor' setting (empty = as the schedule / Revit says)"""
     notes = []
     name = panel_name(panel)
     board = {u"name": name, u"notes": notes, u"rows": []}
@@ -901,15 +1117,22 @@ def read_board(panel, view):
     board[u"rows"] = out_rows
 
     # ---- the board itself ----------------------------------------------
-    df = num(label(u"demand", u"factor"))
-    tcl_kva = num(label(u"total", u"connected"))
-    mdl_kva = num(label(u"maximum", u"demand"))
-    if tcl_kva is None:
-        tcl_kva = sum_kva
-    if df is None:
-        df = (mdl_kva / tcl_kva) if mdl_kva is not None and tcl_kva else 1.0
-    if mdl_kva is None:
-        mdl_kva = tcl_kva * df
+    totals = schedule_totals(view, data)
+    tcl_kva = totals[u"tcl"][0] if u"tcl" in totals else sum_kva
+    df, where = demand_factor(totals, panel, tcl_kva, df_setting, name)
+    mdl_kva = tcl_kva * df
+    if u"mdl" in totals and where and where.startswith(u"the schedule") \
+            and abs(totals[u"mdl"][0] - mdl_kva) <= 0.01 * max(mdl_kva, 1):
+        mdl_kva = totals[u"mdl"][0]          # as shown (rounding)
+    if where:
+        board[u"demand"] = u"MDL = TCL x {} = {} kVA (demand factor from " \
+            u"{})".format(fmt(df, 3), fmt(mdl_kva), where)
+    else:
+        board[u"demand"] = u"MDL = TCL x 1 (no demand factor found)"
+        notes.append(u"no demand factor found (no DEMAND FACTOR / MDL in the "
+                     u"schedule, no demand factor parameter, Revit's demand "
+                     u"factor is 1) - MDL = TCL. Set one with the '{}' button"
+                     u".".format(DEMAND_FACTOR))
     board[u"df"] = df
     board[u"kva"] = tcl_kva
     board[u"mdl_kva"] = mdl_kva
@@ -4692,6 +4915,7 @@ CHOOSE_LIBRARY = u"Choose my CAD blocks file (DXF)"
 MATCH_BLOCKS = u"Match my blocks to the symbols"
 USE_LIBRARY = u"Use my CAD blocks"
 BUS_WIDTH = u"Busbar width"
+DEMAND_FACTOR = u"Demand factor"
 
 
 def bus_setting(config):
@@ -4715,6 +4939,44 @@ def ask_bus_width(config):
         return
     config.sch_bus_width = fmt(num(value), 4) if value else u""
     script.save_config()
+
+
+def short(text, size=24):
+    text = u" ".join((text or u"").split())
+    return text if len(text) <= size else text[:size - 3] + u"..."
+
+
+def demand_setting(config):
+    """the 'Demand factor' setting text ('' = as the schedule / Revit)"""
+    return (config.get_option("sch_demand", u"") or u"").strip()
+
+
+def ask_demand(config):
+    value = forms.ask_for_string(
+        default=demand_setting(config), title=TITLE,
+        prompt=u"Demand factor for MDL = TCL x demand factor.\n"
+               u"Empty = as each board's panel schedule shows it (DEMAND "
+               u"FACTOR, or MDL / TCL), else a demand factor parameter, "
+               u"else Revit's own (load classifications).\n"
+               u"Or one for all boards: 0.8 (or 80%)\n"
+               u"Or by the start of the board name: SMDB=0.6; DB=0.8; MDB=0.7")
+    if value is None:
+        return
+    value = value.strip()
+    if value and not re.search(r"[0-9]", value):
+        forms.alert(u"No number in: " + value, title=TITLE)
+        return
+    bad = [v for _, v in re.findall(
+        r"(?:([A-Za-z][A-Za-z0-9_\-]*)\s*[=:]\s*)?([0-9]+(?:[.,][0-9]+)?\s*%?)",
+        value) if factor(num(v), v) is None]
+    if bad:
+        forms.alert(u"Not a demand factor (0.01 - 1, or 1 - 100 %): " +
+                    u", ".join(bad), title=TITLE)
+        return
+    config.sch_demand = value
+    script.save_config()
+
+
 DXF_EACH = u"DXF - one file per board"
 DXF_ALL = u"DXF - all boards in one file"
 
@@ -4757,7 +5019,9 @@ def run():
         buttons = [u"Pick boards from a list", u"Choose folder",
                    CHOOSE_LIBRARY,
                    u"{} ({})".format(BUS_WIDTH, u"as my drawing" if width is
-                                     None else fmt(width, 4))]
+                                     None else fmt(width, 4)),
+                   u"{} ({})".format(DEMAND_FACTOR, short(
+                       demand_setting(config)) or u"as the schedule")]
         if has_library:
             buttons.append(MATCH_BLOCKS)
         if boards and folder and os.path.isdir(folder):
@@ -4780,6 +5044,9 @@ def run():
             continue
         if picked.startswith(BUS_WIDTH):
             ask_bus_width(config)
+            continue
+        if picked.startswith(DEMAND_FACTOR):
+            ask_demand(config)
             continue
         if picked == u"Choose folder":
             chosen = forms.pick_folder(title=u"Folder for the summary sheet "
@@ -4856,7 +5123,8 @@ def run():
                         symbols.describe_text())
     for panel in boards:
         try:
-            read.append(read_board(panel, views.get(id_value(panel.Id))))
+            read.append(read_board(panel, views.get(id_value(panel.Id)),
+                                   demand_setting(config)))
         except Exception:
             problems.append((panel_name(panel), traceback.format_exc()))
     files = []
@@ -4886,6 +5154,8 @@ def run():
     for board in read:
         output.print_md(u"### {} - {} ways, fed from {}".format(
             board[u"name"], len(board[u"rows"]), board[u"fed"] or u"?"))
+        if board.get(u"demand"):
+            output.print_md(board[u"demand"])
         for note in board[u"notes"]:
             output.print_md(u"- " + note)
         try:
