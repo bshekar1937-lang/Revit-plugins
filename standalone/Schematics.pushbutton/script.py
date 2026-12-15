@@ -27,7 +27,8 @@ Project Browser, or an open panel schedule) and run. For every board:
   the line, isolator or DB symbol, load name and TCL at the top (the
   schedule's name column = the circuit's Load Name - never the circuit
   number column), spares
-  and spaces with an arrow; below the busbar the incomer (MFM, MCCB
+  and spaces with an arrow; below the middle of the busbar the incomer
+  (MFM, MCCB
   rating / poles / kA, R Y B lamps - or your incomer group block -, FED
   FROM ...), the SPD (Type 2), busbar text, board box (TCL / MDL / FOS /
   LOC), earth bar and the dashed board outline.
@@ -69,7 +70,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v10 (load names; busbar width as yours / your setting)"
+VERSION = u"2026-12-15 v11 (incomer + SPD in the middle; voltage fix)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -748,6 +749,20 @@ def volts_in(text):
     return float(found.group(1)) if found else None
 
 
+def plausible_volts(raw):
+    """a Revit voltage as volts: converted from internal units, or - when
+    the API gave volts already (converting again gives 400 -> 37.16) - as
+    it is; None when neither looks like a supply voltage"""
+    try:
+        raw = float(raw)
+    except Exception:
+        return None
+    for value in (to_unit(raw, u"Volts"), raw):
+        if value is not None and 90.0 <= value <= 36000.0:
+            return round(value, 1)
+    return None
+
+
 def panel_voltage(panel, texts, supply=None):
     """line-to-line volts: schedule header, the board's distribution
     system (its voltage, else its name), else the feeding circuit"""
@@ -769,7 +784,7 @@ def panel_voltage(panel, texts, supply=None):
             voltage = system.VoltageLineToLine   # a VoltageType (2024)
             if isinstance(voltage, DB.ElementId):
                 voltage = doc.GetElement(voltage)
-            value = to_unit(voltage.ActualValue, u"Volts")
+            value = plausible_volts(voltage.ActualValue)
             if value:
                 return value
         except Exception:
@@ -779,7 +794,7 @@ def panel_voltage(panel, texts, supply=None):
             return value
     if supply is not None:
         try:
-            value = to_unit(supply.Voltage, u"Volts")
+            value = plausible_volts(supply.Voltage)
             if value:
                 return value
         except Exception:
@@ -1523,20 +1538,7 @@ def draw_board(dxf, board, oy=0.0):
                 dxf.text(x, label_y, H[u"name"], line_text, text,
                          align=u"center")
                 label_y += H[u"name"] * 1.48
-    # busbar (the setting, else as wide as yours, else 0.8) and its text
-    bus_w = sym.busbar_width() if hasattr(sym, u"busbar_width") else 0.8
-    shape = sym.busbar_shape() if hasattr(sym, u"busbar_shape") else u"line"
-    bx0, bx1, by0, by1 = -13.0, last_x + 13.0, oy - bus_w / 2.0, \
-        oy + bus_w / 2.0
-    if shape == u"rect" and bus_w > 0:
-        dxf.pline([(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)], 0.0,
-                  u"JR-SCH-BUSBAR", closed=True)
-    elif shape == u"solid" and bus_w > 0:            # DXF corner order
-        dxf.solid([(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)],
-                  u"JR-SCH-BUSBAR")
-    else:
-        dxf.pline([(-13.0, oy), (last_x + 13.0, oy)], bus_w,
-                  u"JR-SCH-BUSBAR")
+    # busbar text (the busbar itself below, once the SPD place is known)
     dxf.text(-12.0, oy - 2.2 - H[u"bus"], H[u"bus"], board[u"busbar"], text)
     bus_y = oy - 2.2 - H[u"bus"] * 2.5            # 2nd line: oy - 8.2
     dxf.text(-12.0, bus_y, H[u"bus"], BUSBAR_MATERIAL, text)
@@ -1562,7 +1564,12 @@ def draw_board(dxf, board, oy=0.0):
     # incomer below the busbar: MFM, MCCB (rating / poles / kA), lamps, feed
     mfm, lamps = sym.box(u"mfm"), sym.box(u"lamps")
     spd, earth = sym.box(u"spd"), sym.box(u"earth")
-    xi = max(-17.0 + box_w + 14.0, min(2, count - 1) * way + way * 0.6)
+    # in the middle of the busbar, between the two middle ways; right of
+    # the board box and the busbar text
+    bus_text = max(len(board[u"busbar"] or u""), len(BUSBAR_MATERIAL)) * \
+        H[u"bus"] * 0.68
+    middle = last_x / 2.0 + (way / 2.0 if count % 2 else 0.0)
+    xi = max(-17.0 + box_w + 14.0, -12.0 + bus_text + 6.0, middle)
     values = ((u"type", board[u"breaker"]), (u"rating", amps(board[u"rating"])),
               (u"poles", incomer_poles(board)),
               (u"ka", kilo_amps(board[u"fault"])))
@@ -1596,6 +1603,20 @@ def draw_board(dxf, board, oy=0.0):
         right = mfm[2]
     # SPD next to the incomer
     xs = xi + max(way * 0.75, right + 6.0 - spd[0], brk[2] + 14.0 - spd[0])
+    # busbar (the setting, else as wide as yours, else 0.8) - long enough
+    # for the SPD
+    bus_w = sym.busbar_width() if hasattr(sym, u"busbar_width") else 0.8
+    shape = sym.busbar_shape() if hasattr(sym, u"busbar_shape") else u"line"
+    bx0, bx1, by0, by1 = -13.0, max(last_x + 13.0, xs + spd[2] + 6.0), \
+        oy - bus_w / 2.0, oy + bus_w / 2.0
+    if shape == u"rect" and bus_w > 0:
+        dxf.pline([(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)], 0.0,
+                  u"JR-SCH-BUSBAR", closed=True)
+    elif shape == u"solid" and bus_w > 0:            # DXF corner order
+        dxf.solid([(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)],
+                  u"JR-SCH-BUSBAR")
+    else:
+        dxf.pline([(bx0, oy), (bx1, oy)], bus_w, u"JR-SCH-BUSBAR")
     used = dxf.insert(u"spd", xs, oy, symbol, {u"spd": board[u"spd"],
                                                u"type": board[u"spd"]})
     if not used:
@@ -1609,7 +1630,7 @@ def draw_board(dxf, board, oy=0.0):
                      labels[u"spd_mcb"][0], text)
     # dashed board outline, earth bar, incoming feed below it
     low = min(bottom, lamps_low - 2.6, oy + spd[1] - 4.2) - 4.0
-    left, right = -22.0, max(last_x + 18.0, xs + spd[2] + 17.5)
+    left, right = -22.0, max(last_x + 18.0, bx1 + 5.0, xs + spd[2] + 17.5)
     dxf.pline([(left, oy + lay[u"dash_y"]), (right, oy + lay[u"dash_y"]),
                (right, low), (left, low)], 0.0, u"JR-SCH-BOUNDARY",
               closed=True, ltype=u"DASHED")

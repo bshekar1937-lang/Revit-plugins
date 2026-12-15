@@ -112,6 +112,9 @@ PHASE CABLE SIZE / ECC CABLE SIZE - fill them with "Cable Data" first.
 Spaces are drawn like spares (arrow and their MCCB).
 Busbar voltage: from the schedule header (e.g. 400/230V), else the board's
 distribution system, else its feeding circuit.
+The incomer (MFM, MCCB, lamps, FED FROM) and the SPD sit in the middle of
+the busbar, between the two middle ways (on small boards to the right of
+the board box and the busbar text).
 
 Nothing in the Revit model is changed.
 
