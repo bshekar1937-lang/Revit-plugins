@@ -84,6 +84,13 @@ placed below your drawing:
       labels        your SPD MCB text (e.g. "63A, 3P MCB") and earth bar
                     text (e.g. "TO EARTH BAR", below it)
       symbols       each block on the layer your drawing puts it
+      placing       the board outline's bottom where yours crosses your
+                    incomer group (e.g. between the lamps and the feed
+                    end); the earth bar on the outline's corner as yours
+                    (its E end on the right edge, legs through the
+                    bottom); texts your SPD block writes itself (63A, 3P
+                    MCB, SPD) are not written again - only the rest
+                    (Type 2) is added under them
     What was taken is listed in the output window ("Taken from your
     drawing"). Where your drawing has none of it: layers JR-SCH-*, the
     plain dashed line type your drawing uses most (else DASHED / HIDDEN),

@@ -24,7 +24,10 @@ Project Browser, or an open panel schedule) and run. For every board:
   (MFM, MCCB
   rating / poles / kA, R Y B lamps - or your incomer group block -, FED
   FROM ...), the SPD (Type 2), busbar text, board box (TCL / MDL / FOS /
-  LOC), earth bar and the dashed board outline.
+  LOC), earth bar and the dashed board outline (with your blocks: the
+  outline as far across your incomer group and the earth bar on its
+  corner as in your drawing; texts your SPD block writes itself are not
+  written again).
 
 Symbols: built-in blocks (BLOCKS below), or YOUR blocks - 'Choose my CAD
 blocks file (DXF)': your schematic / blocks drawing saved as DXF (AutoCAD:
@@ -63,7 +66,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v13 (breakers, incomer + SPD, cable texts centred; voltage fix)"
+VERSION = u"2026-12-15 v14 (earth bar, outline and SPD texts placed as in your drawing)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1635,39 +1638,90 @@ def draw_board(dxf, board, oy=0.0):
         dxf.pline([(bx0, oy), (bx1, oy)], bus_w, u"JR-SCH-BUSBAR")
     used = dxf.insert(u"spd", xs, oy, symbol, {u"spd": board[u"spd"],
                                                u"type": board[u"spd"]})
+    spd_low = oy + spd[1]
     if not used:
         lines = [board[u"spd"]] if u"SPD" in (board[u"spd"] or u"").upper() \
             else [u"SPD", board[u"spd"]]
-        for k, value in enumerate(lines):
-            dxf.text(xs + spd[2] + 1.1, oy + spd[1] * 0.6 - k * step(
-                H[u"brk"]), H[u"brk"], value, text)
-        if u"spd_mcb" in labels:                 # e.g. 63A, 3P MCB
-            dxf.text(xs + spd[2] + 1.1, oy + spd[1] * 0.25, H[u"brk"],
-                     labels[u"spd_mcb"][0], text)
-    # dashed board outline, earth bar, incoming feed below it
-    low = min(bottom, lamps_low - 2.6, oy + spd[1] - 4.2) - 4.0
+        mcb = labels[u"spd_mcb"][0] if u"spd_mcb" in labels else None
+        own = own_texts(sym, u"spd")
+        if own:                  # your SPD block writes texts itself: only
+            rest = [v for v in ([mcb] if mcb else []) + lines   # the rest,
+                    if v and not said(own, v)]                  # under them
+            beside = [t[0] for t in own if t[0] >= spd[2] - t[2] * 0.5]
+            tx = xs + (min(beside) if beside else spd[2] + 1.1)
+            ty = oy + min(t[1] for t in own) - step(H[u"brk"])
+            for k, value in enumerate(rest):
+                dxf.text(tx, ty - k * step(H[u"brk"]), H[u"brk"], value,
+                         text)
+                spd_low = min(spd_low, ty - k * step(H[u"brk"]))
+        else:
+            for k, value in enumerate(lines):
+                dxf.text(xs + spd[2] + 1.1, oy + spd[1] * 0.6 - k * step(
+                    H[u"brk"]), H[u"brk"], value, text)
+            if mcb:                              # e.g. 63A, 3P MCB
+                dxf.text(xs + spd[2] + 1.1, oy + spd[1] * 0.25, H[u"brk"],
+                         mcb, text)
+    # dashed board outline: as far under your incomer group as in your
+    # drawing, else below everything
+    low = min(bottom, lamps_low - 2.6, spd_low - 4.2) - 4.0
+    group_cut = sym.mapped(u"incomer") and \
+        learned_offset(sym, u"incomer_low") is not None
+    if group_cut:
+        low = min(lamps_low + learned_offset(sym, u"incomer_low"),
+                  bottom - 3.0, spd_low - 3.0)
     left, right = -22.0, max(last_x + 18.0, bx1 + 5.0, xs + spd[2] + 17.5)
     dxf.pline([(left, oy + lay[u"dash_y"]), (right, oy + lay[u"dash_y"]),
                (right, low), (left, low)], 0.0, u"JR-SCH-BOUNDARY",
               closed=True, ltype=u"DASHED")
-    earth_top = low + max(10.2, earth[3] - earth[1] + 1.0)
-    xe = right - max(12.0, earth[2] + 4.0)
+    # earth bar: on the outline's corner as in your drawing, else inside it
+    at = learned_offset(sym, u"earth_at") if sym.mapped(u"earth") else None
+    if at:
+        xe = right - at[0] - earth[2]
+        ye = low + at[1] - earth[1]
+    else:
+        earth_top = low + max(10.2, earth[3] - earth[1] + 1.0)
+        xe = right - max(12.0, earth[2] + 4.0)
+        ye = earth_top - earth[3]
     earth_label, below = labels.get(u"earth") or (u"EARTH BAR", False)
-    used = dxf.insert(u"earth", xe, earth_top - earth[3], symbol,
-                      {u"name": earth_label})
-    if not used and below:                       # as in your drawing
-        dxf.text(xe, low - 2.0 - H[u"brk"], H[u"brk"], earth_label, text,
-                 align=u"center")
-    elif not used:
-        dxf.text(xe, earth_top + 1.4, H[u"brk"], earth_label, text,
-                 align=u"center")
-    feed_y = low - 4.0
-    dxf.line(xi, brk_y, xi, feed_y, circuit)
-    dxf.line(xi - 1.5, feed_y, xi + 1.5, feed_y, circuit)
+    used = dxf.insert(u"earth", xe, ye, symbol, {u"name": earth_label})
+    lowest = min(low, ye + earth[1])
+    if not used and not said(own_texts(sym, u"earth"), earth_label):
+        cx = xe + (earth[0] + earth[2]) / 2.0
+        if below:                                # as in your drawing
+            lowest -= 2.0 + H[u"brk"]
+            dxf.text(cx, lowest, H[u"brk"], earth_label, text,
+                     align=u"center")
+        else:
+            dxf.text(cx, ye + earth[3] + 1.4, H[u"brk"], earth_label, text,
+                     align=u"center")
+    # incoming feed: your group's own end when it crosses the outline,
+    # else a line through the outline with a tick
+    if group_cut and lamps_low < low:
+        feed_y = lamps_low
+    else:
+        feed_y = low - 4.0
+        dxf.line(xi, brk_y, xi, feed_y, circuit)
+        dxf.line(xi - 1.5, feed_y, xi + 1.5, feed_y, circuit)
     if board.get(u"fed"):
         dxf.text(xi, feed_y - 1.7 - H[u"fed"], H[u"fed"],
                  u"FED FROM " + board[u"fed"], text, align=u"center")
-    return feed_y - 6.0
+    return min(feed_y - 6.0, lowest - 4.0)
+
+
+def own_texts(sym, role):
+    return sym.own_texts(role) if hasattr(sym, u"own_texts") else []
+
+
+def learned_offset(sym, name):
+    return sym.offset(name) if hasattr(sym, u"offset") else None
+
+
+def said(own, value):
+    """every word of value is already in the block's own texts"""
+    have = set(w for t in own for w in re.findall(r"[A-Z0-9]+",
+                                                    t[3].upper()))
+    words = re.findall(r"[A-Z0-9]+", (value or u"").upper())
+    return bool(words) and all(w in have for w in words)
 
 
 def make_drawing(boards, drawing):
@@ -3174,7 +3228,7 @@ def poly_width(pairs, d):
     return max(widths) if widths else 0.0
 
 
-def learn_drawing(library, breaker_key):
+def learn_drawing(library, breaker_key, keys=None):
     """the look of your busbar (the line your breakers sit on), feeder lines
     (from the breaker tops), board outline (the smallest closed polyline
     around the breakers, dashed preferred), label texts and each block's
@@ -3259,11 +3313,39 @@ def learn_drawing(library, breaker_key):
         if inside < 2:
             continue
         if dashed(look):
-            found.append(((x1 - x0) * (y1 - y0), look))  # dashed only
+            found.append(((x1 - x0) * (y1 - y0), look,     # dashed only
+                          (x0, y0, x1, y1)))
     if found:
         found.sort(key=lambda f: f[0])
         out[u"boundary"] = found[0][1]
+        place_on_outline(library, found[0][2], keys or {}, out)
     return out
+
+
+def place_on_outline(library, outline, keys, out):
+    """where your incomer group and earth bar sit against the board outline
+    (drawing units): 'incomer_low' = outline bottom above the bottom of the
+    incomer group; 'earth_at' = (gap to the right edge, height above the
+    bottom edge) of the earth bar"""
+    x0, y0, x1, y1 = outline
+    best = None
+    for b in library.ref_boxes.get(keys.get(u"incomer") or u"", []):
+        if x0 <= (b[0] + b[2]) / 2.0 <= x1 and y0 - (b[3] - b[1]) <= \
+                b[3] <= y1:
+            gap = abs(b[1] - y0)
+            if best is None or gap < best[0]:
+                best = (gap, b)
+    if best is not None and best[0] <= best[1][3] - best[1][1]:
+        out[u"incomer_low"] = y0 - best[1][1]
+    best = None
+    for b in library.ref_boxes.get(keys.get(u"earth") or u"", []):
+        size = max(b[2] - b[0], b[3] - b[1], 1e-9)
+        gap = math.hypot(x1 - b[2], y0 - b[1])
+        if gap <= 3.0 * size and (best is None or gap < best[0]):
+            best = (gap, b)
+    if best is not None:
+        b = best[1]
+        out[u"earth_at"] = (x1 - b[2], b[1] - y0)
 
 
 def labels_near(library, key, pattern):
@@ -3506,10 +3588,13 @@ class Symbols(object):
         if u"fed" not in self.heights and u"brk" in self.heights:
             self.heights[u"fed"] = self.heights[u"brk"]
         breaker = self.blocks.get(u"breaker")
-        self.drawing = learn_drawing(self.library,
-                                     breaker.key if breaker else None)
+        self.drawing = learn_drawing(
+            self.library, breaker.key if breaker else None,
+            dict((r, self.blocks[r].key) for r in (u"incomer", u"earth")
+                 if r in self.blocks))
         for role, key, pattern in (
-                (u"spd", u"spd_mcb", re.compile(r"\bMCC?B\b")),
+                (u"spd", u"spd_mcb", re.compile(       # 63A, 3P MCB
+                    r"\d\s*A\b.*\bMCC?B\b|\bMCC?B\b.*\d\s*A\b")),
                 (u"earth", u"earth", re.compile(r"EARTH"))):
             if role in self.blocks:
                 found = labels_near(self.library, self.blocks[role].key,
@@ -3544,6 +3629,33 @@ class Symbols(object):
 
     def mapped(self, role):
         return role in self.blocks
+
+    def offset(self, name):
+        """a learned distance of your drawing ('incomer_low', 'earth_at')
+        in schematic units, None when not learned"""
+        value = (self.drawing or {}).get(name)
+        if value is None or self.library is None or self.scale <= 0:
+            return None
+        if isinstance(value, tuple):
+            return tuple(v / self.scale for v in value)
+        return value / self.scale
+
+    def own_texts(self, role):
+        """texts drawn by the block itself (not attributes): [(left x,
+        baseline y, height, text)] around the anchor in schematic units"""
+        if role not in self.blocks:
+            return []
+        ax, ay = self.anchor[role]
+        f = self.k[role] / self.scale
+        out = []
+        for p in self.parts[role][0]:
+            if p[0] != u"t" or not (p[4] or u"").strip():
+                continue
+            width = len(p[4]) * p[3] * 0.62
+            left = p[1] - {u"center": width / 2.0,
+                           u"right": width}.get(p[5], 0.0)
+            out.append(((left - ax) * f, (p[2] - ay) * f, p[3] * f, p[4]))
+        return out
 
     def attr_span(self, role):
         """(lowest baseline, highest top) of the block's visible attributes
@@ -3608,6 +3720,15 @@ class Symbols(object):
                 parts.append(u"{} label '{}'".format(label,
                                                      self.labels[key][0]))
         drawing = self.drawing or {}
+        if drawing.get(u"incomer_low") is not None:
+            parts.append(u"board outline across your incomer group as in "
+                         u"your drawing")
+        if drawing.get(u"earth_at") is not None:
+            parts.append(u"earth bar on the outline corner as in your "
+                         u"drawing")
+        if self.own_texts(u"spd"):
+            parts.append(u"SPD texts of your SPD block kept (only what it "
+                         u"does not say is added)")
         if self.bus_setting is not None:
             parts.append(u"busbar width {} (your setting)".format(
                 fmt(self.bus_setting, 4)))
