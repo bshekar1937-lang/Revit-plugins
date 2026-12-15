@@ -125,6 +125,30 @@ When none gives a demand factor below 1, MDL = TCL and the output window
 says so. For each board the output window shows "MDL = TCL x 0.6 = ...
 (demand factor from ...)".
 
+MFM / Starter / ELS (Excel columns and the schematic) - the outgoing
+criteria. A load is recognised by the tags in its name (FAHU-01 -> FAHU;
+a tag must match exactly, CSEF is not SEF), else in its REMARKS.
+  MFM      YES when TCL > 10 kW. NO on HVAC / MECH loads (FAHU, AHU, fans,
+           pumps, CHWP, ACCU ...) and on every way of an MCC panel (MCC in
+           the name) or a kitchen SMDB (KITCHEN in its name or location, an
+           SMDB named ...-K2, or most of its loads kitchen equipment) -
+           those have one MFM at the incomer. Spares / spaces NO. The
+           board row says YES (the incomer MFM).
+  Starter  what the REMARKS column says (DOL, STAR DELTA, SOFT STARTER,
+           VFD), else VFD for FAHU, AHU, MAHU, CHWP, KEU, SPF, HWP; fans
+           (SEF, SMF, CSEF, LWPF, GEAF, BEAF, DPEF, FPEF, CMAF, GMAF ...),
+           pumps and motors DOL up to 3.7 kW, STAR-DELTA above; NO for
+           loads without a motor (ACCU, CRAC, lifts: own controls).
+  ELS      ELS1 HVAC (FAHU, AHU, MAHU, KEU, CRAC, ACCU, SMF, CMAF, GMAF),
+           ELS2 lifts / elevators, ELS3 CHWP, ELS fire fans (LWPF, SPF,
+           CSEF, GEAF, BEAF, SEF, DPEF, FPEF), NO all others.
+On the schematic each way shows, upwards from its MCCB: the MFM, a box with
+the starter (VFD, DOL ...) and a box with the ELS (ELS1 ...) - each kind at
+one height on the board, only where a way has one. The output window shows
+per board what the criteria gave. The tag lists and the 10 kW / 3.7 kW
+limits are settings at the top of the script (MFM_ABOVE_KW, DOL_UP_TO_KW,
+VFD_TAGS, FAN_TAGS, ELS1_TAGS ...).
+
 Names at the top of each way: the schedule's name column
 (CIRCUIT/FEEDER/SMDB/DB No. = the circuit's Load Name). The CIRCUIT NO.
 column (RYB1, R1, L1-3 ...) is never used as the name. The same name goes
@@ -137,8 +161,8 @@ PHASE CABLE SIZE / ECC CABLE SIZE - fill them with "Cable Data" first.
 Spaces are drawn like spares (arrow and their MCCB).
 Busbar voltage: from the schedule header (e.g. 400/230V), else the board's
 distribution system, else its feeding circuit.
-The outgoing MCCBs (and their MFMs) sit in the middle between the busbar
-and the dashed outline, all at one height.
+The outgoing MCCBs (with their MFM, starter and ELS boxes) sit in the
+middle between the busbar and the dashed outline, all at one height.
 The incomer (MFM, MCCB, lamps, FED FROM) and the SPD sit in the middle of
 the busbar, between the two middle ways (on small boards to the right of
 the board box and the busbar text).

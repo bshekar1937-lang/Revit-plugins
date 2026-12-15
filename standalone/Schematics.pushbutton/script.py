@@ -24,7 +24,9 @@ Project Browser, or an open panel schedule) and run. For every board:
 * <board> - schematic.dxf (and schematics-<date>.dxf with all boards
   stacked): busbar with one outgoing per way - MCCB with rating / poles
   (in the middle between the busbar and the dashed outline),
-  MFM where the way has MFM = YES, cable (left) and ECC (right) text along
+  above it the MFM, the starter box (VFD / DOL / STAR-DELTA / SOFT
+  STARTER) and the ELS box (ELS1 / ELS2 / ELS3 / ELS) as the outgoing
+  criteria give them (way_criteria), cable (left) and ECC (right) text along
   the line (centred between the dashed outline and the load symbol), isolator or DB symbol, load name and TCL at the top (the
   schedule's name column = the circuit's Load Name - never the circuit
   number column), spares
@@ -86,7 +88,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v15 (MDL = TCL x demand factor - read properly, Demand factor setting)"
+VERSION = u"2026-12-15 v16 (MFM / Starter / ELS by the outgoing criteria, starter + ELS boxes)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -99,7 +101,33 @@ PHASE_CABLE = u"Cu/XLPE/LSZH"          # 1 x 4c,25 mm2 Cu/XLPE/LSZH
 ECC_CABLE = u"Cu/LSZH, ECC"            # 1c,25 mm2 Cu/LSZH, ECC
 BREAKER_TYPE = u"MCCB"
 BUSBAR_MATERIAL = u"CU BUSBAR"
-YES_NO_DEFAULT = u"NO"                 # MFM / Starter / ELS when not found
+# ---- outgoing criteria: MFM / Starter / ELS ---------------------------------
+# A load's tags are the letter groups of its name (FAHU-01 -> FAHU,
+# SEF-B1-02 -> SEF, B); a tag must match exactly (CSEF is not SEF).
+MFM_ABOVE_KW = 10.0                    # MFM = YES when TCL > 10 kW
+DOL_UP_TO_KW = 3.7                     # motors up to 3.7 kW DOL, above STAR-DELTA
+VFD_TAGS = (u"FAHU", u"AHU", u"MAHU", u"CHWP", u"KEU", u"SPF", u"HWP")
+FAN_TAGS = (u"SEF", u"SMF", u"CSEF", u"LWPF", u"GEAF", u"BEAF", u"DPEF",
+            u"FPEF", u"CMAF", u"GMAF", u"EF", u"TEF", u"KEF", u"FAF")
+MOTOR_WORDS = (u"FAN", u"FANS", u"PUMP", u"PUMPS", u"MOTOR", u"BLOWER")
+ELS1_TAGS = (u"FAHU", u"AHU", u"MAHU", u"KEU", u"CRAC", u"ACCU", u"SMF",
+             u"CMAF", u"GMAF")         # HVAC
+ELS3_TAGS = (u"CHWP",)
+FIRE_FAN_TAGS = (u"LWPF", u"SPF", u"CSEF", u"GEAF", u"BEAF", u"SEF", u"DPEF",
+                 u"FPEF")              # ELS
+LIFT_WORDS = (u"LIFT", u"LIFTS", u"ELEVATOR", u"ELEVATORS", u"ELEV")  # ELS2
+# HVAC / MECH loads: no MFM on the way (one MFM at the MCC panel incomer)
+MECH_WORDS = (u"HVAC", u"MECH", u"FCU", u"VRF", u"VRV", u"CHILLER", u"CRAC",
+              u"ACCU", u"COMPRESSOR")
+# boards whose ways get no MFM - one MFM at the incomer: MCC panels (MCC in
+# the name) and kitchen SMDBs (KITCHEN in the name or location, an SMDB
+# named ...-K2, or most of its loads kitchen equipment)
+KITCHEN_WORDS = (u"KITCHEN", u"OVEN", u"STEAMER", u"FRYER", u"GRIDDLE",
+                 u"MIXER", u"WASHER", u"COFFEE", u"KETTLE", u"BRATT",
+                 u"SALAMANDER", u"TOASTER", u"WARMER", u"PROOFER", u"DOUGH",
+                 u"INDUCTION", u"COOKER", u"HOB", u"REFRIGERAT", u"FREEZER",
+                 u"SLICER", u"CUTTER", u"BAIN", u"ICE", u"HOOD", u"BLENDER",
+                 u"DISHWASH", u"RANGE", u"GRILL", u"BOILING", u"PASTA")
 DRAWING_LOAD_UNIT = u"kW"              # TCL / MDL on the schematic: kW or kVA
 SPD_DEFAULT = u"Type 2"                # when the schedule says e.g. REFER TO SLD
 # block names in the DXF - give them the names of your own CAD blocks and a
@@ -243,37 +271,6 @@ def find_param(element, words, avoid=()):
             if text:
                 return text
     return u""
-
-
-def yes_no(element, word):
-    """MFM / Starter / ELS: a parameter that starts with the word -> YES / NO
-    (Yes/No parameter, YES / NO text, any other value = YES)."""
-    if element is None:
-        return YES_NO_DEFAULT
-    key = norm(word)
-    try:
-        params = list(element.Parameters)
-    except Exception:
-        return YES_NO_DEFAULT
-    for param in params:
-        try:
-            name = norm(param.Definition.Name)
-        except Exception:
-            continue
-        if not name.startswith(key) or not param.HasValue:
-            continue
-        try:
-            if param.StorageType == DB.StorageType.Integer:
-                return u"YES" if param.AsInteger() else u"NO"
-        except Exception:
-            pass
-        text = param_text(param).upper()
-        if text in (u"YES", u"Y", u"TRUE", u"1"):
-            return u"YES"
-        if text in (u"NO", u"N", u"FALSE", u"0", u"-", u""):
-            return u"NO"
-        return u"YES"
-    return YES_NO_DEFAULT
 
 
 def to_unit(value, unit_name):
@@ -435,6 +432,8 @@ ROLES = [
     (u"fault", lambda last, joined: u"fault" in joined),
     (u"elcb", lambda last, joined: u"elcb" in joined or u"rcd" in joined),
     (u"els", lambda last, joined: last.startswith(u"els")),
+    (u"remarks", lambda last, joined: u"remark" in last or
+     u"comment" in last),
     (u"poles", lambda last, joined: u"sptp" in last or u"pole" in last or
      last in (u"sp", u"tp", u"spdptp", u"phase", u"phases")),
     (u"rating", lambda last, joined: u"rating" in last or u"trip" in last or
@@ -1118,11 +1117,15 @@ def read_board(panel, view, df_setting=None):
         row[u"fed"] = u"DB" if row[u"db"] else (
             kind.upper() if kind != u"load" else u"")
         row[u"breaker"] = BREAKER_TYPE
-        row[u"mfm"] = yes_no(circuit, u"MFM")
-        row[u"starter"] = yes_no(circuit, u"Starter")
-        row[u"els"] = yes_no(circuit, u"ELS")
+        row[u"remarks"] = (cells.get(u"remarks") or u"").strip() or \
+            find_param(circuit, [u"remark"])
         out_rows.append(row)
     board[u"rows"] = out_rows
+    board[u"kind"] = board_kind(name, panel_location(panel), out_rows)
+    for row in out_rows:
+        row[u"mfm"], row[u"starter"], row[u"els"] = way_criteria(
+            row, board[u"kind"])
+    board[u"criteria"] = criteria_text(board)
 
     # ---- the board itself ----------------------------------------------
     totals = schedule_totals(view, data)
@@ -1206,13 +1209,131 @@ def read_board(panel, view, df_setting=None):
     return board
 
 
+def tags_of(text):
+    """letter groups of a name: 'FAHU-01' -> {'FAHU'}"""
+    return set(re.findall(r"[A-Z]+", (text or u"").upper()))
+
+
+def has_word(tags, words):
+    return any(t.startswith(w) or w in t for t in tags for w in words
+               if len(w) > 3) or bool(tags & set(words))
+
+
+def board_kind(name, location, rows):
+    """'mcc', 'kitchen' (SMDB) or '' - boards with one MFM at the incomer
+    and none on the ways"""
+    tags = tags_of(name)
+    if any(u"MCC" in t for t in tags):
+        return u"mcc"
+    if not any(u"SMDB" in t for t in tags):
+        return u""
+    if u"KITCHEN" in (name or u"").upper() or \
+            u"KITCHEN" in (location or u"").upper() or \
+            any(re.match(r"^K[0-9]+[A-Z]?$", part) for part in
+                re.split(r"[^A-Z0-9]+", (name or u"").upper())):
+        return u"kitchen"
+    loads = [r for r in rows if r[u"kind"] == u"load" and not r.get(u"db")]
+    kitchen = [r for r in loads
+               if has_word(tags_of(r[u"name"]), KITCHEN_WORDS)]
+    if loads and len(kitchen) * 2 >= len(loads):
+        return u"kitchen"
+    return u""
+
+
+def starter_in(text):
+    """starter type the remarks mention, else ''"""
+    t = (text or u"").upper()
+    if re.search(r"\bVFD\b|\bVSD\b|VARIABLE\s+(FREQUENCY|SPEED)", t):
+        return u"VFD"
+    if re.search(r"SOFT\s*-?\s*START", t):
+        return u"SOFT STARTER"
+    if re.search(r"STAR\s*[-/ ]?\s*DELTA|\bS\s*/\s*D\b|\bY\s*[-/]\s*D\b",
+                 t):
+        return u"STAR-DELTA"
+    if re.search(r"\bDOL\b|DIRECT\s+ON\s*-?\s*LINE", t):
+        return u"DOL"
+    return u""
+
+
+def way_criteria(row, kind):
+    """(MFM, Starter, ELS) of an outgoing way by the criteria:
+    MFM   YES when TCL > 10 kW; NO on HVAC / MECH loads and on every way of
+          an MCC panel or kitchen SMDB (one MFM at their incomer); NO on
+          spares / spaces
+    Starter  as the remarks say (DOL, STAR DELTA, SOFT STARTER, VFD), else
+          VFD for FAHU, AHU, MAHU, CHWP, KEU, SPF, HWP; fans (SEF, SMF,
+          CSEF, LWPF ...), pumps, motors: DOL up to 3.7 kW, above
+          STAR-DELTA; NO for loads without a motor
+    ELS   ELS1 HVAC (FAHU, AHU, MAHU, KEU, CRAC, ACCU, SMF, CMAF, GMAF),
+          ELS2 lifts / elevators, ELS3 CHWP, ELS fire fans (LWPF, SPF,
+          CSEF, GEAF, BEAF, SEF, DPEF, FPEF), NO all others"""
+    if row[u"kind"] != u"load":
+        return u"NO", u"NO", u"NO"
+    tags = tags_of(row[u"name"])
+    remarks = row.get(u"remarks") or u""
+    if not tags & set(VFD_TAGS + FAN_TAGS + ELS1_TAGS + ELS3_TAGS +
+                      FIRE_FAN_TAGS):
+        tags = tags | tags_of(remarks)
+    kw = row.get(u"kw") or row.get(u"kva") or 0.0
+    fan = bool(tags & set(FAN_TAGS))
+    motor = fan or bool(tags & set(MOTOR_WORDS))
+    vfd = bool(tags & set(VFD_TAGS))
+    lift = bool(tags & set(LIFT_WORDS))
+    mech = vfd or motor or bool(tags & set(ELS1_TAGS + ELS3_TAGS +
+                                           FIRE_FAN_TAGS + MECH_WORDS))
+    starter = starter_in(remarks)
+    if not starter:
+        if vfd:
+            starter = u"VFD"
+        elif motor and not lift:
+            starter = u"DOL" if kw <= DOL_UP_TO_KW else u"STAR-DELTA"
+        else:
+            starter = u"NO"
+    if kind in (u"mcc", u"kitchen") or mech:
+        mfm = u"NO"
+    else:
+        mfm = u"YES" if kw > MFM_ABOVE_KW else u"NO"
+    if tags & set(ELS3_TAGS):
+        els = u"ELS3"
+    elif lift:
+        els = u"ELS2"
+    elif tags & set(FIRE_FAN_TAGS):
+        els = u"ELS"
+    elif tags & set(ELS1_TAGS):
+        els = u"ELS1"
+    else:
+        els = u"NO"
+    return mfm, starter, els
+
+
+def criteria_text(board):
+    """one line for the output window: what the criteria gave"""
+    rows = [r for r in board[u"rows"] if r[u"kind"] == u"load"]
+
+    def counted(key):
+        counts = {}
+        for r in rows:
+            if r[key] not in (u"NO", u""):
+                counts[r[key]] = counts.get(r[key], 0) + 1
+        return u", ".join(u"{} {}".format(k, n) for k, n in
+                          sorted(counts.items())) or u"none"
+    kind = board.get(u"kind")
+    mfm = sum(1 for r in rows if r[u"mfm"] == u"YES")
+    where = {u"mcc": u"MCC panel - one MFM at the incomer, none on the ways",
+             u"kitchen": u"kitchen SMDB - one MFM at the incomer, none on "
+                         u"the ways"}.get(kind, u"{} way(s) over {} kW"
+                                          .format(mfm, fmt(MFM_ABOVE_KW)))
+    return u"MFM: {}; starters: {}; ELS: {}".format(
+        where, counted(u"starter"), counted(u"els"))
+
+
 def sheet_rows(board):
     """The summary sheet rows of a board (first row = the board)."""
     out = [[board[u"name"], board[u"pole"], board[u"rating"], u"", u"",
             round(board[u"kva"], 2), round(board[u"mdl_kva"], 2),
             board[u"fed"], board[u"location"], board[u"fault"],
-            board[u"spd"], board[u"busbar"], board[u"breaker"], u"", u"",
-            u""]]
+            board[u"spd"], board[u"busbar"], board[u"breaker"], u"YES",
+            u"", u""]]
     for row in board[u"rows"]:
         out.append([row[u"name"], row[u"pole"], row[u"rating"],
                     row[u"cable"], row[u"ecc"], round(row[u"kva"], 2),
@@ -1658,8 +1779,9 @@ def incomer_poles(board):
         board[u"pole"], board[u"pole"] or u"TP")
 
 
-def layout(drawing):
-    """distances that depend on the symbol sizes (built-in: the constants)"""
+def layout(drawing, board=None):
+    """distances that depend on the symbol sizes (built-in: the constants)
+    and on what the board's ways have (MFM, starter and ELS boxes)"""
     sym = drawing.symbols
     brk, iso, dbb, mfm = [sym.box(r) for r in (u"breaker", u"isolator",
                                                u"db", u"mfm")]
@@ -1668,6 +1790,25 @@ def layout(drawing):
                       dbb[2] - dbb[0] + 12.0)
     out[u"mfm_y"] = max(MFM_Y, brk[3] - mfm[1] + 2.0)
     out[u"dash_y"] = max(DASH_Y, out[u"mfm_y"] + mfm[3] + 4.0)
+    # above the breaker: MFM, starter box (VFD / DOL ...), ELS box - each
+    # at one height for the whole board, only when a way has one
+    ways = [r for r in (board or {}).get(u"rows", ())
+            if r[u"kind"] == u"load"]
+    heights = dict(TEXT_H)
+    heights.update(getattr(sym, u"heights", None) or {})
+    hb = heights[u"brk"]
+    out[u"box_h"] = box_h = hb * 2.2
+    top = brk[3]
+    if any(r.get(u"mfm") == u"YES" for r in ways):
+        top = out[u"mfm_y"] + mfm[3]
+    floor = max(top, brk[3] + 0.6 + hb + box_h * 0.25)  # above MCCB text
+    for key in (u"starter", u"els"):
+        if any(r.get(key) not in (None, u"", u"NO") for r in ways):
+            out[key + u"_y"] = floor + max(2.5, box_h * 0.75) + box_h / 2.0
+            floor = top = out[key + u"_y"] + box_h / 2.0
+    out[u"stack_top"] = top
+    if top > brk[3] and top + 14.0 > out[u"dash_y"]:
+        out[u"dash_y"] = top + 14.0
     out[u"symbol_y"] = max(SYMBOL_Y, out[u"dash_y"] + 52.0)
     out[u"sym_top"] = max(sym.top(u"isolator"), sym.top(u"db"))
     out[u"top_space"] = TOP_SPACE + (out[u"symbol_y"] - SYMBOL_Y) + \
@@ -1699,7 +1840,7 @@ def draw_board(dxf, board, oy=0.0):
     text, circuit, symbol = u"JR-SCH-TEXT", u"JR-SCH-CIRCUIT", \
         u"JR-SCH-SYMBOL"
     sym = dxf.symbols
-    lay = layout(dxf)
+    lay = layout(dxf, board)
     H = dict(TEXT_H)                             # text heights: yours / ours
     H.update(getattr(sym, u"heights", None) or {})
     labels = getattr(sym, u"labels", None) or {}
@@ -1710,14 +1851,10 @@ def draw_board(dxf, board, oy=0.0):
     ways = board[u"rows"]
     count = max(1, len(ways))
     last_x = (count - 1) * way
-    # the breakers (with the MFMs above them, when the board has any) in
-    # the middle between the busbar and the dashed outline - all at one
-    # height
-    mfm_box = sym.box(u"mfm")
-    if any(r[u"kind"] == u"load" and r.get(u"mfm") == u"YES" for r in ways):
-        stack_top = lay[u"mfm_y"] + mfm_box[3]
-    else:
-        stack_top = brk[3]
+    # the breakers (with the MFM, starter and ELS boxes above them, when
+    # the board has any) in the middle between the busbar and the dashed
+    # outline - all at one height
+    stack_top = lay[u"stack_top"]
     lift = max(0.0, (lay[u"dash_y"] - brk[1] - stack_top) / 2.0)
     by = oy + lift                               # breaker insertion point
     for i, row in enumerate(ways):
@@ -1742,6 +1879,11 @@ def draw_board(dxf, board, oy=0.0):
             dxf.line(x, by + brk[3], x, oy + lay[u"symbol_y"], circuit)
             if row[u"mfm"] == u"YES":
                 dxf.insert(u"mfm", x, by + lay[u"mfm_y"], symbol, {})
+            for key in (u"starter", u"els"):
+                if row.get(key) not in (None, u"", u"NO") and \
+                        lay.get(key + u"_y") is not None:
+                    tag_box(dxf, x, by + lay[key + u"_y"], row[key],
+                            H[u"brk"], lay[u"box_h"], symbol)
             tcl = load_text(row[u"kw"], row[u"kva"])
             cable = drawing_cable(sym, board, row, u"cable")
             ecc = drawing_cable(sym, board, row, u"ecc")
@@ -1939,6 +2081,18 @@ def draw_board(dxf, board, oy=0.0):
     return min(feed_y - 6.0, lowest - 4.0)
 
 
+def tag_box(dxf, x, y, value, height, box_h, layer):
+    """a box with its text (VFD, DOL, ELS1 ...) centred on the line at x"""
+    half = (len(value) * height * 0.72 + height * 1.4) / 2.0
+    top, bottom = y + box_h / 2.0, y - box_h / 2.0
+    for x1, y1, x2, y2 in ((x - half, bottom, x + half, bottom),
+                           (x + half, bottom, x + half, top),
+                           (x + half, top, x - half, top),
+                           (x - half, top, x - half, bottom)):
+        dxf.line(x1, y1, x2, y2, layer)
+    dxf.text(x, y - height / 2.0, height, value, layer, align=u"center")
+
+
 def own_texts(sym, role):
     return sym.own_texts(role) if hasattr(sym, u"own_texts") else []
 
@@ -1959,11 +2113,11 @@ def make_drawing(boards, drawing):
     """Draw the boards (stacked top to bottom) on a Dxf, LibraryDxf or Svg."""
     for key, draw in SYMBOLS:
         drawing.define_block(key, draw)
-    top_space = layout(drawing)[u"top_space"]
-    oy = 0.0
+    oy, low = 0.0, None
     for board in boards:
+        if low is not None:
+            oy = low - BOARD_GAP - layout(drawing, board)[u"top_space"]
         low = draw_board(drawing, board, oy)
-        oy = low - BOARD_GAP - top_space
     return drawing
 
 
@@ -5164,6 +5318,8 @@ def run():
             board[u"name"], len(board[u"rows"]), board[u"fed"] or u"?"))
         if board.get(u"demand"):
             output.print_md(board[u"demand"])
+        if board.get(u"criteria"):
+            output.print_md(board[u"criteria"])
         for note in board[u"notes"]:
             output.print_md(u"- " + note)
         try:
