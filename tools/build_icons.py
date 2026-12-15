@@ -214,6 +214,93 @@ def icon_schematics(d, t):
     line(d, [(13, 86.5), (44, 86.5)], GREEN, 3)
 
 
+def eye(d, t, cx, cy, w, h, color):
+    """an eye: almond outline (two arcs) with a round pupil"""
+    import math
+    top = [(cx + w * math.cos(math.pi * k / 16.0),
+            cy - h * math.sin(math.pi * k / 16.0)) for k in range(17)]
+    low = [(x, 2 * cy - y) for x, y in reversed(top)]
+    d.polygon([(px(x), px(y)) for x, y in top + low], fill=t["paper"],
+              outline=color, width=px(3))
+    r = h * 0.62
+    d.ellipse([px(cx - r), px(cy - r), px(cx + r), px(cy + r)], fill=color)
+
+
+def icon_hide_matchlines(d, t):
+    # two plan halves split by a dashed red matchline, eye crossed out
+    box(d, 6, 6, 74, 74, fill=t["paper"], outline=t["ink"], w=3, r=3)
+    for x0, y0, x1, y1 in ((14, 14, 34, 34), (46, 14, 66, 30),
+                           (14, 46, 30, 66), (46, 42, 66, 66)):
+        box(d, x0, y0, x1, y1, outline=t["line"], w=2)
+    for k in range(5):                      # dashed matchline
+        y = 8 + k * 14
+        line(d, [(40, y), (40, y + 8)], RED, 4)
+    d.ellipse([px(48), px(48), px(94), px(94)], fill=t["paper"],
+              outline=t["ink"], width=px(3))
+    eye(d, t, 71, 71, 17, 10, BLUE)
+    line(d, [(56, 86), (86, 56)], RED, 5)
+
+
+def icon_electrical_cleanup(d, t):
+    # schedule being swept clean by a broom, lightning bolt
+    sheet(d, t, 6, 6, 62, 66, cols=3, rows=4, orange_col=2)
+    for x, y in ((50, 76), (58, 84), (44, 88)):     # dust
+        d.ellipse([px(x - 2.5), px(y - 2.5), px(x + 2.5), px(y + 2.5)],
+                  fill=t["line"])
+    line(d, [(90, 30), (70, 64)], ORANGE, 5)        # handle
+    d.polygon([(px(p[0]), px(p[1])) for p in
+               [(62, 60), (78, 68), (72, 92), (52, 82)]], fill=AMBER,
+              outline=t["ink"])
+    for k in range(4):                              # bristles
+        a = 0.2 + k * 0.2
+        x0, y0 = 62 + (78 - 62) * a, 60 + (68 - 60) * a
+        x1, y1 = 52 + (72 - 52) * a, 82 + (92 - 82) * a
+        d.line([px(x0), px(y0), px(x1), px(y1)], fill=t["ink"],
+               width=px(1.5))
+    d.polygon([(px(p[0]), px(p[1])) for p in
+               [(80, 4), (68, 24), (77, 24), (70, 42), (92, 18), (82, 18),
+                (90, 4)]], fill=AMBER, outline=t["ink"])
+
+
+def icon_restore_load_class(d, t):
+    # list of load classification tags with a green restore arrow
+    for k, color in enumerate((BLUE, ORANGE, GREEN, AMBER)):
+        y = 8 + k * 17
+        box(d, 6, y, 58, y + 12, fill=t["paper"], outline=t["ink"], w=2.5,
+            r=3)
+        box(d, 6, y, 18, y + 12, fill=color, r=3)
+        line(d, [(24, y + 6), (50, y + 6)], t["line"], 3)
+    d.arc([px(46), px(44), px(92), px(90)], 200, 520 - 360 + 360 - 30,
+          fill=GREEN, width=px(7))
+    d.polygon([(px(42), px(54)), (px(58), px(52)), (px(48), px(68))],
+              fill=GREEN)
+    d.polygon([(px(p[0]), px(p[1])) for p in
+               [(72, 52), (63, 68), (70, 68), (65, 82), (80, 63), (73, 63),
+                (78, 52)]], fill=AMBER, outline=t["ink"])
+
+
+def icon_linked_levels(d, t):
+    # stacked levels (floors with level heads), tag, chain link
+    for k, y in enumerate((40, 60, 80)):
+        line(d, [(6, y), (54, y)], BLUE if k == 0 else t["ink"], 3)
+        d.polygon([(px(54), px(y - 6)), (px(62), px(y)), (px(54), px(y + 6)),
+                   (px(46), px(y))], fill=BLUE, outline=t["ink"])
+        box(d, 12, y - 12, 28, y - 2, fill=ORANGE if k == 1 else t["line"],
+            r=1)
+    # tag
+    d.polygon([(px(p[0]), px(p[1])) for p in
+               [(18, 6), (52, 6), (52, 28), (18, 28), (8, 17)]],
+              fill=AMBER, outline=t["ink"])
+    d.ellipse([px(15), px(15), px(19), px(19)], fill=t["ink"])
+    line(d, [(26, 13), (46, 13)], t["ink"], 2.5)
+    line(d, [(26, 21), (42, 21)], t["ink"], 2.5)
+    # chain link
+    for cx, cy in ((73, 42), (83, 62)):
+        d.rounded_rectangle([px(cx - 8), px(cy - 14), px(cx + 8),
+                             px(cy + 14)], radius=px(8), outline=GREEN,
+                            width=px(5))
+
+
 ICONS = {
     "Schematics": icon_schematics,
     "Cable Data": icon_cable_data,
@@ -228,12 +315,17 @@ ICONS = {
     "MDB Review Fixes": icon_review_fixes,
     "Batch Export": icon_batch_export,
     "Quick Print": icon_quick_print,
+    "Hide Matchlines": icon_hide_matchlines,
+    "Electrical Cleanup": icon_electrical_cleanup,
+    "Restore Load Classifications": icon_restore_load_class,
+    "Linked Views & Tags by Level": icon_linked_levels,
 }
 
 FOLDERS = [
     os.path.join(ROOT, "PanelTools.extension", "pyRevit.tab",
                  "Panel Schedules.panel"),
     os.path.join(ROOT, "standalone"),
+    os.path.join(ROOT, "icons"),            # icons for your own buttons
 ]
 
 
