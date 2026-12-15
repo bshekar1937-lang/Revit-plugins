@@ -325,7 +325,46 @@ def icon_load_data(d, t):
         box(d, 62, y, 86, y + 5, fill=ORANGE if k == 0 else t["line"], r=1)
 
 
+
+def icon_exporter(d, t):
+    # stacked sheets, blue export arrow out to a DWG / PDF / XLS file set
+    for k in (1, 0):
+        o = k * 7
+        box(d, 6 + o, 8 + o, 46 + o, 62 + o, fill=t["paper"],
+            outline=t["ink"], w=3, r=3)
+    for y in (30, 40, 50, 60):
+        line(d, [(20, y), (44, y)], t["line"], 2)
+    line(d, [(40, 46), (62, 46)], BLUE, 6)
+    d.polygon([(px(72), px(46)), (px(58), px(36)), (px(58), px(56))],
+              fill=BLUE)
+    for k, color in enumerate((RED, BLUE, GREEN)):
+        y = 14 + k * 26
+        box(d, 70, y, 92, y + 20, fill=color, outline=t["ink"], w=2, r=3)
+        d.polygon([(px(84), px(y)), (px(92), px(y + 8)), (px(84), px(y + 8))],
+                  fill=t["paper"])
+    line(d, [(10, 86), (52, 86)], t["ink"], 3)
+
+
+def icon_placement(d, t):
+    # room outline with a grid of fixtures and a placing cursor (+)
+    box(d, 6, 6, 74, 74, fill=t["paper"], outline=t["ink"], w=3, r=2)
+    for x in (24, 56):
+        for y in (24, 56):
+            d.ellipse([px(x - 7), px(y - 7), px(x + 7), px(y + 7)],
+                      fill=AMBER, outline=t["ink"], width=px(2))
+            line(d, [(x - 4, y - 4), (x + 4, y + 4)], t["ink"], 1.5)
+            line(d, [(x + 4, y - 4), (x - 4, y + 4)], t["ink"], 1.5)
+    for k in range(4):                       # dashed spacing line
+        x = 8 + k * 16
+        line(d, [(x, 40), (x + 8, 40)], t["line"], 2)
+    d.ellipse([px(56), px(56), px(94), px(94)], fill=GREEN)
+    line(d, [(75, 64), (75, 86)], (255, 255, 255), 6)
+    line(d, [(64, 75), (86, 75)], (255, 255, 255), 6)
+
+
 ICONS = {
+    "Exporter": icon_exporter,
+    "Placement": icon_placement,
     "Load Data": icon_load_data,
     "Schematics": icon_schematics,
     "Cable Data": icon_cable_data,
@@ -351,6 +390,7 @@ FOLDERS = [
                  "Panel Schedules.panel"),
     os.path.join(ROOT, "standalone"),
     os.path.join(ROOT, "icons"),            # icons for your own buttons
+    os.path.join(ROOT, "buttons"),          # complete buttons (+ pulldowns)
 ]
 
 
@@ -363,9 +403,10 @@ def render(func, theme):
 def main():
     for folder in FOLDERS:
         for name in sorted(os.listdir(folder)):
-            if not name.endswith(".pushbutton"):
+            base, ext = os.path.splitext(name)
+            if ext not in (".pushbutton", ".pulldown"):
                 continue
-            func = ICONS.get(name[:-len(".pushbutton")])
+            func = ICONS.get(base)
             if func is None:
                 continue
             for file_name, theme in THEMES.items():
