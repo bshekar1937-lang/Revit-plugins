@@ -94,7 +94,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v18 (cable / ECC / rating from the circuit when the schedule shows none)"
+VERSION = u"2026-12-15 v19 (TCL / MDL in real kVA, not kW; circuit line stops at the VFD / ELS boxes)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -574,6 +574,18 @@ def value_right(view, name, section, r, c):
         if not text or re.match(r"^[\s:=.\-\u2013]*$", text):
             continue
         if VALUE_RX.match(text):
+            if re.search(r"[a-zA-Z%]", text):
+                return text
+            # the unit in its own cell further right ('90.70 | kW')
+            for cu in range(cc + 1, section.LastColumnNumber + 1):
+                if is_child(section, r, cu):
+                    continue
+                unit = shown(view, name, r, cu)
+                if not unit or re.match(r"^[\s:=.\-\u2013]*$", unit):
+                    continue
+                if norm(unit) in UNIT_WORDS:
+                    return u"{} {}".format(text.strip(), unit.strip())
+                break
             return text
         if norm(text) in UNIT_WORDS or text.strip() == u"%":
             continue
@@ -601,6 +613,18 @@ def kilo(value, text, label):
     return value
 
 
+def load_unit(text, label):
+    """'kw' / 'kva' as the schedule says it ('90.7 kW', 'TCL (KW)',
+    '12340 VA'); None when it says neither"""
+    for t in (text, label):
+        low = (t or u"").lower()
+        if re.search(r"(\b|[0-9])k?va\b", low):
+            return u"kva"
+        if re.search(r"(\b|[0-9])k?w\b|\bwatts?\b", low):
+            return u"kw"
+    return None
+
+
 def factor(value, text=u""):
     """0.8 / 80 / '80 %' -> 0.8; None when not a usable demand factor"""
     if value is None:
@@ -611,8 +635,10 @@ def factor(value, text=u""):
 
 
 def schedule_totals(view, data):
-    """{'tcl' / 'mdl': (kVA, label), 'df': (factor, label)} as the schedule
-    shows them (Header, Summary, Footer)."""
+    """{'tcl' / 'mdl': (kilo value, label, 'kw' / 'kva' / None),
+    'df': (factor, label, None)} as the schedule shows them (Header,
+    Summary, Footer). The unit is what the label / value / unit cell says -
+    a total in kW is NOT a kVA (board_loads turns it into one)."""
     best = {}
     if data is None:
         return {}
@@ -633,13 +659,53 @@ def schedule_totals(view, data):
                 text = value_right(view, name, section, r, c)
                 value = load_num(text)
                 label = shown(view, name, r, c)
+                unit = None
                 if key == u"df":
                     value = factor(value, text)
                 elif value is not None:
+                    unit = load_unit(text, label)
                     value = kilo(value, text, label) if value > 0 else None
                 if value is not None:
-                    best[key] = (rank, value, label.rstrip(u" :=").strip())
-    return dict((k, (v[1], v[2])) for k, v in best.items())
+                    best[key] = (rank, value, label.rstrip(u" :=").strip(),
+                                 unit)
+    return dict((k, (v[1], v[2], v[3])) for k, v in best.items())
+
+
+def totals_in_kva(totals, sum_kva, sum_kw, notes):
+    """the schedule's TCL / MDL in kVA. A total in kW (the label, the value
+    or its unit cell says kW - or, with no unit, it is the sum of the ways'
+    kW and not their kVA) is turned into kVA with the board's own power
+    factor (its ways' kW / kVA from Revit). -> (totals, TCL in kW or None)"""
+    pf = sum_kw / sum_kva if sum_kva > 0 and 0 < sum_kw <= sum_kva * 1.0001 \
+        else None
+    out = dict(totals)
+    tcl_kw = None
+    for key in (u"tcl", u"mdl"):
+        if key not in totals:
+            continue
+        value, label, unit = totals[key]
+        if unit is None and key == u"tcl" and sum_kw > 0 and \
+                abs(value - sum_kw) <= 0.01 * sum_kw and \
+                abs(value - sum_kva) > 0.01 * max(sum_kva, 1e-9):
+            unit = u"kw"                    # it is the ways' kW
+        if unit != u"kw":
+            continue
+        if key == u"tcl":
+            tcl_kw = value
+        if pf:
+            out[key] = (value / pf, label, u"kva")
+            notes.append(u"{} in the schedule is {} kW - shown as {} kVA "
+                         u"(power factor {} from the ways' kW / kVA)".format(
+                             label, fmt(value), fmt(value / pf), fmt(pf, 3)))
+        elif key == u"tcl" and sum_kva > 0:
+            out[key] = (sum_kva, label, u"kva")
+            notes.append(u"{} in the schedule is in kW - TCL taken as the "
+                         u"ways' kVA ({} kVA)".format(label, fmt(sum_kva)))
+        else:
+            del out[key]                    # a kW can not stand for a kVA
+            notes.append(u"{} in the schedule is in kW and the ways have no "
+                         u"kVA - not used for the kVA total".format(label))
+    return out, tcl_kw
 
 
 def panel_number(panel, ends, avoid=(), numeric=True):
@@ -1249,7 +1315,12 @@ def read_board(panel, view, df_setting=None):
     board[u"criteria"] = criteria_text(board)
 
     # ---- the board itself ----------------------------------------------
-    totals = schedule_totals(view, data)
+    totals, tcl_kw = totals_in_kva(schedule_totals(view, data), sum_kva,
+                                   sum_kw, notes)
+    if sum_kva > 0 and abs(sum_kva - sum_kw) <= 0.001 * sum_kva:
+        notes.append(u"Revit gives the same kVA as kW for this board's "
+                     u"loads (power factor 1 on them) - set the loads' "
+                     u"power factor in Revit for kVA that differs from kW")
     tcl_kva = totals[u"tcl"][0] if u"tcl" in totals else sum_kva
     df, where = demand_factor(totals, panel, tcl_kva, df_setting, name)
     mdl_kva = tcl_kva * df
@@ -1268,8 +1339,8 @@ def read_board(panel, view, df_setting=None):
     board[u"df"] = df
     board[u"kva"] = tcl_kva
     board[u"mdl_kva"] = mdl_kva
-    board[u"kw"] = sum_kw
-    board[u"mdl_kw"] = sum_kw * df
+    board[u"kw"] = tcl_kw if tcl_kw else sum_kw
+    board[u"mdl_kw"] = board[u"kw"] * df
     for row in out_rows:
         row[u"mdl_kva"] = row[u"kva"] * df
 
@@ -2001,14 +2072,26 @@ def draw_board(dxf, board, oy=0.0):
                      value, text)
         show_name = True
         if kind == u"load":
-            dxf.line(x, by + brk[3], x, oy + lay[u"symbol_y"], circuit)
-            if row[u"mfm"] == u"YES":
-                dxf.insert(u"mfm", x, by + lay[u"mfm_y"], symbol, {})
+            # the line stops at the starter / ELS boxes (VFD, ELS1 ...) and
+            # goes on above them - never through the box and its text
+            gaps = []
             for key in (u"starter", u"els"):
                 if row.get(key) not in (None, u"", u"NO") and \
                         lay.get(key + u"_y") is not None:
-                    tag_box(dxf, x, by + lay[key + u"_y"], row[key],
-                            H[u"brk"], lay[u"box_h"], symbol)
+                    yc = by + lay[key + u"_y"]
+                    tag_box(dxf, x, yc, row[key], H[u"brk"], lay[u"box_h"],
+                            symbol)
+                    gaps.append((yc - lay[u"box_h"] / 2.0,
+                                 yc + lay[u"box_h"] / 2.0))
+            y_from = by + brk[3]
+            for g_low, g_high in sorted(gaps):
+                if g_low > y_from:
+                    dxf.line(x, y_from, x, g_low, circuit)
+                y_from = max(y_from, g_high)
+            if oy + lay[u"symbol_y"] > y_from:
+                dxf.line(x, y_from, x, oy + lay[u"symbol_y"], circuit)
+            if row[u"mfm"] == u"YES":
+                dxf.insert(u"mfm", x, by + lay[u"mfm_y"], symbol, {})
             tcl = load_text(row[u"kw"], row[u"kva"])
             cable = drawing_cable(sym, board, row, u"cable")
             ecc = drawing_cable(sym, board, row, u"ecc")

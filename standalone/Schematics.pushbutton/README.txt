@@ -186,5 +186,13 @@ TCL / MDL on the drawing (TCL : 9.30 kVA above each load, TCL = / MDL =
 in the board box): in kVA - the switch "TCL / MDL on the drawing in kVA
 (off: kW)" in the dialog gives kW instead. A load with no kVA value shows
 its kW (and the other way round). The Excel sheet is in kVA either way.
+A TCL / MDL that the schedule shows in kW (the label, the value or the unit
+cell next to it says kW) is not taken as kVA: it is turned into kVA with
+the board's power factor (its loads' kW / kVA from Revit) - the output
+window says so. When Revit gives the same kVA as kW (power factor 1 on the
+loads) the output window says that too: set the loads' power factor in
+Revit for a kVA that differs from kW.
+The circuit line stops at the starter / ELS boxes (VFD, ELS1 ...) and goes
+on above them - it no longer runs through the box and its text.
 Text conventions (60Hz, Cu/XLPE/LSZH, Cu/LSZH ECC, MCCB, Type 2) are
 settings at the top of script.py.
