@@ -1714,6 +1714,126 @@ def display_name(element):
     return get_comments(element) or get_name(element)
 
 
+# -----------------------------------------------------------------------------
+# Telling apart items with the same label
+# -----------------------------------------------------------------------------
+# Many isolators carry the same Comments (the area: "RETAIL AREA -C3
+# COURTYARD"). Where items under one board would show the same label, a
+# detail that differs between them is added, the first of these that tells
+# them all apart: the circuit Load Name, Mark, the equipment the isolator is
+# wired to, the room, and at last the element ID.
+LOAD_NAMES = {}                 # element id -> Load Name of its circuit
+
+
+def _room_text(element):
+    try:
+        room = element.Room
+    except Exception:
+        room = None
+    if room is None:
+        return u""
+    try:
+        number = _clean_text(room.Number)
+    except Exception:
+        number = u""
+    name = _clean_text(_parameter_text(
+        _builtin_parameter(room, BuiltInParameter.ROOM_NAME)))
+    return _clean_text(u"{} {}".format(number, name))
+
+
+def _wired_text(element):
+    if not is_isolator(element):
+        return u""
+    try:
+        wired = _wired_elements(element)
+    except Exception:
+        wired = []
+    for other in wired:
+        text = own_comments(other) or get_name(other)
+        if text:
+            return text
+    return u""
+
+
+def identity_details(element):
+    """[(what, text)] that may tell this element from others like it."""
+    key = element_id_value(element.Id)
+    return [
+        (u"load name", LOAD_NAMES.get(key, u"")),
+        (u"mark", _clean_text(_parameter_text(_builtin_parameter(
+            element, BuiltInParameter.ALL_MODEL_MARK)))),
+        (u"equipment", _wired_text(element)),
+        (u"room", _room_text(element)),
+        (u"ID", u"ID {}".format(key)),
+    ]
+
+
+def unique_labels(items):
+    """items: [(key, label, element)] -> {key: label}. Labels that repeat
+    get " - <detail>" so that every item can be recognised."""
+    result = dict((key, label) for key, label, _ in items)
+    groups = {}
+    for key, label, element in items:
+        groups.setdefault((label or u"").lower(), []).append((key, label,
+                                                              element))
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        details = [identity_details(element) for _, _, element in group]
+        chosen = None
+        for index in range(len(details[0])):
+            values = [row[index][1] for row in details]
+            if all(values) and len(set(value.lower() for value in values)) \
+                    == len(values) and not any(
+                        value.lower() == (group[0][1] or u"").lower()
+                        for value in values):
+                chosen = index
+                break
+        for (key, label, element), row in zip(group, details):
+            if chosen is not None:
+                extra = row[chosen][1]
+            else:
+                # nothing tells them all apart: the best detail it has,
+                # with its ID
+                extra = u" / ".join(text for what, text in row[:-1]
+                                    if text and text.lower()
+                                    != (label or u"").lower())
+                extra = u"{} / {}".format(extra, row[-1][1]) if extra \
+                    else row[-1][1]
+            result[key] = u"{} - {}".format(label, extra)
+    return result
+
+
+def disambiguate_routes(routes):
+    """Routes from one board to items with the same label get a detail."""
+    by_source = {}
+    for index, route in enumerate(routes):
+        by_source.setdefault(element_id_value(route["source"].Id),
+                             []).append(index)
+    for indexes in by_source.values():
+        labels = unique_labels([
+            (index, routes[index]["destination_name"],
+             routes[index]["destination"]) for index in indexes])
+        for index in indexes:
+            routes[index]["destination_name"] = labels[index]
+    return routes
+
+
+def disambiguate_tree(nodes):
+    """Isolators / loads under one board with the same label get a
+    detail."""
+    by_parent = {}
+    for node in nodes:
+        if node.parent is not None and node.kind in ("isolator", "load"):
+            by_parent.setdefault(id(node.parent), []).append(node)
+    for siblings in by_parent.values():
+        labels = unique_labels([(id(node), node.name, node.element)
+                                for node in siblings])
+        for node in siblings:
+            node._name = labels[id(node)]
+    return nodes
+
+
 def get_isolator_rating(element):
     parameter = _named_parameter(element, "JAC-EL-Rating")
     if parameter is None:
@@ -2742,6 +2862,7 @@ def collect_isolators():
 def collect_circuits():
     """panel id -> [(circuit number, member element)]."""
     _COMMENT_CACHE.clear()      # read the Comments afresh on every run
+    LOAD_NAMES.clear()
     by_panel = {}
     for system in (FilteredElementCollector(doc).OfClass(ElectricalSystem)
                    .WhereElementIsNotElementType()):
@@ -2760,9 +2881,15 @@ def collect_circuits():
             members = list(system.Elements)
         except Exception:
             members = []
+        try:
+            load_name = _clean_text(system.LoadName)
+        except Exception:
+            load_name = u""
         for member in members:
             if element_id_value(member.Id) == base_id:
                 continue
+            if load_name:
+                LOAD_NAMES.setdefault(element_id_value(member.Id), load_name)
             by_panel.setdefault(base_id, []).append((number, member))
     return substitute_dummy_loads(by_panel)
 
@@ -3196,6 +3323,7 @@ def measure_connections(network, values, bands, connections, busbar=False,
             reach = None
     finally:
         close_progress(progress)
+    disambiguate_routes(routes)
     routes.sort(key=lambda item: (item["source_name"].lower(),
                                   item["destination_name"].lower()))
     return {"routes": routes, "unreachable": unreachable, "bands": bands,
@@ -3462,6 +3590,7 @@ def measure_all(values, detail_lines, bands, connections, info=None):
                              if group in busbar_networks],
                             route["source"], route["destination"]),
                         route["note"]) if note)
+        disambiguate_routes(busbar_routes)
         result["routes"] = sorted(
             busbar_routes + result["routes"],
             key=lambda item: (item["source_name"].lower(),
@@ -6958,7 +7087,7 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
                     "is named MDB, and no board feeds others through Revit "
                     "circuits.", title=TITLE)
         return
-    nodes = build_tree(roots, by_panel, isolators_by_id)
+    nodes = disambiguate_tree(build_tree(roots, by_panel, isolators_by_id))
     log_step(u"tree: {} board(s) / isolator(s) / load(s) under {} main "
              u"board(s)".format(len(nodes), len(roots)))
     for node in nodes:
