@@ -192,6 +192,10 @@ the board's power factor (its loads' kW / kVA from Revit) - the output
 window says so. When Revit gives the same kVA as kW (power factor 1 on the
 loads) the output window says that too: set the loads' power factor in
 Revit for a kVA that differs from kW.
+TCL / MDL of the board come from the panel schedule in kVA: a value right
+of its label (TCL : 36.60 kVA) or under its heading (TCL(KVA) / MDL (KVA) /
+TOTAL (kVA) with the number in the row below). A kVA value is used before
+a kW one; a TOTAL under a DEMAND / MDL group heading is the MDL.
 The circuit line stops at the starter / ELS boxes (VFD, ELS1 ...) and goes
 on above them - it no longer runs through the box and its text.
 Text conventions (60Hz, Cu/XLPE/LSZH, Cu/LSZH ECC, MCCB, Type 2) are

@@ -86,7 +86,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v19 (TCL / MDL in real kVA, not kW; circuit line stops at the VFD / ELS boxes)"
+VERSION = u"2026-12-15 v20 (TCL / MDL kVA read from the schedule - also values under the headings: TOTAL (kVA), TCL(KVA), MDL (KVA))"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -530,7 +530,11 @@ TOTAL_LABELS = (
     (u"mdl", (u"totalestimateddemand",), (u"current",)),
     (u"mdl", (u"mdl",), (u"current", u"shallinclude")),
     (u"tcl", (u"totalconn",), (u"current",)),           # Total Conn. Load
-    (u"tcl", (u"tcl",), (u"current", u"shallinclude")))
+    (u"tcl", (u"tcl",), (u"current", u"shallinclude")),
+    # 'TOTAL (kVA)' / 'TOTAL (kW)' headings with the value below them -
+    # TCL, or MDL when the group heading above says DEMAND / MDL
+    (u"tcl", (u"totalkva",), (u"current", u"phase", u"ph")),
+    (u"tcl", (u"totalkw",), (u"current", u"phase", u"ph")))
 UNIT_WORDS = (u"kva", u"kw", u"va", u"w", u"a", u"kvar", u"pf")
 VALUE_RX = re.compile(r"^\s*-?[0-9]+(?:[.,][0-9]+)*\s*(?:%|k?va|k?w|kvar|a|"
                       r"amps?|watts?)?\s*$", re.I)
@@ -585,6 +589,31 @@ def value_right(view, name, section, r, c):
     return None
 
 
+def value_below(view, name, section, r, c):
+    """number shown under a heading cell ('TOTAL (kVA)' over '36.60');
+    None when the next thing below is another text"""
+    top, left, bottom, right = merged_area(section, r, c)
+    for rr in range(bottom + 1, min(bottom + 4, section.LastRowNumber + 1)):
+        for cc in range(left, right + 1):
+            if is_child(section, rr, cc):
+                continue
+            text = shown(view, name, rr, cc)
+            if not text or re.match(r"^[\s:=.\-\u2013]*$", text):
+                continue
+            return text if VALUE_RX.match(text) else None
+    return None
+
+
+def group_heading(view, name, section, r, c):
+    """the headings above a cell (a group heading like CONNECTED LOAD /
+    MAXIMUM DEMAND LOAD over 'TOTAL (kVA)'), normalised"""
+    out = []
+    for rr in range(r - 1, max(-1, r - 4, section.FirstRowNumber - 1), -1):
+        top, left, _, _ = merged_area(section, rr, c)
+        out.append(norm(shown(view, name, top, left)))
+    return u"|".join(out)
+
+
 def load_num(text):
     """num() for loads: '395,060 VA' -> 395060 (thousands commas)"""
     text = u"{}".format(text or u"")
@@ -631,7 +660,7 @@ def schedule_totals(view, data):
     'df': (factor, label, None)} as the schedule shows them (Header,
     Summary, Footer). The unit is what the label / value / unit cell says -
     a total in kW is NOT a kVA (board_loads turns it into one)."""
-    best = {}
+    found = {}
     if data is None:
         return {}
     for name in (u"Header", u"Summary", u"Footer"):
@@ -645,22 +674,42 @@ def schedule_totals(view, data):
             for c in cols(section):
                 if is_child(section, r, c):
                     continue
-                key, rank = total_key(shown(view, name, r, c))
-                if key is None or (key in best and best[key][0] <= rank):
-                    continue
-                text = value_right(view, name, section, r, c)
-                value = load_num(text)
                 label = shown(view, name, r, c)
+                key, rank = total_key(label)
+                if key is None:
+                    continue
+                if norm(label).startswith(u"total") and key == u"tcl":
+                    above = group_heading(view, name, section, r, c)
+                    if u"demand" in above or u"mdl" in above:
+                        key = u"mdl"
+                    elif u"diversi" in above:
+                        continue
+                text = value_right(view, name, section, r, c)
+                if text is None:
+                    text = value_below(view, name, section, r, c)
+                value = load_num(text)
                 unit = None
                 if key == u"df":
                     value = factor(value, text)
                 elif value is not None:
                     unit = load_unit(text, label)
                     value = kilo(value, text, label) if value > 0 else None
-                if value is not None:
-                    best[key] = (rank, value, label.rstrip(u" :=").strip(),
-                                 unit)
-    return dict((k, (v[1], v[2], v[3])) for k, v in best.items())
+                if value is None:
+                    continue
+                # kVA first (as the schedule shows it), then no unit, then
+                # kW; among those the better label
+                order = ({u"kva": 0, None: 1, u"kw": 2}[unit], rank)
+                found.setdefault(key, []).append(
+                    (order, value, label.rstrip(u" :=").strip(), unit))
+    out = {}
+    for key, items in found.items():
+        items.sort(key=lambda item: item[0])
+        out[key] = items[0][1:]
+        if key in (u"tcl", u"mdl"):
+            kw = [i for i in items if i[3] == u"kw"]
+            if kw and items[0][3] == u"kva":
+                out[key + u"_kw"] = kw[0][1:]  # the same total in kW
+    return out
 
 
 def totals_in_kva(totals, sum_kva, sum_kw, notes):
@@ -671,7 +720,7 @@ def totals_in_kva(totals, sum_kva, sum_kw, notes):
     pf = sum_kw / sum_kva if sum_kva > 0 and 0 < sum_kw <= sum_kva * 1.0001 \
         else None
     out = dict(totals)
-    tcl_kw = None
+    tcl_kw = totals[u"tcl_kw"][0] if u"tcl_kw" in totals else None
     for key in (u"tcl", u"mdl"):
         if key not in totals:
             continue
@@ -1332,7 +1381,8 @@ def read_board(panel, view, df_setting=None):
     board[u"kva"] = tcl_kva
     board[u"mdl_kva"] = mdl_kva
     board[u"kw"] = tcl_kw if tcl_kw else sum_kw
-    board[u"mdl_kw"] = board[u"kw"] * df
+    board[u"mdl_kw"] = totals[u"mdl_kw"][0] if u"mdl_kw" in totals \
+        else board[u"kw"] * df
     for row in out_rows:
         row[u"mdl_kva"] = row[u"kva"] * df
 
