@@ -830,7 +830,7 @@ def _corner(radius):
     return CornerRadius(radius)
 # ---- end of jrform.py ------------------------------------------------------
 
-VERSION = u"2026-12-16 v30 (TCL / DF / MDL rows at the bottom of the schedule body read - before Revit's own Total Demand Factor / Est. Demand; NOTE row no longer in the column headings; JR Tools window)"
+VERSION = u"2026-12-16 v31 (isolator rating next to the isolator - 40A; TCL / DF / MDL rows under the circuits read; JR Tools window)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -2461,6 +2461,10 @@ def read_board(panel, view, df_setting=None):
         row[u"fed"] = u"DB" if row[u"db"] else (
             kind.upper() if kind != u"load" else u"")
         row[u"breaker"] = BREAKER_TYPE
+        # the isolator at the load: its own rating (a circuit parameter
+        # like Isolator Rating), else the way's breaker rating
+        row[u"isolator"] = amps_in(find_param(
+            circuit, [u"isolator", u"rating"])) if kind == u"load" else None
         row[u"remarks"] = (cells.get(u"remarks") or u"").strip() or \
             find_param(circuit, [u"remark"])
         out_rows.append(row)
@@ -3273,6 +3277,15 @@ def draw_board(dxf, board, oy=0.0):
                                   else None,
                                   u"tcl": tcl, u"cable": cable, u"ecc": ecc,
                                   u"rating": rating, u"poles": row[u"pole"]})
+            # isolator rating right of the isolator (40A), unless your
+            # isolator block shows it itself
+            if not row[u"db"] and u"rating" not in used:
+                iso_amps = amps(row.get(u"isolator") or row[u"rating"])
+                if iso_amps:
+                    box = sym.box(u"isolator")
+                    dxf.text(x + box[2] + 1.0, oy + lay[u"symbol_y"] +
+                             (box[1] + box[3]) / 2.0 - H[u"brk"] / 2.0,
+                             H[u"brk"], iso_amps, text)
             # cable (left of the line) and ECC (right): in the middle of the
             # line between the dashed outline and the load symbol
             low = oy + lay[u"dash_y"]

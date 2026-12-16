@@ -224,6 +224,10 @@ under the circuits at the bottom of the schedule body. Your own rows come
 before Revit's Summary values (Total Demand Factor, Total Est. Demand). A
 NOTE row under the circuits (TCL SHALL INCLUDE ...) is not read as a column
 heading.
+The isolator at each load shows its rating to the right of the symbol
+(40A): the circuit's Isolator Rating parameter when it has one, else the
+way's breaker rating. Not drawn when your isolator block has a RATING
+attribute (it is filled instead) or for DB loads.
 Cable columns of the schedule are found by the parameter they show
 (JAC_EL_LS_NoOfRuns, JAC_EL_LS_PhaseCableSize, JAC_EL_LS_ECCCableSize,
 JAC_EL_LS_NoOfCores ...), whatever the heading says - also headings like
