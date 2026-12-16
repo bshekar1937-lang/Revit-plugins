@@ -188,6 +188,9 @@ middle between the busbar and the dashed outline, all at one height.
 The incomer (MFM, MCCB, lamps, FED FROM) and the SPD sit in the middle of
 the busbar, between the two middle ways (on small boards to the right of
 the board box and the busbar text).
+The incomer shows type, rating and poles only (MCCB / 20A / TP) - no kA
+(a KA attribute of your incomer block is left empty). The busbar text is
+"125A, 400V, TPN 36kA For 1 Sec" - no frequency.
 
 Nothing in the Revit model is changed.
 
@@ -250,5 +253,5 @@ The board box leaves room around its text (also for bigger / Arial fonts);
 FED FROM sits below the incoming line's end, clear of the dashed outline.
 The circuit line stops at the starter / ELS boxes (VFD, ELS1 ...) and goes
 on above them - it no longer runs through the box and its text.
-Text conventions (60Hz, Cu/XLPE/LSZH, Cu/LSZH ECC, MCCB, Type 2) are
+Text conventions (Cu/XLPE/LSZH, Cu/LSZH ECC, MCCB, Type 2) are
 settings at the top of script.py.

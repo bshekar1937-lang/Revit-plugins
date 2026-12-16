@@ -837,7 +837,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-16 v31 (isolator rating next to the isolator - 40A; TCL / DF / MDL rows under the circuits read; JR Tools window)"
+VERSION = u"2026-12-16 v32 (no kA at the incomer, no 60Hz in the busbar text; isolator rating next to the isolator; TCL / DF / MDL from the schedule; JR Tools window)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -2572,9 +2572,9 @@ def read_board(panel, view, df_setting=None):
     voltage = panel_voltage(panel, texts, supply)
     phase_system = u"TPN" if board[u"pole"] in (u"4P", u"") else (
         u"TP" if board[u"pole"] == u"3P" else u"SPN")
-    board[u"busbar"] = u"{}A, {}V, {}, {} {}kA {}".format(
+    board[u"busbar"] = u"{}A, {}V, {} {}kA {}".format(
         fmt(bus) if bus is not None else u"?",
-        fmt(voltage) if voltage else u"?", FREQUENCY, phase_system,
+        fmt(voltage) if voltage else u"?", phase_system,
         fmt(fault) if fault is not None else u"?", FAULT_TIME)
     if bus is None or not voltage or fault is None:
         notes.append(u"busbar detail incomplete (busbar rating / voltage / "
@@ -3367,13 +3367,12 @@ def draw_board(dxf, board, oy=0.0):
     middle = last_x / 2.0 + (way / 2.0 if count % 2 else 0.0)
     xi = max(-17.0 + box_w + 14.0, -12.0 + bus_text + 6.0, middle)
     values = ((u"type", board[u"breaker"]), (u"rating", amps(board[u"rating"])),
-              (u"poles", incomer_poles(board)),
-              (u"ka", kilo_amps(board[u"fault"])))
+              (u"poles", incomer_poles(board)))   # no kA at the incomer
     if sym.mapped(u"incomer"):                   # one block: MFM+MCCB+lamps
         group = sym.box(u"incomer")
         top_y = oy - 3.0
         dxf.line(xi, oy, xi, top_y, circuit)
-        used = dxf.insert(u"incomer", xi, top_y, symbol, dict(values))
+        used = dxf.insert(u"incomer", xi, top_y, symbol, dict(values, ka=u""))
         texts = [v for f, v in values if f not in used and v]
         y = top_y + (group[1] + group[3]) / 2.0 + 1.7 * len(texts) - 2.4
         for k, value in enumerate(texts):
@@ -3387,7 +3386,7 @@ def draw_board(dxf, board, oy=0.0):
         brk_y = min(oy - 26.4, mfm_y + mfm[1] - 2.0 - brk[3])
         dxf.line(xi, oy, xi, brk_y + brk[3], circuit)
         dxf.insert(u"mfm", xi, mfm_y, symbol, {})
-        used = dxf.insert(u"breaker", xi, brk_y, symbol, dict(values))
+        used = dxf.insert(u"breaker", xi, brk_y, symbol, dict(values, ka=u""))
         texts = [v for f, v in values if f not in used and v]
         y = free_text_y(sym, u"breaker", brk_y, brk_y + brk[3] - 2.4, used)
         for k, value in enumerate(texts):
