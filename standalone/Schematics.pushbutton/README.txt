@@ -225,9 +225,11 @@ as the runs). An AWG Wire Size is turned into the metric size used for it
 (#14 2.5, #12 4, #10 6, #8 10, #6 16, #4 25, #2 35, 1/0 70, 4/0 120 ...).
 The output window lists which ways took which ('(AWG -> mm2)').
 The board box (name, TCL, MDL, LOC) sits at the bottom left of the dashed
-outline. With your incomer group block the outline crosses the group where
-it does in your drawing, so the group's end (the cable break ~) is below the
-dashed line; when the board box has no room there it goes right of the SPD.
+outline. With your incomer group block the dashed outline crosses the group
+just above its cable break ~ (under the R Y B lamps), so the ~ is outside
+the board, then FED FROM below it (no extra tick). A group without a ~ at
+its end: the outline crosses it where it does in your drawing. When the
+board box has no room on the left it goes right of the SPD.
 The board box leaves room around its text (also for bigger / Arial fonts);
 FED FROM sits below the incoming line's end, clear of the dashed outline.
 The circuit line stops at the starter / ELS boxes (VFD, ELS1 ...) and goes

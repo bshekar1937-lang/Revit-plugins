@@ -88,7 +88,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-16 v25 (JR Tools window: boards, output, drawing, my CAD blocks and a live preview in one screen; board box at the bottom of the outline; incomer group end ~ below the dashed line; AWG Wire Size -> mm2)"
+VERSION = u"2026-12-16 v26 (JR Tools window; the dashed outline crosses your incomer group just above its cable break ~, so the ~ is outside the board; board box at the bottom; AWG Wire Size -> mm2)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -2505,13 +2505,16 @@ def draw_board(dxf, board, oy=0.0):
     fit_left = box_room - box_gap      # lowest outline with the box at left
     box_x = -17.0
     low = min(fit_left, lamps_low - 6.6, spd_low - 8.2)
-    group_cut = sym.mapped(u"incomer") and \
-        learned_offset(sym, u"incomer_low") is not None
+    # your incomer group: the outline crosses it just above its end (the
+    # cable break ~), else where it does in your drawing
+    cut = None
+    if sym.mapped(u"incomer"):
+        cut = sym.end_cut(u"incomer") if hasattr(sym, u"end_cut") else None
+        if cut is None:
+            cut = learned_offset(sym, u"incomer_low")
+    group_cut = cut is not None
     if group_cut:
-        # the outline crosses your incomer group where it does in your
-        # drawing - the end of the group (cable break ~) stays below it
-        low = min(lamps_low + learned_offset(sym, u"incomer_low"),
-                  spd_low - 3.0)
+        low = min(lamps_low + cut, spd_low - 3.0)
         if low > fit_left:
             # no room for the board box under the busbar text: right of
             # the SPD, else the outline goes lower
@@ -2556,7 +2559,7 @@ def draw_board(dxf, board, oy=0.0):
                      align=u"center")
     # incoming feed: your group's own end when it crosses the outline,
     # else a line through the outline with a tick
-    if group_cut and lamps_low < low - 4.0:
+    if group_cut and lamps_low < low - 0.5:
         feed_y = lamps_low                       # your group's end, clear
     else:                                        # of the outline
         start = lamps_low if group_cut else brk_y
@@ -4550,6 +4553,45 @@ class Symbols(object):
         """top of the symbol with its attributes (schematic units)"""
         span = self.attr_span(role)
         return max(self.box(role)[3], span[1] if span else -1e9)
+
+    def end_cut(self, role):
+        """where the board outline crosses your incomer group so that the
+        group's end - the cable break ~ under the lamps - is below the
+        dashed line: the height above the group's bottom (schematic
+        units), or None when the group has no such end piece"""
+        if role not in self.blocks:
+            return None
+        prims, _, box = self.parts[role]
+        height = box[3] - box[1]
+        if height <= 0:
+            return None
+        pieces = []                      # boxes of the lines, not the
+        for p in prims:                  # straight feeder line itself
+            if p[0] != u"p" or not p[1]:
+                continue
+            xs = [x for x, _ in p[1]]
+            ys = [y for _, y in p[1]]
+            w, h = max(xs) - min(xs), max(ys) - min(ys)
+            if w <= height * 0.01:
+                continue
+            pieces.append((min(xs), min(ys), max(xs), max(ys)))
+        if len(pieces) < 2:
+            return None
+        low_top = min(b[3] for b in pieces)
+        end = [b for b in pieces if b[3] <= low_top + height * 0.01]
+        top = max(b[3] for b in end)
+        bottom = min(b[1] for b in end)
+        above = [b[1] for b in pieces if b[1] > top + height * 0.005]
+        if not above:
+            return None
+        gap = min(above) - top
+        width = max(b[2] for b in end) - min(b[0] for b in end)
+        # a small piece at the very bottom, well apart from the rest
+        if bottom - box[1] > height * 0.08 or top - bottom > height * 0.15 \
+                or width > height * 0.5 or gap < max(top - bottom, 1e-9):
+            return None
+        cut = top + max(gap * 0.3, (top - bottom) * 0.6)
+        return (cut - box[1]) * self.k[role] / self.scale
 
     def box(self, role):
         """extents around the anchor, in schematic units"""
