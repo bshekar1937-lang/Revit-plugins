@@ -776,11 +776,19 @@ class RouteNetwork(object):
             options = self._tray_options(point, band,
                                          self.branch_from_vertical)
         attach = "tray"
+        limit = feet(branch_max_mm)
+        if options and min(option[1] for option in options) > limit:
+            # The trays on this level are all far away. Never draw a long
+            # straight line to them: look for a closer way in first.
+            options = self._near_options(point, band, limit, options)
         if not options:
             # No tray on this level: the trays transfer on another level
             # (usually the one below). Follow that tray to the point nearest
             # the equipment, run under the slab to it, then rise / drop.
             options = self._transfer_options(point, band)
+            attach = "transfer"
+        if options and options[0] == "transfer":
+            options = options[1]
             attach = "transfer"
         transfer = bool(options) and attach == "transfer"
         if not options:
@@ -789,7 +797,7 @@ class RouteNetwork(object):
         if not options:
             return node, ("detail" if found_detail else None)
         nearest = min(option[1] for option in options)
-        if nearest > feet(branch_max_mm):
+        if nearest > limit:
             attach = "estimate"
         if found_detail:
             attach = "backup"
@@ -835,6 +843,45 @@ class RouteNetwork(object):
             if options:
                 return options
         return []
+
+    def _near_options(self, point, band, limit, far_options):
+        """The trays on the equipment's own level are all further than the
+        branch limit. In order:
+        1. a riser tray passing the equipment on its level, within the limit;
+        2. a tray on another level (above / below) within the limit in plan:
+           the cable follows it and rises / drops to the equipment;
+        3. otherwise the nearest tray of any level (plan + height), so the
+           straight estimate is as short as it can be (flagged CHECK).
+        Returns options, or ("transfer", options) for 2."""
+        reach = limit + feet(BRANCH_SLACK_MM)
+        risers = [option for option in self._tray_options(point, band, True)
+                  if option[1] <= limit]
+        if risers:
+            return risers
+        other = []
+        for tray_index in self.segments_near(point, reach, "tray"):
+            tray = self.segments[tray_index]
+            if self.is_vertical(tray):
+                continue
+            t = self.plan_parameter(tray, point, point[2])
+            tray_point = lerp(tray["a"], tray["b"], t)
+            if band is not None and in_band(tray_point[2], band):
+                continue
+            plan = branch_length(tray, tray_point, point)[0]
+            if plan > limit:
+                continue
+            other.append((plan + abs(tray_point[2] - point[2]), plan,
+                          tray_index, t, tray_point))
+        if other:
+            other.sort(key=lambda item: item[0])
+            return ("transfer", other)
+        anywhere = self._tray_options(point, None, True)
+        best_far = min(option[0] for option in far_options)
+        closer = [option for option in anywhere if option[0] < best_far]
+        if closer:
+            closer.sort(key=lambda item: item[0])
+            return closer
+        return far_options
 
     def _transfer_options(self, point, band):
         """Trays on other levels near the equipment, any level, scored by
