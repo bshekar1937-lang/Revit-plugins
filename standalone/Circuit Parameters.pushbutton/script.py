@@ -5209,11 +5209,7 @@ def cable_import(tables, overwrite, add_params, to_equipment=False):
     add_params: missing parameters made like JAC_EL_LS_CableType and the
     ticked categories (PARAMS_TARGETS) added to existing ones.
     -> (results, notes)"""
-    names = []
-    for table in tables:
-        for _, _, name in table[u"columns"]:
-            if name not in names:
-                names.append(name)
+    names = cable_param_names(tables)
     notes, results = [], []
     transaction = DB.Transaction(doc, u"Cable data from Excel")
     transaction.Start()
@@ -5314,7 +5310,7 @@ def cable_import(tables, overwrite, add_params, to_equipment=False):
     return results, notes
 
 
-CABLE_VERSION = u"Cable Data v2.1 - 2026-12-16"
+CABLE_VERSION = u"Cable Data v2.2 - 2026-12-16"
 CABLE_DEFAULTS = (("overwrite", "cable_overwrite", True),
                   ("add_params", "cable_add", True),
                   ("make_cells", "cable_cells", False),
@@ -5349,12 +5345,54 @@ def cable_targets(options):
 
 
 def cable_param_names(tables):
+    """JAC_EL_LS_ parameters of the Excel columns - all cable columns when
+    no Excel is loaded (parameters only)."""
+    if not tables:
+        return [name for _, name in CABLE_COLUMNS]
     names = []
     for table in tables:
         for _, _, name in table[u"columns"]:
             if name not in names:
                 names.append(name)
     return names
+
+
+def cable_load(path):
+    """Read the workbook -> (feeder tables, 'Cable' sheet first; error
+    text or None)"""
+    if path.lower().endswith(u".xls"):
+        return [], u"Old .xls file - open it in Excel and save as .xlsx " \
+            u"first."
+    try:
+        sheets = read_workbook(path)
+    except Exception as error:
+        return [], u"Could not read the file (close it in Excel and try " \
+            u"again): {}".format(error)
+    tables = []
+    for sheet, cells in sheets.items():
+        table = cable_table(cells)
+        if table and table[u"columns"] and table[u"rows"]:
+            table[u"sheet"] = sheet
+            tables.append(table)
+    if not tables:
+        return [], u"No sheet has a CIRCUIT/FEEDER NO. column with cable " \
+            u"columns (PHASE CABLE SIZE, ECC CABLE SIZE, CABLE TYPE, NO OF " \
+            u"RUNS, NO OF CORES, BREAKER RATING) below it. Sheets: {}" \
+            .format(u", ".join(sorted(sheets)))
+    return sorted(tables, key=lambda t: (norm(t[u"sheet"]) != u"cable",
+                                         t[u"sheet"].lower())), None
+
+
+def cable_pick_file(last):
+    import os
+    try:
+        return forms.pick_file(
+            files_filter=u"Excel workbook (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|"
+                         u"CSV (*.csv)|*.csv",
+            init_dir=os.path.dirname(last) if last else u"",
+            title=u"Excel with the CIRCUIT/FEEDER NO. table")
+    except Exception:
+        return forms.pick_file(file_ext="xlsx")
 
 
 def cable_param_rows(tables, options, cell_names_now):
@@ -5547,9 +5585,22 @@ CABLE_XAML = u"""
             <StackPanel>
               <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
                 <Border Style="{StaticResource Num}"><TextBlock Text="1" Style="{StaticResource NumText}"/></Border>
-                <TextBlock Text="Excel sheets" Style="{StaticResource HeadText}"/>
+                <TextBlock Text="Excel cable schedule" Style="{StaticResource HeadText}"/>
               </StackPanel></Border>
               <StackPanel Margin="12,8">
+                <DockPanel Margin="0,0,0,6">
+                  <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button Content="Browse..." Click="browse_click"
+                            Margin="6,0,0,0"/>
+                    <Button x:Name="reload_button" Content="Reload"
+                            Click="reload_click" Margin="6,0,0,0"
+                            ToolTip="Read the file again (after editing it in Excel)"/>
+                  </StackPanel>
+                  <TextBlock x:Name="path_text" VerticalAlignment="Center"
+                             TextTrimming="CharacterEllipsis"
+                             Foreground="#1F3864" FontWeight="SemiBold"
+                             Text="No Excel loaded yet"/>
+                </DockPanel>
                 <StackPanel x:Name="sheets_panel"/>
                 <TextBlock Style="{StaticResource Note}" Margin="0,6,0,0"
                            Text="Each feeder (CIRCUIT/FEEDER NO.) is matched to the Revit circuits with that Load Name - case, spaces and dashes ignored."/>
@@ -5665,22 +5716,45 @@ CABLE_XAML = u"""
 
 
 class CableDataWindow(forms.WPFWindow):
-    def __init__(self, path, tables, circuits, options, cell_info):
-        import os
+    """Opens with the options first; the Excel is chosen with Browse."""
+    def __init__(self, last_path, circuits, options, cell_info):
         self._ready = False
         forms.WPFWindow.__init__(self, CABLE_XAML, literal_string=True)
-        from System.Windows.Controls import CheckBox
         self.version_text.Text = CABLE_VERSION
-        self.file_text.Text = os.path.basename(path)
-        self.tables = tables
+        self.path = None
+        self.last_path = last_path
         self.circuits = circuits
         self.cell_info = cell_info          # (info, where) of the templates
         self.result = None
         self.sheet_boxes = []
+        self.reload_button.IsEnabled = False
+        for key, _, _ in CABLE_DEFAULTS:
+            getattr(self, u"opt_" + key).IsChecked = bool(options[key])
+        if last_path:
+            self.path_text.Text = u"No Excel loaded yet  (last: {})".format(
+                last_path)
+            self.path_text.ToolTip = last_path
+        self._ready = True
+        self.refresh()
+
+    def load(self, path):
+        import os
+        from System.Windows.Controls import CheckBox
+        tables, error = cable_load(path)
+        if error:
+            forms.alert(error, title=CABLE_TITLE)
+            return
+        self.path = path
+        self.path_text.Text = os.path.basename(path)
+        self.path_text.ToolTip = path
+        self.file_text.Text = os.path.basename(path)
+        self.reload_button.IsEnabled = True
+        self.sheets_panel.Children.Clear()
+        self.sheet_boxes = []
         has_cable = norm(tables[0][u"sheet"]) == u"cable"
         for index, table in enumerate(tables):
             found = sum(1 for _, feeder, _ in table[u"rows"]
-                        if load_key(feeder) in circuits)
+                        if load_key(feeder) in self.circuits)
             box = CheckBox()
             box.Content = u"{}  -  {} feeders, {} found, {} columns".format(
                 table[u"sheet"], len(table[u"rows"]), found,
@@ -5693,10 +5767,16 @@ class CableDataWindow(forms.WPFWindow):
             box.Click += self.option_changed
             self.sheets_panel.Children.Add(box)
             self.sheet_boxes.append((box, table))
-        for key, _, _ in CABLE_DEFAULTS:
-            getattr(self, u"opt_" + key).IsChecked = bool(options[key])
-        self._ready = True
         self.refresh()
+
+    def browse_click(self, sender, args):
+        path = cable_pick_file(self.path or self.last_path)
+        if path:
+            self.load(path)
+
+    def reload_click(self, sender, args):
+        if self.path:
+            self.load(self.path)
 
     def options(self):
         return dict((key, bool(getattr(self, u"opt_" + key).IsChecked))
@@ -5734,7 +5814,7 @@ class CableDataWindow(forms.WPFWindow):
         writes = sum(1 for r in rows if r[6] != CABLE_MISSING)
         counts = dict((a, sum(1 for r in rows if r[6] == a))
                       for a in (CABLE_WRITE, CABLE_TWICE, CABLE_MISSING))
-        prows = cable_param_rows(tables, options, cells) if tables else []
+        prows = cable_param_rows(tables, options, cells)
         made = sum(1 for p in prows if p[2].startswith(CABLE_P_NEW))
         added = sum(1 for p in prows if p[2].startswith(CABLE_P_ADD))
         parts = [u"{} feeders".format(len(rows)),
@@ -5749,7 +5829,14 @@ class CableDataWindow(forms.WPFWindow):
             made, added, u" ({})".format(on_text) if on_text else u""))
         self.summary_text.Text = u"  |  ".join(parts)
         problem = None
-        if not tables:
+        if self.path is None:
+            parts[:2] = [u"No Excel yet - Browse... to load the cable "
+                         u"schedule (or Apply for the parameters only)"]
+            self.summary_text.Text = u"  |  ".join(parts)
+            if not (options["add_params"] or options["make_cells"]):
+                problem = u"Browse... for the Excel cable schedule, or " \
+                    u"tick parameters to make."
+        elif not tables:
             problem = u"Tick at least one sheet."
         elif (options["add_params"] or options["make_cells"]) and \
                 not on_text:
@@ -5759,7 +5846,8 @@ class CableDataWindow(forms.WPFWindow):
             u"Nothing is changed until you click Apply. Empty Excel cells "
             u"never clear a value. One undo step (Ctrl+Z).")
         self.apply_button.Content = u"Apply ({} feeder{})".format(
-            writes, u"" if writes == 1 else u"s")
+            writes, u"" if writes == 1 else u"s") if self.path else \
+            u"Apply (parameters only)"
         self.apply_button.IsEnabled = problem is None and \
             (writes > 0 or made > 0 or added > 0)
         self.feeders_tab.Header = u"Feeders ({})".format(len(rows))
@@ -5806,7 +5894,7 @@ class CableDataWindow(forms.WPFWindow):
             self.refresh()
 
     def apply_click(self, sender, args):
-        self.result = (self.chosen_tables(), self.options())
+        self.result = (self.path, self.chosen_tables(), self.options())
         self.Close()
 
     def close_click(self, sender, args):
@@ -5892,49 +5980,14 @@ def cable_fallback(order, options, circuits=None, cell_info=None):
 
 
 def run_cable_import():
-    """Cable Data button: Excel feeder table -> circuit parameters (and
-    the JAC / JCB shared parameters on Electrical Circuits / Equipment)."""
+    """Cable Data button: the window opens with the options first, the
+    Excel feeder table is loaded with Browse; values -> circuit parameters
+    (and the JAC / JCB shared parameters on Electrical Circuits /
+    Equipment)."""
     import os
     bind()
     config = script.get_config()
     last = config.get_option("cable_excel", u"")
-    try:
-        path = forms.pick_file(
-            files_filter=u"Excel workbook (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|"
-                         u"CSV (*.csv)|*.csv",
-            init_dir=os.path.dirname(last) if last else u"",
-            title=u"Excel with the CIRCUIT/FEEDER NO. table")
-    except Exception:
-        path = forms.pick_file(file_ext="xlsx")
-    if not path:
-        return
-    if path.lower().endswith(u".xls"):
-        forms.alert(u"Old .xls file - open it in Excel and save as .xlsx "
-                    u"first.", title=CABLE_TITLE)
-        return
-    try:
-        sheets = read_workbook(path)
-    except Exception as error:
-        forms.alert(u"Could not read the file (close it in Excel and try "
-                    u"again):\n\n{}".format(error), title=CABLE_TITLE)
-        return
-    config.cable_excel = path
-    script.save_config()
-    tables = []
-    for sheet, cells in sheets.items():
-        table = cable_table(cells)
-        if table and table[u"columns"] and table[u"rows"]:
-            table[u"sheet"] = sheet
-            tables.append(table)
-    if not tables:
-        forms.alert(u"No sheet has a CIRCUIT/FEEDER NO. column with cable "
-                    u"columns (PHASE CABLE SIZE, ECC CABLE SIZE, CABLE TYPE, "
-                    u"NO OF RUNS, NO OF CORES, BREAKER RATING) below it."
-                    u"\n\nSheets: {}".format(u", ".join(sorted(sheets))),
-                    title=CABLE_TITLE)
-        return
-    order = sorted(tables, key=lambda t: (norm(t[u"sheet"]) != u"cable",
-                                          t[u"sheet"].lower()))
     options = dict((key, bool(config.get_option(option, default)))
                    for key, option, default in CABLE_DEFAULTS)
     circuits = circuits_by_load_name()
@@ -5942,24 +5995,35 @@ def run_cable_import():
     templates = [i for i in items if i.is_template]
     cell_info = cell_info_of(templates)
     try:
-        window = CableDataWindow(path, order, circuits, options, cell_info)
+        window = CableDataWindow(last, circuits, options, cell_info)
     except Exception as error:
-        output.print_md(u"### Cable Data window could not open - preview "
-                        u"here, then the simple forms")
+        output.print_md(u"### Cable Data window could not open - simple "
+                        u"forms, preview here")
         output.print_code(traceback.format_exc())
         forms.alert(u"The Cable Data window could not open:\n\n{}\n\nThe "
-                    u"preview is in the output window; the options follow "
-                    u"as simple forms. Please send the error text in the "
+                    u"options follow as simple forms, the preview is in the "
+                    u"output window. Please send the error text in the "
                     u"output window.".format(error), title=CABLE_TITLE)
         window = None
     if window is not None:
         window.ShowDialog()
-        chosen = window.result
+        if not window.result:
+            return
+        path, order, options = window.result
     else:
+        path = cable_pick_file(last)
+        if not path:
+            return
+        order, error = cable_load(path)
+        if error:
+            forms.alert(error, title=CABLE_TITLE)
+            return
         chosen = cable_fallback(order, options, circuits, cell_info)
-    if not chosen:
-        return
-    order, options = chosen
+        if not chosen:
+            return
+        order, options = chosen
+    if path:
+        config.cable_excel = path
     for key, option, _ in CABLE_DEFAULTS:
         setattr(config, option, options[key])
     script.save_config()
@@ -6001,7 +6065,8 @@ def run_cable_import():
                     .format(error), title=CABLE_TITLE)
         return
     output.print_md(u"## Cable data from Excel - {} - {}".format(
-        md_safe(os.path.basename(path)), VERSION))
+        md_safe(os.path.basename(path)) if path else u"parameters only",
+        VERSION))
     for t in order:
         output.print_md(u"- Sheet '{}': {} feeders - {}".format(
             md_safe(t[u"sheet"]), len(t[u"rows"]), md_safe(u", ".join(
@@ -6013,6 +6078,13 @@ def run_cable_import():
                         md_safe(on_text))
     for line in notes:
         output.print_md(u"- " + md_safe(line))
+    if not path:
+        forms.alert(u"Parameters done on {}{}. Details in the output "
+                    u"window. One undo step (Ctrl+Z).".format(
+                        on_text or u"-", u"; {} JCB_LS_ parameter(s)".format(
+                            len(cell_names_list))
+                        if cell_names_list else u""), title=CABLE_TITLE)
+        return
     output.print_table(
         [[md_safe(u"{}".format(x)) for x in r] for r in results],
         columns=[u"Sheet", u"Row", u"CIRCUIT/FEEDER NO.",
