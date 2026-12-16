@@ -208,7 +208,14 @@ value the poles give it: TP / TPN -> 4c, SP / DP -> 2c.
 Cable / ECC sizes: the schedule's cells, else the circuit's JAC_EL_LS_
 parameters (Cable Data), else Revit's own Wire Size of the circuit (metric:
 '3-10 mm2, 1-10 mm2, 1-10 mm2' -> 1 x 4c,10 mm2 + ECC 10 mm2; number of sets
-as the runs). The output window lists which ways took which.
+as the runs). An AWG Wire Size is turned into the metric size used for it
+(next standard mm2): '3-#8, 1-#8, 1-#10' -> 1 x 4c,10 mm2 + ECC 6 mm2
+(#14 2.5, #12 4, #10 6, #8 10, #6 16, #4 25, #2 35, 1/0 70, 4/0 120 ...).
+The output window lists which ways took which ('(AWG -> mm2)').
+The board box (name, TCL, MDL, LOC) sits at the bottom left of the dashed
+outline. With your incomer group block the outline crosses the group where
+it does in your drawing, so the group's end (the cable break ~) is below the
+dashed line; when the board box has no room there it goes right of the SPD.
 The board box leaves room around its text (also for bigger / Arial fonts);
 FED FROM sits below the incoming line's end, clear of the dashed outline.
 The circuit line stops at the starter / ELS boxes (VFD, ELS1 ...) and goes

@@ -86,7 +86,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-16 v23 (cable / ECC columns found by the parameter they show - 2/3/4 Core (mm2), 1C (mm2) ...; cores by the poles)"
+VERSION = u"2026-12-16 v24 (board box TCL / MDL at the bottom of the outline; your incomer group's end ~ below the dashed line; AWG Wire Size -> mm2)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1264,18 +1264,58 @@ POLE_CORES = {u"TP": u"4", u"TPN": u"4", u"3P": u"4", u"4P": u"4",
               u"DP": u"2", u"2P": u"2"}
 
 
+# AWG / kcmil -> the metric size used for it (the next standard mm2 size,
+# 2 % tolerance): #8 (8.37 mm2) -> 10, #10 -> 6, 1/0 -> 70, 250 kcmil -> 150
+METRIC_SIZES = (1.5, 2.5, 4, 6, 10, 16, 25, 35, 50, 70, 95, 120, 150, 185,
+                240, 300, 400, 500, 630)
+AWG_MM2 = {u"14": 2.08, u"12": 3.31, u"10": 5.26, u"8": 8.37, u"6": 13.3,
+           u"4": 21.2, u"3": 26.7, u"2": 33.6, u"1": 42.4, u"1/0": 53.5,
+           u"2/0": 67.4, u"3/0": 85.0, u"4/0": 107.2}
+
+
+def metric_size(mm2):
+    for size in METRIC_SIZES:
+        if size >= mm2 * 0.98:
+            return float(size)
+    return float(METRIC_SIZES[-1])
+
+
+def awg_size(token):
+    """'#8' / '8' / '1/0' / '250 kcmil' / '250 MCM' -> mm2 (metric) or None"""
+    token = (token or u"").strip().lower().replace(u"#", u"").strip()
+    kcmil = re.match(r"^(\d+(?:\.\d+)?)\s*(kcmil|mcm)$", token)
+    if kcmil:
+        return metric_size(float(kcmil.group(1)) * 0.5067)
+    token = re.sub(r"\s*awg$", u"", token)
+    return metric_size(AWG_MM2[token]) if token in AWG_MM2 else None
+
+
 def parse_wire_size(text):
-    """Revit's Wire Size of a circuit -> (phase size, cores, ECC size) or
-    None: '3-10 mm², 1-10 mm², 1-10 mm²' (phases, neutral, ground) ->
-    (10, 4, 10); '2-4mm², 1-4mm²' -> (4, 2, 4). AWG sizes ('#10') are not
-    mm² - None."""
+    """Revit's Wire Size of a circuit -> (phase size, cores, ECC size,
+    from AWG) or None: '3-10 mm², 1-10 mm², 1-10 mm²' (phases, neutral,
+    ground) -> (10, 4, 10, False); '2-4mm², 1-4mm²' -> (4, 2, 4, False).
+    AWG / kcmil sizes are changed to the metric size used for them:
+    '3-#8, 1-#8, 1-#10' -> (10, 4, 6, True)."""
     text = u"{}".format(text or u"")
-    if not text.strip() or u"#" in text or u"awg" in text.lower():
+    if not text.strip():
         return None
-    groups = re.findall(r"(\d+)\s*[-x\u00d7]\s*(\d+(?:[.,]\d+)?)", text)
+    awg = u"#" in text or re.search(r"awg|kcmil|mcm", text, re.I)
+    if awg:
+        groups = []
+        for part in re.split(r"[,;+]", text):
+            found = re.match(
+                r"^\s*(\d+)\s*[-x\u00d7]\s*(#?\s*\d+/0|#?\s*\d+(?:\.\d+)?"
+                r"(?:\s*(?:kcmil|mcm))?)", part, re.I)
+            if found:
+                size = awg_size(found.group(2))
+                if size is None:
+                    return None
+                groups.append((int(found.group(1)), size))
+    else:
+        groups = re.findall(r"(\d+)\s*[-x\u00d7]\s*(\d+(?:[.,]\d+)?)", text)
+        groups = [(int(n), float(sz.replace(u",", u"."))) for n, sz in groups]
     if not groups:
         return None
-    groups = [(int(n), float(sz.replace(u",", u"."))) for n, sz in groups]
     phases, size = groups[0]
     if len(groups) >= 3:                     # phases, neutral, ground
         cores = phases + groups[1][0]
@@ -1285,7 +1325,7 @@ def parse_wire_size(text):
         ecc = groups[-1][1]
     else:
         cores, ecc = phases, None
-    return size, cores, ecc
+    return size, cores, ecc, bool(awg)
 
 
 def revit_wire_size(circuit):
@@ -1325,7 +1365,7 @@ def revit_wire_size(circuit):
                 break
         except Exception:
             pass
-    return found[0], found[1], found[2], runs
+    return found[0], found[1], found[2], runs, found[3]
 
 
 def short_list(names, size=8):
@@ -1355,7 +1395,7 @@ def cable_notes(notes, roles, keys, no_cable, no_ecc, odd_rating,
                      u"for: " + short_list(from_revit))
     if no_cable:
         notes.append(u"no cable size for {} way(s): {} - {}, the circuits "
-                     u"have no JAC_EL_LS_PhaseCableSize value and no metric "
+                     u"have no JAC_EL_LS_PhaseCableSize value and no "
                      u"Revit Wire Size: fill it with Cable Data (feeder "
                      u"names as the Load Names)"
                      .format(len(no_cable), short_list(no_cable),
@@ -1483,7 +1523,8 @@ def read_board(panel, view, df_setting=None):
                             runs = wire[3]
                     if ecc is None:
                         ecc = wire[2]
-                    from_revit.append(row[u"name"])
+                    from_revit.append(row[u"name"] + (
+                        u" (AWG -> mm\u00b2)" if wire[4] else u""))
             if size is not None and (not cores or cores in (u"-", u"--")):
                 cores = POLE_CORES.get(norm(row[u"pole"]).upper(), u"")
             row[u"cable_parts"] = (runs, cores, size)
@@ -2352,15 +2393,15 @@ def draw_board(dxf, board, oy=0.0):
     bus_y = oy - 2.2 - H[u"bus"] * 2.5            # 2nd line: oy - 8.2
     dxf.text(-12.0, bus_y, H[u"bus"], BUSBAR_MATERIAL, text)
     # board box
-    lines = [board[u"name"],
-             u"TCL = " + load_text(board[u"kw"], board[u"kva"]).replace(
-                 u" ", u""),
-             u"MDL = " + load_text(board[u"mdl_kw"],
-                                   board[u"mdl_kva"]).replace(u" ", u"")]
+    box_lines = [board[u"name"],
+                 u"TCL = " + load_text(board[u"kw"], board[u"kva"]).replace(
+                     u" ", u""),
+                 u"MDL = " + load_text(board[u"mdl_kw"],
+                                       board[u"mdl_kva"]).replace(u" ", u"")]
     if board.get(u"fos"):
-        lines.append(u"FOS= " + board[u"fos"])
+        box_lines.append(u"FOS= " + board[u"fos"])
     if board.get(u"location"):
-        lines.append(u"LOC : " + board[u"location"])
+        box_lines.append(u"LOC : " + board[u"location"])
     # the box grows with the text height (yours can be bigger than ours):
     # room left / right, above the first and below the last line
     # (fonts like Arial stand higher than the text height and the first
@@ -2369,15 +2410,12 @@ def draw_board(dxf, board, oy=0.0):
     wide = max(1.0, (getattr(sym, u"look", None) or {}).get(u"width") or 1.0)
     pad_x, pad_y, pitch = max(2.0, hb * 1.2), max(2.2, hb * 1.15), \
         max(hb + 1.6, hb * 1.75)
-    box_w = max(46.0, max(len(t) for t in lines) * hb * 0.8 * wide +
+    box_w = max(46.0, max(len(t) for t in box_lines) * hb * 0.8 * wide +
                 2 * pad_x)
-    top = bus_y - max(5.8, hb * 2.0)
-    bottom = top - 2 * pad_y - hb - (len(lines) - 1) * pitch
-    dxf.pline([(-17.0, top), (-17.0 + box_w, top), (-17.0 + box_w, bottom),
-               (-17.0, bottom)], 0.0, text, closed=True)
-    for k, value in enumerate(lines):
-        dxf.text(-17.0 + pad_x, top - pad_y - hb - k * pitch, hb, value,
-                 text)
+    # drawn at the bottom of the dashed outline (below), once its height is
+    # known; it must stay below the busbar text
+    box_h = 2 * pad_y + hb + (len(box_lines) - 1) * pitch
+    box_room = bus_y - max(5.8, hb * 2.0) - box_h  # lowest top -> bottom
     # incomer below the busbar: MFM, MCCB (rating / poles / kA), lamps, feed
     mfm, lamps = sym.box(u"mfm"), sym.box(u"lamps")
     spd, earth = sym.box(u"spd"), sym.box(u"earth")
@@ -2461,13 +2499,35 @@ def draw_board(dxf, board, oy=0.0):
                          mcb, text)
     # dashed board outline: as far under your incomer group as in your
     # drawing, else below everything
-    low = min(bottom, lamps_low - 2.6, spd_low - 4.2) - 4.0
+    box_gap = max(3.0, hb * 1.5)                 # box to the outline bottom
+    fit_left = box_room - box_gap      # lowest outline with the box at left
+    box_x = -17.0
+    low = min(fit_left, lamps_low - 6.6, spd_low - 8.2)
     group_cut = sym.mapped(u"incomer") and \
         learned_offset(sym, u"incomer_low") is not None
     if group_cut:
+        # the outline crosses your incomer group where it does in your
+        # drawing - the end of the group (cable break ~) stays below it
         low = min(lamps_low + learned_offset(sym, u"incomer_low"),
-                  bottom - 3.0, spd_low - 3.0)
+                  spd_low - 3.0)
+        if low > fit_left:
+            # no room for the board box under the busbar text: right of
+            # the SPD, else the outline goes lower
+            spd_w = max(len(board[u"spd"] or u""), 12) * H[u"brk"] * 0.72
+            box_x = xs + spd[2] + 1.1 + spd_w + 8.0
+            if low + box_gap + box_h > oy - max(3.0, hb * 1.5):
+                low, box_x = fit_left, -17.0
+    # board box (name, TCL, MDL ...) at the bottom of the outline
+    bottom = low + box_gap
+    top = bottom + box_h
+    dxf.pline([(box_x, top), (box_x + box_w, top), (box_x + box_w, bottom),
+               (box_x, bottom)], 0.0, text, closed=True)
+    for k, value in enumerate(box_lines):
+        dxf.text(box_x + pad_x, top - pad_y - hb - k * pitch, hb, value,
+                 text)
     left, right = -22.0, max(last_x + 18.0, bx1 + 5.0, xs + spd[2] + 17.5)
+    if box_x > -17.0:                            # box right: earth bar after
+        right = max(right, box_x + box_w + (earth[2] - earth[0]) + 16.0)
     dxf.pline([(left, oy + lay[u"dash_y"]), (right, oy + lay[u"dash_y"]),
                (right, low), (left, low)], 0.0, u"JR-SCH-BOUNDARY",
               closed=True, ltype=u"DASHED")
