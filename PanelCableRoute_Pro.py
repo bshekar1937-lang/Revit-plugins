@@ -240,8 +240,13 @@ ANY_STYLE = "<Any line style>"
 # next level's height, feeds it from the top (its own ceiling).
 TOP_ENTRY_MM = 4000.0
 BACKUP_WEIGHT = 1.0e5       # feet: a backup branch is used only if nothing else
-SHAFT_WEIGHT = 2.0          # a rise through a named shaft / opening costs more
-SHAFT_PENALTY = 32.8        # feet (10 m): than one up a modelled riser tray
+# A rise through a named shaft / opening counts at its real length, like one
+# up a modelled riser tray, so the NEAREST shaft is taken. The small extra
+# only decides between a shaft and a riser tray in the same place.
+SHAFT_WEIGHT = 1.0
+SHAFT_PENALTY = 3.28        # feet (1 m)
+# A shaft / riser tray piece shorter than this is not a change of level.
+RISE_MIN_MM = 500.0
 
 # A level's band runs from a little below it up to the next level: trays and
 # detail lines in that band serve equipment on that level.
@@ -1232,8 +1237,59 @@ class RouteNetwork(object):
         _, self.component_count = self.components()
 
     # ----- shortest paths ------------------------------------------------------
-    def shortest_from(self, source):
-        """Dijkstra on real lengths. Other equipment is never passed through."""
+    @staticmethod
+    def rise_direction(edge):
+        """+1 / -1 for a cable riser (shaft or riser tray) going up / down,
+        0 for anything else. Busbar risers are left out: a feeder may come
+        down from a tap-off on the busbar."""
+        if edge["kind"] != "riser" or edge.get("busbar"):
+            return 0
+        points = edge["points"]
+        dz = points[-1][2] - points[0][2]
+        if abs(dz) < feet(RISE_MIN_MM):
+            return 0
+        return 1 if dz > 0 else -1
+
+    def shortest_from(self, source, one_way=True):
+        """Dijkstra on real lengths. Other equipment is never passed through.
+
+        one_way: once the cable has gone up (or down) a shaft it never comes
+        back the other way, so it is not taken up one shaft and down another
+        - it takes the shaft that goes straight to the destination's level,
+        and every metre is counted once."""
+        if not one_way:
+            return self._shortest_free(source)
+        start = (source, 0)
+        best = {start: 0.0}
+        previous = {}           # state -> (edge, state before)
+        queue = [(0.0, source, 0)]
+        while queue:
+            current, node, way = heapq.heappop(queue)
+            if current > best.get((node, way), float("inf")) + EPSILON:
+                continue
+            if node != source and node in self.equipment_nodes:
+                continue
+            for edge in self.graph.get(node, ()):
+                step = self.rise_direction(edge)
+                if step and way and step != way:
+                    continue        # up then down again (or down then up)
+                state = (edge["to"], step or way)
+                cost = current + edge.get("weight", edge["length"])
+                if cost < best.get(state, float("inf")) - EPSILON:
+                    best[state] = cost
+                    previous[state] = (edge, (node, way))
+                    heapq.heappush(queue, (cost, state[0], state[1]))
+        distances = {}
+        chosen = {}
+        for (node, way), cost in best.items():
+            if cost < distances.get(node, float("inf")):
+                distances[node] = cost
+                chosen[node] = (node, way)
+        return {"distances": distances, "states": chosen,
+                "state_previous": previous, "source": source,
+                "one_way": True}
+
+    def _shortest_free(self, source):
         distances = {source: 0.0}
         previous = {}
         queue = [(0.0, source)]
@@ -1253,6 +1309,18 @@ class RouteNetwork(object):
 
     @staticmethod
     def path_to(reach, node):
+        if "state_previous" in reach:
+            edges = []
+            state = reach["states"].get(node)
+            guard = 0
+            while state is not None and state in reach["state_previous"]:
+                edge, state = reach["state_previous"][state]
+                edges.append(edge)
+                guard += 1
+                if guard > 1000000:
+                    break
+            edges.reverse()
+            return edges
         edges = []
         cursor = node
         guard = 0
@@ -1269,6 +1337,11 @@ class RouteNetwork(object):
 
 def measure(network, reach, source_node, destination_node, add_drops=False):
     """Tray, detail line and drop lengths of the shortest route."""
+    if destination_node not in reach["distances"] and reach.get("one_way"):
+        # no way there without going up and down again: allow it
+        if "free" not in reach:
+            reach["free"] = network.shortest_from(reach["source"], False)
+        reach = reach["free"]
     if destination_node not in reach["distances"]:
         return None
     edges = network.path_to(reach, destination_node)
