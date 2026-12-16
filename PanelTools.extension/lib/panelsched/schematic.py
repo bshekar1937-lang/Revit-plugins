@@ -88,7 +88,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-16 v29 (TCL / DF / MDL from the schedule: each label column matched on its own - footers with a phase table too; value cells merged or offset from the labels; JR Tools window)"
+VERSION = u"2026-12-16 v30 (TCL / DF / MDL rows at the bottom of the schedule body read - before Revit's own Total Demand Factor / Est. Demand; NOTE row no longer in the column headings; JR Tools window)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -396,7 +396,10 @@ def column_keys(data):
                 break
             found.insert(0, (u"Header", header, r))
     for r in rows(body):
-        if row_kind(body, r) == u"heading":
+        kind = row_kind(body, r)
+        if kind == u"value":                     # the circuits start: rows
+            break                                # below are totals / notes
+        if kind == u"heading" and not title_like(body, r):
             found.append((u"Body", body, r))
     body_x = x_ranges(body)
     out = {}
@@ -742,7 +745,7 @@ def schedule_totals(view, data):
     found, dump = {}, []
     if data is None:
         return {}
-    for name in (u"Header", u"Summary", u"Footer"):
+    for name in (u"Header", u"Body", u"Summary", u"Footer"):
         try:
             section = data.GetSectionData(section_type(name))
         except Exception:
@@ -750,7 +753,8 @@ def schedule_totals(view, data):
         if section is None or section.NumberOfRows == 0:
             continue
         labels = []                              # (r, c, key, rank, label)
-        for r in rows(section):
+        for r in body_total_rows(section) if name == u"Body" \
+                else rows(section):
             for c in cols(section):
                 if is_child(section, r, c):
                     continue
@@ -799,6 +803,20 @@ def schedule_totals(view, data):
     return out
 
 
+def body_total_rows(section):
+    """Body rows that can hold TCL / DF / MDL labels: below the circuits'
+    heading rows, and not a circuit row itself (a text label in the first
+    columns with no circuit in it)"""
+    out, started = [], False
+    for r in rows(section):
+        kind = row_kind(section, r)
+        if kind == u"value":
+            started = True
+        if started:
+            out.append(r)
+    return out
+
+
 def totals_at(view, name, section, labels, offset):
     """[(key, (order, value, label, unit))] with each label's value taken
     `offset` rows below it (0: its own row, else the cell under it);
@@ -816,7 +834,7 @@ def totals_at(view, name, section, labels, offset):
             text = value_right(view, name, section, r, c, row=r + offset)
         else:
             text = value_right(view, name, section, r, c)
-            if text is None:
+            if text is None and name != u"Body":
                 text = value_below(view, name, section, r, c)
         if text is None:
             continue
