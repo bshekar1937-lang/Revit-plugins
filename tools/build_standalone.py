@@ -70,8 +70,11 @@ SIMPLE = [
      "Excel cable schedule -> circuits. Reads the CIRCUIT/FEEDER NO. table "
      "(PHASE CABLE SIZE, CABLE TYPE, NO OF RUNS, NO OF CORES, ECC CABLE "
      "SIZE, BREAKER RATING) and writes the values into the JAC_EL_LS_ "
-     "parameters of the circuits with that Load Name. Excel does not need "
-     "to be installed. One undo step.",
+     "parameters of the circuits with that Load Name. One window with a "
+     "preview: JAC_EL_LS_ and JCB_LS_P1-Name ... P8-Load shared parameters "
+     "on Electrical Circuits and / or Electrical Equipment, values also to "
+     "the board each circuit feeds. Excel does not need to be installed. "
+     "One undo step.",
      "formatcopy", "run_cable_import()"),
     ("Schematics", "Schematics",
      "Select boards (panels or their panel schedules) and run: the summary "

@@ -76,7 +76,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-16 v53 (<Name> cells like <JCB_LS_P1-Name> -> shared parameters on Electrical Circuits + Equipment; Circuit Parameters button)"
+VERSION = u"2026-12-16 v54 (Cable Data window with preview; JAC / JCB shared parameters on Electrical Circuits and / or Equipment; values to the boards fed)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -3609,10 +3609,18 @@ PARAMS_CATEGORIES = ((u"OST_ElectricalCircuit", u"Electrical Circuits"),
                      (u"OST_ElectricalEquipment", u"Electrical Equipment"))
 
 
+# Which of PARAMS_CATEGORIES new / existing parameters get - all by default;
+# the Cable Data window can untick Electrical Circuits or Equipment.
+PARAMS_TARGETS = [name for name, _ in PARAMS_CATEGORIES]
+
+
 def params_categories():
-    """Electrical Circuits + Electrical Equipment (category objects)"""
+    """Electrical Circuits + Electrical Equipment (category objects) -
+    those in PARAMS_TARGETS"""
     out = []
     for name, _ in PARAMS_CATEGORIES:
+        if name not in PARAMS_TARGETS:
+            continue
         try:
             category = doc.Settings.Categories.get_Item(
                 getattr(DB.BuiltInCategory, name))
@@ -4175,8 +4183,8 @@ def ensure_circuit_param(name, model_name):
                 u"instance parameter; not changed"
         missing = missing_categories(binding)
         if not missing:
-            return [definition.Id], u"already on Electrical Circuits + " \
-                u"Electrical Equipment"
+            return [definition.Id], u"already on {}".format(
+                binding_categories(binding))
         before = binding_categories(binding)
         for category in missing:
             binding.Categories.Insert(category)
@@ -4687,6 +4695,46 @@ def cell_choice_text(name, like):
                 state, state)
 
 
+def cell_info_of(templates):
+    """<Name> cells of the circuit rows of the templates, read once.
+    -> ({name: {'text', 'param'}}, {name: [templates]})"""
+    info, where, spelled = {}, {}, {}
+    for item in templates:
+        try:
+            found = cell_names([item.element.GetTableData()])
+        except Exception:
+            found = {}
+        for name, entry in found.items():
+            name = spelled.setdefault(name.lower(), name)
+            total = info.setdefault(name, {u"text": 0, u"param": 0})
+            total[u"text"] += entry[u"text"]
+            total[u"param"] += entry[u"param"]
+            if item not in where.setdefault(name, []):
+                where[name].append(item)
+    return info, where
+
+
+def cell_param_plan_from(info, where):
+    """<Name> cell parameters (JCB_LS_P1-Name ...) that still need work on
+    the ticked categories (PARAMS_TARGETS). -> (names, where). No such
+    cells in any template -> the 24 names JCB_LS_P1-Name ...
+    JCB_LS_P8-Load that are not on them yet."""
+    names = []
+    for name in sorted(info, key=lambda n: n.lower()):
+        work = name_needs_work(name, info[name])
+        if not work and CELL_FAMILY_RX.search(name):
+            definition, binding = project_binding(name)
+            work = definition is not None and \
+                not isinstance(binding, DB.TypeBinding) and \
+                bool(missing_categories(binding))
+        if work and cell_param_state(name) != u"type":
+            names.append(name)
+    if not info:
+        names = [n for n in CELL_DEFAULT_NAMES
+                 if cell_param_state(n) in (u"new", u"add")]
+    return names, where
+
+
 def run_cell_params():
     """Circuit Parameters button: shared parameters for the <Name> cells
     of the circuit rows (e.g. <JCB_LS_P1-Name> ... <JCB_LS_P8-Load>) with
@@ -5137,8 +5185,29 @@ def cable_set(param, text, overwrite):
     raise ValueError(u"parameter type not supported")
 
 
-def cable_import(tables, overwrite, add_params):
-    """Write every table into the circuits (inside its own transaction).
+def fed_equipment(system):
+    """Electrical Equipment (boards) the circuit feeds."""
+    out = []
+    try:
+        elements = list(system.Elements)
+    except Exception:
+        return out
+    equipment = id_value(DB.ElementId(
+        DB.BuiltInCategory.OST_ElectricalEquipment))
+    for element in elements:
+        try:
+            if id_value(element.Category.Id) == equipment:
+                out.append(element)
+        except Exception:
+            pass
+    return out
+
+
+def cable_import(tables, overwrite, add_params, to_equipment=False):
+    """Write every table into the circuits (inside its own transaction) -
+    with to_equipment also into the boards those circuits feed.
+    add_params: missing parameters made like JAC_EL_LS_CableType and the
+    ticked categories (PARAMS_TARGETS) added to existing ones.
     -> (results, notes)"""
     names = []
     for table in tables:
@@ -5150,11 +5219,17 @@ def cable_import(tables, overwrite, add_params):
     transaction.Start()
     try:
         guids = {}
+        model = PARAMS_MODEL if els_binding(PARAMS_MODEL)[0] is not None \
+            else None
         for name in names:
             definition, _ = els_binding(name)
-            if definition is None and add_params:
-                definition, message = ensure_param_like(PARAMS_MODEL, name)
+            if add_params:
+                try:
+                    _, message = ensure_circuit_param(name, model)
+                except Exception as error:
+                    message = u"not possible - {}".format(error)
                 notes.append(u"**{}**: {}".format(name, message))
+                definition, _ = els_binding(name)
             elif definition is None:
                 notes.append(u"**{}**: not in the project - its values are "
                              u"skipped (tick 'Add missing parameters')"
@@ -5191,23 +5266,39 @@ def cable_import(tables, overwrite, add_params):
                     continue
                 counts = {u"set": 0, u"same": 0, u"kept": 0}
                 problems = [twice] if twice else []
+                boards = []
+                targets = []
                 for system in found:
+                    targets.append((system, u""))
+                    if to_equipment:
+                        for board in fed_equipment(system):
+                            if all(id_value(board.Id) != id_value(b.Id)
+                                   for b in boards):
+                                boards.append(board)
+                                targets.append((board, u"board {}: ".format(
+                                    els_panel_name(board))))
+                for element, where in targets:
                     for name, value in values.items():
-                        param = circuit_param(system, name, guids.get(name))
+                        param = circuit_param(element, name, guids.get(name))
                         if param is None:
-                            problems.append(u"{} missing".format(name))
+                            problems.append(u"{}{} missing".format(where,
+                                                                   name))
                             continue
                         if param.IsReadOnly:
-                            problems.append(u"{} read-only".format(name))
+                            problems.append(u"{}{} read-only".format(where,
+                                                                     name))
                             continue
                         try:
                             counts[cable_set(param, value, overwrite)] += 1
                         except Exception as error:
-                            problems.append(u"{} = '{}': {}".format(
-                                name, value, error))
+                            problems.append(u"{}{} = '{}': {}".format(
+                                where, name, value, error))
                 results.append((
                     table[u"sheet"], row, feeder,
-                    u", ".join(circuit_label(s) for s in found),
+                    u", ".join(circuit_label(s) for s in found) + (
+                        u" + board " + u", ".join(
+                            els_panel_name(b) for b in boards)
+                        if boards else u""),
                     u"{} written{}{}".format(
                         counts[u"set"],
                         u", {} same".format(counts[u"same"])
@@ -5223,8 +5314,542 @@ def cable_import(tables, overwrite, add_params):
     return results, notes
 
 
+CABLE_VERSION = u"Cable Data v2 - 2026-12-16"
+CABLE_DEFAULTS = (("overwrite", "cable_overwrite", True),
+                  ("add_params", "cable_add", True),
+                  ("make_cells", "cable_cells", False),
+                  ("on_circuits", "cable_on_circuits", True),
+                  ("on_equipment", "cable_on_equipment", True),
+                  ("to_boards", "cable_to_boards", False))
+CABLE_WRITE = u"Write"
+CABLE_MISSING = u"Not found"
+CABLE_TWICE = u"Listed twice"
+CABLE_P_NEW = u"New shared parameter"
+CABLE_P_ADD = u"Categories added"
+CABLE_P_OK = u"Already there"
+CABLE_P_SKIP = u"Not in project - skipped"
+CABLE_P_TYPE = u"Type parameter - not changed"
+
+
+def cable_targets(options):
+    """PARAMS_TARGETS for the ticked categories (Equipment is added when
+    values also go to the boards). -> label text, or None (none ticked)"""
+    wanted = []
+    if options.get("on_circuits"):
+        wanted.append(u"OST_ElectricalCircuit")
+    if options.get("on_equipment") or (options.get("to_boards") and
+                                       options.get("add_params")):
+        wanted.append(u"OST_ElectricalEquipment")
+    if not wanted:
+        PARAMS_TARGETS[:] = [n for n, _ in PARAMS_CATEGORIES]
+        return None
+    PARAMS_TARGETS[:] = wanted
+    return u" + ".join(label for name, label in PARAMS_CATEGORIES
+                       if name in PARAMS_TARGETS)
+
+
+def cable_param_names(tables):
+    names = []
+    for table in tables:
+        for _, _, name in table[u"columns"]:
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def cable_param_rows(tables, options, cell_names_now):
+    """Preview of the parameters: [(parameter, kind, what happens, now on)]"""
+    rows = []
+    model_ok = els_binding(PARAMS_MODEL)[0] is not None
+    like = PARAMS_MODEL if model_ok else u"Text"
+    for name in cable_param_names(tables):
+        definition, binding = els_binding(name)
+        if definition is None:
+            what = CABLE_P_NEW if options.get("add_params") else CABLE_P_SKIP
+            now = u"-"
+        else:
+            now = binding_categories(binding)
+            if isinstance(binding, DB.TypeBinding):
+                what = CABLE_P_TYPE
+            elif options.get("add_params") and missing_categories(binding):
+                what = CABLE_P_ADD
+            else:
+                what = CABLE_P_OK
+        if what == CABLE_P_NEW:
+            what += u" (like {})".format(like)
+        elif what == CABLE_P_ADD:
+            what += u": " + u", ".join(
+                c.Name for c in missing_categories(binding))
+        rows.append((name, u"JAC column", what, now))
+    for name in cell_names_now or []:
+        definition, binding = project_binding(name)
+        if definition is None:
+            what, now = CABLE_P_NEW + u" (like {})".format(like), u"-"
+        else:
+            now = binding_categories(binding)
+            what = CABLE_P_ADD + u": " + u", ".join(
+                c.Name for c in missing_categories(binding)) \
+                if missing_categories(binding) else CABLE_P_OK
+        rows.append((name, u"JCB <Name> cell", what, now))
+    return rows
+
+
+def cable_feeder_rows(tables, circuits, to_boards):
+    """Preview of the feeders: [(sheet, row, feeder, circuits, boards,
+    values, action)]"""
+    seen = {}
+    for table in tables:
+        for row, feeder, _ in table[u"rows"]:
+            seen.setdefault(load_key(feeder), []).append((table[u"sheet"],
+                                                          row))
+    out = []
+    for table in tables:
+        for row, feeder, values in table[u"rows"]:
+            found = circuits.get(load_key(feeder), [])
+            boards = []
+            if to_boards:
+                for system in found:
+                    for board in fed_equipment(system):
+                        name = els_panel_name(board)
+                        if name not in boards:
+                            boards.append(name)
+            shown = u"  |  ".join(u"{} {}".format(
+                n.replace(u"JAC_EL_LS_", u""), v)
+                for n, v in sorted(values.items()))
+            if not found:
+                action = CABLE_MISSING
+            elif len(seen.get(load_key(feeder), [])) > 1:
+                action = CABLE_TWICE
+            else:
+                action = CABLE_WRITE
+            out.append((table[u"sheet"], row, feeder,
+                        u", ".join(circuit_label(s) for s in found) or u"-",
+                        u", ".join(boards) or (u"-" if to_boards else u""),
+                        shown, action))
+    return out
+
+
+CABLE_XAML = u"""
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="JR Tools - Cable Data" Width="1240" Height="800"
+        MinWidth="940" MinHeight="580" WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False" ResizeMode="CanResizeWithGrip"
+        Background="#F4F7FB" FontFamily="Segoe UI" FontSize="12.5"
+        Foreground="#22324D">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Margin" Value="0,0,0,10"/>
+    </Style>
+    <Style x:Key="CardHead" TargetType="Border">
+      <Setter Property="Background" Value="#DCE8F6"/>
+      <Setter Property="CornerRadius" Value="6,6,0,0"/>
+      <Setter Property="Padding" Value="10,7"/>
+    </Style>
+    <Style x:Key="HeadText" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+    </Style>
+    <Style x:Key="Note" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#5B6B84"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style x:Key="Num" TargetType="Border">
+      <Setter Property="Background" Value="#1F3864"/>
+      <Setter Property="Width" Value="20"/>
+      <Setter Property="Height" Value="20"/>
+      <Setter Property="CornerRadius" Value="10"/>
+    </Style>
+    <Style x:Key="NumText" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="Margin" Value="0,0,6,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button">
+      <Setter Property="Background" Value="#1F3864"/>
+      <Setter Property="BorderBrush" Value="#1F3864"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Padding" Value="22,8"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Margin" Value="0,3,0,3"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="DataGrid">
+      <Setter Property="IsReadOnly" Value="True"/>
+      <Setter Property="AutoGenerateColumns" Value="True"/>
+      <Setter Property="CanUserAddRows" Value="False"/>
+      <Setter Property="HeadersVisibility" Value="Column"/>
+      <Setter Property="GridLinesVisibility" Value="Horizontal"/>
+      <Setter Property="HorizontalGridLinesBrush" Value="#E3EAF4"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="RowBackground" Value="White"/>
+      <Setter Property="SelectionMode" Value="Extended"/>
+    </Style>
+  </Window.Resources>
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Background="#1F3864" Padding="16,10">
+      <DockPanel>
+        <TextBlock x:Name="version_text" DockPanel.Dock="Right"
+                   Foreground="#C9D6E8" VerticalAlignment="Center"/>
+        <StackPanel Orientation="Horizontal">
+          <TextBlock Text="JR Tools  |  Cable Data" Foreground="White"
+                     FontSize="17" FontWeight="Bold"/>
+          <TextBlock x:Name="file_text" Foreground="#C9D6E8" Margin="14,0,0,0"
+                     VerticalAlignment="Center"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#C9D6E8"
+            BorderThickness="0,1,0,0" Padding="14,10">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <Button Content="Close" Click="close_click" IsCancel="True"/>
+          <Button x:Name="apply_button" Content="Apply"
+                  Style="{StaticResource Primary}" Click="apply_click"/>
+        </StackPanel>
+        <TextBlock x:Name="status_text" VerticalAlignment="Center"
+                   TextWrapping="Wrap" Foreground="#5B6B84"
+                   Text="Nothing is changed until you click Apply. Empty Excel cells never clear a value. One undo step (Ctrl+Z)."/>
+      </DockPanel>
+    </Border>
+    <Grid Margin="12">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="420"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <ScrollViewer Grid.Column="0" Margin="0,0,12,0"
+                    VerticalScrollBarVisibility="Auto">
+        <StackPanel>
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="1" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="Excel sheets" Style="{StaticResource HeadText}"/>
+              </StackPanel></Border>
+              <StackPanel Margin="12,8">
+                <StackPanel x:Name="sheets_panel"/>
+                <TextBlock Style="{StaticResource Note}" Margin="0,6,0,0"
+                           Text="Each feeder (CIRCUIT/FEEDER NO.) is matched to the Revit circuits with that Load Name - case, spaces and dashes ignored."/>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="2" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="Shared parameters" Style="{StaticResource HeadText}"/>
+              </StackPanel></Border>
+              <StackPanel Margin="12,8">
+                <CheckBox x:Name="opt_add_params" Click="option_changed"
+                          Content="JAC_EL_LS_ parameters of the Excel columns"/>
+                <TextBlock Style="{StaticResource Note}" Margin="20,0,0,4"
+                           Text="Missing ones made like JAC_EL_LS_CableType; the categories below added to existing ones (data type kept)."/>
+                <CheckBox x:Name="opt_make_cells" Click="option_changed"
+                          Content="JCB_LS_ parameters (JCB_LS_P1-Name ... P8-Load)"/>
+                <TextBlock x:Name="cells_note" Style="{StaticResource Note}"
+                           Margin="20,0,0,4"/>
+                <TextBlock Text="On categories" FontWeight="SemiBold"
+                           Foreground="#1F3864" Margin="0,6,0,2"/>
+                <StackPanel Orientation="Horizontal">
+                  <CheckBox x:Name="opt_on_circuits" Click="option_changed"
+                            Margin="0,3,18,3" Content="Electrical Circuits"/>
+                  <CheckBox x:Name="opt_on_equipment" Click="option_changed"
+                            Content="Electrical Equipment"/>
+                </StackPanel>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="3" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="Values" Style="{StaticResource HeadText}"/>
+              </StackPanel></Border>
+              <StackPanel Margin="12,8">
+                <CheckBox x:Name="opt_overwrite" Click="option_changed"
+                          Content="Overwrite values already in Revit"/>
+                <CheckBox x:Name="opt_to_boards" Click="option_changed"
+                          Content="Also write to the board (equipment) each circuit feeds"/>
+                <TextBlock Style="{StaticResource Note}" Margin="20,0,0,0"
+                           Text="E.g. the SMDB feeder cable also on the SMDB itself."/>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+      <Border Grid.Column="1" Style="{StaticResource Card}" Margin="0">
+        <DockPanel>
+          <Border DockPanel.Dock="Top" Style="{StaticResource CardHead}">
+            <DockPanel>
+              <CheckBox x:Name="opt_problems_only" DockPanel.Dock="Right"
+                        Margin="0" Click="option_changed"
+                        Content="Only feeders with problems"/>
+              <StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="4" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="Preview" Style="{StaticResource HeadText}"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+          <TextBlock x:Name="summary_text" DockPanel.Dock="Top"
+                     Margin="12,8,12,6" TextWrapping="Wrap"
+                     FontWeight="SemiBold" Foreground="#1F3864"/>
+          <TabControl Margin="12,0,12,12">
+            <TabItem x:Name="feeders_tab" Header="Feeders">
+              <DataGrid x:Name="feeder_grid" Margin="4">
+                <DataGrid.RowStyle>
+                  <Style TargetType="DataGridRow">
+                    <Style.Triggers>
+                      <DataTrigger Binding="{Binding Action}" Value="Write">
+                        <Setter Property="Background" Value="#E3F4EA"/>
+                      </DataTrigger>
+                      <DataTrigger Binding="{Binding Action}" Value="Listed twice">
+                        <Setter Property="Background" Value="#FFF1D6"/>
+                      </DataTrigger>
+                      <DataTrigger Binding="{Binding Action}" Value="Not found">
+                        <Setter Property="Background" Value="#FBE3E3"/>
+                      </DataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </DataGrid.RowStyle>
+              </DataGrid>
+            </TabItem>
+            <TabItem x:Name="params_tab" Header="Parameters">
+              <DataGrid x:Name="param_grid" Margin="4">
+                <DataGrid.RowStyle>
+                  <Style TargetType="DataGridRow">
+                    <Style.Triggers>
+                      <DataTrigger Binding="{Binding State}" Value="new">
+                        <Setter Property="Background" Value="#E3F4EA"/>
+                      </DataTrigger>
+                      <DataTrigger Binding="{Binding State}" Value="add">
+                        <Setter Property="Background" Value="#E2ECFA"/>
+                      </DataTrigger>
+                      <DataTrigger Binding="{Binding State}" Value="skip">
+                        <Setter Property="Background" Value="#FBE3E3"/>
+                      </DataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </DataGrid.RowStyle>
+              </DataGrid>
+            </TabItem>
+          </TabControl>
+        </DockPanel>
+      </Border>
+    </Grid>
+  </DockPanel>
+</Window>
+"""
+
+
+class CableDataWindow(forms.WPFWindow):
+    def __init__(self, path, tables, circuits, options, cell_info):
+        import os
+        self._ready = False
+        forms.WPFWindow.__init__(self, CABLE_XAML, literal_string=True)
+        from System.Windows.Controls import CheckBox
+        self.version_text.Text = CABLE_VERSION
+        self.file_text.Text = os.path.basename(path)
+        self.tables = tables
+        self.circuits = circuits
+        self.cell_info = cell_info          # (info, where) of the templates
+        self.result = None
+        self.sheet_boxes = []
+        has_cable = norm(tables[0][u"sheet"]) == u"cable"
+        for index, table in enumerate(tables):
+            found = sum(1 for _, feeder, _ in table[u"rows"]
+                        if load_key(feeder) in circuits)
+            box = CheckBox()
+            box.Content = u"{}  -  {} feeders, {} found, {} columns".format(
+                table[u"sheet"], len(table[u"rows"]), found,
+                len(table[u"columns"]))
+            box.ToolTip = u"\n".join(
+                [u"{}  ->  {}".format(h, n) for _, h, n in table[u"columns"]]
+                + ([u"not used: " + u", ".join(table[u"unused"])]
+                   if table[u"unused"] else []))
+            box.IsChecked = index == 0 or not has_cable
+            box.Click += self.option_changed
+            self.sheets_panel.Children.Add(box)
+            self.sheet_boxes.append((box, table))
+        for key, _, _ in CABLE_DEFAULTS:
+            getattr(self, u"opt_" + key).IsChecked = bool(options[key])
+        self._ready = True
+        self.refresh()
+
+    def options(self):
+        return dict((key, bool(getattr(self, u"opt_" + key).IsChecked))
+                    for key, _, _ in CABLE_DEFAULTS)
+
+    def chosen_tables(self):
+        return [t for box, t in self.sheet_boxes if box.IsChecked]
+
+    def refresh(self):
+        from System.Data import DataTable
+        options = self.options()
+        tables = self.chosen_tables()
+        on_text = cable_targets(options)
+        cells = []
+        if options["make_cells"] and on_text:
+            cells, _ = cell_param_plan_from(*self.cell_info)
+        info, where = self.cell_info
+        self.cells_note.Text = (
+            u"{} <Name> cell name(s) in {} template(s) - cells linked, "
+            u"templates re-applied to their schedules.".format(
+                len(info), len(set(t for ts in where.values() for t in ts)))
+            if info else u"No template has <Name> cells yet - the 24 "
+            u"parameters JCB_LS_P1-Name ... JCB_LS_P8-Load are made.")
+        rows = cable_feeder_rows(tables, self.circuits,
+                                 options["to_boards"])
+        writes = sum(1 for r in rows if r[6] != CABLE_MISSING)
+        counts = dict((a, sum(1 for r in rows if r[6] == a))
+                      for a in (CABLE_WRITE, CABLE_TWICE, CABLE_MISSING))
+        prows = cable_param_rows(tables, options, cells) if tables else []
+        made = sum(1 for p in prows if p[2].startswith(CABLE_P_NEW))
+        added = sum(1 for p in prows if p[2].startswith(CABLE_P_ADD))
+        parts = [u"{} feeders".format(len(rows)),
+                 u"{} to write".format(counts[CABLE_WRITE])]
+        if counts[CABLE_TWICE]:
+            parts.append(u"{} listed twice (lower row wins)".format(
+                counts[CABLE_TWICE]))
+        if counts[CABLE_MISSING]:
+            parts.append(u"{} not found in Revit".format(
+                counts[CABLE_MISSING]))
+        parts.append(u"{} new parameter(s), {} get categories{}".format(
+            made, added, u" ({})".format(on_text) if on_text else u""))
+        self.summary_text.Text = u"  |  ".join(parts)
+        problem = None
+        if not tables:
+            problem = u"Tick at least one sheet."
+        elif (options["add_params"] or options["make_cells"]) and \
+                not on_text:
+            problem = u"Tick Electrical Circuits and / or Electrical " \
+                u"Equipment for the parameters."
+        self.status_text.Text = problem or (
+            u"Nothing is changed until you click Apply. Empty Excel cells "
+            u"never clear a value. One undo step (Ctrl+Z).")
+        self.apply_button.Content = u"Apply ({} feeder{})".format(
+            writes, u"" if writes == 1 else u"s")
+        self.apply_button.IsEnabled = problem is None and \
+            (writes > 0 or made > 0 or added > 0)
+        self.feeders_tab.Header = u"Feeders ({})".format(len(rows))
+        self.params_tab.Header = u"Parameters ({})".format(len(prows))
+        table = DataTable("feeders")
+        columns = [u"Sheet", u"Row", u"Feeder", u"Revit circuits"]
+        if options["to_boards"]:
+            columns.append(u"Board fed")
+        columns += [u"Values", u"Action"]
+        for column in columns:
+            table.Columns.Add(column)
+        only = bool(self.opt_problems_only.IsChecked)
+        for sheet, row, feeder, found, boards, values, action in rows:
+            if only and action == CABLE_WRITE:
+                continue
+            item = table.NewRow()
+            for column, value in zip(
+                    (u"Sheet", u"Row", u"Feeder", u"Revit circuits"),
+                    (sheet, row, feeder, found)):
+                item[column] = u"{}".format(value)
+            if options["to_boards"]:
+                item[u"Board fed"] = boards
+            item[u"Values"] = values
+            item[u"Action"] = action
+            table.Rows.Add(item)
+        self.feeder_grid.ItemsSource = table.DefaultView
+        ptable = DataTable("params")
+        for column in (u"Parameter", u"For", u"What happens", u"Now on",
+                       u"State"):
+            ptable.Columns.Add(column)
+        for name, kind, what, now in prows:
+            item = ptable.NewRow()
+            item[u"Parameter"], item[u"For"] = name, kind
+            item[u"What happens"], item[u"Now on"] = what, now
+            item[u"State"] = u"new" if what.startswith(CABLE_P_NEW) else \
+                u"add" if what.startswith(CABLE_P_ADD) else \
+                u"skip" if what.startswith(CABLE_P_SKIP) else u"ok"
+            ptable.Rows.Add(item)
+        self.param_grid.ItemsSource = ptable.DefaultView
+
+    def option_changed(self, sender, args):
+        if self._ready:
+            self.refresh()
+
+    def apply_click(self, sender, args):
+        self.result = (self.chosen_tables(), self.options())
+        self.Close()
+
+    def close_click(self, sender, args):
+        self.Close()
+
+
+def cable_fallback(order, options):
+    """Sheets + switches in plain pyRevit forms (window did not open).
+    -> (tables, options) or None"""
+    if len(order) > 1:
+        labels = [u"{}  - {} feeders, {} columns".format(
+            t[u"sheet"], len(t[u"rows"]), len(t[u"columns"])) for t in order]
+        has_cable = norm(order[0][u"sheet"]) == u"cable"
+        items = []
+        for index, label in enumerate(labels):
+            try:
+                items.append(forms.TemplateListItem(
+                    label, checked=index == 0 or not has_cable))
+            except Exception:
+                items.append(label)
+        chosen = forms.SelectFromList.show(
+            items, multiselect=True, button_name=u"Next",
+            title=u"Sheets to read (tick)", width=600, height=400)
+        if not chosen:
+            return None
+        if not isinstance(chosen, (list, tuple)):
+            chosen = [chosen]
+        chosen = [getattr(c, "item", c) for c in chosen]
+        order = [t for t, label in zip(order, labels) if label in chosen]
+    texts = {"overwrite": u"Overwrite values already in Revit",
+             "add_params": u"JAC_EL_LS_ parameters (like {}) - make / add "
+                           u"categories".format(PARAMS_MODEL),
+             "make_cells": u"JCB_LS_ parameters (JCB_LS_P1-Name ... "
+                           u"P8-Load)",
+             "on_circuits": u"Parameters on Electrical Circuits",
+             "on_equipment": u"Parameters on Electrical Equipment",
+             "to_boards": u"Also write to the board each circuit feeds"}
+    result = forms.CommandSwitchWindow.show(
+        [u"Write to the circuits"],
+        switches=dict((texts[k], options[k]) for k in texts),
+        message=u"Cable data from {} sheet(s)".format(len(order)))
+    if not result:
+        return None
+    choice, switches = result if isinstance(result, tuple) else (
+        result, dict((texts[k], options[k]) for k in texts))
+    if not choice:
+        return None
+    return order, dict((k, bool(switches.get(texts[k]))) for k in texts)
+
+
 def run_cable_import():
-    """Cable Data button: Excel feeder table -> circuit parameters."""
+    """Cable Data button: Excel feeder table -> circuit parameters (and
+    the JAC / JCB shared parameters on Electrical Circuits / Equipment)."""
     import os
     bind()
     config = script.get_config()
@@ -5266,60 +5891,62 @@ def run_cable_import():
         return
     order = sorted(tables, key=lambda t: (norm(t[u"sheet"]) != u"cable",
                                           t[u"sheet"].lower()))
-    if len(order) > 1:
-        labels = [u"{}  - {} feeders, {} columns".format(
-            t[u"sheet"], len(t[u"rows"]), len(t[u"columns"])) for t in order]
-        has_cable = norm(order[0][u"sheet"]) == u"cable"
-        items = []
-        for index, label in enumerate(labels):
-            try:
-                items.append(forms.TemplateListItem(
-                    label, checked=index == 0 or not has_cable))
-            except Exception:
-                items.append(label)
-        chosen = forms.SelectFromList.show(
-            items, multiselect=True, button_name=u"Next",
-            title=u"Sheets to read (tick)", width=600, height=400)
-        if not chosen:
-            return
-        if not isinstance(chosen, (list, tuple)):
-            chosen = [chosen]
-        chosen = [getattr(c, "item", c) for c in chosen]
-        order = [t for t, label in zip(order, labels) if label in chosen]
+    options = dict((key, bool(config.get_option(option, default)))
+                   for key, option, default in CABLE_DEFAULTS)
     circuits = circuits_by_load_name()
-    lines = []
-    for t in order:
-        found = sum(1 for _, feeder, _ in t[u"rows"]
-                    if load_key(feeder) in circuits)
-        lines.append(u"Sheet '{}': {} feeders with data, {} found in Revit "
-                     u"by Load Name".format(t[u"sheet"], len(t[u"rows"]),
-                                            found))
-        for _, heading, name in t[u"columns"]:
-            lines.append(u"   {}  ->  {}".format(heading, name))
-        if t[u"unused"]:
-            lines.append(u"   not used: " + u", ".join(t[u"unused"]))
-    overwrite_switch = u"Overwrite values already in Revit"
-    add_switch = u"Add missing parameters (like {}, Electrical Circuits + " \
-                 u"Equipment)".format(PARAMS_MODEL)
-    result = forms.CommandSwitchWindow.show(
-        [u"Write to the circuits"],
-        switches={overwrite_switch: bool(config.get_option(
-            "cable_overwrite", True)),
-            add_switch: bool(config.get_option("cable_add", True))},
-        message=u"\n".join(lines))
-    if not result:
-        return
-    choice, switches = result if isinstance(result, tuple) else (
-        result, {overwrite_switch: True, add_switch: True})
-    if not choice:
-        return
-    overwrite = bool(switches.get(overwrite_switch))
-    add_params = bool(switches.get(add_switch))
-    config.cable_overwrite, config.cable_add = overwrite, add_params
-    script.save_config()
+    items = all_items()
+    templates = [i for i in items if i.is_template]
+    cell_info = cell_info_of(templates)
     try:
-        results, notes = cable_import(order, overwrite, add_params)
+        window = CableDataWindow(path, order, circuits, options, cell_info)
+    except Exception:
+        output.print_md(u"Cable Data window could not open - using the "
+                        u"simple forms instead.")
+        output.print_code(traceback.format_exc())
+        window = None
+    if window is not None:
+        window.ShowDialog()
+        chosen = window.result
+    else:
+        chosen = cable_fallback(order, options)
+    if not chosen:
+        return
+    order, options = chosen
+    for key, option, _ in CABLE_DEFAULTS:
+        setattr(config, option, options[key])
+    script.save_config()
+    on_text = cable_targets(options)
+    if (options["add_params"] or options["make_cells"]) and not on_text:
+        forms.alert(u"Tick Electrical Circuits and / or Electrical "
+                    u"Equipment for the parameters.", title=CABLE_TITLE)
+        return
+    cell_names_list, cell_targets = [], []
+    if options["make_cells"]:
+        cell_names_list, where = cell_param_plan_from(*cell_info)
+        if u"OST_ElectricalCircuit" in PARAMS_TARGETS:
+            cell_targets = [t for t in templates if any(
+                t in where.get(n, []) for n in cell_names_list)]
+    group = DB.TransactionGroup(doc, u"Cable data from Excel")
+    group.Start()
+    try:
+        if cell_names_list:
+            s = Settings()
+            s.mode = u"params"
+            s.params_model = PARAMS_MODEL \
+                if els_binding(PARAMS_MODEL)[0] is not None else u""
+            s.params_specs = []
+            s.params_cells = True
+            s.params_cell_names = cell_names_list
+            s.params_copy = False
+            s.params_reapply = True
+            apply_params(items, cell_targets, s)
+        results, notes = cable_import(order, options["overwrite"],
+                                      options["add_params"],
+                                      options["to_boards"])
+        group.Assimilate()
     except Exception as error:
+        if group.GetStatus() == DB.TransactionStatus.Started:
+            group.RollBack()
         output.print_md(u"### Cable data stopped with an error")
         output.print_code(traceback.format_exc())
         forms.alert(u"Stopped with an error - nothing was changed:\n\n{}"
@@ -5327,14 +5954,23 @@ def run_cable_import():
         return
     output.print_md(u"## Cable data from Excel - {} - {}".format(
         md_safe(os.path.basename(path)), VERSION))
-    for line in lines:
-        output.print_md(u"- " + md_safe(line.strip()))
+    for t in order:
+        output.print_md(u"- Sheet '{}': {} feeders - {}".format(
+            md_safe(t[u"sheet"]), len(t[u"rows"]), md_safe(u", ".join(
+                u"{} -> {}".format(h, n) for _, h, n in t[u"columns"]))))
+    if options["add_params"] or options["make_cells"]:
+        output.print_md(u"- Parameters on: " + md_safe(on_text))
+    if options["make_cells"] and not cell_names_list:
+        output.print_md(u"- JCB_LS_ parameters: all already on " +
+                        md_safe(on_text))
     for line in notes:
         output.print_md(u"- " + md_safe(line))
     output.print_table(
         [[md_safe(u"{}".format(x)) for x in r] for r in results],
         columns=[u"Sheet", u"Row", u"CIRCUIT/FEEDER NO.",
-                 u"Revit circuits (panel : no.)", u"Values", u"Problems"])
+                 u"Revit circuits (panel : no.)" + (
+                     u" + boards fed" if options["to_boards"] else u""),
+                 u"Values", u"Problems"])
     missing = [r for r in results if r[3].startswith(u"NOT FOUND")]
     output.print_md(u"The panel schedules show the values where their "
                     u"columns use these parameters (Column Parameters "
@@ -5346,9 +5982,12 @@ def run_cable_import():
         except (ValueError, IndexError):
             pass
     forms.alert(u"{} Excel row(s) matched to Revit circuits, {} value(s) "
-                u"written.\n{} feeder(s) not found by Load Name.\n\nDetails "
-                u"in the output window.".format(
-                    len(results) - len(missing), written, len(missing)),
+                u"written.\n{} feeder(s) not found by Load Name.{}\n\n"
+                u"Details in the output window.".format(
+                    len(results) - len(missing), written, len(missing),
+                    u"\n{} JCB_LS_ parameter(s) on {}.".format(
+                        len(cell_names_list), on_text)
+                    if cell_names_list else u""),
                 title=CABLE_TITLE)
 
 
