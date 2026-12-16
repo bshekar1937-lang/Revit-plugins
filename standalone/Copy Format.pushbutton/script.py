@@ -76,7 +76,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-14 v51 (Cable Data: Excel feeder table -> circuit parameters)"
+VERSION = u"2026-12-16 v52 (Column parameters: <Name> cells like <JCB_LS_P1-Name> -> Electrical Circuits)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -4014,6 +4014,268 @@ def params_link(data, words, pid):
     return out
 
 
+# ---- <Name> cells of the circuit rows -> parameters on Electrical Circuits --
+# Cells written as <JCB_LS_P1-Name>, <JCB_LS_P1-Count> ... (text that names
+# a parameter, e.g. from an Excel layout), and parameter cells of project
+# parameters that are not on Electrical Circuits. Each name: an existing
+# project parameter gets Electrical Circuits added to its categories (its
+# data type and other settings stay); a built-in one (e.g. <Number of
+# Elements>) is used as it is; a missing one is made like the model
+# parameter (e.g. JAC_EL_LS_CableType - Text, Electrical Circuits +
+# Equipment). Then the cells are linked to it.
+PLACEHOLDER_RX = re.compile(u"^\\s*<\\s*([^<>{}\\[\\]|;:?`~\\\\\\n]+?)\\s*>\\s*$")
+_BUILTIN_LABELS = {}
+
+
+def circuit_param_cells(data):
+    """Circuit-table cells that stand for a parameter: text <Name> or a
+    parameter cell of a project parameter.
+    -> [(r, c, name, param id or None, category id or None)]"""
+    out = []
+    body = data.GetSectionData(DB.SectionType.Body)
+    if body is None or body.NumberOfRows == 0:
+        return out
+    for r in rows(body):
+        for c in cols(body):
+            if is_child(body, r, c):
+                continue
+            kind = cell_type(body, r, c)
+            if kind == u"Text":
+                match = PLACEHOLDER_RX.match(text_of(body, r, c))
+                if match and match.group(1).strip():
+                    out.append((r, c, match.group(1).strip(), None, None))
+            elif kind == u"Parameter":
+                try:
+                    pid = body.GetCellParamId(r, c)
+                    cid = body.GetCellCategoryId(r, c)
+                except Exception:
+                    continue
+                if pid is None or pid == DB.ElementId.InvalidElementId or \
+                        id_value(pid) < 0:
+                    continue          # built-in parameters are fine
+                name = element_name(doc.GetElement(pid))
+                if name:
+                    out.append((r, c, name, pid, cid))
+    return out
+
+
+def project_binding(name):
+    """(definition, binding) of the project parameter called name - exact
+    name first, else ignoring capitals."""
+    definition, binding = els_binding(name)
+    if definition is not None:
+        return definition, binding
+    lower = (name or u"").lower()
+    iterator = doc.ParameterBindings.ForwardIterator()
+    iterator.Reset()
+    while iterator.MoveNext():
+        try:
+            if iterator.Key is not None and iterator.Key.Name.lower() == lower:
+                return iterator.Key, iterator.Current
+        except Exception:
+            pass
+    return None, None
+
+
+def builtin_ids_named(name):
+    """Built-in parameter ids whose label is name (e.g. Number of
+    Elements)."""
+    if not _BUILTIN_LABELS:
+        import System
+        _BUILTIN_LABELS[None] = []
+        for bip in System.Enum.GetValues(DB.BuiltInParameter):
+            try:
+                if bip == DB.BuiltInParameter.INVALID:
+                    continue
+                label = DB.LabelUtils.GetLabelFor(bip)
+                if label:
+                    _BUILTIN_LABELS.setdefault(label.lower(), []).append(
+                        DB.ElementId(bip))
+            except Exception:
+                pass
+    return list(_BUILTIN_LABELS.get((name or u"").lower(), []))
+
+
+def binding_categories(binding):
+    try:
+        return u" + ".join(sorted(c.Name for c in binding.Categories)) or \
+            u"no category"
+    except Exception:
+        return u"?"
+
+
+def cell_param_state(name):
+    """What Apply does for this name, read only:
+    'ok' (on Electrical Circuits), 'add' (Electrical Circuits added),
+    'type' (type parameter - not changed), 'builtin', 'new'."""
+    definition, binding = project_binding(name)
+    if definition is not None:
+        if isinstance(binding, DB.TypeBinding):
+            return u"type"
+        try:
+            if binding.Categories.Contains(els_circuit_category()):
+                return u"ok"
+        except Exception:
+            pass
+        return u"add"
+    if builtin_ids_named(name):
+        return u"builtin"
+    return u"new"
+
+
+def ensure_circuit_param(name, model_name):
+    """name usable in the circuit rows. -> ([parameter ids], message)"""
+    definition, binding = project_binding(name)
+    circuits = els_circuit_category()
+    if definition is not None:
+        if isinstance(binding, DB.TypeBinding):
+            return [], u"a TYPE parameter - the circuit rows need an " \
+                u"instance parameter; not changed"
+        if binding.Categories.Contains(circuits):
+            return [definition.Id], u"already on Electrical Circuits"
+        before = binding_categories(binding)
+        binding.Categories.Insert(circuits)
+        if insert_binding(definition, binding, def_group(definition),
+                          again=True):
+            return [definition.Id], u"Electrical Circuits added (was on " \
+                u"{}; data type and settings unchanged)".format(before)
+        return [], u"Revit did not add Electrical Circuits (on {})".format(
+            before)
+    builtins = builtin_ids_named(name)
+    if builtins:
+        return builtins, u"built-in parameter"
+    if model_name and els_binding(model_name)[0] is not None:
+        definition, message = ensure_param_like(model_name, name)
+        return ([definition.Id] if definition is not None else []), message
+    categories = doc.Application.Create.NewCategorySet()
+    for category in params_categories():
+        categories.Insert(category)
+    external, path, group_name, how = shared_definition_like(
+        name, DB.SpecTypeId.String.Text, None)
+    if not insert_binding(external,
+                          doc.Application.Create.NewInstanceBinding(
+                              categories), None):
+        return [], u"Revit did not add '{}' to the project".format(name)
+    definition, binding = els_binding(name)
+    if definition is None:
+        return [], u"Revit did not add '{}' to the project".format(name)
+    return [definition.Id], u"new shared parameter (Text, Instance, {}) - " \
+        u"{} {}, group '{}'".format(binding_categories(binding), how, path,
+                                    group_name)
+
+
+def cells_prepare(templates, s, notes):
+    """Bind the parameters the circuit cells of the templates name (inside
+    the transaction). -> {name: [parameter ids]}"""
+    names = {}
+    for item in templates:
+        try:
+            found = circuit_param_cells(item.element.GetTableData())
+        except Exception:
+            found = []
+        for _, _, name, _, _ in found:
+            names[name] = True
+    model = s.params_model if s.params_model and \
+        els_binding(s.params_model)[0] is not None else None
+    ids = {}
+    for name in sorted(names, key=lambda n: n.lower()):
+        try:
+            found, message = ensure_circuit_param(name, model)
+        except Exception as error:
+            found, message = [], u"not possible - {}".format(error)
+        if found:
+            ids[name] = found
+        if message != u"already on Electrical Circuits":
+            notes.append(u"**<{}>**: {}".format(name, message))
+    if names:
+        notes.append(u"<Name> cells: {} name(s) in the circuit rows, {} "
+                     u"usable".format(len(names), len(ids)))
+    return ids
+
+
+def cells_link(data, ids):
+    """Link the <Name> cells (and parameter cells not set to Electrical
+    Circuits) of the circuit rows. -> counts"""
+    out = {u"linked": 0, u"already": 0, u"refused": 0}
+    body = data.GetSectionData(DB.SectionType.Body)
+    if body is None or body.NumberOfRows == 0:
+        return out
+    circuits = DB.ElementId(DB.BuiltInCategory.OST_ElectricalCircuit)
+    for r, c, name, pid, cid in circuit_param_cells(data):
+        candidates = ids.get(name)
+        if not candidates:
+            continue
+        if pid is not None and cid is not None and \
+                cid != DB.ElementId.InvalidElementId and \
+                id_value(cid) == id_value(circuits) and \
+                any(id_value(p) == id_value(pid) for p in candidates):
+            out[u"already"] += 1
+            continue
+        done = False
+        for candidate in candidates:
+            try:
+                acceptable = body.IsAcceptableParamIdAndCategoryId(
+                    r, candidate, circuits)
+            except Exception:
+                acceptable = True
+            if not acceptable:
+                continue
+            try:
+                body.SetCellParamIdAndCategoryId(r, c, candidate, circuits)
+                done = True
+            except Exception:
+                try:
+                    body.SetCellType(r, c, DB.CellType.Parameter)
+                    body.SetCellParamIdAndCategoryId(r, c, candidate,
+                                                     circuits)
+                    done = True
+                except Exception:
+                    done = False
+            if done:
+                break
+        out[u"linked" if done else u"refused"] += 1
+    return out
+
+
+CELL_STATE_TEXT = [
+    (u"new", u"new shared parameter like {model} (Electrical Circuits + "
+             u"Equipment)"),
+    (u"add", u"in the project, not on circuits - Electrical Circuits "
+             u"added (data type kept)"),
+    (u"ok", u"already on Electrical Circuits - cells linked"),
+    (u"builtin", u"built-in parameter - cells linked"),
+    (u"type", u"TYPE parameter - not changed (circuit rows need an "
+              u"instance parameter)"),
+]
+
+
+def cells_preview_lines(data, s):
+    """Preview text for the <Name> cells of one template."""
+    found = circuit_param_cells(data)
+    if not found:
+        return [u"<Name> cells: none in the circuit rows of this template."]
+    by_name = {}
+    for r, c, name, pid, _ in found:
+        entry = by_name.setdefault(name, {u"text": 0, u"param": 0})
+        entry[u"param" if pid is not None else u"text"] += 1
+    states = {}
+    for name in by_name:
+        states.setdefault(cell_param_state(name), []).append(name)
+    model = s.params_model if s.params_model and \
+        els_binding(s.params_model)[0] is not None else u"Text"
+    lines = [u"<Name> cells in the circuit rows: {} cells, {} names".format(
+        len(found), len(by_name))]
+    for state, text in CELL_STATE_TEXT:
+        names = sorted(states.get(state, []), key=lambda n: n.lower())
+        if not names:
+            continue
+        shown = u", ".join(names[:40]) + (u", ... ({} more)".format(
+            len(names) - 40) if len(names) > 40 else u"")
+        lines.append(u"  {} - {}: {}".format(
+            len(names), text.format(model=model), shown))
+    return lines
+
+
 def params_snapshot(view, specs):
     """{parameter name: {circuit id: text the column shows}}"""
     out = {}
@@ -4076,13 +4338,17 @@ def params_fill(snapshot, definitions):
 
 def params_problem(s):
     specs = params_specs(s)
-    if not s.params_model:
+    cells = getattr(s, "params_cells", False)
+    if not specs and not cells:
+        return u"Fill in at least one column heading and parameter name, " \
+            u"or tick the <Name> cells option."
+    if specs and not s.params_model:
         return u"Pick the parameter whose settings to copy."
-    if els_binding(s.params_model)[0] is None:
+    if specs and els_binding(s.params_model)[0] is None:
         return u"'{}' is not a parameter of this project - pick the one " \
-            u"to copy.".format(s.params_model)
-    if not specs:
-        return u"Fill in at least one column heading and parameter name."
+            u"to copy{}.".format(s.params_model, u", or clear the column "
+                                 u"rows to do only the <Name> cells"
+                                 if cells else u"")
     for _, name in specs:
         bad = [ch for ch in name if ch in PARAMS_BAD_CHARS]
         if bad:
@@ -4127,14 +4393,22 @@ def params_preview(element, s):
                              u", ".join(sorted(shows)) or u"(empty)", name,
                              u"already in the project" if exists else
                              u"new, like " + s.params_model))
-    lines += [u"", u"Values the columns show now are copied into the new "
-              u"parameters first (empty ones only)." if s.params_copy else
-              u"Values are NOT copied (option off) - the columns will be "
-              u"empty until filled.",
-              u"Schedules are re-applied from the template (text typed by "
-              u"hand in schedule cells is lost)." if s.params_reapply else
-              u"Schedules are NOT re-applied - they show the new columns "
-              u"after the next template re-apply."]
+    if getattr(s, "params_cells", False):
+        if params_specs(s):
+            lines.append(u"")
+        lines += cells_preview_lines(data, s)
+        lines.append(u"The <Name> cells hold no values yet - the new / "
+                     u"added parameters are empty until filled.")
+    lines += [u""]
+    if params_specs(s):
+        lines.append(u"Values the columns show now are copied into the new "
+                     u"parameters first (empty ones only)." if s.params_copy
+                     else u"Values are NOT copied (option off) - the columns "
+                     u"will be empty until filled.")
+    lines.append(u"Schedules are re-applied from the template (text typed "
+                 u"by hand in schedule cells is lost)." if s.params_reapply
+                 else u"Schedules are NOT re-applied - they show the new "
+                 u"columns after the next template re-apply.")
     return u"\n".join(lines)
 
 
@@ -4155,6 +4429,8 @@ def apply_params(items, targets, s):
             notes.append(u"**{}**: {}".format(name, message))
             if definition is not None:
                 definitions[name] = definition
+        cell_ids = cells_prepare(templates, s, notes) \
+            if getattr(s, "params_cells", False) else {}
         doc.Regenerate()
         live = [(w, n) for w, n in specs if n in definitions]
         for item in templates:
@@ -4184,6 +4460,17 @@ def apply_params(items, targets, s):
                         item.display, params_heading_text(data)))
                 except Exception:
                     pass
+            if cell_ids:
+                found = cells_link(data, cell_ids)
+                linked += found[u"linked"]
+                if found[u"linked"] or found[u"already"] or \
+                        found[u"refused"]:
+                    parts.append(u"<Name> cells: {} linked{}{}".format(
+                        found[u"linked"],
+                        u", {} already".format(found[u"already"])
+                        if found[u"already"] else u"",
+                        u", {} refused by Revit".format(found[u"refused"])
+                        if found[u"refused"] else u""))
             if linked:
                 template.SetTableData(data)
                 changed += 1
@@ -4219,7 +4506,7 @@ def apply_params(items, targets, s):
             transaction.RollBack()
         raise
     output.print_md(u"## Copy Format - column parameters like {} - {}"
-                    .format(s.params_model, VERSION))
+                    .format(s.params_model or u"(none)", VERSION))
     for line in notes:
         output.print_md(u"- " + md_safe(line))
     if results:
@@ -4324,6 +4611,7 @@ def run_params_menu():
     s.params_specs = params_specs_parse(config.get_option(
         PARAMS_CONFIG, params_specs_text(PARAMS_DEFAULTS))) or \
         list(PARAMS_DEFAULTS)
+    s.params_cells = bool(config.get_option("params_cells", True))
     trouble = params_problem(s)
     if trouble:
         forms.alert(trouble, title=TITLE)
@@ -6045,7 +6333,10 @@ MODE_NOTES = {
                 u"columns "
                 u"are not touched. What the columns show now is copied "
                 u"into them "
-                u"first, so no value is lost.",
+                u"first, so no value is lost. Cells written as <Name> in "
+                u"the circuit rows (e.g. <JCB_LS_P1-Name>, <JCB_LS_P1-Count>"
+                u", <JCB_LS_P1-Load>) can be made parameters of Electrical "
+                u"Circuits too - tick the option below.",
     u"els": u"DB / LDB / PDB / EDB panels only (by panel name - MDB / SMDB / ESMDB are "
             u"never changed): writes the value into the circuit parameter "
             u"of every circuit, so the whole ELS RATING column shows it. "
@@ -6295,6 +6586,10 @@ CF_XAML = u"""
                     <TextBox x:Name="params_words_5" Grid.Row="5" Margin="0,3,6,0" Padding="4,2" LostFocus="option_changed"/>
                     <TextBox x:Name="params_name_5" Grid.Row="5" Grid.Column="1" Margin="0,3,0,0" Padding="4,2" LostFocus="option_changed"/>
                   </Grid>
+                  <CheckBox x:Name="params_cells" Click="option_changed" Margin="0,8,0,0"
+                            Content="Also cells written as &lt;Name&gt; in the circuit rows (e.g. &lt;JCB_LS_P1-Name&gt;, &lt;JCB_LS_P1-Count&gt;, &lt;JCB_LS_P1-Load&gt;): make them parameters of Electrical Circuits"/>
+                  <TextBlock Style="{StaticResource Note}" Margin="20,0,0,2"
+                             Text="A parameter already in the project gets Electrical Circuits added (its data type stays); a missing one is made like the parameter above (or Text). Then the cells are linked. The preview lists every name and what happens."/>
                   <CheckBox x:Name="params_copy" Click="option_changed" Margin="0,6,0,3"
                             Content="Copy what the columns show now into the new parameters (empty ones only) - no value is lost"/>
                   <CheckBox x:Name="params_reapply" Click="option_changed"
@@ -6302,7 +6597,7 @@ CF_XAML = u"""
                   <TextBlock Style="{StaticResource Note}" Margin="20,0,0,4"
                              Text="Circuit data stays; text typed by hand into schedule cells is lost (the column values are copied first)."/>
                   <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
-                    <Button Content="Tick templates with these columns" Click="params_find_click"/>
+                    <Button Content="Tick templates with these columns / cells" Click="params_find_click"/>
                     <TextBlock x:Name="params_found" Style="{StaticResource Note}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </StackPanel>
@@ -6520,6 +6815,7 @@ class Settings(object):
         self.params_specs = list(PARAMS_DEFAULTS)
         self.params_copy = True
         self.params_reapply = True
+        self.params_cells = False
         self.els_bind = True
         self.els_link = True
 
@@ -6903,6 +7199,8 @@ class CopyFormatWindow(forms.WPFWindow):
                                                          True))
         self.params_reapply.IsChecked = bool(cfg.get_option("params_reapply",
                                                             True))
+        self.params_cells.IsChecked = bool(cfg.get_option("params_cells",
+                                                          True))
         self.show_params_model()
         self.lines_missing.IsChecked = bool(cfg.get_option("lines_missing",
                                                            True))
@@ -7036,6 +7334,7 @@ class CopyFormatWindow(forms.WPFWindow):
             for i in range(PARAMS_ROWS)]
         s.params_copy = bool(self.params_copy.IsChecked)
         s.params_reapply = bool(self.params_reapply.IsChecked)
+        s.params_cells = bool(self.params_cells.IsChecked)
         index = self.units_symbol_box.SelectedIndex
         s.units_symbol = UNIT_SYMBOLS[index][0] \
             if 0 <= index < len(UNIT_SYMBOLS) else u"keep"
@@ -7302,7 +7601,8 @@ class CopyFormatWindow(forms.WPFWindow):
     def params_find_click(self, sender, args):
         """Tick every shown template that has one of the columns."""
         from System.Windows import Visibility
-        specs = params_specs(self.settings())
+        s = self.settings()
+        specs = params_specs(s)
         found = 0
         for check, item in self.target_checks:
             if check.Visibility != Visibility.Visible or not item.is_template:
@@ -7310,12 +7610,16 @@ class CopyFormatWindow(forms.WPFWindow):
             try:
                 data = item.element.GetTableData()
                 hit = any(params_columns(data, w) for w, _ in specs)
+                if not hit and s.params_cells:
+                    hit = any(cell_param_state(name) != u"ok" or
+                              (pid is None) for _, _, name, pid, _ in
+                              circuit_param_cells(data))
             except Exception:
                 hit = False
             check.IsChecked = hit
             found += 1 if hit else 0
-        self.params_found.Text = u"  {} template(s) with these columns" \
-            .format(found)
+        self.params_found.Text = u"  {} template(s) with these columns{}" \
+            .format(found, u" or <Name> cells" if s.params_cells else u"")
         self.targets_changed(None, None)
 
     def els_kind_changed(self, sender, args):
@@ -7502,6 +7806,7 @@ class CopyFormatWindow(forms.WPFWindow):
             setattr(cfg, PARAMS_CONFIG, params_specs_text(params_specs(s)))
             cfg.params_copy, cfg.params_reapply = s.params_copy, \
                 s.params_reapply
+            cfg.params_cells = s.params_cells
         if s.mode == u"units":
             cfg.units_big, cfg.units_small = s.units_big, s.units_small
             cfg.units_other, cfg.units_symbol = s.units_other, s.units_symbol
