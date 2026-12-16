@@ -68,7 +68,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-16 v52 (Column parameters: <Name> cells like <JCB_LS_P1-Name> -> Electrical Circuits)"
+VERSION = u"2026-12-16 v53 (<Name> cells like <JCB_LS_P1-Name> -> shared parameters on Electrical Circuits + Equipment; Circuit Parameters button)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -4010,11 +4010,13 @@ def params_link(data, words, pid):
 # Cells written as <JCB_LS_P1-Name>, <JCB_LS_P1-Count> ... (text that names
 # a parameter, e.g. from an Excel layout), and parameter cells of project
 # parameters that are not on Electrical Circuits. Each name: an existing
-# project parameter gets Electrical Circuits added to its categories (its
-# data type and other settings stay); a built-in one (e.g. <Number of
-# Elements>) is used as it is; a missing one is made like the model
-# parameter (e.g. JAC_EL_LS_CableType - Text, Electrical Circuits +
-# Equipment). Then the cells are linked to it.
+# project parameter gets Electrical Circuits + Electrical Equipment added
+# to its categories where missing (its data type and other settings stay);
+# a built-in one (e.g. <Number of Elements>) is used as it is; a missing
+# one is made like the model parameter (e.g. JAC_EL_LS_CableType - Text,
+# Electrical Circuits + Equipment). Then the cells are linked to it.
+# Parameter cells that already work (on Electrical Circuits) are left.
+# The Circuit Parameters button (run_cell_params) does just this.
 PLACEHOLDER_RX = re.compile(u"^\\s*<\\s*([^<>{}\\[\\]|;:?`~\\\\\\n]+?)\\s*>\\s*$")
 _BUILTIN_LABELS = {}
 
@@ -4073,9 +4075,13 @@ def builtin_ids_named(name):
     """Built-in parameter ids whose label is name (e.g. Number of
     Elements)."""
     if not _BUILTIN_LABELS:
-        import System
         _BUILTIN_LABELS[None] = []
-        for bip in System.Enum.GetValues(DB.BuiltInParameter):
+        try:
+            import System
+            values = list(System.Enum.GetValues(DB.BuiltInParameter))
+        except Exception:
+            values = []
+        for bip in values:
             try:
                 if bip == DB.BuiltInParameter.INVALID:
                     continue
@@ -4096,43 +4102,83 @@ def binding_categories(binding):
         return u"?"
 
 
-def cell_param_state(name):
+def cell_names(datas):
+    """{name: {'text': cells written as <name>, 'param': parameter cells}}
+    over the circuit rows of the tables."""
+    out, spelled = {}, {}
+    for data in datas:
+        for _, _, name, pid, _ in circuit_param_cells(data):
+            name = spelled.setdefault(name.lower(), name)   # one per name,
+            entry = out.setdefault(name, {u"text": 0, u"param": 0})  # any caps
+            entry[u"param" if pid is not None else u"text"] += 1
+    return out
+
+
+def name_needs_work(name, entry):
+    """True for <name> text cells and for parameters not on Electrical
+    Circuits; parameter cells that already work are left alone."""
+    if entry.get(u"text"):
+        return True
+    definition, binding = project_binding(name)
+    if definition is None or isinstance(binding, DB.TypeBinding):
+        return True
+    try:
+        return not binding.Categories.Contains(els_circuit_category())
+    except Exception:
+        return True
+
+
+def missing_categories(binding):
+    """Electrical Circuits / Equipment the binding does not have yet."""
+    out = []
+    for category in params_categories():
+        try:
+            if not binding.Categories.Contains(category):
+                out.append(category)
+        except Exception:
+            out.append(category)
+    return out
+
+
+def cell_param_state(name, act=True):
     """What Apply does for this name, read only:
-    'ok' (on Electrical Circuits), 'add' (Electrical Circuits added),
-    'type' (type parameter - not changed), 'builtin', 'new'."""
+    'new' (made like the model), 'add' (Electrical Circuits / Equipment
+    added), 'ok' (already on both), 'kept' (working parameter cells, left
+    as they are), 'type' (type parameter - not changed), 'builtin'."""
     definition, binding = project_binding(name)
     if definition is not None:
         if isinstance(binding, DB.TypeBinding):
             return u"type"
-        try:
-            if binding.Categories.Contains(els_circuit_category()):
-                return u"ok"
-        except Exception:
-            pass
-        return u"add"
+        if not act:
+            return u"kept"
+        return u"add" if missing_categories(binding) else u"ok"
     if builtin_ids_named(name):
         return u"builtin"
     return u"new"
 
 
 def ensure_circuit_param(name, model_name):
-    """name usable in the circuit rows. -> ([parameter ids], message)"""
+    """name usable in the circuit rows, on Electrical Circuits + Electrical
+    Equipment. -> ([parameter ids], message)"""
     definition, binding = project_binding(name)
-    circuits = els_circuit_category()
     if definition is not None:
         if isinstance(binding, DB.TypeBinding):
             return [], u"a TYPE parameter - the circuit rows need an " \
                 u"instance parameter; not changed"
-        if binding.Categories.Contains(circuits):
-            return [definition.Id], u"already on Electrical Circuits"
+        missing = missing_categories(binding)
+        if not missing:
+            return [definition.Id], u"already on Electrical Circuits + " \
+                u"Electrical Equipment"
         before = binding_categories(binding)
-        binding.Categories.Insert(circuits)
+        for category in missing:
+            binding.Categories.Insert(category)
         if insert_binding(definition, binding, def_group(definition),
                           again=True):
-            return [definition.Id], u"Electrical Circuits added (was on " \
-                u"{}; data type and settings unchanged)".format(before)
-        return [], u"Revit did not add Electrical Circuits (on {})".format(
-            before)
+            return [definition.Id], u"{} added (was on {}; data type and " \
+                u"settings unchanged)".format(
+                    u" + ".join(c.Name for c in missing), before)
+        return [], u"Revit did not add {} (on {})".format(
+            u" + ".join(c.Name for c in missing), before)
     builtins = builtin_ids_named(name)
     if builtins:
         return builtins, u"built-in parameter"
@@ -4158,30 +4204,45 @@ def ensure_circuit_param(name, model_name):
 
 def cells_prepare(templates, s, notes):
     """Bind the parameters the circuit cells of the templates name (inside
-    the transaction). -> {name: [parameter ids]}"""
-    names = {}
+    the transaction): on Electrical Circuits + Electrical Equipment.
+    s.params_cell_names: the names to do (None = every name that needs
+    it); names in it that no template has are made too.
+    -> {name: [parameter ids]}"""
+    datas = []
     for item in templates:
         try:
-            found = circuit_param_cells(item.element.GetTableData())
+            datas.append(item.element.GetTableData())
         except Exception:
-            found = []
-        for _, _, name, _, _ in found:
-            names[name] = True
+            pass
+    info = cell_names(datas)
+    chosen = getattr(s, "params_cell_names", None)
+    chosen_lower = set(n.lower() for n in chosen or [])
     model = s.params_model if s.params_model and \
         els_binding(s.params_model)[0] is not None else None
     ids = {}
+    done = 0
+    names = list(info)
+    known = set(n.lower() for n in names)
+    names += [n for n in chosen or [] if n.lower() not in known]
     for name in sorted(names, key=lambda n: n.lower()):
+        act = name.lower() in chosen_lower if chosen is not None else \
+            name_needs_work(name, info[name])
+        if not act:
+            definition, _ = project_binding(name)
+            if definition is not None:
+                ids[name] = [definition.Id]     # only relinks wrong cells
+            continue
         try:
             found, message = ensure_circuit_param(name, model)
         except Exception as error:
             found, message = [], u"not possible - {}".format(error)
         if found:
             ids[name] = found
-        if message != u"already on Electrical Circuits":
-            notes.append(u"**<{}>**: {}".format(name, message))
+            done += 1
+        notes.append(u"**<{}>**: {}".format(name, message))
     if names:
-        notes.append(u"<Name> cells: {} name(s) in the circuit rows, {} "
-                     u"usable".format(len(names), len(ids)))
+        notes.append(u"<Name> cells: {} name(s), {} on Electrical Circuits "
+                     u"+ Equipment / built-in now".format(len(names), done))
     return ids
 
 
@@ -4193,8 +4254,9 @@ def cells_link(data, ids):
     if body is None or body.NumberOfRows == 0:
         return out
     circuits = DB.ElementId(DB.BuiltInCategory.OST_ElectricalCircuit)
+    by_lower = dict((n.lower(), found) for n, found in ids.items())
     for r, c, name, pid, cid in circuit_param_cells(data):
-        candidates = ids.get(name)
+        candidates = ids.get(name) or by_lower.get(name.lower())
         if not candidates:
             continue
         if pid is not None and cid is not None and \
@@ -4231,11 +4293,13 @@ def cells_link(data, ids):
 
 CELL_STATE_TEXT = [
     (u"new", u"new shared parameter like {model} (Electrical Circuits + "
-             u"Equipment)"),
-    (u"add", u"in the project, not on circuits - Electrical Circuits "
-             u"added (data type kept)"),
-    (u"ok", u"already on Electrical Circuits - cells linked"),
+             u"Electrical Equipment)"),
+    (u"add", u"in the project - Electrical Circuits / Equipment added where "
+             u"missing (data type kept)"),
+    (u"ok", u"already on Electrical Circuits + Equipment - cells linked"),
     (u"builtin", u"built-in parameter - cells linked"),
+    (u"kept", u"parameter cells already on Electrical Circuits - left as "
+              u"they are"),
     (u"type", u"TYPE parameter - not changed (circuit rows need an "
               u"instance parameter)"),
 ]
@@ -4243,20 +4307,20 @@ CELL_STATE_TEXT = [
 
 def cells_preview_lines(data, s):
     """Preview text for the <Name> cells of one template."""
-    found = circuit_param_cells(data)
-    if not found:
+    info = cell_names([data])
+    if not info:
         return [u"<Name> cells: none in the circuit rows of this template."]
-    by_name = {}
-    for r, c, name, pid, _ in found:
-        entry = by_name.setdefault(name, {u"text": 0, u"param": 0})
-        entry[u"param" if pid is not None else u"text"] += 1
+    chosen = getattr(s, "params_cell_names", None)
+    chosen_lower = set(n.lower() for n in chosen or [])
     states = {}
-    for name in by_name:
-        states.setdefault(cell_param_state(name), []).append(name)
+    for name, entry in info.items():
+        act = name.lower() in chosen_lower if chosen is not None else \
+            name_needs_work(name, entry)
+        states.setdefault(cell_param_state(name, act), []).append(name)
     model = s.params_model if s.params_model and \
         els_binding(s.params_model)[0] is not None else u"Text"
     lines = [u"<Name> cells in the circuit rows: {} cells, {} names".format(
-        len(found), len(by_name))]
+        sum(e[u"text"] + e[u"param"] for e in info.values()), len(info))]
     for state, text in CELL_STATE_TEXT:
         names = sorted(states.get(state, []), key=lambda n: n.lower())
         if not names:
@@ -4592,6 +4656,150 @@ def run_params_only():
     forms.alert(u"Parameters added to Electrical Circuits + Equipment; {} "
                 u"template(s) changed. Details in the output window. One "
                 u"undo step (Ctrl+Z).".format(done), title=title)
+
+
+CELL_TITLE = u"Circuit Parameters"
+# made when no template has <Name> cells yet (as in the ESDP template)
+CELL_DEFAULT_NAMES = [u"JCB_LS_P{}-{}".format(n, w) for n in range(1, 9)
+                      for w in (u"Name", u"Count", u"Load")]
+CELL_FAMILY_RX = re.compile(r"_P\d+-(Name|Count|Load)$", re.I)
+
+
+def cell_choice_text(name, like):
+    state = cell_param_state(name)
+    if state == u"add":
+        _, binding = project_binding(name)
+        return u"in the project - {} added".format(u" + ".join(
+            c.Name for c in missing_categories(binding)))
+    return {u"new": u"new shared parameter like " + like,
+            u"ok": u"already on Electrical Circuits + Equipment - cells "
+                   u"linked",
+            u"builtin": u"built-in parameter - cells linked",
+            u"type": u"TYPE parameter - cannot be used in circuit rows"}.get(
+                state, state)
+
+
+def run_cell_params():
+    """Circuit Parameters button: shared parameters for the <Name> cells
+    of the circuit rows (e.g. <JCB_LS_P1-Name> ... <JCB_LS_P8-Load>) with
+    the settings of JAC_EL_LS_CableType, on Electrical Circuits +
+    Electrical Equipment - like Column Parameters / Cable Data did for
+    JAC_EL_LS_CableType. The cells are linked and the schedules re-applied.
+    One undo step."""
+    title = CELL_TITLE
+    bind()
+    units_reset()
+    items = all_items()
+    templates = [i for i in items if i.is_template]
+    info, where, spelled = {}, {}, {}
+    for item in templates:
+        try:
+            found = cell_names([item.element.GetTableData()])
+        except Exception:
+            found = {}
+        for name, entry in found.items():
+            name = spelled.setdefault(name.lower(), name)
+            total = info.setdefault(name, {u"text": 0, u"param": 0})
+            total[u"text"] += entry[u"text"]
+            total[u"param"] += entry[u"param"]
+            if item not in where.setdefault(name, []):
+                where[name].append(item)
+    model_ok = els_binding(PARAMS_MODEL)[0] is not None
+    like = PARAMS_MODEL if model_ok else u"Text (no {} in this project)" \
+        .format(PARAMS_MODEL)
+    candidates = []
+    for name in sorted(info, key=lambda n: n.lower()):
+        work = name_needs_work(name, info[name])
+        if not work and CELL_FAMILY_RX.search(name):
+            definition, binding = project_binding(name)
+            work = definition is not None and \
+                not isinstance(binding, DB.TypeBinding) and \
+                bool(missing_categories(binding))
+        if work:
+            candidates.append(name)
+    if not candidates:
+        defaults = [n for n in CELL_DEFAULT_NAMES
+                    if cell_param_state(n) in (u"new", u"add")]
+        head = u"All <Name> cells in the circuit rows of the templates " \
+            u"already work." if info else u"No template has cells written " \
+            u"as <Name> in its circuit rows."
+        if not defaults:
+            forms.alert(head + u"\n\n{} ... {} are already on Electrical "
+                        u"Circuits + Electrical Equipment.".format(
+                            CELL_DEFAULT_NAMES[0], CELL_DEFAULT_NAMES[-1]),
+                        title=title)
+            return
+        if not forms.alert(head + u"\n\nMake the {} parameters {} ... {} "
+                           u"anyway (like {}, on Electrical Circuits + "
+                           u"Electrical Equipment)?".format(
+                               len(defaults), defaults[0], defaults[-1],
+                               like), title=title, yes=True, no=True):
+            return
+        candidates = defaults
+    labels, states = [], {}
+    for name in candidates:
+        count = len(where.get(name, []))
+        states[name] = cell_param_state(name)
+        labels.append(u"{}   -   {}{}".format(
+            name, cell_choice_text(name, like),
+            u"   ({} template{})".format(count, u"" if count == 1 else u"s")
+            if count else u""))
+    try:
+        listed = [forms.TemplateListItem(label,
+                                         checked=states[name] != u"type")
+                  for name, label in zip(candidates, labels)]
+    except Exception:
+        listed = labels
+    chosen = forms.SelectFromList.show(
+        listed, multiselect=True, button_name=u"Next",
+        title=u"Parameters for Electrical Circuits + Electrical Equipment "
+              u"({} - settings like {})".format(len(labels), like),
+        width=900, height=650)
+    if not chosen:
+        return
+    chosen = set(chosen)
+    names = [n for n, label in zip(candidates, labels) if label in chosen]
+    if not names:
+        return
+    targets = [t for t in templates
+               if any(t in where.get(n, []) for n in names)]
+    params = [n for n in names if states.get(n) not in (u"builtin", u"type")]
+    builtins = [n for n in names if states.get(n) == u"builtin"]
+    shown = u", ".join(params[:30]) + (u", ..." if len(params) > 30
+                                       else u"")
+    if builtins:
+        shown += u"\n\nBuilt-in, only linked: " + u", ".join(builtins)
+    if not forms.alert(
+            u"{} parameter(s) on Electrical Circuits + Electrical Equipment, "
+            u"settings like {}:\n\n{}\n\n{}One undo step (Ctrl+Z). "
+            u"Continue?".format(
+                len(params), like, shown,
+                u"The <Name> cells are linked in {} template(s) and the "
+                u"templates are re-applied to their schedules (text typed by "
+                u"hand into schedule cells is lost).\n\n".format(
+                    len(targets)) if targets else u""),
+            title=title, yes=True, no=True):
+        return
+    s = Settings()
+    s.mode = u"params"
+    s.params_model = PARAMS_MODEL if model_ok else u""
+    s.params_specs = []
+    s.params_cells = True
+    s.params_cell_names = names
+    s.params_copy = False
+    s.params_reapply = True
+    try:
+        done = apply_params(items, targets, s)
+    except Exception as error:
+        output.print_md(u"### Circuit Parameters stopped with an error")
+        output.print_code(traceback.format_exc())
+        forms.alert(u"Stopped with an error - nothing was changed:\n\n{}"
+                    .format(error), title=title)
+        return
+    forms.alert(u"{} parameter(s) on Electrical Circuits + Electrical "
+                u"Equipment; {} template(s) changed. Details in the output "
+                u"window. One undo step (Ctrl+Z).".format(len(params), done),
+                title=title)
 
 
 def run_params_menu():
@@ -6581,7 +6789,7 @@ CF_XAML = u"""
                   <CheckBox x:Name="params_cells" Click="option_changed" Margin="0,8,0,0"
                             Content="Also cells written as &lt;Name&gt; in the circuit rows (e.g. &lt;JCB_LS_P1-Name&gt;, &lt;JCB_LS_P1-Count&gt;, &lt;JCB_LS_P1-Load&gt;): make them parameters of Electrical Circuits"/>
                   <TextBlock Style="{StaticResource Note}" Margin="20,0,0,2"
-                             Text="A parameter already in the project gets Electrical Circuits added (its data type stays); a missing one is made like the parameter above (or Text). Then the cells are linked. The preview lists every name and what happens."/>
+                             Text="A parameter already in the project gets Electrical Circuits + Electrical Equipment added where missing (its data type stays); a missing one is made like the parameter above (or Text), on Electrical Circuits + Equipment. Then the cells are linked. The preview lists every name and what happens."/>
                   <CheckBox x:Name="params_copy" Click="option_changed" Margin="0,6,0,3"
                             Content="Copy what the columns show now into the new parameters (empty ones only) - no value is lost"/>
                   <CheckBox x:Name="params_reapply" Click="option_changed"
@@ -6808,6 +7016,7 @@ class Settings(object):
         self.params_copy = True
         self.params_reapply = True
         self.params_cells = False
+        self.params_cell_names = None      # None = every name that needs it
         self.els_bind = True
         self.els_link = True
 
@@ -7603,9 +7812,8 @@ class CopyFormatWindow(forms.WPFWindow):
                 data = item.element.GetTableData()
                 hit = any(params_columns(data, w) for w, _ in specs)
                 if not hit and s.params_cells:
-                    hit = any(cell_param_state(name) != u"ok" or
-                              (pid is None) for _, _, name, pid, _ in
-                              circuit_param_cells(data))
+                    hit = any(name_needs_work(name, entry) for name, entry
+                              in cell_names([data]).items())
             except Exception:
                 hit = False
             check.IsChecked = hit

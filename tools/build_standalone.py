@@ -60,6 +60,12 @@ SIMPLE = [
      "columns, linked in the templates - values kept. FAULT DUTY / ELCB "
      "are not touched.",
      "formatcopy", "run_params_only()"),
+    ("Circuit Parameters", "Circuit\\nParameters",
+     "Shared parameters for the <Name> cells of the circuit rows (e.g. "
+     "<JCB_LS_P1-Name> ... <JCB_LS_P8-Load>) with the settings of "
+     "JAC_EL_LS_CableType, on Electrical Circuits + Electrical Equipment - "
+     "cells linked, schedules re-applied. One undo step.",
+     "formatcopy", "run_cell_params()"),
     ("Cable Data", "Cable\\nData",
      "Excel cable schedule -> circuits. Reads the CIRCUIT/FEEDER NO. table "
      "(PHASE CABLE SIZE, CABLE TYPE, NO OF RUNS, NO OF CORES, ECC CABLE "

@@ -175,6 +175,20 @@ def icon_column_params(d, t):
     line(d, [(69, 73), (85, 73)], t["ink"], 4)
 
 
+def icon_circuit_params(d, t):
+    # circuit rows with linked <Name> cells (blue) and a "+" tag
+    sheet(d, t, 6, 12, 82, 84, cols=4, rows=5)
+    cw, top, rh = 76 / 4.0, 24, (84 - 24) / 5.0
+    for row in range(5):
+        for col in (1, 2, 3):
+            x0 = 6 + cw * col
+            y0 = top + rh * row
+            box(d, x0 + 2, y0 + 2, x0 + cw - 2, y0 + rh - 2, fill=BLUE, r=1)
+    box(d, 62, 58, 92, 88, fill=AMBER, outline=t["ink"], w=2.5, r=15)
+    line(d, [(77, 65), (77, 81)], t["ink"], 4)
+    line(d, [(69, 73), (85, 73)], t["ink"], 4)
+
+
 def icon_cable_data(d, t):
     # green Excel sheet, arrow -> cable cross-section (three cores + earth)
     box(d, 4, 6, 60, 60, fill=t["paper"], outline=t["ink"], w=3, r=3)
@@ -228,6 +242,7 @@ def icon_apply_templates(d, t):
 
 
 ICONS = {
+    "Circuit Parameters": icon_circuit_params,
     "Apply Templates": icon_apply_templates,
     "Schematics": icon_schematics,
     "Cable Data": icon_cable_data,
