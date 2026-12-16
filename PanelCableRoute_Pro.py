@@ -2709,6 +2709,46 @@ def collect_isolators():
     return found
 
 
+LOAD_NAMES = {}                 # element id -> Load Name of its circuit
+
+
+def _circuit_load_name(system):
+    try:
+        name = system.LoadName
+        if name:
+            return u"{}".format(name)
+    except Exception:
+        pass
+    try:
+        parameter = system.get_Parameter(
+            BuiltInParameter.RBS_ELEC_CIRCUIT_NAME)
+        return _parameter_text(parameter)
+    except Exception:
+        return u""
+
+
+def get_load_name(element):
+    """The Load Name of the circuit feeding it (an isolator: of the
+    equipment behind it), else its own Load Name parameter."""
+    try:
+        name = LOAD_NAMES.get(element_id_value(element.Id))
+    except Exception:
+        name = None
+    if name:
+        return name
+    return _parameter_text(_named_parameter(element, "Load Name")) or u""
+
+
+def identity_text(element):
+    """Load name and comments, for telling fixtures apart."""
+    parts = []
+    for text in (get_load_name(element), get_comments(element)):
+        text = (text or u"").strip()
+        if text and text not in parts:
+            parts.append(text)
+    return u" - ".join(parts)
+
+
 def collect_circuits():
     """panel id -> [(circuit number, member element)]."""
     by_panel = {}
@@ -2729,9 +2769,12 @@ def collect_circuits():
             members = list(system.Elements)
         except Exception:
             members = []
+        load_name = _circuit_load_name(system)
         for member in members:
             if element_id_value(member.Id) == base_id:
                 continue
+            if load_name:
+                LOAD_NAMES.setdefault(element_id_value(member.Id), load_name)
             by_panel.setdefault(base_id, []).append((number, member))
     return substitute_dummy_loads(by_panel)
 
@@ -2870,6 +2913,8 @@ def isolators_behind(elements, isolators_by_id):
                 if owner_id in isolators_by_id and owner_id not in found:
                     found[owner_id] = isolators_by_id[owner_id]
                     pending.append(owner)
+                    if key in LOAD_NAMES:   # the load it isolates
+                        LOAD_NAMES.setdefault(owner_id, LOAD_NAMES[key])
     return list(found.values())
 
 
@@ -2958,6 +3003,7 @@ def make_route(source, destination, circuit, measurement, joins):
         "source_level": get_level_name(source),
         "destination_level": get_level_name(destination),
         "comments": get_comments(destination),
+        "load_name": get_load_name(destination),
         "type_comments": get_type_comments(destination),
         "family_type": family_type_name(destination),
         "tray": measurement["tray"],
@@ -3545,8 +3591,8 @@ def legs_text(legs, bands, run_word=u"tray"):
 # Export
 # =============================================================================
 EXPORT_HEADER = (
-    "Source panel", "Source level", "Destination", "Destination level",
-    "Type", "Destination comments", "Destination type comments",
+    "Source panel", "Source level", "Destination", "Load name",
+    "Destination level", "Type", "Destination comments", "Destination type comments",
     "Destination family : type", "Circuit", "Tray route (m)",
     "Level difference / riser (m)", "Branch to equipment (m)",
     "Vertical drops (m)",
@@ -3559,7 +3605,8 @@ def export_rows(routes):
     for route in routes:
         rows.append((
             route["source_name"], route["source_level"],
-            route["destination_name"], route["destination_level"],
+            route["destination_name"], route.get("load_name", u""),
+            route["destination_level"],
             route["type"], route["comments"], route["type_comments"],
             route["family_type"], route["circuit"],
             round(metres(route["tray"]), 2),
@@ -4560,6 +4607,7 @@ class ResultWindow(forms.WPFWindow):
                                       route["destination_name"],
                                       route["circuit"], route["type"],
                                       route["comments"],
+                                      route.get("load_name", u""),
                                       route["destination_level"])).lower()
                 if text not in haystack:
                     continue
@@ -4606,6 +4654,8 @@ class ResultWindow(forms.WPFWindow):
             meta_parts.append(u"circuit {}".format(route["circuit"]))
         if route["destination_level"]:
             meta_parts.append(route["destination_level"])
+        if route.get("load_name"):
+            meta_parts.append(u"Load: {}".format(route["load_name"]))
         if route["comments"]:
             meta_parts.append(u"Comments: {}".format(route["comments"]))
         if route["note"]:
@@ -5636,9 +5686,9 @@ class TreeNode(object):
         # fixtures / isolators: their Comments are easier to recognise
         # than a generated name (ME-ME-FCU ID : 2986670)
         if self.kind in ("isolator", "load"):
-            comments = get_comments(self.element)
-            if comments:
-                return comments
+            text = identity_text(self.element)
+            if text:
+                return text
         return get_name(self.element)
 
     def ancestors(self):
@@ -5876,7 +5926,8 @@ def metres_or_blank(value):
 
 TREE_HEADER = (
     u"Tree level", u"Board / isolator", u"Type", u"Fed from", u"Circuit",
-    u"Model level", u"Comments", u"Family : type", u"Tray route (m)",
+    u"Model level", u"Load name", u"Comments", u"Family : type",
+    u"Tray route (m)",
     u"Level difference / riser (m)", u"Branch (m)", u"Vertical drops (m)",
     u"Cable length (m)", u"Note",
     u"Level change", u"Route (level by level)",
@@ -5894,6 +5945,7 @@ def tree_rows(nodes):
             node.parent.name if node.parent is not None else u"-",
             node.circuit,
             get_level_name(node.element),
+            get_load_name(node.element),
             get_comments(node.element),
             family_type_name(node.element),
             metres_or_blank(route["tray"]) if route else u"",
@@ -6160,7 +6212,8 @@ def write_xlsx(path, sheets):
 
 def write_routes_xlsx(path, routes, bands=None):
     """The routes table in an Excel file."""
-    widths = [22, 10, 26, 10, 12, 30, 24, 30, 9, 11, 13, 12, 11, 12, 50, 90]
+    widths = [22, 10, 26, 26, 10, 12, 30, 24, 30, 9, 11, 13, 12, 11, 12, 50,
+              90]
     write_xlsx(path, [(u"Cable routes", tuple(EXPORT_HEADER),
                        export_rows(routes), widths, ())])
     return None
@@ -6318,12 +6371,12 @@ PDF_COLUMNS = (            # (title, width, align, row value index)
     (u"Fed from", 110.0, "left", 3),
     (u"Circuit", 50.0, "left", 4),
     (u"Level", 70.0, "left", 5),
-    (u"Comments", 160.0, "left", 6),
-    (u"Tray", 52.0, "right", 8),
-    (u"Riser", 52.0, "right", 9),
-    (u"Branch", 52.0, "right", 10),
-    (u"Cable (m)", 62.0, "right", 12),
-    (u"Note", 0.0, "left", 13),
+    (u"Comments", 160.0, "left", 7),
+    (u"Tray", 52.0, "right", 9),
+    (u"Riser", 52.0, "right", 10),
+    (u"Branch", 52.0, "right", 11),
+    (u"Cable (m)", 62.0, "right", 13),
+    (u"Note", 0.0, "left", 14),
 )
 ROW_H = 13.0
 INDENT = 12.0
@@ -7002,7 +7055,8 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
     busbar_line = busbar_summary(tree_result, values)
     if busbar_line:
         summary_lines.append(busbar_line)
-    widths = (8, 46, 12, 22, 9, 14, 30, 30, 11, 13, 10, 10, 12, 50, 22, 90)
+    widths = (8, 46, 12, 22, 9, 14, 26, 30, 30, 11, 13, 10, 10, 12, 50, 22,
+              90)
     bold = set(index for index, node in enumerate(nodes)
                if node.kind != "isolator")
     sheets = [(u"Distribution tree", TREE_HEADER, rows, widths, bold)]
@@ -7044,8 +7098,8 @@ def run_distribution_tree(values, panels, isolators_by_id, detail_lines):
             link = node.name
         output.print_md(u"| {}{} | {} | {} | {} | {} | {} | {} |".format(
             u"&nbsp;&nbsp;&nbsp;&nbsp;" * node.depth, link, row[3], row[2],
-            row[4] or u"-", row[12], row[15] or u"-",
-            u"{}".format(row[13]).replace(u"|", u"/")))
+            row[4] or u"-", row[13], row[16] or u"-",
+            u"{}".format(row[14]).replace(u"|", u"/")))
     view = None
     if values.get("tree_view"):
         try:
@@ -7331,10 +7385,10 @@ def main():
         if line:
             output.print_md("- {}".format(line.strip()))
     output.print_md("## Routes")
-    output.print_md("| Source panel | Destination | Level | Comments | "
+    output.print_md("| Source panel | Destination | Load name | Level | Comments | "
                     "Circuit | Tray (m) | Riser (m) | Branch (m) | Drops (m) "
                     "| **Total (m)** | Route (level by level) | Note |")
-    output.print_md("|---|---|---|---|---|---:|---:|---:|---:|---:|---|---|")
+    output.print_md("|---|---|---|---|---|---|---:|---:|---:|---:|---:|---|---|")
     for number, route in enumerate(routes):
         if number >= MAX_OUTPUT_ROWS:
             output.print_md(u"... and {} more routes - export to Excel to see "
@@ -7349,9 +7403,10 @@ def main():
             source_link = route["source_name"]
             destination_link = route["destination_name"]
         output.print_md(
-            u"| {} | {} | {} | {} | {} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | "
-            u"**{:.2f}** | {} | {} |".format(
+            u"| {} | {} | {} | {} | {} | {} | {:.2f} | {:.2f} | {:.2f} | "
+            u"{:.2f} | **{:.2f}** | {} | {} |".format(
                 source_link, destination_link,
+                (route.get("load_name") or "-").replace(u"|", u"/"),
                 route["destination_level"] or "-",
                 (route["comments"] or "-").replace(u"|", u"/"),
                 route["circuit"] or "-", metres(route["tray"]),
