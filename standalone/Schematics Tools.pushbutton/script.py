@@ -837,7 +837,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-16 v26 (JR Tools window; the dashed outline crosses your incomer group just above its cable break ~, so the ~ is outside the board; board box at the bottom; AWG Wire Size -> mm2)"
+VERSION = u"2026-12-16 v27 (TCL / DF / MDL from the schedule also when its values sit a row below their labels; JR Tools window; ~ of your incomer group outside the board; AWG Wire Size -> mm2)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1375,15 +1375,22 @@ def total_key(text):
     return None, 0
 
 
-def value_right(view, name, section, r, c):
+def value_right(view, name, section, r, c, row=None):
     """number shown right of a label cell, past ':' / unit cells; None when
-    the next thing on the row is another text (a heading row)."""
-    label = shown(view, name, r, c)
-    inside = re.search(r"[:=]\s*(-?[0-9]+(?:[.,][0-9]+)?\s*%?)\s*"
-                       r"[a-zA-Z]*\s*$", label)
-    if inside:
-        return label[inside.start(1):]
+    the next thing on the row is another text (a heading row).
+    row: look in that row instead (right of the label's columns) - for
+    schedules whose values sit a row below / above their labels."""
+    if row is None:
+        label = shown(view, name, r, c)
+        inside = re.search(r"[:=]\s*(-?[0-9]+(?:[.,][0-9]+)?\s*%?)\s*"
+                           r"[a-zA-Z]*\s*$", label)
+        if inside:
+            return label[inside.start(1):]
     right = merged_area(section, r, c)[3]
+    if row is not None:
+        if row < section.FirstRowNumber or row > section.LastRowNumber:
+            return None
+        r = row
     for cc in range(right + 1, section.LastColumnNumber + 1):
         if is_child(section, r, cc):
             continue
@@ -1491,6 +1498,7 @@ def schedule_totals(view, data):
             section = None
         if section is None or section.NumberOfRows == 0:
             continue
+        labels = []                              # (r, c, key, rank, label)
         for r in rows(section):
             for c in cols(section):
                 if is_child(section, r, c):
@@ -1505,23 +1513,19 @@ def schedule_totals(view, data):
                         key = u"mdl"
                     elif u"diversi" in above:
                         continue
-                text = value_right(view, name, section, r, c)
-                if text is None:
-                    text = value_below(view, name, section, r, c)
-                value = load_num(text)
-                unit = None
-                if key == u"df":
-                    value = factor(value, text)
-                elif value is not None:
-                    unit = load_unit(text, label)
-                    value = kilo(value, text, label) if value > 0 else None
-                if value is None:
-                    continue
-                # kVA first (as the schedule shows it), then no unit, then
-                # kW; among those the better label
-                order = ({u"kva": 0, None: 1, u"kw": 2}[unit], rank)
-                found.setdefault(key, []).append(
-                    (order, value, label.rstrip(u" :=").strip(), unit))
+                labels.append((r, c, key, rank, label))
+        if not labels:
+            continue
+        # the values can sit a row below (or above) their labels: the
+        # offset where the numbers fit together (DF 0 - 1, MDL = TCL x DF)
+        best = None
+        for offset in (0, 1, -1):
+            picked = totals_at(view, name, section, labels, offset)
+            score = totals_score(picked)
+            if best is None or score > best[0]:
+                best = (score, offset, picked)
+        for key, item in picked_values(best[2]):
+            found.setdefault(key, []).append(item)
     out = {}
     for key, items in found.items():
         items.sort(key=lambda item: item[0])
@@ -1531,6 +1535,63 @@ def schedule_totals(view, data):
             if kw and items[0][3] == u"kva":
                 out[key + u"_kw"] = kw[0][1:]  # the same total in kW
     return out
+
+
+def totals_at(view, name, section, labels, offset):
+    """[(key, (order, value, label, unit))] with each label's value taken
+    `offset` rows below it (0: its own row, else the cell under it);
+    a label whose value is unusable gives (key, None)"""
+    out = []
+    for r, c, key, rank, label in labels:
+        if offset:
+            text = value_right(view, name, section, r, c, row=r + offset)
+        else:
+            text = value_right(view, name, section, r, c)
+            if text is None:
+                text = value_below(view, name, section, r, c)
+        if text is None:
+            continue
+        value = load_num(text)
+        unit = None
+        if key == u"df":
+            value = factor(value, text)
+        elif value is not None:
+            unit = load_unit(text, label)
+            value = kilo(value, text, label) if value > 0 else None
+        if value is None:
+            out.append((key, None))              # a number that does not fit
+            continue
+        # kVA first (as the schedule shows it), then no unit, then kW;
+        # among those the better label
+        order = ({u"kva": 0, None: 1, u"kw": 2}[unit], rank)
+        out.append((key, (order, value, label.rstrip(u" :=").strip(), unit)))
+    return out
+
+
+def totals_score(picked):
+    """how well the values fit their labels: found ones count, a number
+    that can not be its label's (DF 164.73) counts against, MDL = TCL x DF
+    counts most"""
+    score, best = 0.0, {}
+    for key, item in picked:
+        if item is None:
+            score -= 1.5
+            continue
+        score += 2.0
+        if key not in best or item[0] < best[key][0]:
+            best[key] = item
+    tcl = best.get(u"tcl", (None, None))[1]
+    mdl = best.get(u"mdl", (None, None))[1]
+    df = best.get(u"df", (None, None))[1]
+    if tcl and mdl:
+        score += 1.0 if mdl <= tcl * 1.001 else -2.0
+        if df and abs(tcl * df - mdl) <= 0.03 * max(mdl, 1e-9):
+            score += 3.0
+    return score
+
+
+def picked_values(picked):
+    return [(key, item) for key, item in picked if item is not None]
 
 
 def totals_in_kva(totals, sum_kva, sum_kw, notes):
@@ -5320,7 +5381,7 @@ class Symbols(object):
                 continue
             xs = [x for x, _ in p[1]]
             ys = [y for _, y in p[1]]
-            w, h = max(xs) - min(xs), max(ys) - min(ys)
+            w = max(xs) - min(xs)
             if w <= height * 0.01:
                 continue
             pieces.append((min(xs), min(ys), max(xs), max(ys)))

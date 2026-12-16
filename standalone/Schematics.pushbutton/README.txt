@@ -212,6 +212,10 @@ TCL / MDL of the board come from the panel schedule in kVA: a value right
 of its label (TCL : 36.60 kVA) or under its heading (TCL(KVA) / MDL (KVA) /
 TOTAL (kVA) with the number in the row below). A kVA value is used before
 a kW one; a TOTAL under a DEMAND / MDL group heading is the MDL.
+Schedules whose values sit one row below (or above) their labels (TCL row
+empty, 164.73 next to DEMAND FACTOR, 0.62 next to MDL ...) are read right:
+the values are matched to the labels where they fit together (demand
+factor 0 - 1, MDL = TCL x DF) - here TCL 164.73, DF 0.62, MDL 102.65.
 Cable columns of the schedule are found by the parameter they show
 (JAC_EL_LS_NoOfRuns, JAC_EL_LS_PhaseCableSize, JAC_EL_LS_ECCCableSize,
 JAC_EL_LS_NoOfCores ...), whatever the heading says - also headings like
