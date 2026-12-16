@@ -24,11 +24,16 @@ Names match ignoring case, spaces and dashes. Spare / space rows are
 skipped; empty cells never clear a Revit value; "142.44 kVA" is read as
 142.44.
 
-Options in the dialog: write to circuits, write to equipment, overwrite
-values already in Revit, add missing parameters (made like
-JAC_EL_LS_CableType - text, instance, Electrical Circuits + Equipment). If
-you already have number parameters with those names, they are filled as
-numbers.
+The JR Tools window (same look as Batch Export) shows it all on one
+screen: 1 the Excel file (... to change it - the last one opens again),
+2 the sheets to read, 3 the columns found and the parameter each goes to,
+4 write to equipment / circuits, overwrite values already in Revit, add
+missing parameters (made like JAC_EL_LS_CableType - text, instance,
+Electrical Circuits + Equipment; existing number parameters with those
+names are filled as numbers). The preview counts the names and the boards /
+circuits found in Revit and lists the names not found - before anything is
+written. WRITE TO REVIT writes them. If the window can not open, the plain
+pyRevit dialogs are used.
 
 The Schematics summary sheet (summary-schematics-<date>.xlsx) can be read
 as it is: correct TCL / MDL there and run Load Data.

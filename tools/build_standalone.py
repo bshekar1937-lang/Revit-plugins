@@ -95,6 +95,22 @@ def read(module):
     return u"\n".join(lines)
 
 
+JRFORM_IMPORT = u"from panelsched.jrform import"
+
+
+def inline_jrform(text):
+    """the JR Tools window module copied in place of its import"""
+    out = []
+    for line in text.split(u"\n"):
+        if line.startswith(JRFORM_IMPORT):
+            out.append(u"# ---- jrform.py: the JR Tools window " + u"-" * 40)
+            out.append(read("jrform").strip())
+            out.append(u"# ---- end of jrform.py " + u"-" * 54)
+        else:
+            out.append(line)
+    return u"\n".join(out)
+
+
 def write(folder, text):
     path = os.path.join(OUT, folder + ".pushbutton", "script.py")
     if not os.path.isdir(os.path.dirname(path)):
@@ -107,7 +123,8 @@ def write(folder, text):
 def build_simple():
     for folder, title, doc, module, call in SIMPLE:
         text = HEADER.format(title=title, doc=doc, source=module + ".py")
-        text += read(module).rstrip() + u"\n\n\n" + call + u"\n"
+        text += inline_jrform(read(module)).rstrip() + u"\n\n\n" + call + \
+            u"\n"
         write(folder, text)
 
 

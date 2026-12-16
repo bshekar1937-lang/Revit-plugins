@@ -68,6 +68,8 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
+from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
+VERSION = u"2026-12-16 v54 (JR Tools window for Cable Data and Load Data - file, sheets, columns found, options, live preview of what is found in Revit)"
 VERSION = u"2026-12-15 v53 (Cable Data: board rows to the board incomer, merged Excel cells, two-row headings, several tables per sheet; Load Data)"
 TITLE = u"Copy Format"
 doc = revit.doc
@@ -4784,34 +4786,37 @@ def cable_import(tables, overwrite, add_params, boards_too=True):
     return results, notes
 
 
-def run_cable_import():
-    """Cable Data button: Excel feeder table -> circuit parameters."""
+def pick_excel(last, title):
+    """an Excel file (xlsx / xlsm / csv) or None"""
     import os
-    bind()
-    config = script.get_config()
-    last = config.get_option("cable_excel", u"")
     try:
         path = forms.pick_file(
             files_filter=u"Excel workbook (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|"
                          u"CSV (*.csv)|*.csv",
             init_dir=os.path.dirname(last) if last else u"",
-            title=u"Excel with the CIRCUIT/FEEDER NO. table")
+            title=title)
     except Exception:
         path = forms.pick_file(file_ext="xlsx")
-    if not path:
-        return
+    return path or None
+
+
+def excel_sheets(path, title):
+    """read_workbook with the alerts -> {sheet: cells} or None"""
     if path.lower().endswith(u".xls"):
         forms.alert(u"Old .xls file - open it in Excel and save as .xlsx "
-                    u"first.", title=CABLE_TITLE)
-        return
+                    u"first.", title=title)
+        return None
     try:
-        sheets = read_workbook(path)
+        return read_workbook(path)
     except Exception as error:
         forms.alert(u"Could not read the file (close it in Excel and try "
-                    u"again):\n\n{}".format(error), title=CABLE_TITLE)
-        return
-    config.cable_excel = path
-    script.save_config()
+                    u"again):\n\n{}".format(error), title=title)
+        return None
+
+
+def cable_sheet_tables(sheets):
+    """the CIRCUIT/FEEDER NO. tables of a workbook (one entry per sheet),
+    the sheet named CABLE first"""
     tables = []
     for sheet, cells in sheets.items():
         parts = [t for t in cable_tables(cells)
@@ -4830,15 +4835,136 @@ def run_cable_import():
         for table in parts:
             table[u"sheet"] = sheet
             tables.append(table)
-    if not tables:
-        forms.alert(u"No sheet has a CIRCUIT/FEEDER NO. column with cable "
-                    u"columns (PHASE CABLE SIZE, ECC CABLE SIZE, CABLE TYPE, "
-                    u"NO OF RUNS, NO OF CORES, BREAKER RATING) below it."
-                    u"\n\nSheets: {}".format(u", ".join(sorted(sheets))),
-                    title=CABLE_TITLE)
-        return
-    order = sorted(tables, key=lambda t: (norm(t[u"sheet"]) != u"cable",
-                                          t[u"sheet"].lower()))
+    return sorted(tables, key=lambda t: (norm(t[u"sheet"]) != u"cable",
+                                         t[u"sheet"].lower()))
+
+
+def cable_lines(order, circuits):
+    lines = []
+    for t in order:
+        found = sum(1 for _, feeder, _ in t[u"rows"]
+                    if load_key(feeder) in circuits)
+        lines.append(u"Sheet '{}': {} feeders with data{}, {} found in "
+                     u"Revit by Load Name".format(
+                         t[u"sheet"], len(t[u"rows"]),
+                         u" ({} tables)".format(t[u"tables"])
+                         if t.get(u"tables") else u"", found))
+        for _, heading, name in t[u"columns"]:
+            lines.append(u"   {}  ->  {}".format(heading, name))
+        if t[u"unused"]:
+            lines.append(u"   not used: " + u", ".join(t[u"unused"]))
+    return lines
+
+
+def cable_window(path, order, circuits, boards, config):
+    """JR Tools window -> ('go', tables, overwrite, add, boards_too),
+    ('reload', path) or None"""
+    import os
+    form = JRForm(
+        u"CABLE DATA",
+        u"Excel cable schedule  ->  JAC_EL_LS_ parameters of the circuits "
+        u"(by Load Name) and of the boards (their INCOMING row)",
+        u"WRITE TO REVIT", version=VERSION, tool=u"Cable Data")
+    body = form.card(u"EXCEL FILE")
+    form.path(body, u"file", u"", path,
+              lambda current: pick_excel(
+                  current, u"Excel with the CIRCUIT/FEEDER NO. table"),
+              on_pick=lambda f, new: f.finish(u"reload"))
+    form.note(body, u"A CIRCUIT/FEEDER NO. column with PHASE CABLE SIZE, "
+                    u"CABLE TYPE, NO OF RUNS, NO OF CORES, ECC CABLE SIZE, "
+                    u"BREAKER RATING next to it - merged cells, two-row "
+                    u"headings and several tables per sheet are read. "
+                    u"Excel does not need to be installed.")
+    body = form.card(u"SHEETS", key=u"sheets_note")
+    has_cable = norm(order[0][u"sheet"]) == u"cable"
+    form.checklist(body, u"sheets", [
+        (k, t[u"sheet"], k == 0 or not has_cable, u"{} feeders".format(
+            len(t[u"rows"]))) for k, t in enumerate(order)],
+        height=200, search=len(order) > 8)
+    body = form.card(u"COLUMNS FOUND", column=1)
+    form.note(body, u"", key=u"columns", mono=True)
+    body = form.card(u"OPTIONS", column=1)
+    form.check(body, u"overwrite", u"Overwrite values already in Revit",
+               config.get_option("cable_overwrite", True))
+    form.check(body, u"add", u"Add missing parameters (like {}, Electrical "
+               u"Circuits + Equipment)".format(PARAMS_MODEL),
+               config.get_option("cable_add", True))
+    form.check(body, u"boards", u"Board rows (MDB-C1-B02-01 ...) also to "
+               u"that board's equipment - its INCOMING row",
+               config.get_option("cable_boards", True))
+    form.note(body, u"One undo step (Ctrl+Z). The panel schedules show the "
+                    u"values where their columns use these parameters "
+                    u"(Column Parameters button).")
+    form.stat(u"feeders", u"feeders")
+    form.stat(u"found", u"found in Revit", highlight=True)
+    form.stat(u"missing", u"not found")
+    form.preview_box(u"targets", u"WRITES TO", mono=False)
+    form.preview_box(u"missing", u"NOT FOUND IN REVIT (by Load Name)")
+    form.preview_box(u"warn", warn=True, mono=False)
+
+    def chosen(f):
+        ids = set(f.value(u"sheets"))
+        return [t for k, t in enumerate(order) if k in ids]
+
+    def refresh(f):
+        tables = chosen(f)
+        names, seen = [], set()
+        for t in tables:
+            for _, feeder, _ in t[u"rows"]:
+                if load_key(feeder) not in seen:
+                    seen.add(load_key(feeder))
+                    names.append(feeder)
+        boards_too = f.value(u"boards")
+        found = [n for n in names if load_key(n) in circuits or
+                 boards_too and load_key(n) in boards]
+        missing = [n for n in names if n not in found]
+        f.set_stat(u"feeders", len(names))
+        f.set_stat(u"found", len(found))
+        f.set_stat(u"missing", len(missing))
+        f.set_text(u"sheets_note", u"{} of {} ticked".format(
+            len(tables), len(order)))
+        f.set_text(u"columns", u"\n".join(
+            line for line in cable_lines(tables, circuits)) or
+            u"(tick a sheet)")
+        f.set_text(u"targets", u"\n".join(
+            [u"Electrical circuits with that Load Name: {}".format(
+                len([n for n in names if load_key(n) in circuits]))] +
+            ([u"Board equipment with that Panel Name (incomer): {}".format(
+                len([n for n in names if load_key(n) in boards]))]
+             if boards_too else [])))
+        f.set_text(u"missing", u"\n".join(missing[:25]) + (
+            u"\n... and {} more".format(len(missing) - 25)
+            if len(missing) > 25 else u"") if missing else u"(none)")
+        problems = []
+        if not tables:
+            problems.append(u"Tick at least one sheet.")
+        elif not found:
+            problems.append(u"No feeder name of the ticked sheet(s) is a "
+                            u"Load Name in Revit.")
+        f.set_text(u"warn", u"\n".join(problems))
+        f.status(problems[0] if problems else u"{} - {} feeder(s), {} "
+                 u"found in Revit".format(os.path.basename(path),
+                                          len(names), len(found)))
+
+    def check(f):
+        return None if chosen(f) else u"Tick at least one sheet."
+
+    form.on_change = refresh
+    form.validate = check
+    action = form.show()
+    if action is None:
+        return None
+    new_path = form.value(u"file")
+    if action == u"reload" or (new_path and os.path.isfile(new_path) and
+                               os.path.normcase(new_path) !=
+                               os.path.normcase(path)):
+        return u"reload", new_path
+    return (u"go", chosen(form), form.value(u"overwrite"),
+            form.value(u"add"), form.value(u"boards"))
+
+
+def cable_classic(order, circuits, config):
+    """the plain pyRevit dialogs -> like cable_window"""
     if len(order) > 1:
         labels = [u"{}  - {} feeders, {} columns".format(
             t[u"sheet"], len(t[u"rows"]), len(t[u"columns"])) for t in order]
@@ -4854,25 +4980,11 @@ def run_cable_import():
             items, multiselect=True, button_name=u"Next",
             title=u"Sheets to read (tick)", width=600, height=400)
         if not chosen:
-            return
+            return None
         if not isinstance(chosen, (list, tuple)):
             chosen = [chosen]
         chosen = [getattr(c, "item", c) for c in chosen]
         order = [t for t, label in zip(order, labels) if label in chosen]
-    circuits = circuits_by_load_name()
-    lines = []
-    for t in order:
-        found = sum(1 for _, feeder, _ in t[u"rows"]
-                    if load_key(feeder) in circuits)
-        lines.append(u"Sheet '{}': {} feeders with data{}, {} found in "
-                     u"Revit by Load Name".format(
-                         t[u"sheet"], len(t[u"rows"]),
-                         u" ({} tables)".format(t[u"tables"])
-                         if t.get(u"tables") else u"", found))
-        for _, heading, name in t[u"columns"]:
-            lines.append(u"   {}  ->  {}".format(heading, name))
-        if t[u"unused"]:
-            lines.append(u"   not used: " + u", ".join(t[u"unused"]))
     overwrite_switch = u"Overwrite values already in Revit"
     add_switch = u"Add missing parameters (like {}, Electrical Circuits + " \
                  u"Equipment)".format(PARAMS_MODEL)
@@ -4884,17 +4996,68 @@ def run_cable_import():
             "cable_overwrite", True)),
             add_switch: bool(config.get_option("cable_add", True)),
             boards_switch: bool(config.get_option("cable_boards", True))},
-        message=u"\n".join(lines))
+        message=u"\n".join(cable_lines(order, circuits)))
     if not result:
-        return
+        return None
     choice, switches = result if isinstance(result, tuple) else (
         result, {overwrite_switch: True, add_switch: True,
                  boards_switch: True})
     if not choice:
-        return
-    overwrite = bool(switches.get(overwrite_switch))
-    add_params = bool(switches.get(add_switch))
-    boards_too = bool(switches.get(boards_switch))
+        return None
+    return (u"go", order, bool(switches.get(overwrite_switch)),
+            bool(switches.get(add_switch)), bool(switches.get(boards_switch)))
+
+
+def run_cable_import():
+    """Cable Data button: Excel feeder table -> circuit parameters."""
+    import os
+    bind()
+    config = script.get_config()
+    path = config.get_option("cable_excel", u"") or u""
+    if not path or not os.path.isfile(path):
+        path = pick_excel(path, u"Excel with the CIRCUIT/FEEDER NO. table")
+        if not path:
+            return
+    circuits = circuits_by_load_name()
+    boards = equipment_by_panel_name()
+    classic = False
+    while True:
+        sheets = excel_sheets(path, CABLE_TITLE)
+        order = cable_sheet_tables(sheets) if sheets is not None else []
+        if sheets is not None and not order:
+            forms.alert(u"No sheet has a CIRCUIT/FEEDER NO. column with "
+                        u"cable columns (PHASE CABLE SIZE, ECC CABLE SIZE, "
+                        u"CABLE TYPE, NO OF RUNS, NO OF CORES, BREAKER "
+                        u"RATING) below it.\n\n{}\nSheets: {}".format(
+                            path, u", ".join(sorted(sheets))),
+                        title=CABLE_TITLE)
+        if not order:
+            path = pick_excel(path, u"Excel with the CIRCUIT/FEEDER NO. "
+                                    u"table")
+            if not path:
+                return
+            continue
+        config.cable_excel = path
+        script.save_config()
+        got = None
+        if not classic:
+            try:
+                got = cable_window(path, order, circuits, boards, config)
+            except Exception:
+                classic = True
+                output.print_md(u"The JR Tools window could not open - the "
+                                u"plain dialogs are used. {}".format(VERSION))
+                output.print_code(traceback.format_exc())
+        if classic:
+            got = cable_classic(order, circuits, config)
+        if got is None:
+            return
+        if got[0] == u"reload":
+            path = got[1]
+            continue
+        break
+    _, order, overwrite, add_params, boards_too = got
+    lines = cable_lines(order, circuits)
     config.cable_overwrite, config.cable_add = overwrite, add_params
     config.cable_boards = boards_too
     script.save_config()
@@ -8018,59 +8181,17 @@ def load_import(tables, overwrite, add_params, targets):
     return results, notes
 
 
-def run_load_import():
-    """Load Data button: Excel TCL / DF / MDL -> circuits + equipment."""
-    import os
-    bind()
-    config = script.get_config()
-    last = config.get_option("load_excel", u"")
-    try:
-        path = forms.pick_file(
-            files_filter=u"Excel workbook (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|"
-                         u"CSV (*.csv)|*.csv",
-            init_dir=os.path.dirname(last) if last else u"",
-            title=u"Excel with TCL / DEMAND FACTOR / MDL per board / feeder")
-    except Exception:
-        path = forms.pick_file(file_ext="xlsx")
-    if not path:
-        return
-    if path.lower().endswith(u".xls"):
-        forms.alert(u"Old .xls file - open it in Excel and save as .xlsx "
-                    u"first.", title=LOAD_TITLE)
-        return
-    try:
-        sheets = read_workbook(path)
-    except Exception as error:
-        forms.alert(u"Could not read the file (close it in Excel and try "
-                    u"again):\n\n{}".format(error), title=LOAD_TITLE)
-        return
-    config.load_excel = path
-    script.save_config()
+def load_sheet_tables(sheets):
     tables = []
     for sheet, cells in sorted(sheets.items()):
         table = load_table(cells)
         if table and table[u"rows"]:
             table[u"sheet"] = sheet
             tables.append(table)
-    if not tables:
-        forms.alert(u"No sheet has a name column (EQUIPMENT/ FEEDER "
-                    u"REFERENCE, FEEDER NO., LOAD NAME, PANEL NAME) with TCL "
-                    u"/ MDL / DEMAND FACTOR columns next to it.\n\nSheets: {}"
-                    .format(u", ".join(sorted(sheets))), title=LOAD_TITLE)
-        return
-    if len(tables) > 1:
-        labels = [u"{}  - {} rows, {} columns".format(
-            t[u"sheet"], len(t[u"rows"]), len(t[u"columns"])) for t in tables]
-        chosen = forms.SelectFromList.show(
-            labels, multiselect=True, button_name=u"Next",
-            title=u"Sheets to read (tick)", width=600, height=400)
-        if not chosen:
-            return
-        if not isinstance(chosen, (list, tuple)):
-            chosen = [chosen]
-        tables = [t for t, label in zip(tables, labels) if label in chosen]
-    circuits = circuits_by_load_name()
-    boards = equipment_by_panel_name()
+    return tables
+
+
+def load_lines(tables, circuits, boards):
     lines = []
     for t in tables:
         keys = set(load_key(n) for _, n, _, _ in t[u"rows"])
@@ -8081,6 +8202,130 @@ def run_load_import():
                          len([k for k in keys if k in circuits])))
         for _, heading, name in t[u"columns"]:
             lines.append(u"   {}  ->  {}".format(heading, name))
+    return lines
+
+
+def load_window(path, tables, circuits, boards, config):
+    """JR Tools window -> ('go', tables, targets, overwrite, add),
+    ('reload', path) or None"""
+    import os
+    form = JRForm(
+        u"LOAD DATA",
+        u"Excel TCL / DEMAND FACTOR / MDL  ->  electrical equipment (by "
+        u"Panel Name) and circuits (by Load Name)",
+        u"WRITE TO REVIT", version=VERSION, tool=u"Load Data")
+    body = form.card(u"EXCEL FILE")
+    form.path(body, u"file", u"", path,
+              lambda current: pick_excel(
+                  current, u"Excel with TCL / DEMAND FACTOR / MDL per board "
+                           u"/ feeder"),
+              on_pick=lambda f, new: f.finish(u"reload"))
+    form.note(body, u"A name column (EQUIPMENT/ FEEDER REFERENCE, FEEDER "
+                    u"NO., LOAD NAME, PANEL NAME) with TCL / MDL / DEMAND "
+                    u"FACTOR columns next to it - e.g. the Schematics "
+                    u"summary sheet.")
+    body = form.card(u"SHEETS", key=u"sheets_note")
+    form.checklist(body, u"sheets", [
+        (k, t[u"sheet"], True, u"{} rows".format(len(t[u"rows"])))
+        for k, t in enumerate(tables)], height=200, search=len(tables) > 8)
+    body = form.card(u"COLUMNS FOUND", column=1)
+    form.note(body, u"", key=u"columns", mono=True)
+    body = form.card(u"WRITE TO", column=1)
+    form.check(body, u"equipment", u"Electrical equipment (by Panel Name)",
+               config.get_option("load_boards", True))
+    form.check(body, u"circuits", u"Circuits (by Load Name)",
+               config.get_option("load_circuits", True))
+    form.check(body, u"overwrite", u"Overwrite values already in Revit",
+               config.get_option("load_overwrite", True))
+    form.check(body, u"add", u"Add missing parameters (like {}, Electrical "
+               u"Circuits + Equipment)".format(PARAMS_MODEL),
+               config.get_option("load_add", True))
+    form.note(body, u"JAC_EL_TCL_kVA, JAC_EL_TCL_kW, JAC_EL_DemandFactor, "
+                    u"JAC_EL_MDL_kVA, JAC_EL_MDL_kW. One undo step "
+                    u"(Ctrl+Z).")
+    form.stat(u"names", u"names")
+    form.stat(u"boards", u"boards", highlight=True)
+    form.stat(u"circuits", u"circuits", highlight=True)
+    form.preview_box(u"missing", u"NOT FOUND IN REVIT")
+    form.preview_box(u"warn", warn=True, mono=False)
+
+    def chosen(f):
+        ids = set(f.value(u"sheets"))
+        return [t for k, t in enumerate(tables) if k in ids]
+
+    def refresh(f):
+        ticked = chosen(f)
+        names, seen = [], set()
+        for t in ticked:
+            for _, name, _, _ in t[u"rows"]:
+                if load_key(name) not in seen:
+                    seen.add(load_key(name))
+                    names.append(name)
+        to_boards = f.value(u"equipment")
+        to_circuits = f.value(u"circuits")
+        on_boards = [n for n in names if load_key(n) in boards]
+        on_circuits = [n for n in names if load_key(n) in circuits]
+        missing = [n for n in names if
+                   not (to_boards and load_key(n) in boards) and
+                   not (to_circuits and load_key(n) in circuits)]
+        f.set_stat(u"names", len(names))
+        f.set_stat(u"boards", len(on_boards) if to_boards else u"-")
+        f.set_stat(u"circuits", len(on_circuits) if to_circuits else u"-")
+        f.set_text(u"sheets_note", u"{} of {} ticked".format(
+            len(ticked), len(tables)))
+        f.set_text(u"columns", u"\n".join(
+            load_lines(ticked, circuits, boards)) or u"(tick a sheet)")
+        f.set_text(u"missing", u"\n".join(missing[:25]) + (
+            u"\n... and {} more".format(len(missing) - 25)
+            if len(missing) > 25 else u"") if missing else u"(none)")
+        problems = []
+        if not ticked:
+            problems.append(u"Tick at least one sheet.")
+        if not (to_boards or to_circuits):
+            problems.append(u"Tick electrical equipment and / or circuits.")
+        f.set_text(u"warn", u"\n".join(problems))
+        f.status(problems[0] if problems else u"{} - {} name(s)".format(
+            os.path.basename(path), len(names)))
+
+    def check(f):
+        if not chosen(f):
+            return u"Tick at least one sheet."
+        if not (f.value(u"equipment") or f.value(u"circuits")):
+            return u"Tick electrical equipment and / or circuits."
+        return None
+
+    form.on_change = refresh
+    form.validate = check
+    action = form.show()
+    if action is None:
+        return None
+    new_path = form.value(u"file")
+    if action == u"reload" or (new_path and os.path.isfile(new_path) and
+                               os.path.normcase(new_path) !=
+                               os.path.normcase(path)):
+        return u"reload", new_path
+    targets = []
+    if form.value(u"circuits"):
+        targets.append(u"circuits")
+    if form.value(u"equipment"):
+        targets.append(u"equipment")
+    return (u"go", chosen(form), targets, form.value(u"overwrite"),
+            form.value(u"add"))
+
+
+def load_classic(tables, circuits, boards, config):
+    """the plain pyRevit dialogs -> like load_window"""
+    if len(tables) > 1:
+        labels = [u"{}  - {} rows, {} columns".format(
+            t[u"sheet"], len(t[u"rows"]), len(t[u"columns"])) for t in tables]
+        chosen = forms.SelectFromList.show(
+            labels, multiselect=True, button_name=u"Next",
+            title=u"Sheets to read (tick)", width=600, height=400)
+        if not chosen:
+            return None
+        if not isinstance(chosen, (list, tuple)):
+            chosen = [chosen]
+        tables = [t for t, label in zip(tables, labels) if label in chosen]
     switch_circuits = u"Write to circuits (by Load Name)"
     switch_boards = u"Write to electrical equipment (by Panel Name)"
     switch_over = u"Overwrite values already in Revit"
@@ -8093,23 +8338,77 @@ def run_load_import():
             switch_boards: bool(config.get_option("load_boards", True)),
             switch_over: bool(config.get_option("load_overwrite", True)),
             switch_add: bool(config.get_option("load_add", True))},
-        message=u"\n".join(lines))
+        message=u"\n".join(load_lines(tables, circuits, boards)))
     if not result:
-        return
+        return None
     choice, switches = result if isinstance(result, tuple) else (
         result, {switch_circuits: True, switch_boards: True,
                  switch_over: True, switch_add: True})
     if not choice:
-        return
+        return None
     targets = []
     if switches.get(switch_circuits):
         targets.append(u"circuits")
     if switches.get(switch_boards):
         targets.append(u"equipment")
+    return (u"go", tables, targets, bool(switches.get(switch_over)),
+            bool(switches.get(switch_add)))
+
+
+def run_load_import():
+    """Load Data button: Excel TCL / DF / MDL -> circuits + equipment."""
+    import os
+    bind()
+    config = script.get_config()
+    title = u"Excel with TCL / DEMAND FACTOR / MDL per board / feeder"
+    path = config.get_option("load_excel", u"") or u""
+    if not path or not os.path.isfile(path):
+        path = pick_excel(path, title)
+        if not path:
+            return
+    circuits = circuits_by_load_name()
+    boards = equipment_by_panel_name()
+    classic = False
+    while True:
+        sheets = excel_sheets(path, LOAD_TITLE)
+        tables = load_sheet_tables(sheets) if sheets is not None else []
+        if sheets is not None and not tables:
+            forms.alert(u"No sheet has a name column (EQUIPMENT/ FEEDER "
+                        u"REFERENCE, FEEDER NO., LOAD NAME, PANEL NAME) with "
+                        u"TCL / MDL / DEMAND FACTOR columns next to it.\n\n"
+                        u"{}\nSheets: {}".format(
+                            path, u", ".join(sorted(sheets))),
+                        title=LOAD_TITLE)
+        if not tables:
+            path = pick_excel(path, title)
+            if not path:
+                return
+            continue
+        config.load_excel = path
+        script.save_config()
+        got = None
+        if not classic:
+            try:
+                got = load_window(path, tables, circuits, boards, config)
+            except Exception:
+                classic = True
+                output.print_md(u"The JR Tools window could not open - the "
+                                u"plain dialogs are used. {}".format(VERSION))
+                output.print_code(traceback.format_exc())
+        if classic:
+            got = load_classic(tables, circuits, boards, config)
+        if got is None:
+            return
+        if got[0] == u"reload":
+            path = got[1]
+            continue
+        break
+    _, tables, targets, overwrite, add_params = got
+    lines = load_lines(tables, circuits, boards)
     config.load_circuits = u"circuits" in targets
     config.load_boards = u"equipment" in targets
-    config.load_overwrite = bool(switches.get(switch_over))
-    config.load_add = bool(switches.get(switch_add))
+    config.load_overwrite = overwrite
+    config.load_add = add_params
     script.save_config()
     if not targets:
         forms.alert(u"Tick circuits and / or electrical equipment.",

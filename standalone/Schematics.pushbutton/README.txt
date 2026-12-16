@@ -7,6 +7,18 @@ Install
     %APPDATA%\pyRevit\Extensions\<Your>.extension\<Tab>.tab\<Panel>.panel\
   then pyRevit > Reload. script.py needs no other files.
 
+Window (JR Tools - same look as Batch Export)
+  One screen: 1 BOARDS (tick list with All boards / SMDB / MDB / DB / Other
+  drop-down, filter, "Selected in Revit"), 2 OUTPUT (Excel summary sheet,
+  DXF per board, DXF all boards, folder, open the folder), 3 DRAWING (TCL /
+  MDL in kVA or kW, demand factor, busbar width), 4 MY CAD BLOCKS (blocks
+  DXF, use my blocks, "Match my blocks to the symbols ..."). The PREVIEW on
+  the right shows the boards, the files that will be written and what goes
+  on the drawing, and what is missing (yellow). CREATE SCHEMATICS runs it.
+  Your choices are kept for next time (with nothing selected, the boards of
+  last time are ticked). If the window can not open, the plain pyRevit
+  dialog below is used.
+
 Use
   1. Select the boards: panels in a view, their panel schedules in the
      Project Browser, or just open one panel schedule.

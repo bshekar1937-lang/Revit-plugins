@@ -86,7 +86,9 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-16 v24 (board box TCL / MDL at the bottom of the outline; your incomer group's end ~ below the dashed line; AWG Wire Size -> mm2)"
+from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
+
+VERSION = u"2026-12-16 v25 (JR Tools window: boards, output, drawing, my CAD blocks and a live preview in one screen; board box at the bottom of the outline; incomer group end ~ below the dashed line; AWG Wire Size -> mm2)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -5650,14 +5652,261 @@ def saved_mapping(config):
     return parse_mapping(config.get_option("sch_blocks", u"") or u"")
 
 
-def run():
-    import datetime
-    bind()
-    views = schedule_views()
-    boards = selected_boards(views)
-    config = script.get_config()
-    folder = config.get_option("sch_folder", u"") or u""
-    library_path = config.get_option("sch_library", u"") or u""
+def board_panels(views):
+    """every board with a panel schedule, by name"""
+    panels = []
+    for element in DB.FilteredElementCollector(doc).OfCategory(
+            DB.BuiltInCategory.OST_ElectricalEquipment)\
+            .WhereElementIsNotElementType():
+        if id_value(element.Id) in views:
+            panels.append(element)
+    panels.sort(key=lambda p: panel_name(p).lower())
+    return panels
+
+
+def match_library(config, path, library_path):
+    """read your blocks file and let you match its blocks to the symbols
+    -> the path (saved in the settings) or None"""
+    try:
+        library = load_library(path)
+    except Exception as error:
+        output.print_md(u"**Could not read the blocks file** "
+                        u"`{}`  \nVersion {}".format(path, VERSION))
+        output.print_code(traceback.format_exc())
+        forms.alert(u"Could not read the blocks file:\n{}\n\n{}\n\n"
+                    u"Save it in AutoCAD as an ASCII DXF "
+                    u"(SAVEAS > DXF) and choose it again. The "
+                    u"details are in the pyRevit output window."
+                    .format(path, error), title=TITLE)
+        return None
+    if not library.block_names():
+        forms.alert(u"No blocks found in:\n{}".format(path), title=TITLE)
+        return None
+    same = os.path.normcase(os.path.abspath(path)) == \
+        os.path.normcase(os.path.abspath(library_path or u"."))
+    saved = saved_mapping(config) if same else {}
+    manual = set(saved)
+    show_catalogue(library, resolve_mapping(library, saved))
+    mapping = choose_blocks(library, resolve_mapping(library, saved), manual)
+    config.sch_library = path
+    config.sch_use_library = True
+    config.sch_blocks = mapping_text(dict(
+        (r, mapping.get(r) or u"") for r in manual))
+    config.sch_blocks_v = 2
+    script.save_config()
+    symbols = Symbols(library, mapping)
+    symbols.bus_setting = bus_setting(config)
+    show_blocks(symbols)
+    return path
+
+
+def bus_problem(value):
+    value = (value or u"").strip()
+    if value and num(value) is None:
+        return u"Busbar width - not a number: " + value
+    return None
+
+
+def demand_problem(value):
+    value = (value or u"").strip()
+    if not value:
+        return None
+    if not re.search(r"[0-9]", value):
+        return u"Demand factor - no number in: " + value
+    bad = [v for _, v in re.findall(
+        r"(?:([A-Za-z][A-Za-z0-9_\-]*)\s*[=:]\s*)?([0-9]+(?:[.,][0-9]+)?\s*%?)",
+        value) if factor(num(v), v) is None]
+    if bad:
+        return u"Not a demand factor (0.01 - 1, or 1 - 100 %): " + \
+            u", ".join(bad)
+    return None
+
+
+def ask_jr(views, boards, config, folder, library_path):
+    """the JR Tools window -> (boards, folder, library path, action) with
+    action 'go' / 'match', or None (cancelled)"""
+    panels = board_panels(views)
+    if not panels:
+        forms.alert(u"No panel in this model has a panel schedule.",
+                    title=TITLE)
+        return None
+    by_id = dict((id_value(p.Id), p) for p in panels)
+    ticked = [id_value(p.Id) for p in boards if id_value(p.Id) in by_id]
+    if not ticked:                       # nothing selected: as last time
+        last = set(n for n in (config.get_option("sch_boards", u"") or
+                               u"").split(u";;") if n)
+        ticked = [i for i, p in by_id.items() if panel_name(p) in last]
+    form = JRForm(
+        u"SCHEMATICS",
+        u"Panel schedules  ->  summary sheet (Excel)  |  single-line "
+        u"schematic DXF for AutoCAD   -   nothing in the model is changed",
+        u"CREATE SCHEMATICS", version=VERSION, tool=TITLE)
+    # 1 boards
+    body = form.card(u"BOARDS", key=u"boards_note")
+    form.checklist(body, u"boards", [
+        (id_value(p.Id), panel_name(p), id_value(p.Id) in ticked,
+         board_type(panel_name(p))) for p in panels],
+        height=470, groups=BOARD_TYPES, all_label=u"All boards")
+    form.buttons(body, [(u"Selected in Revit", lambda f: f.tick(
+        u"boards", [id_value(p.Id) for p in selected_boards(views)]))],
+        light=True)
+    form.note(body, u"Board type from the name: SMDB, ESMDB | MDB, EMDB, "
+                    u"MSB | DB, LDB, PDB, EDB, ELDB, EPDB. Ticks are kept "
+                    u"when you switch the drop-down.")
+    # 2 output
+    body = form.card(u"OUTPUT", column=1)
+    form.check(body, u"excel", u"Excel summary sheet "
+               u"(summary-schematics-<date>.xlsx)",
+               config.get_option("sch_excel", True))
+    form.check(body, u"dxf", DXF_EACH, config.get_option("sch_dxf", True))
+    form.check(body, u"dxf_all", DXF_ALL,
+               config.get_option("sch_dxf_all", True))
+    form.path(body, u"folder", u"Folder", folder,
+              lambda current: forms.pick_folder(
+                  title=u"Folder for the summary sheet and schematics"),
+              width=90)
+    form.check(body, u"open", u"Open the folder when done",
+               config.get_option("sch_open", True))
+    # 3 drawing
+    body = form.card(u"DRAWING", column=1)
+    form.check(body, u"kva", LOADS_KVA, config.get_option("sch_kva", True))
+    form.text(body, u"demand", DEMAND_FACTOR, demand_setting(config),
+              width=110, tip=u"0.8 (or 80%) for all boards, or by the start "
+                             u"of the board name: SMDB=0.6; DB=0.8; MDB=0.7")
+    form.note(body, u"The panel schedule comes first: boards whose schedule "
+                    u"shows DEMAND FACTOR / MDL use those values. This is "
+                    u"only for the others (empty = a demand factor "
+                    u"parameter, else Revit's own). 0.8 / 80% for all, or "
+                    u"SMDB=0.6; DB=0.8; MDB=0.7")
+    form.text(body, u"bus", BUS_WIDTH,
+              config.get_option("sch_bus_width", u"") or u"", width=110,
+              box_width=90, tip=u"AutoCAD Properties > Global width of your "
+                                u"busbar, in your drawing's units")
+    form.note(body, u"Empty = as your drawing (else 0.8). 0 = a plain line.")
+    # 4 your blocks
+    body = form.card(u"MY CAD BLOCKS", u"optional", column=1)
+    form.path(body, u"library", u"Blocks file", library_path, pick_library,
+              width=90, tip=u"Your schematic drawing saved as DXF "
+                            u"(SAVEAS > AutoCAD 2018 DXF)")
+    form.check(body, u"use_library", USE_LIBRARY,
+               config.get_option("sch_use_library", True))
+    form.buttons(body, [(MATCH_BLOCKS + u" ...",
+                         lambda f: f.finish(u"match"))], light=True)
+    form.note(body, u"Revit can not read a DWG: save your drawing once from "
+                    u"AutoCAD as DXF. The blocks are matched to the symbols "
+                    u"by name and by the texts next to them in your drawing; "
+                    u"'Match' shows them and lets you change any.")
+    # preview
+    form.stat(u"boards", u"boards")
+    form.stat(u"files", u"files", highlight=True)
+    form.stat(u"symbols", u"symbols")
+    form.preview_box(u"names", u"BOARDS")
+    form.preview_box(u"files", u"FILES")
+    form.preview_box(u"drawing", u"ON THE DRAWING", mono=False)
+    form.preview_box(u"warn", warn=True, mono=False)
+
+    def chosen(f):
+        ids = set(f.value(u"boards"))
+        return [p for p in panels if id_value(p.Id) in ids]
+
+    def library_ok(f):
+        path = f.value(u"library")
+        return bool(path) and os.path.isfile(path) and \
+            f.value(u"use_library")
+
+    def refresh(f):
+        picked = chosen(f)
+        names = [panel_name(p) for p in picked]
+        stamp = u"<date>"
+        files = []
+        if f.value(u"excel") and picked:
+            files.append(u"summary-schematics-{}.xlsx".format(stamp))
+        if f.value(u"dxf") or (f.value(u"dxf_all") and len(picked) == 1):
+            files += [u"{} - schematic.dxf".format(safe_file_name(n))
+                      for n in names]
+        if f.value(u"dxf_all") and len(picked) > 1:
+            files.append(u"schematics-{}.dxf".format(stamp))
+        f.set_stat(u"boards", len(picked))
+        f.set_stat(u"files", len(files))
+        f.set_stat(u"symbols", u"mine" if library_ok(f) else u"built-in")
+        f.set_text(u"boards_note", u"{} of {} ticked".format(
+            len(picked), len(panels)))
+        f.set_text(u"names", u"\n".join(names[:14]) + (
+            u"\n... and {} more".format(len(names) - 14)
+            if len(names) > 14 else u"") if names else u"(tick boards)")
+        f.set_text(u"files", (u"\n".join(files[:12]) + (
+            u"\n... and {} more".format(len(files) - 12)
+            if len(files) > 12 else u"")) if files else u"(nothing)")
+        demand = f.value(u"demand")
+        bus = f.value(u"bus")
+        f.set_text(u"drawing", u"\n".join([
+            u"TCL / MDL in " + (u"kVA" if f.value(u"kva") else u"kW"),
+            u"Demand factor: the schedule first" + (
+                u", else " + demand if demand else u""),
+            u"Busbar width: " + (bus if bus else u"as my drawing"),
+            u"Symbols: " + (u"my blocks - " + os.path.basename(
+                f.value(u"library")) if library_ok(f) else
+                u"built-in JR_SCH_* blocks")]))
+        problems = []
+        if not picked:
+            problems.append(u"Tick at least one board.")
+        target = f.value(u"folder")
+        if not target or not os.path.isdir(target):
+            problems.append(u"Choose the folder for the files.")
+        if not (f.value(u"excel") or f.value(u"dxf") or
+                f.value(u"dxf_all")):
+            problems.append(u"Tick the Excel sheet or a DXF output.")
+        for problem in (bus_problem(bus), demand_problem(demand)):
+            if problem:
+                problems.append(problem)
+        if f.value(u"use_library") and f.value(u"library") and \
+                not os.path.isfile(f.value(u"library")):
+            problems.append(u"Blocks file not found - the built-in symbols "
+                            u"are used.")
+        f.set_text(u"warn", u"\n".join(problems))
+        f.status(problems[0] if problems else u"Ready: {} board(s), {} "
+                 u"file(s) into {}".format(len(picked), len(files), target))
+
+    def check(f):
+        refresh(f)
+        problems = [t for t in f.texts[u"warn"].Text.split(u"\n")
+                    if t and not t.startswith(u"Blocks file not found")]
+        return problems[0] if problems else None
+
+    form.on_change = refresh
+    form.validate = check
+    action = form.show()
+    if action is None:
+        return None
+    picked = chosen(form)
+    config.sch_boards = u";;".join(panel_name(p) for p in picked)
+    config.sch_excel = form.value(u"excel")
+    config.sch_dxf = form.value(u"dxf")
+    config.sch_dxf_all = form.value(u"dxf_all")
+    config.sch_open = form.value(u"open")
+    config.sch_kva = form.value(u"kva")
+    config.sch_use_library = form.value(u"use_library")
+    if not bus_problem(form.value(u"bus")):
+        bus = form.value(u"bus")
+        config.sch_bus_width = fmt(num(bus), 4) if bus else u""
+    if not demand_problem(form.value(u"demand")):
+        config.sch_demand = form.value(u"demand")
+    folder = form.value(u"folder")
+    config.sch_folder = folder
+    path = form.value(u"library")
+    if path and os.path.isfile(path):
+        if path.lower().endswith(u".dwg"):
+            path = os.path.splitext(path)[0] + u".dxf"
+        if os.path.isfile(path) and action != u"match":
+            config.sch_library = path
+    script.save_config()
+    set_load_unit(config)
+    return picked, folder, path or library_path, action
+
+
+def ask_classic(views, boards, config, folder, library_path):
+    """the plain pyRevit dialog (when the JR Tools window can not open)
+    -> (boards, folder, library path, 'go') or None"""
     while True:
         has_library = bool(library_path) and os.path.isfile(library_path)
         use_library = has_library and bool(
@@ -5693,7 +5942,7 @@ def run():
         picked, switches = result if isinstance(result, tuple) else (
             result, switches)
         if not picked:
-            return
+            return None
         config.sch_excel = bool(switches.get(u"Excel summary sheet"))
         config.sch_dxf = bool(switches.get(DXF_EACH))
         config.sch_dxf_all = bool(switches.get(DXF_ALL))
@@ -5721,45 +5970,46 @@ def run():
                 script.save_config()
             continue
         if picked in (CHOOSE_LIBRARY, MATCH_BLOCKS):
-            if picked == CHOOSE_LIBRARY:
-                path = pick_library(library_path)
-            else:
-                path = library_path
-            if not path:
-                continue
+            path = pick_library(library_path) if picked == CHOOSE_LIBRARY \
+                else library_path
+            if path:
+                library_path = match_library(config, path, library_path) or \
+                    library_path
+            continue
+        break
+    return boards, folder, library_path, u"go"
+
+
+def run():
+    import datetime
+    bind()
+    views = schedule_views()
+    boards = selected_boards(views)
+    config = script.get_config()
+    folder = config.get_option("sch_folder", u"") or u""
+    library_path = config.get_option("sch_library", u"") or u""
+    classic = False
+    while True:
+        got = None
+        if not classic:
             try:
-                library = load_library(path)
-            except Exception as error:
-                output.print_md(u"**Could not read the blocks file** "
-                                u"`{}`  \nVersion {}".format(path, VERSION))
+                got = ask_jr(views, boards, config, folder, library_path)
+            except Exception:
+                classic = True
+                output.print_md(u"The JR Tools window could not open - the "
+                                u"plain dialog is used. {}".format(VERSION))
                 output.print_code(traceback.format_exc())
-                forms.alert(u"Could not read the blocks file:\n{}\n\n{}\n\n"
-                            u"Save it in AutoCAD as an ASCII DXF "
-                            u"(SAVEAS > DXF) and choose it again. The "
-                            u"details are in the pyRevit output window."
-                            .format(path, error), title=TITLE)
-                continue
-            if not library.block_names():
-                forms.alert(u"No blocks found in:\n{}".format(path),
-                            title=TITLE)
-                continue
-            same = os.path.normcase(os.path.abspath(path)) == \
-                os.path.normcase(os.path.abspath(library_path or u"."))
-            saved = saved_mapping(config) if same else {}
-            manual = set(saved)
-            show_catalogue(library, resolve_mapping(library, saved))
-            mapping = choose_blocks(library, resolve_mapping(library, saved),
-                                    manual)
-            library_path = path
-            config.sch_library = path
-            config.sch_use_library = True
-            config.sch_blocks = mapping_text(dict(
-                (r, mapping.get(r) or u"") for r in manual))
-            config.sch_blocks_v = 2
-            script.save_config()
-            symbols = Symbols(library, mapping)
-            symbols.bus_setting = bus_setting(config)
-            show_blocks(symbols)
+        if classic:
+            got = ask_classic(views, boards, config, folder, library_path)
+        if got is None:
+            return
+        boards, folder, library_path, action = got
+        if action == u"match":
+            path = library_path if library_path and \
+                os.path.isfile(library_path) else pick_library(library_path)
+            if path:
+                library_path = match_library(config, path, library_path) or \
+                    library_path
             continue
         break
     dxf_each, dxf_all = config.sch_dxf, config.sch_dxf_all
