@@ -86,7 +86,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-16 v22 (cable / ECC from Revit Wire Size when nothing else has one; board box and FED FROM clear of the lines)"
+VERSION = u"2026-12-16 v23 (cable / ECC columns found by the parameter they show - 2/3/4 Core (mm2), 1C (mm2) ...; cores by the poles)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -427,6 +427,11 @@ ROLES = [
     (u"ecc", lambda last, joined: u"ecc" in joined),
     (u"runs", lambda last, joined: u"runs" in joined or
      u"nocable" in joined or u"noofcable" in joined),
+    # '2/3/4 Core (mm2)' / '2/4 1C (mm2)' under CABLE SIZE: sizes, not the
+    # number of cores
+    (u"size", lambda last, joined: u"core" in last and u"mm" in last),
+    (u"size1c", lambda last, joined: re.search(r"(^|\d)[1i]?c(mm|$)", last)
+     is not None and u"mm" in last),
     (u"cores", lambda last, joined: u"core" in joined),
     (u"cabletype", lambda last, joined: u"cabletype" in joined or
      u"type" in last and u"cable" in joined),
@@ -453,9 +458,74 @@ ROLES = [
 ]
 
 
+# the parameter a body column shows -> its role (wins over the heading)
+PARAM_ROLES = [(u"ecc", (u"ecc",)),
+               (u"runs", (u"noofruns", u"numberofruns", u"runs", u"noofsets")),
+               (u"cores", (u"noofcores", u"numberofcores")),
+               (u"size", (u"phasecablesize", u"phasesize", u"cablesize")),
+               (u"cabletype", (u"cabletype",)),
+               (u"rating", (u"breakerrating",))]
+
+
+def column_params(data):
+    """body column -> role, by the parameter its circuit cells show
+    (JAC_EL_LS_PhaseCableSize ...)"""
+    out = {}
+    try:
+        body = data.GetSectionData(DB.SectionType.Body)
+    except Exception:
+        return out
+    if body is None or body.NumberOfRows == 0:
+        return out
+    for c in cols(body):
+        for r in list(rows(body))[:60]:
+            try:
+                pid = body.GetCellParamId(r, c)
+            except Exception:
+                break
+            if pid is None or pid == DB.ElementId.InvalidElementId or \
+                    id_value(pid) <= 0:
+                continue
+            try:
+                name = norm(doc.GetElement(pid).Name)
+            except Exception:
+                name = u""
+            for role, words in PARAM_ROLES:
+                if any(w in name for w in words) and (
+                        role == u"ecc" or u"ecc" not in name):
+                    out[c] = role
+                    break
+            break
+    return out
+
+
 def column_roles(data):
     """[{role: body column}] - one dict per side (two when the schedule has
-    the circuits in two columns: odd left, even right, same headings)."""
+    the circuits in two columns: odd left, even right, same headings).
+    A column showing a cable parameter (JAC_EL_LS_...) gets that role
+    whatever its heading says."""
+    sides, keys = _heading_roles(data)
+    by_param = column_params(data)
+    if by_param:
+        split = None
+        if len(sides) == 2:
+            split = (min(keys) + max(keys) + 1) / 2.0 if keys else None
+        for c, role in sorted(by_param.items()):
+            side = sides[1] if split is not None and c >= split else sides[0]
+            for other in [k for k, v in side.items() if v == c]:
+                del side[other]                  # heading guess was wrong
+            if role not in side or side[role] not in by_param:
+                side[role] = c
+    for side in sides:                           # single-core size column
+        if u"size1c" in side:
+            if u"size" not in side:
+                side[u"size"] = side[u"size1c"]
+            del side[u"size1c"]
+    return sides, keys
+
+
+def _heading_roles(data):
+    """column_roles by the headings only"""
     keys = column_keys(data)
     by_role = {}
     for c in sorted(keys):
@@ -1188,6 +1258,12 @@ CABLE_PARAMS = {
     u"ecc": (u"ecccablesize", u"eccsize", u"ecc")}
 
 
+# cores of the cable when the schedule / circuit gives none: by the poles
+POLE_CORES = {u"TP": u"4", u"TPN": u"4", u"3P": u"4", u"4P": u"4",
+              u"3PN": u"4", u"SP": u"2", u"SPN": u"2", u"1P": u"2",
+              u"DP": u"2", u"2P": u"2"}
+
+
 def parse_wire_size(text):
     """Revit's Wire Size of a circuit -> (phase size, cores, ECC size) or
     None: '3-10 mm², 1-10 mm², 1-10 mm²' (phases, neutral, ground) ->
@@ -1408,6 +1484,8 @@ def read_board(panel, view, df_setting=None):
                     if ecc is None:
                         ecc = wire[2]
                     from_revit.append(row[u"name"])
+            if size is not None and (not cores or cores in (u"-", u"--")):
+                cores = POLE_CORES.get(norm(row[u"pole"]).upper(), u"")
             row[u"cable_parts"] = (runs, cores, size)
             row[u"cable"] = cable_text(*row[u"cable_parts"])
             row[u"ecc_size"] = ecc

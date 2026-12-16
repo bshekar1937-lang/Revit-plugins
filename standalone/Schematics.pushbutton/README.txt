@@ -200,6 +200,11 @@ TCL / MDL of the board come from the panel schedule in kVA: a value right
 of its label (TCL : 36.60 kVA) or under its heading (TCL(KVA) / MDL (KVA) /
 TOTAL (kVA) with the number in the row below). A kVA value is used before
 a kW one; a TOTAL under a DEMAND / MDL group heading is the MDL.
+Cable columns of the schedule are found by the parameter they show
+(JAC_EL_LS_NoOfRuns, JAC_EL_LS_PhaseCableSize, JAC_EL_LS_ECCCableSize,
+JAC_EL_LS_NoOfCores ...), whatever the heading says - also headings like
+CABLE SIZE / 2/3/4 Core (mm2) and ECC SIZE / 1C (mm2). Without a cores
+value the poles give it: TP / TPN -> 4c, SP / DP -> 2c.
 Cable / ECC sizes: the schedule's cells, else the circuit's JAC_EL_LS_
 parameters (Cable Data), else Revit's own Wire Size of the circuit (metric:
 '3-10 mm2, 1-10 mm2, 1-10 mm2' -> 1 x 4c,10 mm2 + ECC 10 mm2; number of sets
