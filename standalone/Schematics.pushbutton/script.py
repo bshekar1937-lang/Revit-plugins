@@ -884,7 +884,7 @@ BLOCKS = {u"breaker": u"JR_SCH_MCCB",       # MCCB on the busbar, upwards
           u"spd": u"JR_SCH_SPD",            # surge protection + earth
           u"lamps": u"JR_SCH_LAMPS",        # R / Y / B indicator lamps
           u"earth": u"JR_SCH_EARTH"}        # earth bar
-SQ = u"mm²"
+SQ = u"mm\u00b2"
 
 HEADINGS = [u"Equipment/ Feeder Reference", u"Pole", u"A", u"Cable Size",
             u"ECC SIZE", u"TCL", u"MDL", u"Fed from/ Type of Outgoing",
@@ -2036,8 +2036,8 @@ def awg_size(token):
 
 def parse_wire_size(text):
     """Revit's Wire Size of a circuit -> (phase size, cores, ECC size,
-    from AWG) or None: '3-10 mm², 1-10 mm², 1-10 mm²' (phases, neutral,
-    ground) -> (10, 4, 10, False); '2-4mm², 1-4mm²' -> (4, 2, 4, False).
+    from AWG) or None: '3-10 mm2, 1-10 mm2, 1-10 mm2' (phases, neutral,
+    ground) -> (10, 4, 10, False); '2-4mm2, 1-4mm2' -> (4, 2, 4, False).
     AWG / kcmil sizes are changed to the metric size used for them:
     '3-#8, 1-#8, 1-#10' -> (10, 4, 6, True)."""
     text = u"{}".format(text or u"")

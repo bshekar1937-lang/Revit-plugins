@@ -811,8 +811,8 @@ def _corner(radius):
     from System.Windows import CornerRadius
     return CornerRadius(radius)
 # ---- end of jrform.py ------------------------------------------------------
+
 VERSION = u"2026-12-16 v54 (JR Tools window for Cable Data and Load Data - file, sheets, columns found, options, live preview of what is found in Revit)"
-VERSION = u"2026-12-15 v53 (Cable Data: board rows to the board incomer, merged Excel cells, two-row headings, several tables per sheet; Load Data)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()

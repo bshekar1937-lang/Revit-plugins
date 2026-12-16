@@ -69,8 +69,8 @@ from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleVie
 from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
+
 VERSION = u"2026-12-16 v54 (JR Tools window for Cable Data and Load Data - file, sheets, columns found, options, live preview of what is found in Revit)"
-VERSION = u"2026-12-15 v53 (Cable Data: board rows to the board incomer, merged Excel cells, two-row headings, several tables per sheet; Load Data)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()

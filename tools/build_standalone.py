@@ -168,6 +168,54 @@ _load_panelsched()
     write("Panel Tools", text)
 
 
+def build_combined():
+    """Schematics Tools: Cable Data + Load Data + Schematics in one script -
+    the modules are embedded and registered as the 'panelsched' package
+    (they share names, so they can not simply be pasted one after the
+    other)."""
+    modules = ("jrform", "schematic", "formatcopy")
+    text = HEADER.format(
+        title="Schematics\\nTools",
+        doc="Cable Data (Excel -> circuits / boards), Load Data (Excel TCL / "
+            "DF / MDL -> boards / circuits) and Schematics (panel schedules "
+            "-> summary sheet + DXF) in one button with the JR Tools window.",
+        source="schematictools.py + " + ", ".join(m + ".py" for m in modules))
+    text += u'''
+import sys
+import types
+
+_SOURCES = {}
+'''
+    for module in modules:
+        source = read(module)
+        assert u"\'\'\'" not in source and not source.rstrip().endswith(
+            u"\\")
+        assert all(ord(ch) < 128 for ch in source), module + " not ASCII"
+        text += u"\n_SOURCES[%r] = r\'\'\'%s\'\'\'\n" % (module, source)
+    text += u'''
+
+def _load_panelsched():
+    package = types.ModuleType("panelsched")
+    package.__path__ = []
+    sys.modules["panelsched"] = package
+    for name in %r:
+        module = types.ModuleType("panelsched." + name)
+        module.__file__ = __file__
+        sys.modules["panelsched." + name] = module
+        setattr(package, name, module)
+        exec(compile(_SOURCES[name], "panelsched/" + name + ".py", "exec"),
+             module.__dict__)
+
+
+_load_panelsched()
+
+# ---- schematictools.py ------------------------------------------------------
+''' % (modules,)
+    text += read("schematictools").rstrip() + u"\n\n\nrun()\n"
+    write("Schematics Tools", text)
+
+
 if __name__ == "__main__":
     build_simple()
     build_hub()
+    build_combined()
