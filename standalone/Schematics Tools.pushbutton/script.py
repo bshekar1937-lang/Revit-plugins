@@ -837,7 +837,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-16 v28 (TCL / DF / MDL from the schedule also when its value cells are merged over two rows or offset half a row from the labels; JR Tools window; ~ outside the board; AWG -> mm2)"
+VERSION = u"2026-12-16 v29 (TCL / DF / MDL from the schedule: each label column matched on its own - footers with a phase table too; value cells merged or offset from the labels; JR Tools window)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1518,16 +1518,23 @@ def schedule_totals(view, data):
             continue
         # the values can sit a row below (or above) their labels: the
         # offset where the numbers fit together (DF 0 - 1, MDL = TCL x DF)
-        best = None
-        for offset in (0, 1, -1, u"span", u"order"):
-            picked = totals_at(view, name, section, labels, offset)
-            score = totals_score(picked)
-            if best is None or score > best[0]:
-                best = (score, offset, picked)
-        for key, item in picked_values(best[2]):
-            found.setdefault(key, []).append(item)
-        if any(k in (u"df", u"mdl") for _, _, k, _, _ in labels):
-            dump.append(totals_dump(view, name, section, labels, best))
+        # each column of labels on its own (a footer can have the TCL /
+        # DF / MDL rows and a phase table with TOTAL (kVA) elsewhere)
+        groups = {}
+        for item in labels:
+            groups.setdefault(item[1], []).append(item)
+        for c in sorted(groups):
+            group = groups[c]
+            best = None
+            for offset in (0, 1, -1, u"span", u"order"):
+                picked = totals_at(view, name, section, group, offset)
+                score = totals_score(picked)
+                if best is None or score > best[0]:
+                    best = (score, offset, picked)
+            for key, item in picked_values(best[2]):
+                found.setdefault(key, []).append(item)
+            if any(k in (u"df", u"mdl") for _, _, k, _, _ in group):
+                dump.append(totals_dump(view, name, section, group, best))
     out = {}
     for key, items in found.items():
         items.sort(key=lambda item: item[0])
