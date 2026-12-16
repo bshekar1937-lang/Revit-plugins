@@ -5314,7 +5314,7 @@ def cable_import(tables, overwrite, add_params, to_equipment=False):
     return results, notes
 
 
-CABLE_VERSION = u"Cable Data v2 - 2026-12-16"
+CABLE_VERSION = u"Cable Data v2.1 - 2026-12-16"
 CABLE_DEFAULTS = (("overwrite", "cable_overwrite", True),
                   ("add_params", "cable_add", True),
                   ("make_cells", "cable_cells", False),
@@ -5706,6 +5706,15 @@ class CableDataWindow(forms.WPFWindow):
         return [t for box, t in self.sheet_boxes if box.IsChecked]
 
     def refresh(self):
+        try:
+            self._refresh()
+        except Exception as error:
+            output.print_md(u"### Cable Data preview error")
+            output.print_code(traceback.format_exc())
+            self.summary_text.Text = u"Preview error: {} (details in the " \
+                u"output window)".format(error)
+
+    def _refresh(self):
         from System.Data import DataTable
         options = self.options()
         tables = self.chosen_tables()
@@ -5756,7 +5765,7 @@ class CableDataWindow(forms.WPFWindow):
         self.feeders_tab.Header = u"Feeders ({})".format(len(rows))
         self.params_tab.Header = u"Parameters ({})".format(len(prows))
         table = DataTable("feeders")
-        columns = [u"Sheet", u"Row", u"Feeder", u"Revit circuits"]
+        columns = [u"Sheet", u"Excel row", u"Feeder", u"Revit circuits"]
         if options["to_boards"]:
             columns.append(u"Board fed")
         columns += [u"Values", u"Action"]
@@ -5768,7 +5777,8 @@ class CableDataWindow(forms.WPFWindow):
                 continue
             item = table.NewRow()
             for column, value in zip(
-                    (u"Sheet", u"Row", u"Feeder", u"Revit circuits"),
+                    (u"Sheet", u"Excel row", u"Feeder",
+                     u"Revit circuits"),
                     (sheet, row, feeder, found)):
                 item[column] = u"{}".format(value)
             if options["to_boards"]:
@@ -5803,9 +5813,34 @@ class CableDataWindow(forms.WPFWindow):
         self.Close()
 
 
-def cable_fallback(order, options):
-    """Sheets + switches in plain pyRevit forms (window did not open).
-    -> (tables, options) or None"""
+def cable_print_preview(tables, options, circuits, cell_info):
+    """The window's preview, as tables in the output window."""
+    cable_targets(options)
+    rows = cable_feeder_rows(tables, circuits, options["to_boards"])
+    output.print_md(u"## Cable Data - preview ({} feeders: {} to write, {} "
+                    u"listed twice, {} not found)".format(
+                        len(rows),
+                        sum(1 for r in rows if r[6] == CABLE_WRITE),
+                        sum(1 for r in rows if r[6] == CABLE_TWICE),
+                        sum(1 for r in rows if r[6] == CABLE_MISSING)))
+    output.print_table(
+        [[md_safe(u"{}".format(x)) for x in r] for r in rows],
+        columns=[u"Sheet", u"Excel row", u"Feeder", u"Revit circuits",
+                 u"Board fed", u"Values", u"Action"])
+    cells = []
+    if options["make_cells"]:
+        cells, _ = cell_param_plan_from(*cell_info)
+    prows = cable_param_rows(tables, options, cells)
+    if prows:
+        output.print_md(u"### Parameters")
+        output.print_table(
+            [[md_safe(x) for x in r] for r in prows],
+            columns=[u"Parameter", u"For", u"What happens", u"Now on"])
+
+
+def cable_fallback(order, options, circuits=None, cell_info=None):
+    """Sheets + switches in plain pyRevit forms (window did not open),
+    preview in the output window. -> (tables, options) or None"""
     if len(order) > 1:
         labels = [u"{}  - {} feeders, {} columns".format(
             t[u"sheet"], len(t[u"rows"]), len(t[u"columns"])) for t in order]
@@ -5844,7 +5879,16 @@ def cable_fallback(order, options):
         result, dict((texts[k], options[k]) for k in texts))
     if not choice:
         return None
-    return order, dict((k, bool(switches.get(texts[k]))) for k in texts)
+    options = dict((k, bool(switches.get(texts[k]))) for k in texts)
+    if circuits is not None and cell_info is not None:
+        try:
+            cable_print_preview(order, options, circuits, cell_info)
+        except Exception:
+            output.print_code(traceback.format_exc())
+        if not forms.alert(u"Preview in the output window. Apply?",
+                           title=CABLE_TITLE, yes=True, no=True):
+            return None
+    return order, options
 
 
 def run_cable_import():
@@ -5899,16 +5943,20 @@ def run_cable_import():
     cell_info = cell_info_of(templates)
     try:
         window = CableDataWindow(path, order, circuits, options, cell_info)
-    except Exception:
-        output.print_md(u"Cable Data window could not open - using the "
-                        u"simple forms instead.")
+    except Exception as error:
+        output.print_md(u"### Cable Data window could not open - preview "
+                        u"here, then the simple forms")
         output.print_code(traceback.format_exc())
+        forms.alert(u"The Cable Data window could not open:\n\n{}\n\nThe "
+                    u"preview is in the output window; the options follow "
+                    u"as simple forms. Please send the error text in the "
+                    u"output window.".format(error), title=CABLE_TITLE)
         window = None
     if window is not None:
         window.ShowDialog()
         chosen = window.result
     else:
-        chosen = cable_fallback(order, options)
+        chosen = cable_fallback(order, options, circuits, cell_info)
     if not chosen:
         return
     order, options = chosen
