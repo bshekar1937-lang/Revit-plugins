@@ -3774,7 +3774,7 @@ def new_definition(group, name, spec):
     return group.Definitions.Create(options)
 
 
-def shared_definition_like(name, spec, model_guid):
+def shared_definition_like(name, spec, model_guid, group_name=None):
     """External definition called name: found in / added to Revit's shared
     parameter file (the model's group), else the JR Tools file.
     -> (definition, file, group name, 'found in' / 'added to')"""
@@ -3793,9 +3793,10 @@ def shared_definition_like(name, spec, model_guid):
                 if found is not None:
                     return found, original, group.Name, u"found in"
                 try:
+                    wanted = group_name or ELS_SHARED_GROUP
                     group = model_group or \
-                        opened.Groups.get_Item(ELS_SHARED_GROUP) or \
-                        opened.Groups.Create(ELS_SHARED_GROUP)
+                        opened.Groups.get_Item(wanted) or \
+                        opened.Groups.Create(wanted)
                     return new_definition(group, name, spec), original, \
                         group.Name, u"added to"
                 except Exception:
@@ -3806,8 +3807,9 @@ def shared_definition_like(name, spec, model_guid):
         found, group, _ = scan_shared(opened, name, model_guid)
         if found is not None:
             return found, path, group.Name, u"found in"
-        group = opened.Groups.get_Item(ELS_SHARED_GROUP) or \
-            opened.Groups.Create(ELS_SHARED_GROUP)
+        wanted = group_name or ELS_SHARED_GROUP
+        group = opened.Groups.get_Item(wanted) or \
+            opened.Groups.Create(wanted)
         return new_definition(group, name, spec), path, group.Name, \
             u"added to"
     finally:
@@ -5310,7 +5312,228 @@ def cable_import(tables, overwrite, add_params, to_equipment=False):
     return results, notes
 
 
-CABLE_VERSION = u"Cable Data v2.2 - 2026-12-16"
+# -----------------------------------------------------------------------------
+# More shared parameters for Cable Data - from an Excel list or from a
+# shared parameter file (.txt); bound as instance parameters on the ticked
+# categories (Electrical Circuits and / or Electrical Equipment).
+# -----------------------------------------------------------------------------
+EXTRA_NONE = u"none"
+EXTRA_EXCEL = u"excel"
+EXTRA_FILE = u"file"
+EXTRA_SPECS = (
+    # words in the Excel DATA TYPE cell, SpecTypeId path
+    ((u"yesno", u"yes", u"bool", u"boolean"), (u"Boolean", u"YesNo")),
+    ((u"integer", u"int", u"whole"), (u"Int", u"Integer")),
+    ((u"number", u"decimal", u"real", u"double"), (u"Number",)),
+    ((u"length", u"distance"), (u"Length",)),
+    ((u"current", u"amp", u"ampere"), (u"Current",)),
+    ((u"power", u"watt", u"kw"), (u"ElectricalPower",)),
+    ((u"apparentpower", u"va", u"kva"), (u"ApparentPower",)),
+    ((u"voltage", u"volt"), (u"ElectricalPotential",)),
+    ((u"text", u"string"), (u"String", u"Text")),
+)
+
+
+def extra_spec(text):
+    """DATA TYPE cell -> (SpecTypeId, label). Empty / unknown: Text."""
+    key = norm(text)
+    for words, path in EXTRA_SPECS:
+        if key and key in words:
+            value = DB.SpecTypeId
+            try:
+                for part in path:
+                    value = getattr(value, part)
+                return value, u"Yes/No" if path[-1] == u"YesNo" else path[-1]
+            except Exception:
+                break
+    return DB.SpecTypeId.String.Text, u"Text"
+
+
+def extra_clean_name(text):
+    """'<JCB_LS_P1-Name>' -> 'JCB_LS_P1-Name'"""
+    return (text or u"").strip().strip(u"<>").strip()
+
+
+def extra_from_excel(path):
+    """Parameter list from an Excel / CSV: a heading PARAMETER NAME (or
+    PARAMETER / NAME), optional DATA TYPE and GROUP columns; without such a
+    heading every text in column A of the first sheet.
+    -> ([{'name', 'spec', 'type', 'group'}], error or None)"""
+    try:
+        sheets = read_workbook(path)
+    except Exception as error:
+        return [], u"Could not read the file (close it in Excel and try " \
+            u"again): {}".format(error)
+    out, seen = [], set()
+
+    def add(name, type_text, group):
+        name = extra_clean_name(name)
+        if not name or name.lower() in seen or len(name) > 120:
+            return
+        seen.add(name.lower())
+        spec, label = extra_spec(type_text)
+        out.append({u"name": name, u"spec": spec, u"type": label,
+                    u"group": (group or u"").strip() or None})
+
+    for sheet in sorted(sheets):
+        cells = sheets[sheet]
+        if not cells:
+            continue
+        max_row = max(r for r, _ in cells)
+        for r in range(1, min(max_row, 30) + 1):
+            heads = dict((c, norm(v)) for (rr, c), v in cells.items()
+                         if rr == r and (v or u"").strip())
+            name_col = None
+            for c in sorted(heads):
+                if u"parameter" in heads[c] and u"name" in heads[c]:
+                    name_col = c
+                    break
+            if name_col is None:
+                for c in sorted(heads):
+                    if heads[c] in (u"parameter", u"parameters", u"name"):
+                        name_col = c
+                        break
+            if name_col is None:
+                continue
+            type_col = group_col = None
+            for c in sorted(heads):
+                if c == name_col:
+                    continue
+                if type_col is None and (
+                        heads[c] in (u"type", u"spec", u"typeofparameter")
+                        or u"datatype" in heads[c]):
+                    type_col = c
+                if group_col is None and u"group" in heads[c]:
+                    group_col = c
+            for rr in range(r + 1, max_row + 1):
+                add(cells.get((rr, name_col)),
+                    cells.get((rr, type_col)) if type_col else u"",
+                    cells.get((rr, group_col)) if group_col else u"")
+            break
+    if not out and sheets:
+        cells = sheets[sorted(sheets)[0]]
+        for (r, c) in sorted(cells):
+            if c == 1:
+                add(cells[(r, c)], u"", u"")
+    if not out:
+        return [], u"No parameter names found - put them under a heading " \
+            u"PARAMETER NAME (optional DATA TYPE and GROUP columns), or in " \
+            u"column A."
+    return out, None
+
+
+def with_shared_file(path, action):
+    """Run action(opened DefinitionFile) with Revit's shared parameter file
+    switched to path for the moment - your setting is put back."""
+    app = doc.Application
+    original = app.SharedParametersFilename or u""
+    try:
+        app.SharedParametersFilename = path
+        opened = app.OpenSharedParameterFile()
+        if opened is None:
+            raise ValueError(u"not a shared parameter file")
+        return action(opened)
+    finally:
+        try:
+            app.SharedParametersFilename = original
+        except Exception:
+            pass
+
+
+def extra_from_file(path):
+    """Parameters of a shared parameter file (.txt).
+    -> ([{'name', 'spec', 'type', 'group'}], error or None)"""
+    def read(opened):
+        out = []
+        for group in opened.Groups:
+            for definition in group.Definitions:
+                try:
+                    spec = definition.GetDataType()
+                    label = DB.LabelUtils.GetLabelForSpec(spec)
+                except Exception:
+                    spec, label = None, u"?"
+                out.append({u"name": definition.Name, u"spec": spec,
+                            u"type": label, u"group": group.Name})
+        return sorted(out, key=lambda e: (e[u"group"].lower(),
+                                          e[u"name"].lower()))
+    try:
+        found = with_shared_file(path, read)
+    except Exception as error:
+        return [], u"Could not open the shared parameter file: {}".format(
+            error)
+    if not found:
+        return [], u"The shared parameter file has no parameters."
+    return found, None
+
+
+def extra_state(name):
+    """'new' / 'add' / 'ok' / 'type' for the ticked categories."""
+    definition, binding = project_binding(name)
+    if definition is None:
+        return u"new"
+    if isinstance(binding, DB.TypeBinding):
+        return u"type"
+    return u"add" if missing_categories(binding) else u"ok"
+
+
+def extra_apply(source, path, entries):
+    """Bind the ticked parameters (inside a transaction). -> notes"""
+    notes = []
+    model, _ = els_binding(PARAMS_MODEL)
+    palette = def_group(model) if model is not None else None
+    states = dict((e[u"name"], extra_state(e[u"name"])) for e in entries)
+    externals = {}
+    new = [e[u"name"] for e in entries if states[e[u"name"]] == u"new"]
+    if source == EXTRA_FILE and new:
+        def pick(opened):
+            for group in opened.Groups:
+                for definition in group.Definitions:
+                    if definition.Name in new and \
+                            definition.Name not in externals:
+                        externals[definition.Name] = definition
+            return True
+        with_shared_file(path, pick)
+    for entry in entries:
+        name = entry[u"name"]
+        state = states[name]
+        try:
+            if state == u"ok":
+                message = u"already on " + binding_categories(
+                    project_binding(name)[1])
+            elif state == u"type":
+                message = u"TYPE parameter in the project - not changed"
+            elif state == u"add":
+                _, message = ensure_circuit_param(name, None)
+            else:
+                if source == EXTRA_FILE:
+                    external = externals.get(name)
+                    where = u"from {}".format(path)
+                else:
+                    external, file_path, group_name, how = \
+                        shared_definition_like(
+                            name, entry[u"spec"] or DB.SpecTypeId.String.Text,
+                            None, entry[u"group"])
+                    where = u"{} {}, group '{}'".format(how, file_path,
+                                                         group_name)
+                if external is None:
+                    raise ValueError(u"not in the shared parameter file")
+                categories = doc.Application.Create.NewCategorySet()
+                for category in params_categories():
+                    categories.Insert(category)
+                if not insert_binding(
+                        external, doc.Application.Create.NewInstanceBinding(
+                            categories), palette):
+                    raise ValueError(u"Revit did not add it to the project")
+                message = u"new shared parameter ({}, Instance, {}) - {}" \
+                    .format(entry[u"type"], binding_categories(
+                        project_binding(name)[1]), where)
+        except Exception as error:
+            message = u"not possible - {}".format(error)
+        notes.append(u"**{}**: {}".format(name, message))
+    return notes
+
+
+CABLE_VERSION = u"Cable Data v2.3 - 2026-12-16"
 CABLE_DEFAULTS = (("overwrite", "cable_overwrite", True),
                   ("add_params", "cable_add", True),
                   ("make_cells", "cable_cells", False),
@@ -5534,6 +5757,9 @@ CABLE_XAML = u"""
       <Setter Property="Margin" Value="0,3,0,3"/>
       <Setter Property="VerticalContentAlignment" Value="Center"/>
     </Style>
+    <Style TargetType="RadioButton">
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
     <Style TargetType="DataGrid">
       <Setter Property="IsReadOnly" Value="True"/>
       <Setter Property="AutoGenerateColumns" Value="True"/>
@@ -5637,6 +5863,53 @@ CABLE_XAML = u"""
             <StackPanel>
               <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
                 <Border Style="{StaticResource Num}"><TextBlock Text="3" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="More shared parameters from" Style="{StaticResource HeadText}"/>
+              </StackPanel></Border>
+              <StackPanel Margin="12,8">
+                <StackPanel Orientation="Horizontal">
+                  <RadioButton x:Name="src_none" GroupName="extra"
+                               Margin="0,3,14,3" Checked="source_changed"
+                               Content="None"/>
+                  <RadioButton x:Name="src_excel" GroupName="extra"
+                               Margin="0,3,14,3" Checked="source_changed"
+                               Content="Excel list"/>
+                  <RadioButton x:Name="src_file" GroupName="extra"
+                               Margin="0,3,14,3" Checked="source_changed"
+                               Content="Shared parameter file"/>
+                </StackPanel>
+                <StackPanel x:Name="extra_panel">
+                  <DockPanel Margin="0,4,0,4">
+                    <Button DockPanel.Dock="Right" Content="Browse..."
+                            Click="extra_browse_click" Margin="6,0,0,0"/>
+                    <TextBlock x:Name="extra_path_text"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"
+                               Foreground="#1F3864" FontWeight="SemiBold"/>
+                  </DockPanel>
+                  <DockPanel Margin="0,0,0,4">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                      <Button Content="All" Click="extra_all_click" Padding="8,1"/>
+                      <Button Content="None" Click="extra_none_click" Padding="8,1" Margin="0"/>
+                    </StackPanel>
+                    <TextBox x:Name="extra_filter" TextChanged="extra_filter_changed"
+                             ToolTip="Filter the list (e.g. JCB_LS)" Margin="0,0,6,0"/>
+                  </DockPanel>
+                  <Border BorderBrush="#C9D6E8" BorderThickness="1"
+                          CornerRadius="3" MaxHeight="200">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                      <StackPanel x:Name="extra_list" Margin="6,2"/>
+                    </ScrollViewer>
+                  </Border>
+                  <TextBlock x:Name="extra_note" Style="{StaticResource Note}"
+                             Margin="0,4,0,0"/>
+                </StackPanel>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="4" Style="{StaticResource NumText}"/></Border>
                 <TextBlock Text="Values" Style="{StaticResource HeadText}"/>
               </StackPanel></Border>
               <StackPanel Margin="12,8">
@@ -5659,7 +5932,7 @@ CABLE_XAML = u"""
                         Margin="0" Click="option_changed"
                         Content="Only feeders with problems"/>
               <StackPanel Orientation="Horizontal">
-                <Border Style="{StaticResource Num}"><TextBlock Text="4" Style="{StaticResource NumText}"/></Border>
+                <Border Style="{StaticResource Num}"><TextBlock Text="5" Style="{StaticResource NumText}"/></Border>
                 <TextBlock Text="Preview" Style="{StaticResource HeadText}"/>
               </StackPanel>
             </DockPanel>
@@ -5717,10 +5990,18 @@ CABLE_XAML = u"""
 
 class CableDataWindow(forms.WPFWindow):
     """Opens with the options first; the Excel is chosen with Browse."""
-    def __init__(self, last_path, circuits, options, cell_info):
+    def __init__(self, last_path, circuits, options, cell_info,
+                 extra=None):
         self._ready = False
         forms.WPFWindow.__init__(self, CABLE_XAML, literal_string=True)
         self.version_text.Text = CABLE_VERSION
+        extra = extra or {}
+        self.extra_source = EXTRA_NONE
+        self.extra_path = None
+        self.extra_last = dict((k, extra.get(k) or u"")
+                               for k in (EXTRA_EXCEL, EXTRA_FILE))
+        self.extra_boxes = []           # (CheckBox, entry)
+        self.extra_ticked = set(n.lower() for n in extra.get(u"ticked", []))
         self.path = None
         self.last_path = last_path
         self.circuits = circuits
@@ -5734,8 +6015,131 @@ class CableDataWindow(forms.WPFWindow):
             self.path_text.Text = u"No Excel loaded yet  (last: {})".format(
                 last_path)
             self.path_text.ToolTip = last_path
+        source = extra.get(u"source") or EXTRA_NONE
+        {EXTRA_EXCEL: self.src_excel, EXTRA_FILE: self.src_file}.get(
+            source, self.src_none).IsChecked = True
+        self.show_extra_source(source, load_last=True)
         self._ready = True
         self.refresh()
+
+    # ---- more shared parameters (Excel list / shared parameter file) -------
+    def show_extra_source(self, source, load_last=False):
+        import os
+        from System.Windows import Visibility
+        self.extra_source = source
+        self.extra_panel.Visibility = Visibility.Collapsed \
+            if source == EXTRA_NONE else Visibility.Visible
+        self.extra_list.Children.Clear()
+        self.extra_boxes = []
+        self.extra_path = None
+        self.extra_path_text.Text = u"Browse... for the {}".format(
+            u"Excel list of parameters" if source == EXTRA_EXCEL
+            else u"shared parameter file (.txt)")
+        self.extra_note.Text = (
+            u"A sheet with a PARAMETER NAME heading (optional DATA TYPE - "
+            u"Text, Integer, Number, Length, Current, Power, Yes/No - and "
+            u"GROUP columns), or the names in column A; <Name> brackets are "
+            u"removed. New definitions go into Revit's shared parameter file "
+            u"(read-only: %APPDATA%\\JR Tools)."
+            if source == EXTRA_EXCEL else
+            u"Ticked parameters are added as instance parameters with the "
+            u"data type of the file. Your Revit shared parameter file "
+            u"setting is not changed.")
+        last = self.extra_last.get(source)
+        if load_last and last and os.path.isfile(last):
+            self.load_extra(last, quiet=True)
+
+    def load_extra(self, path, quiet=False):
+        import os
+        from System.Windows.Controls import CheckBox
+        reader = extra_from_excel if self.extra_source == EXTRA_EXCEL \
+            else extra_from_file
+        entries, error = reader(path)
+        if error:
+            if not quiet:
+                forms.alert(error, title=CABLE_TITLE)
+            return
+        self.extra_path = path
+        self.extra_last[self.extra_source] = path
+        self.extra_path_text.Text = os.path.basename(path)
+        self.extra_path_text.ToolTip = path
+        self.extra_list.Children.Clear()
+        self.extra_boxes = []
+        tips = {u"new": u"new in the project",
+                u"add": u"in the project - the ticked categories added",
+                u"ok": u"already on the ticked categories",
+                u"type": u"TYPE parameter in the project - not changed"}
+        for entry in entries:
+            state = extra_state(entry[u"name"])
+            box = CheckBox()
+            box.Content = u"{}   ({}{})".format(
+                entry[u"name"], entry[u"type"],
+                u", " + entry[u"group"] if entry[u"group"] else u"")
+            box.IsChecked = entry[u"name"].lower() in self.extra_ticked \
+                if self.extra_ticked else state in (u"new", u"add")
+            box.IsEnabled = state != u"type"
+            box.ToolTip = tips[state]
+            box.Click += self.option_changed
+            self.extra_list.Children.Add(box)
+            self.extra_boxes.append((box, entry))
+        self.extra_filter_changed(None, None)
+        if self._ready:
+            self.refresh()
+
+    def extra_entries(self):
+        if self.extra_source == EXTRA_NONE or not self.extra_path:
+            return []
+        return [e for box, e in self.extra_boxes if box.IsChecked]
+
+    def source_changed(self, sender, args):
+        if not self._ready:
+            return
+        source = EXTRA_EXCEL if self.src_excel.IsChecked else \
+            EXTRA_FILE if self.src_file.IsChecked else EXTRA_NONE
+        self.show_extra_source(source, load_last=True)
+        self.refresh()
+
+    def extra_browse_click(self, sender, args):
+        import os
+        last = self.extra_path or self.extra_last.get(self.extra_source) \
+            or self.path or self.last_path
+        start = os.path.dirname(last) if last else u""
+        try:
+            if self.extra_source == EXTRA_EXCEL:
+                path = forms.pick_file(
+                    files_filter=u"Excel workbook (*.xlsx;*.xlsm)|"
+                                 u"*.xlsx;*.xlsm|CSV (*.csv)|*.csv",
+                    init_dir=start, title=u"Excel list of parameters")
+            else:
+                path = forms.pick_file(
+                    files_filter=u"Shared parameter file (*.txt)|*.txt",
+                    init_dir=start, title=u"Shared parameter file")
+        except Exception:
+            path = forms.pick_file(file_ext=u"xlsx" if self.extra_source ==
+                                   EXTRA_EXCEL else u"txt")
+        if path:
+            self.load_extra(path)
+
+    def extra_set_all(self, value):
+        from System.Windows import Visibility
+        for box, _ in self.extra_boxes:
+            if box.IsEnabled and box.Visibility == Visibility.Visible:
+                box.IsChecked = value
+        self.refresh()
+
+    def extra_all_click(self, sender, args):
+        self.extra_set_all(True)
+
+    def extra_none_click(self, sender, args):
+        self.extra_set_all(False)
+
+    def extra_filter_changed(self, sender, args):
+        from System.Windows import Visibility
+        text = (self.extra_filter.Text or u"").strip().lower()
+        for box, entry in self.extra_boxes:
+            box.Visibility = Visibility.Visible \
+                if not text or text in entry[u"name"].lower() \
+                else Visibility.Collapsed
 
     def load(self, path):
         import os
@@ -5815,6 +6219,22 @@ class CableDataWindow(forms.WPFWindow):
         counts = dict((a, sum(1 for r in rows if r[6] == a))
                       for a in (CABLE_WRITE, CABLE_TWICE, CABLE_MISSING))
         prows = cable_param_rows(tables, options, cells)
+        source_label = u"Excel list" if self.extra_source == EXTRA_EXCEL \
+            else u"Shared parameter file"
+        for entry in self.extra_entries():
+            state = extra_state(entry[u"name"])
+            definition, binding = project_binding(entry[u"name"])
+            now = binding_categories(binding) if definition else u"-"
+            if state == u"new":
+                what = CABLE_P_NEW + u" ({})".format(entry[u"type"])
+            elif state == u"add":
+                what = CABLE_P_ADD + u": " + u", ".join(
+                    c.Name for c in missing_categories(binding))
+            elif state == u"type":
+                what = CABLE_P_TYPE
+            else:
+                what = CABLE_P_OK
+            prows.append((entry[u"name"], source_label, what, now))
         made = sum(1 for p in prows if p[2].startswith(CABLE_P_NEW))
         added = sum(1 for p in prows if p[2].startswith(CABLE_P_ADD))
         parts = [u"{} feeders".format(len(rows)),
@@ -5833,13 +6253,17 @@ class CableDataWindow(forms.WPFWindow):
             parts[:2] = [u"No Excel yet - Browse... to load the cable "
                          u"schedule (or Apply for the parameters only)"]
             self.summary_text.Text = u"  |  ".join(parts)
-            if not (options["add_params"] or options["make_cells"]):
+            if not (options["add_params"] or options["make_cells"] or
+                    self.extra_entries()):
                 problem = u"Browse... for the Excel cable schedule, or " \
                     u"tick parameters to make."
+            elif not on_text:
+                problem = u"Tick Electrical Circuits and / or Electrical " \
+                    u"Equipment for the parameters."
         elif not tables:
             problem = u"Tick at least one sheet."
-        elif (options["add_params"] or options["make_cells"]) and \
-                not on_text:
+        elif (options["add_params"] or options["make_cells"] or
+              self.extra_entries()) and not on_text:
             problem = u"Tick Electrical Circuits and / or Electrical " \
                 u"Equipment for the parameters."
         self.status_text.Text = problem or (
@@ -5893,8 +6317,13 @@ class CableDataWindow(forms.WPFWindow):
         if self._ready:
             self.refresh()
 
+    def extra_result(self):
+        return {u"source": self.extra_source, u"path": self.extra_path,
+                u"entries": self.extra_entries(), u"last": self.extra_last}
+
     def apply_click(self, sender, args):
-        self.result = (self.path, self.chosen_tables(), self.options())
+        self.result = (self.path, self.chosen_tables(), self.options(),
+                       self.extra_result())
         self.Close()
 
     def close_click(self, sender, args):
@@ -5995,7 +6424,14 @@ def run_cable_import():
     templates = [i for i in items if i.is_template]
     cell_info = cell_info_of(templates)
     try:
-        window = CableDataWindow(last, circuits, options, cell_info)
+        extra_saved = {
+            u"source": config.get_option("cable_extra_source", EXTRA_NONE),
+            EXTRA_EXCEL: config.get_option("cable_extra_excel", u""),
+            EXTRA_FILE: config.get_option("cable_extra_file", u""),
+            u"ticked": [n for n in config.get_option(
+                "cable_extra_ticked", u"").split(u";") if n]}
+        window = CableDataWindow(last, circuits, options, cell_info,
+                                 extra_saved)
     except Exception as error:
         output.print_md(u"### Cable Data window could not open - simple "
                         u"forms, preview here")
@@ -6009,7 +6445,13 @@ def run_cable_import():
         window.ShowDialog()
         if not window.result:
             return
-        path, order, options = window.result
+        path, order, options, extra = window.result
+        config.cable_extra_source = extra[u"source"]
+        config.cable_extra_excel = extra[u"last"].get(EXTRA_EXCEL) or u""
+        config.cable_extra_file = extra[u"last"].get(EXTRA_FILE) or u""
+        if extra[u"entries"]:
+            config.cable_extra_ticked = u";".join(
+                e[u"name"] for e in extra[u"entries"])
     else:
         path = cable_pick_file(last)
         if not path:
@@ -6022,13 +6464,15 @@ def run_cable_import():
         if not chosen:
             return
         order, options = chosen
+        extra = {u"source": EXTRA_NONE, u"path": None, u"entries": []}
     if path:
         config.cable_excel = path
     for key, option, _ in CABLE_DEFAULTS:
         setattr(config, option, options[key])
     script.save_config()
     on_text = cable_targets(options)
-    if (options["add_params"] or options["make_cells"]) and not on_text:
+    if (options["add_params"] or options["make_cells"] or
+            extra[u"entries"]) and not on_text:
         forms.alert(u"Tick Electrical Circuits and / or Electrical "
                     u"Equipment for the parameters.", title=CABLE_TITLE)
         return
@@ -6038,9 +6482,21 @@ def run_cable_import():
         if u"OST_ElectricalCircuit" in PARAMS_TARGETS:
             cell_targets = [t for t in templates if any(
                 t in where.get(n, []) for n in cell_names_list)]
+    extra_notes = []
     group = DB.TransactionGroup(doc, u"Cable data from Excel")
     group.Start()
     try:
+        if extra[u"entries"]:
+            transaction = DB.Transaction(doc, u"Shared parameters")
+            transaction.Start()
+            try:
+                extra_notes = extra_apply(extra[u"source"], extra[u"path"],
+                                          extra[u"entries"])
+                transaction.Commit()
+            except Exception:
+                if transaction.GetStatus() == DB.TransactionStatus.Started:
+                    transaction.RollBack()
+                raise
         if cell_names_list:
             s = Settings()
             s.mode = u"params"
@@ -6071,19 +6527,30 @@ def run_cable_import():
         output.print_md(u"- Sheet '{}': {} feeders - {}".format(
             md_safe(t[u"sheet"]), len(t[u"rows"]), md_safe(u", ".join(
                 u"{} -> {}".format(h, n) for _, h, n in t[u"columns"]))))
-    if options["add_params"] or options["make_cells"]:
+    if options["add_params"] or options["make_cells"] or extra[u"entries"]:
         output.print_md(u"- Parameters on: " + md_safe(on_text))
+    if extra_notes:
+        output.print_md(u"### Shared parameters from the {} {}".format(
+            u"Excel list" if extra[u"source"] == EXTRA_EXCEL
+            else u"shared parameter file", md_safe(extra[u"path"] or u"")))
+        for line in extra_notes:
+            output.print_md(u"- " + md_safe(line))
     if options["make_cells"] and not cell_names_list:
         output.print_md(u"- JCB_LS_ parameters: all already on " +
                         md_safe(on_text))
     for line in notes:
         output.print_md(u"- " + md_safe(line))
     if not path:
-        forms.alert(u"Parameters done on {}{}. Details in the output "
+        forms.alert(u"Parameters done on {}{}{}. Details in the output "
                     u"window. One undo step (Ctrl+Z).".format(
                         on_text or u"-", u"; {} JCB_LS_ parameter(s)".format(
                             len(cell_names_list))
-                        if cell_names_list else u""), title=CABLE_TITLE)
+                        if cell_names_list else u"",
+                        u"; {} from the {}".format(
+                            len(extra[u"entries"]),
+                            u"Excel list" if extra[u"source"] == EXTRA_EXCEL
+                            else u"shared parameter file")
+                        if extra[u"entries"] else u""), title=CABLE_TITLE)
         return
     output.print_table(
         [[md_safe(u"{}".format(x)) for x in r] for r in results],
