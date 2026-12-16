@@ -200,6 +200,12 @@ TCL / MDL of the board come from the panel schedule in kVA: a value right
 of its label (TCL : 36.60 kVA) or under its heading (TCL(KVA) / MDL (KVA) /
 TOTAL (kVA) with the number in the row below). A kVA value is used before
 a kW one; a TOTAL under a DEMAND / MDL group heading is the MDL.
+Cable / ECC sizes: the schedule's cells, else the circuit's JAC_EL_LS_
+parameters (Cable Data), else Revit's own Wire Size of the circuit (metric:
+'3-10 mm2, 1-10 mm2, 1-10 mm2' -> 1 x 4c,10 mm2 + ECC 10 mm2; number of sets
+as the runs). The output window lists which ways took which.
+The board box leaves room around its text (also for bigger / Arial fonts);
+FED FROM sits below the incoming line's end, clear of the dashed outline.
 The circuit line stops at the starter / ELS boxes (VFD, ELS1 ...) and goes
 on above them - it no longer runs through the box and its text.
 Text conventions (60Hz, Cu/XLPE/LSZH, Cu/LSZH ECC, MCCB, Type 2) are

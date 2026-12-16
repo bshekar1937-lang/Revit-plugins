@@ -86,7 +86,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-15 v21 (TCL / DF / MDL from the panel schedule first - the Demand factor setting only where the schedule shows none)"
+VERSION = u"2026-12-16 v22 (cable / ECC from Revit Wire Size when nothing else has one; board box and FED FROM clear of the lines)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1188,6 +1188,70 @@ CABLE_PARAMS = {
     u"ecc": (u"ecccablesize", u"eccsize", u"ecc")}
 
 
+def parse_wire_size(text):
+    """Revit's Wire Size of a circuit -> (phase size, cores, ECC size) or
+    None: '3-10 mm², 1-10 mm², 1-10 mm²' (phases, neutral, ground) ->
+    (10, 4, 10); '2-4mm², 1-4mm²' -> (4, 2, 4). AWG sizes ('#10') are not
+    mm² - None."""
+    text = u"{}".format(text or u"")
+    if not text.strip() or u"#" in text or u"awg" in text.lower():
+        return None
+    groups = re.findall(r"(\d+)\s*[-x\u00d7]\s*(\d+(?:[.,]\d+)?)", text)
+    if not groups:
+        return None
+    groups = [(int(n), float(sz.replace(u",", u"."))) for n, sz in groups]
+    phases, size = groups[0]
+    if len(groups) >= 3:                     # phases, neutral, ground
+        cores = phases + groups[1][0]
+        ecc = groups[-1][1]
+    elif len(groups) == 2:                   # phases (+ neutral), ground
+        cores = phases
+        ecc = groups[-1][1]
+    else:
+        cores, ecc = phases, None
+    return size, cores, ecc
+
+
+def revit_wire_size(circuit):
+    """(phase size, cores, ECC size, runs) from Revit's own Wire Size /
+    number of sets of the circuit, or None"""
+    if circuit is None:
+        return None
+    text = u""
+    try:
+        text = circuit.WireSizeString or u""
+    except Exception:
+        pass
+    if not text:
+        for name in (u"RBS_ELEC_CIRCUIT_WIRE_SIZE_PARAM",):
+            bip = getattr(DB.BuiltInParameter, name, None)
+            try:
+                param = circuit.get_Parameter(bip) if bip else None
+                text = (param.AsString() or u"") if param else u""
+            except Exception:
+                text = u""
+            if text:
+                break
+    found = parse_wire_size(text)
+    if found is None:
+        return None
+    runs = None
+    for name in (u"RBS_ELEC_CIRCUIT_NUMBER_OF_SETS_PARAM",
+                 u"RBS_ELEC_CIRCUIT_NUMBER_OF_SETS",
+                 u"RBS_ELEC_NUMBER_OF_SETS"):
+        bip = getattr(DB.BuiltInParameter, name, None)
+        if bip is None:
+            continue
+        try:
+            param = circuit.get_Parameter(bip)
+            if param is not None and param.HasValue:
+                runs = param.AsInteger() or None
+                break
+        except Exception:
+            pass
+    return found[0], found[1], found[2], runs
+
+
 def short_list(names, size=8):
     names = list(names)
     return u", ".join(names[:size]) + (u" and {} more".format(
@@ -1195,7 +1259,7 @@ def short_list(names, size=8):
 
 
 def cable_notes(notes, roles, keys, no_cable, no_ecc, odd_rating,
-                kept_rating, from_params):
+                kept_rating, from_params, from_revit=()):
     """why ways have no cable / ECC text or another rating - for the output
     window"""
     def column(role):
@@ -1209,10 +1273,15 @@ def cable_notes(notes, roles, keys, no_cable, no_ecc, odd_rating,
     if from_params:
         notes.append(u"cable size from the circuit parameters (the "
                      u"schedule shows none) for: " + short_list(from_params))
+    if from_revit:
+        notes.append(u"cable / ECC size from Revit's Wire Size of the "
+                     u"circuit (no schedule value, no JAC_EL_LS_ parameter) "
+                     u"for: " + short_list(from_revit))
     if no_cable:
-        notes.append(u"no cable size for {} way(s): {} - {}, and the "
-                     u"circuits have no JAC_EL_LS_PhaseCableSize value: fill "
-                     u"it with Cable Data (feeder names as the Load Names)"
+        notes.append(u"no cable size for {} way(s): {} - {}, the circuits "
+                     u"have no JAC_EL_LS_PhaseCableSize value and no metric "
+                     u"Revit Wire Size: fill it with Cable Data (feeder "
+                     u"names as the Load Names)"
                      .format(len(no_cable), short_list(no_cable),
                              column(u"size")))
     if no_ecc and set(no_ecc) != set(no_cable):
@@ -1269,6 +1338,7 @@ def read_board(panel, view, df_setting=None):
     out_rows = []
     no_cable, no_ecc, odd_rating, kept_rating, from_params = \
         [], [], [], [], []
+    from_revit = []
     for circuit, kind, cells in lines:
         api = circuit_values(circuit)
         row = {u"kind": kind}
@@ -1326,6 +1396,18 @@ def read_board(panel, view, df_setting=None):
                 cores = found[1] if found else u""
             if ecc is None:
                 ecc = param_number(circuit, CABLE_PARAMS[u"ecc"])
+            if size is None or ecc is None:      # Revit's own Wire Size
+                wire = revit_wire_size(circuit)
+                if wire is not None:
+                    if size is None:
+                        size = wire[0]
+                        if not cores or cores in (u"-", u"--"):
+                            cores = u"{}".format(wire[1])
+                        if runs is None:
+                            runs = wire[3]
+                    if ecc is None:
+                        ecc = wire[2]
+                    from_revit.append(row[u"name"])
             row[u"cable_parts"] = (runs, cores, size)
             row[u"cable"] = cable_text(*row[u"cable_parts"])
             row[u"ecc_size"] = ecc
@@ -1351,7 +1433,7 @@ def read_board(panel, view, df_setting=None):
     board[u"rows"] = out_rows
     cable_notes(notes, data is not None and lines and roles or {}, keys
                 if data is not None else {}, no_cable, no_ecc, odd_rating,
-                kept_rating, from_params)
+                kept_rating, from_params, from_revit)
     board[u"kind"] = board_kind(name, panel_location(panel), out_rows)
     for row in out_rows:
         row[u"mfm"], row[u"starter"], row[u"els"] = way_criteria(
@@ -2201,15 +2283,23 @@ def draw_board(dxf, board, oy=0.0):
         lines.append(u"FOS= " + board[u"fos"])
     if board.get(u"location"):
         lines.append(u"LOC : " + board[u"location"])
+    # the box grows with the text height (yours can be bigger than ours):
+    # room left / right, above the first and below the last line
+    # (fonts like Arial stand higher than the text height and the first
+    # line must stay clear of the top line / the left edge)
     hb = H[u"box"]
-    box_w = max(46.0, max(len(t) for t in lines) * hb * 0.68 + 4.0)
-    top = bus_y - 5.8
-    bottom = top - len(lines) * (hb + 1.4) - 2.0
+    wide = max(1.0, (getattr(sym, u"look", None) or {}).get(u"width") or 1.0)
+    pad_x, pad_y, pitch = max(2.0, hb * 1.2), max(2.2, hb * 1.15), \
+        max(hb + 1.6, hb * 1.75)
+    box_w = max(46.0, max(len(t) for t in lines) * hb * 0.8 * wide +
+                2 * pad_x)
+    top = bus_y - max(5.8, hb * 2.0)
+    bottom = top - 2 * pad_y - hb - (len(lines) - 1) * pitch
     dxf.pline([(-17.0, top), (-17.0 + box_w, top), (-17.0 + box_w, bottom),
                (-17.0, bottom)], 0.0, text, closed=True)
     for k, value in enumerate(lines):
-        dxf.text(-15.5, top - 1.2 - (k + 1) * (hb + 1.4) + 1.4, hb,
-                 value, text)
+        dxf.text(-17.0 + pad_x, top - pad_y - hb - k * pitch, hb, value,
+                 text)
     # incomer below the busbar: MFM, MCCB (rating / poles / kA), lamps, feed
     mfm, lamps = sym.box(u"mfm"), sym.box(u"lamps")
     spd, earth = sym.box(u"spd"), sym.box(u"earth")
@@ -2326,16 +2416,19 @@ def draw_board(dxf, board, oy=0.0):
                      align=u"center")
     # incoming feed: your group's own end when it crosses the outline,
     # else a line through the outline with a tick
-    if group_cut and lamps_low < low:
-        feed_y = lamps_low
-    else:
-        feed_y = low - 4.0
-        dxf.line(xi, brk_y, xi, feed_y, circuit)
+    if group_cut and lamps_low < low - 4.0:
+        feed_y = lamps_low                       # your group's end, clear
+    else:                                        # of the outline
+        start = lamps_low if group_cut else brk_y
+        feed_y = low - max(5.0, H[u"fed"] * 2.0)
+        dxf.line(xi, start, xi, feed_y, circuit)
         dxf.line(xi - 1.5, feed_y, xi + 1.5, feed_y, circuit)
+    # FED FROM: below the feed's end, well clear of the dashed outline
+    fed_y = min(feed_y, low - 4.0) - max(2.5, H[u"fed"] * 1.3) - H[u"fed"]
     if board.get(u"fed"):
-        dxf.text(xi, feed_y - 1.7 - H[u"fed"], H[u"fed"],
-                 u"FED FROM " + board[u"fed"], text, align=u"center")
-    return min(feed_y - 6.0, lowest - 4.0)
+        dxf.text(xi, fed_y, H[u"fed"], u"FED FROM " + board[u"fed"], text,
+                 align=u"center")
+    return min(fed_y - 6.0, lowest - 4.0)
 
 
 def tag_box(dxf, x, y, value, height, box_h, layer):
