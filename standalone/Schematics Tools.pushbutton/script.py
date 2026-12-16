@@ -837,7 +837,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-16 v27 (TCL / DF / MDL from the schedule also when its values sit a row below their labels; JR Tools window; ~ of your incomer group outside the board; AWG Wire Size -> mm2)"
+VERSION = u"2026-12-16 v28 (TCL / DF / MDL from the schedule also when its value cells are merged over two rows or offset half a row from the labels; JR Tools window; ~ outside the board; AWG -> mm2)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -1488,7 +1488,7 @@ def schedule_totals(view, data):
     'df': (factor, label, None)} as the schedule shows them (Header,
     Summary, Footer). The unit is what the label / value / unit cell says -
     a total in kW is NOT a kVA (board_loads turns it into one)."""
-    found = {}
+    found, dump = {}, []
     if data is None:
         return {}
     for name in (u"Header", u"Summary", u"Footer"):
@@ -1519,13 +1519,15 @@ def schedule_totals(view, data):
         # the values can sit a row below (or above) their labels: the
         # offset where the numbers fit together (DF 0 - 1, MDL = TCL x DF)
         best = None
-        for offset in (0, 1, -1):
+        for offset in (0, 1, -1, u"span", u"order"):
             picked = totals_at(view, name, section, labels, offset)
             score = totals_score(picked)
             if best is None or score > best[0]:
                 best = (score, offset, picked)
         for key, item in picked_values(best[2]):
             found.setdefault(key, []).append(item)
+        if any(k in (u"df", u"mdl") for _, _, k, _, _ in labels):
+            dump.append(totals_dump(view, name, section, labels, best))
     out = {}
     for key, items in found.items():
         items.sort(key=lambda item: item[0])
@@ -1534,6 +1536,8 @@ def schedule_totals(view, data):
             kw = [i for i in items if i[3] == u"kw"]
             if kw and items[0][3] == u"kva":
                 out[key + u"_kw"] = kw[0][1:]  # the same total in kW
+    if dump:
+        out[u"_dump"] = dump
     return out
 
 
@@ -1542,8 +1546,15 @@ def totals_at(view, name, section, labels, offset):
     `offset` rows below it (0: its own row, else the cell under it);
     a label whose value is unusable gives (key, None)"""
     out = []
-    for r, c, key, rank, label in labels:
-        if offset:
+    texts = None
+    if offset in (u"span", u"order"):
+        texts = totals_texts(view, name, section, labels, offset)
+        if texts is None:
+            return out
+    for index, (r, c, key, rank, label) in enumerate(labels):
+        if texts is not None:
+            text = texts[index]
+        elif offset:
             text = value_right(view, name, section, r, c, row=r + offset)
         else:
             text = value_right(view, name, section, r, c)
@@ -1566,6 +1577,80 @@ def totals_at(view, name, section, labels, offset):
         order = ({u"kva": 0, None: 1, u"kw": 2}[unit], rank)
         out.append((key, (order, value, label.rstrip(u" :=").strip(), unit)))
     return out
+
+
+def number_cells(view, name, section, first, last, right):
+    """[(row, column, text)] numbers shown right of column `right` in rows
+    first - last (cells where they start)"""
+    out = []
+    for rr in range(max(first, section.FirstRowNumber),
+                    min(last, section.LastRowNumber) + 1):
+        for cc in range(right + 1, section.LastColumnNumber + 1):
+            if is_child(section, rr, cc):
+                continue
+            text = shown(view, name, rr, cc)
+            if text and VALUE_RX.match(text) and re.search(r"[0-9]", text):
+                out.append((rr, cc, text))
+    return out
+
+
+def totals_texts(view, name, section, labels, how):
+    """the value text of each label when the value cells are merged / laid
+    out apart from the label rows:
+    'span'  - the first number that starts between the label's first row
+              and the next label's (any text in the label column);
+    'order' - the labels top to bottom with the numbers top to bottom.
+    None when the labels are not one column of rows."""
+    columns = set(c for _, c, _, _, _ in labels)
+    tops = [r for r, _, _, _, _ in labels]
+    if len(columns) != 1 or len(set(tops)) != len(tops):
+        return None
+    c = columns.pop()
+    right = max(merged_area(section, r, c)[3] for r in tops)
+    last = section.LastRowNumber
+    if how == u"order":
+        values = number_cells(view, name, section, min(tops), max(tops) + 3,
+                              right)
+        values.sort()
+        order = sorted(range(len(labels)), key=lambda i: tops[i])
+        out = [None] * len(labels)
+        for k, i in enumerate(order):
+            if k < len(values):
+                out[i] = values[k][2]
+        return out
+    out = []
+    for r in tops:
+        bottom = merged_area(section, r, c)[2]
+        nxt = last + 1
+        for rr in range(bottom + 1, last + 1):
+            if not is_child(section, rr, c) and shown(view, name, rr, c):
+                nxt = rr
+                break
+        values = number_cells(view, name, section, r, nxt - 1, right)
+        out.append(values[0][2] if values else None)
+    return out
+
+
+def totals_dump(view, name, section, labels, best):
+    """the label rows as the schedule shows them - for the output window
+    when DF / MDL are not found"""
+    first = min(r for r, _, _, _, _ in labels)
+    last = min(max(r for r, _, _, _, _ in labels) + 3,
+               section.LastRowNumber)
+    lines = [u"{} (values matched: {})".format(name, best[1])]
+    for rr in range(first, last + 1):
+        cells = []
+        for cc in cols(section):
+            if is_child(section, rr, cc):
+                continue
+            text = shown(view, name, rr, cc)
+            if text:
+                bottom = merged_area(section, rr, cc)[2]
+                cells.append(u"C{}{} '{}'".format(
+                    cc, u" (rows {}-{})".format(rr, bottom) if bottom > rr
+                    else u"", text))
+        lines.append(u"row {}: {}".format(rr, u" | ".join(cells) or u"-"))
+    return u"\n".join(lines)
 
 
 def totals_score(picked):
@@ -2372,7 +2457,13 @@ def read_board(panel, view, df_setting=None):
     board[u"criteria"] = criteria_text(board)
 
     # ---- the board itself ----------------------------------------------
-    totals, tcl_kw = totals_in_kva(schedule_totals(view, data), sum_kva,
+    raw_totals = schedule_totals(view, data)
+    dump = raw_totals.pop(u"_dump", None)
+    if dump and not (u"df" in raw_totals and u"mdl" in raw_totals):
+        notes.append(u"TCL / DEMAND FACTOR / MDL rows of the schedule as "
+                     u"read (send this if a value is missing):\n```\n" +
+                     u"\n".join(dump) + u"\n```")
+    totals, tcl_kw = totals_in_kva(raw_totals, sum_kva,
                                    sum_kw, notes)
     if sum_kva > 0 and abs(sum_kva - sum_kw) <= 0.001 * sum_kva:
         notes.append(u"Revit gives the same kVA as kW for this board's "

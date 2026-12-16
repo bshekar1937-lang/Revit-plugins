@@ -216,6 +216,9 @@ Schedules whose values sit one row below (or above) their labels (TCL row
 empty, 164.73 next to DEMAND FACTOR, 0.62 next to MDL ...) are read right:
 the values are matched to the labels where they fit together (demand
 factor 0 - 1, MDL = TCL x DF) - here TCL 164.73, DF 0.62, MDL 102.65.
+Also when the value cells are merged over two rows and sit half a row
+lower than the labels. If DEMAND FACTOR / MDL are still not found, the
+output window shows those schedule rows as read - send them.
 Cable columns of the schedule are found by the parameter they show
 (JAC_EL_LS_NoOfRuns, JAC_EL_LS_PhaseCableSize, JAC_EL_LS_ECCCableSize,
 JAC_EL_LS_NoOfCores ...), whatever the heading says - also headings like
