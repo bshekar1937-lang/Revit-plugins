@@ -214,7 +214,21 @@ def icon_schematics(d, t):
     line(d, [(13, 86.5), (44, 86.5)], GREEN, 3)
 
 
+def icon_apply_templates(d, t):
+    # one template (orange column) stamped onto three schedules at once
+    sheet(d, t, 6, 8, 40, 50, cols=2, rows=3, orange_col=1)
+    line(d, [(44, 29), (54, 29)], GREEN, 5)
+    d.polygon([(px(52), px(21)), (px(62), px(29)), (px(52), px(37))],
+              fill=GREEN)
+    for k, (x, y) in enumerate(((60, 6), (66, 34), (60, 62))):
+        sheet(d, t, x, y, x + 30, y + 28, cols=2, rows=2, orange_col=1)
+    box(d, 8, 62, 48, 88, fill=GREEN, r=5)
+    d.line([px(16), px(75), px(25), px(83), px(40), px(67)], fill=(255, 255, 255),
+           width=px(5), joint="curve")
+
+
 ICONS = {
+    "Apply Templates": icon_apply_templates,
     "Schematics": icon_schematics,
     "Cable Data": icon_cable_data,
     "Column Parameters": icon_column_params,

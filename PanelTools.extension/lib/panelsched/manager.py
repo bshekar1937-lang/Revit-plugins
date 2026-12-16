@@ -36,6 +36,16 @@ __doc__ = (
 #        existing ones that use a different template. The rules are
 #        remembered for the next building.
 #
+#   4. APPLY TEMPLATES IN ONE SHOT (also its own button: Apply Templates)
+#        One window: the boards are grouped by the start of their name
+#        (SMDB, MDB, DB, LDB, EMCC, ESMDB ...), each group gets a template
+#        drop-down - guessed from the template names (SMDB -> JAC_SMDB_V1,
+#        ESMDB -> the SMDB one, LDB -> the DB (LIGHTING) one) or from what
+#        most of the group uses, and remembered. A preview lists every board
+#        with what will happen; Apply creates the missing schedules, switches
+#        the others and (optional) re-applies the template to schedules
+#        already on it - all in one go, one undo.
+#
 # Switchboards (ElectricalEquipment.IsSwitchboard) only get Switchboard
 # templates; other panels get Branch / Data templates. Anything Revit
 # refuses is listed in the report and skipped - nothing else is affected.
@@ -45,10 +55,11 @@ __doc__ = (
 # =============================================================================
 
 import re
+import traceback
 
 import clr
 
-for _assembly in ("PresentationFramework", "PresentationCore",
+for _assembly in ("System.Data", "PresentationFramework", "PresentationCore",
                   "WindowsBase"):
     try:
         clr.AddReference(_assembly)
@@ -153,12 +164,14 @@ class TemplateItem(object):
 
 
 class PanelItem(object):
-    def __init__(self, panel, schedule=None, template_name=u""):
+    def __init__(self, panel, schedule=None, template_name=u"",
+                 template_id=None):
         self.panel = panel
         self.schedule = schedule
         self.name = panel_name(panel)
         self.switchboard = is_switchboard(panel)
         self.template_name = template_name
+        self.template_id = template_id      # integer, None = no template
 
     @property
     def display(self):
@@ -204,10 +217,12 @@ def collect():
             without_schedule.append(PanelItem(panel))
         else:
             template_id = view.GetTemplate()
+            valid = is_valid_id(template_id)
             with_schedule.append(PanelItem(
                 panel, view,
                 template_names.get(element_id_value(template_id), u"")
-                if is_valid_id(template_id) else u""))
+                if valid else u"",
+                element_id_value(template_id) if valid else None))
     for items in (with_schedule, without_schedule):
         items.sort(key=lambda p: p.name.lower())
     return templates, with_schedule, without_schedule
@@ -529,12 +544,688 @@ def run_auto():
 
 
 # =============================================================================
+# 4. APPLY TEMPLATES IN ONE SHOT
+# =============================================================================
+APPLY_TITLE = "Apply Templates"
+APPLY_VERSION = u"2026-12-16 v1"
+LEAVE = u"(leave as is)"
+
+# words in a template name that say lighting / power
+LIGHT_WORDS = (u"LIGHTING", u"LIGHT", u"LIGHTS", u"LTG")
+POWER_WORDS = (u"POWER", u"PWR", u"SOCKET", u"SOCKETS")
+# a name part ending like this is the kind of board (GF-DB-01 -> DB)
+KIND_RX = re.compile(r"(DB|MCC|MSB|MSWB|LVSB|SB|LP|PP|PNL|PANEL)$")
+
+# what happens to a board (the preview's Action column)
+A_CREATE = u"Create schedule"
+A_SWITCH = u"Switch template"
+A_REAPPLY = u"Re-apply template"
+A_SAME = u"Already on it"
+A_LEAVE = u"Left as is (no template picked)"
+A_NO_CREATE = u"No schedule (create is off)"
+A_NO_SWITCH = u"Other template (switch is off)"
+ACTION_ORDER = [A_CREATE, A_SWITCH, A_REAPPLY, A_SAME, A_NO_CREATE,
+                A_NO_SWITCH, A_LEAVE]
+CHANGES = (A_CREATE, A_SWITCH, A_REAPPLY)
+
+
+def has_word(text, word):
+    """WORD in TEXT, not inside a longer word: MDB is in JAC_MDB_V01 and
+    MDB1, not in JAC_SMDB_V1. Both upper case."""
+    return re.search(u"(?<![A-Z])" + re.escape(word) + u"(?![A-Z])",
+                     text) is not None
+
+
+def board_prefix(name):
+    """The kind of board from its name: 'ESMDB-C1-B02-01' -> 'ESMDB',
+    'GF-DB-01' -> 'DB', 'E-SMDB-01' -> 'ESMDB', 'MDB 1' -> 'MDB'."""
+    runs = [r.upper() for r in re.findall(r"[A-Za-z]+", name or u"")]
+    if not runs:
+        return u"(no letters)"
+    if len(runs) > 1 and runs[0] == u"E":
+        runs = [u"E" + runs[1]] + runs[2:]
+    for run in runs:
+        if KIND_RX.search(run):
+            return run
+    return runs[0]
+
+
+def guess_score(prefix, template_name):
+    """How well a template name fits a kind of board (0 = not at all).
+    SMDB -> JAC_SMDB_V1 (100), ESMDB -> JAC_SMDB_V1 (90, emergency boards
+    use the normal template when there is no own one), LDB -> JAC_DB-V01
+    (LIGHTING) (65), DB -> JAC_DB-V01(POWER) before (LIGHTING)."""
+    name = (template_name or u"").upper()
+    prefix = (prefix or u"").upper()
+    if not prefix or not name:
+        return 0
+    plain = prefix[1:] if prefix.startswith(u"E") and len(prefix) > 2 \
+        else u""
+    score = 0
+    if has_word(name, prefix):
+        score = 100
+    elif plain and has_word(name, plain):
+        score = 90
+    else:
+        for tail, points in ((u"SMDB", 70), (u"MDB", 60), (u"MCC", 60),
+                             (u"DB", 50)):
+            if prefix.endswith(tail):
+                if has_word(name, tail):
+                    score = points
+                break
+    if not score:
+        return 0
+    letter = (plain or prefix)[:1]
+    if any(has_word(name, w) for w in LIGHT_WORDS):
+        score += 15 if letter == u"L" else -15
+    if any(has_word(name, w) for w in POWER_WORDS):
+        if letter == u"P":
+            score += 15
+        elif letter == u"L":
+            score -= 15
+    return max(score, 1)
+
+
+class BoardGroup(object):
+    """Boards with the same name start and the same template type."""
+
+    def __init__(self, prefix, switchboard):
+        self.prefix = prefix
+        self.switchboard = switchboard
+        self.items = []
+
+    @property
+    def key(self):
+        return u"{}|{}".format(self.prefix, u"switchboard" if self.switchboard
+                               else u"panel")
+
+    @property
+    def info(self):
+        count = len(self.items)
+        text = u"{} {}{}".format(count, u"switchboard" if self.switchboard
+                                 else u"panel", u"" if count == 1 else u"s")
+        missing = sum(1 for i in self.items if i.schedule is None)
+        if missing:
+            text += u", {} without a schedule".format(missing)
+        return text
+
+
+def group_boards(items):
+    groups = {}
+    for item in items:
+        prefix = board_prefix(item.name)
+        key = (prefix, item.switchboard)
+        if key not in groups:
+            groups[key] = BoardGroup(prefix, item.switchboard)
+        groups[key].items.append(item)
+    out = sorted(groups.values(), key=lambda g: (g.prefix, g.switchboard))
+    for group in out:
+        group.items.sort(key=lambda i: i.name.lower())
+    return out
+
+
+def fitting_templates(templates, switchboard):
+    """Switchboard templates for switchboards, Branch / Data for panels."""
+    if switchboard:
+        return [t for t in templates if t.type_key == "Switchboard"]
+    return [t for t in templates if t.type_key in ("Branch", "Data")]
+
+
+def guess_template(group, fitting):
+    """-> (TemplateItem or None, why). By name first; else the template
+    most of the group's schedules already use."""
+    usage = {}
+    for item in group.items:
+        if item.template_id is not None:
+            usage[item.template_id] = usage.get(item.template_id, 0) + 1
+    best, best_key = None, None
+    for template in fitting:
+        score = guess_score(group.prefix, template.name)
+        if score <= 0:
+            continue
+        key = (score, usage.get(element_id_value(template.template.Id), 0),
+               template.name.lower())
+        if best_key is None or key > best_key:
+            best, best_key = template, key
+    if best is not None:
+        return best, u"picked from the template names"
+    used = sum(usage.values())
+    if used:
+        template_id, count = max(usage.items(), key=lambda kv: kv[1])
+        if count * 2 >= used:
+            for template in fitting:
+                if element_id_value(template.template.Id) == template_id:
+                    return template, u"the template most of them use"
+    return None, u"no template name fits - pick one"
+
+
+def load_map():
+    """Saved choices: 'SMDB|panel' -> template name (or LEAVE)."""
+    out = {}
+    for line in (config.get_option("apply_map", u"") or u"").split(u"\n"):
+        if u"=" in line:
+            key, name = line.split(u"=", 1)
+            if key.strip():
+                out[key.strip()] = name.strip()
+    return out
+
+
+def save_choices(choices, create, switch, reapply):
+    lines = []
+    for key in sorted(choices):
+        template = choices[key]
+        lines.append(u"{}={}".format(key, template.name if template
+                                      else LEAVE))
+    old = load_map()
+    for key, name in old.items():      # keep boards of other projects
+        if key not in choices:
+            lines.append(u"{}={}".format(key, name))
+    config.apply_map = u"\n".join(lines)
+    config.apply_create = bool(create)
+    config.apply_switch = bool(switch)
+    config.apply_reapply = bool(reapply)
+    script.save_config()
+
+
+def first_choice(group, fitting, saved):
+    """-> (TemplateItem or None, why) for the drop-down at the start."""
+    name = saved.get(group.key)
+    if name == LEAVE:
+        return None, u"left as is last time"
+    if name:
+        for template in fitting:
+            if template.name == name:
+                return template, u"your choice last time"
+    return guess_template(group, fitting)
+
+
+class PlanRow(object):
+    def __init__(self, item, group, template, action):
+        self.item = item
+        self.group = group
+        self.template = template
+        self.action = action
+
+
+def plan_rows(groups, choices, create, switch, reapply, only_ids=None):
+    """What one shot would do to every board. choices: group key ->
+    TemplateItem or None. only_ids: panel ids (selected boards) or None."""
+    rows = []
+    for group in groups:
+        template = choices.get(group.key)
+        for item in group.items:
+            if only_ids is not None and \
+                    element_id_value(item.panel.Id) not in only_ids:
+                continue
+            if template is None:
+                action = A_LEAVE
+            elif item.schedule is None:
+                action = A_CREATE if create else A_NO_CREATE
+            elif item.template_id == element_id_value(template.template.Id):
+                action = A_REAPPLY if reapply else A_SAME
+            else:
+                action = A_SWITCH if switch else A_NO_SWITCH
+            rows.append(PlanRow(item, group, template, action))
+    rows.sort(key=lambda r: (ACTION_ORDER.index(r.action),
+                             r.item.name.lower()))
+    return rows
+
+
+def count_actions(rows):
+    counts = dict((a, 0) for a in ACTION_ORDER)
+    for row in rows:
+        counts[row.action] += 1
+    return counts
+
+
+def reapply_schedule(item, template, done, failed):
+    """Rebuild a schedule from the template it already uses (picks up
+    template changes; manual edits inside the schedule are replaced)."""
+    sub = DB.SubTransaction(doc)
+    sub.Start()
+    try:
+        item.schedule.GenerateInstanceFromTemplate(template.template.Id)
+        sub.Commit()
+        done.append(u"{}: {} re-applied".format(item.name, template.name))
+    except Exception as error:
+        if sub.GetStatus() == DB.TransactionStatus.Started:
+            sub.RollBack()
+        failed.append(u"{}: {}".format(item.name, error))
+
+
+def apply_rows(rows):
+    """Create / switch / re-apply in one transaction (one undo)."""
+    steps = {A_CREATE: create_schedule, A_SWITCH: switch_schedule,
+             A_REAPPLY: reapply_schedule}
+
+    def work(done, failed):
+        for row in rows:
+            step = steps.get(row.action)
+            if step is not None:
+                step(row.item, row.template, done, failed)
+
+    return run_in_transaction("Apply panel schedule templates", work)
+
+
+def selected_board_ids():
+    """Panel ids of the boards / panel schedules selected in Revit."""
+    ids = set()
+    try:
+        selection = list(revit.uidoc.Selection.GetElementIds())
+    except Exception:
+        selection = []
+    for element_id in selection:
+        element = doc.GetElement(element_id)
+        try:
+            if isinstance(element, PanelScheduleView):
+                if not element.IsPanelScheduleTemplate():
+                    panel_id = element.GetPanel()
+                    if is_valid_id(panel_id):
+                        ids.add(element_id_value(panel_id))
+            elif isinstance(element.MEPModel, ElectricalEquipment):
+                ids.add(element_id_value(element.Id))
+        except Exception:
+            continue
+    return ids
+
+
+APPLY_XAML = u"""
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="JR Tools - Apply Templates" Width="1180" Height="780"
+        MinWidth="900" MinHeight="560" WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False" ResizeMode="CanResizeWithGrip"
+        Background="#F4F7FB" FontFamily="Segoe UI" FontSize="12.5"
+        Foreground="#22324D">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Margin" Value="0,0,0,10"/>
+    </Style>
+    <Style x:Key="CardHead" TargetType="Border">
+      <Setter Property="Background" Value="#DCE8F6"/>
+      <Setter Property="CornerRadius" Value="6,6,0,0"/>
+      <Setter Property="Padding" Value="10,7"/>
+    </Style>
+    <Style x:Key="HeadText" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+    </Style>
+    <Style x:Key="Note" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#5B6B84"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style x:Key="Num" TargetType="Border">
+      <Setter Property="Background" Value="#1F3864"/>
+      <Setter Property="Width" Value="20"/>
+      <Setter Property="Height" Value="20"/>
+      <Setter Property="CornerRadius" Value="10"/>
+    </Style>
+    <Style x:Key="NumText" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="Margin" Value="0,0,6,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button">
+      <Setter Property="Background" Value="#1F3864"/>
+      <Setter Property="BorderBrush" Value="#1F3864"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Padding" Value="22,8"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Margin" Value="0,3,0,3"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="RadioButton">
+      <Setter Property="Margin" Value="0,3,14,3"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+  </Window.Resources>
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Background="#1F3864" Padding="16,10">
+      <DockPanel>
+        <TextBlock x:Name="version_text" DockPanel.Dock="Right"
+                   Foreground="#C9D6E8" VerticalAlignment="Center"/>
+        <TextBlock Text="JR Tools  |  Apply Templates" Foreground="White"
+                   FontSize="17" FontWeight="Bold"/>
+      </DockPanel>
+    </Border>
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#C9D6E8"
+            BorderThickness="0,1,0,0" Padding="14,10">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <Button Content="Close" Click="close_click" IsCancel="True"/>
+          <Button x:Name="apply_button" Content="Apply"
+                  Style="{StaticResource Primary}" Click="apply_click"/>
+        </StackPanel>
+        <TextBlock x:Name="status_text" VerticalAlignment="Center"
+                   TextWrapping="Wrap" Foreground="#5B6B84"
+                   Text="Nothing is changed until you click Apply. One undo step (Ctrl+Z)."/>
+      </DockPanel>
+    </Border>
+    <Grid Margin="12">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="440"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <DockPanel Grid.Column="0" Margin="0,0,12,0">
+        <Border DockPanel.Dock="Bottom" Style="{StaticResource Card}"
+                Margin="0">
+          <StackPanel>
+            <Border Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+              <Border Style="{StaticResource Num}"><TextBlock Text="2" Style="{StaticResource NumText}"/></Border>
+              <TextBlock Text="What to do" Style="{StaticResource HeadText}"/>
+            </StackPanel></Border>
+            <StackPanel Margin="12,8">
+              <CheckBox x:Name="opt_create" Click="option_changed"
+                        Content="Create schedules for boards that have none"/>
+              <CheckBox x:Name="opt_switch" Click="option_changed"
+                        Content="Switch schedules that use another template"/>
+              <CheckBox x:Name="opt_reapply" Click="option_changed"
+                        Content="Re-apply the template to schedules already on it"/>
+              <TextBlock Style="{StaticResource Note}" Margin="20,0,0,4"
+                         Text="Picks up changes made to the template. Switch and re-apply replace manual edits made inside those schedules (as Revit's Change Template does); view names and sheet placements stay."/>
+              <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                <RadioButton x:Name="scope_all" GroupName="scope"
+                             Checked="option_changed" Content="All boards"/>
+                <RadioButton x:Name="scope_sel" GroupName="scope"
+                             Checked="option_changed" Content="Selected boards only"/>
+              </StackPanel>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+        <Border Style="{StaticResource Card}">
+          <DockPanel>
+            <Border DockPanel.Dock="Top" Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+              <Border Style="{StaticResource Num}"><TextBlock Text="1" Style="{StaticResource NumText}"/></Border>
+              <TextBlock Text="Template for each kind of board" Style="{StaticResource HeadText}"/>
+            </StackPanel></Border>
+            <TextBlock DockPanel.Dock="Top" Style="{StaticResource Note}" Margin="12,8,12,0"
+                       Text="Boards are grouped by the start of their name. The templates were guessed from their names (or what most boards of the kind use) - change any. Your choices are remembered."/>
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,6,0,6">
+              <StackPanel x:Name="groups_panel" Margin="12,0,12,0"/>
+            </ScrollViewer>
+          </DockPanel>
+        </Border>
+      </DockPanel>
+      <Border Grid.Column="1" Style="{StaticResource Card}" Margin="0">
+        <DockPanel>
+          <Border DockPanel.Dock="Top" Style="{StaticResource CardHead}">
+            <DockPanel>
+              <CheckBox x:Name="opt_changes_only" DockPanel.Dock="Right"
+                        Margin="0" Click="option_changed"
+                        Content="Only boards that change"/>
+              <StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="3" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="Preview - every board" Style="{StaticResource HeadText}"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+          <TextBlock x:Name="summary_text" DockPanel.Dock="Top"
+                     Margin="12,8,12,6" TextWrapping="Wrap"
+                     FontWeight="SemiBold" Foreground="#1F3864"/>
+          <DataGrid x:Name="preview_grid" Margin="12,0,12,12"
+                    IsReadOnly="True" AutoGenerateColumns="True"
+                    CanUserAddRows="False" HeadersVisibility="Column"
+                    GridLinesVisibility="Horizontal"
+                    HorizontalGridLinesBrush="#E3EAF4"
+                    BorderBrush="#C9D6E8" Background="White"
+                    RowBackground="White" ColumnWidth="*"
+                    SelectionMode="Extended">
+            <DataGrid.RowStyle>
+              <Style TargetType="DataGridRow">
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Action}" Value="Create schedule">
+                    <Setter Property="Background" Value="#E3F4EA"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding Action}" Value="Switch template">
+                    <Setter Property="Background" Value="#FFF1D6"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding Action}" Value="Re-apply template">
+                    <Setter Property="Background" Value="#E2ECFA"/>
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </DataGrid.RowStyle>
+          </DataGrid>
+        </DockPanel>
+      </Border>
+    </Grid>
+  </DockPanel>
+</Window>
+"""
+
+
+class ApplyTemplatesWindow(forms.WPFWindow):
+    def __init__(self, templates, groups, selected_ids):
+        self._ready = False
+        forms.WPFWindow.__init__(self, APPLY_XAML, literal_string=True)
+        from System.Windows import (FontWeights, GridLength, GridUnitType,
+                                    TextWrapping, Thickness,
+                                    VerticalAlignment)
+        from System.Windows.Controls import (ColumnDefinition, ComboBox,
+                                             Grid, StackPanel, TextBlock)
+        from System.Windows.Media import BrushConverter
+        brushes = BrushConverter()
+        navy = brushes.ConvertFromString("#1F3864")
+        grey = brushes.ConvertFromString("#5B6B84")
+        self.version_text.Text = APPLY_VERSION
+        self.groups = groups
+        self.selected_ids = selected_ids
+        self.rows = []
+        self.result = None
+        self.boxes = []                 # (ComboBox, group, [None, templates])
+        saved = load_map()
+        for group in groups:
+            fitting = fitting_templates(templates, group.switchboard)
+            choices = [None] + fitting
+            template, why = first_choice(group, fitting, saved)
+            row = Grid()
+            row.Margin = Thickness(0, 5, 0, 5)
+            for width in (GridLength(150),
+                          GridLength(1, GridUnitType.Star)):
+                column = ColumnDefinition()
+                column.Width = width
+                row.ColumnDefinitions.Add(column)
+            label = StackPanel()
+            title = TextBlock()
+            title.Text = group.prefix
+            title.FontWeight = FontWeights.Bold
+            title.Foreground = navy
+            info = TextBlock()
+            info.Text = group.info
+            info.FontSize = 11
+            info.Foreground = grey
+            info.TextWrapping = TextWrapping.Wrap
+            label.Children.Add(title)
+            label.Children.Add(info)
+            box = ComboBox()
+            box.ItemsSource = [LEAVE] + [t.name for t in fitting]
+            box.SelectedIndex = choices.index(template) \
+                if template in choices else 0
+            box.ToolTip = why if fitting else \
+                u"No {} template in this project".format(
+                    u"Switchboard" if group.switchboard
+                    else u"Branch / Data")
+            box.VerticalAlignment = VerticalAlignment.Center
+            box.SelectionChanged += self.option_changed
+            Grid.SetColumn(box, 1)
+            row.Children.Add(label)
+            row.Children.Add(box)
+            self.groups_panel.Children.Add(row)
+            self.boxes.append((box, group, choices))
+        self.opt_create.IsChecked = bool(config.get_option("apply_create",
+                                                           True))
+        self.opt_switch.IsChecked = bool(config.get_option("apply_switch",
+                                                           True))
+        self.opt_reapply.IsChecked = bool(config.get_option("apply_reapply",
+                                                            False))
+        self.opt_changes_only.IsChecked = False
+        if selected_ids:
+            self.scope_sel.Content = u"Selected boards only ({})".format(
+                len(selected_ids))
+            self.scope_sel.IsChecked = True
+        else:
+            self.scope_sel.IsEnabled = False
+            self.scope_all.IsChecked = True
+        self._ready = True
+        self.refresh()
+
+    # ---- state -------------------------------------------------------------
+    def choices(self):
+        out = {}
+        for box, group, choices in self.boxes:
+            index = box.SelectedIndex
+            out[group.key] = choices[index] \
+                if 0 <= index < len(choices) else None
+        return out
+
+    def refresh(self):
+        from System.Data import DataTable
+        self.rows = plan_rows(
+            self.groups, self.choices(), bool(self.opt_create.IsChecked),
+            bool(self.opt_switch.IsChecked),
+            bool(self.opt_reapply.IsChecked),
+            self.selected_ids if self.scope_sel.IsChecked else None)
+        counts = count_actions(self.rows)
+        changes = sum(counts[a] for a in CHANGES)
+        parts = []
+        for action, text in ((A_CREATE, u"{} to create"),
+                             (A_SWITCH, u"{} to switch"),
+                             (A_REAPPLY, u"{} to re-apply"),
+                             (A_SAME, u"{} already on their template"),
+                             (A_NO_CREATE, u"{} without schedule (create "
+                                           u"off)"),
+                             (A_NO_SWITCH, u"{} on another template "
+                                           u"(switch off)"),
+                             (A_LEAVE, u"{} left as is")):
+            if counts[action]:
+                parts.append(text.format(counts[action]))
+        self.summary_text.Text = u"{} boards:  ".format(len(self.rows)) + \
+            (u"  |  ".join(parts) if parts else u"nothing")
+        self.apply_button.Content = u"Apply ({} change{})".format(
+            changes, u"" if changes == 1 else u"s")
+        self.apply_button.IsEnabled = changes > 0
+        table = DataTable("plan")
+        for column in (u"Board", u"Kind", u"Template now", u"Template after",
+                       u"Action"):
+            table.Columns.Add(column)
+        only_changes = bool(self.opt_changes_only.IsChecked)
+        for plan in self.rows:
+            if only_changes and plan.action not in CHANGES:
+                continue
+            item = plan.item
+            if item.schedule is None:
+                now = u"(no schedule)"
+            else:
+                now = item.template_name or u"-"
+            after = now
+            if plan.action in CHANGES:
+                after = plan.template.name
+            row = table.NewRow()
+            row[u"Board"] = item.name
+            row[u"Kind"] = u"{} ({})".format(
+                plan.group.prefix,
+                u"switchboard" if item.switchboard else u"panel")
+            row[u"Template now"] = now
+            row[u"Template after"] = after
+            row[u"Action"] = plan.action
+            table.Rows.Add(row)
+        self.preview_grid.ItemsSource = table.DefaultView
+
+    # ---- events ------------------------------------------------------------
+    def option_changed(self, sender, args):
+        if self._ready:
+            self.refresh()
+
+    def apply_click(self, sender, args):
+        save_choices(self.choices(), self.opt_create.IsChecked,
+                     self.opt_switch.IsChecked, self.opt_reapply.IsChecked)
+        self.result = [r for r in self.rows if r.action in CHANGES]
+        self.Close()
+
+    def close_click(self, sender, args):
+        self.Close()
+
+
+def report_left(rows):
+    """After Apply: boards left alone, by kind."""
+    left = {}
+    for row in rows:
+        if row.action in (A_LEAVE, A_NO_CREATE, A_NO_SWITCH):
+            left.setdefault((row.group.prefix, row.action), []).append(
+                row.item.name)
+    if not left:
+        return
+    output.print_md(u"### Not changed")
+    for (prefix, action), names in sorted(left.items()):
+        output.print_md(u"- **{}** - {}: {}".format(
+            prefix, action.lower(), u", ".join(names)))
+
+
+def run_one_shot():
+    """Every board gets the template of its kind: create the missing
+    schedules, switch the others (and re-apply) - one window, one undo."""
+    bind()
+    if doc.IsFamilyDocument:
+        forms.alert("Panel schedules exist only in project documents.",
+                    title=APPLY_TITLE)
+        return
+    templates, with_schedule, without_schedule = collect()
+    if not templates:
+        forms.alert("No panel schedule templates in this project.",
+                    title=APPLY_TITLE)
+        return
+    boards = with_schedule + without_schedule
+    if not boards:
+        forms.alert("No panels (electrical equipment) in this project.",
+                    title=APPLY_TITLE)
+        return
+    groups = group_boards(boards)
+    try:
+        window = ApplyTemplatesWindow(templates, groups,
+                                      selected_board_ids())
+    except Exception:
+        output.print_md(u"Apply Templates window could not open - using "
+                        u"the rules form instead.")
+        output.print_code(traceback.format_exc())
+        run_auto()
+        return
+    window.ShowDialog()
+    if not window.result:
+        return
+    apply_rows(window.result)
+    report_left(window.rows)
+
+
+# =============================================================================
 # Menu (used by the stand-alone Schedule Manager button)
 # =============================================================================
 TOOLS = [
     ("1. Switch schedules to a template", run_switch),
     ("2. Create missing schedules", run_create),
     ("3. Auto by panel name (create + switch)", run_auto),
+    ("4. Apply templates in one shot (all boards)", run_one_shot),
 ]
 
 

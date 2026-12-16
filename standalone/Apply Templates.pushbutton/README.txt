@@ -1,0 +1,43 @@
+APPLY TEMPLATES - panel schedule templates in one shot
+=======================================================
+Version 2026-12-16 v1 (stand-alone pyRevit button, IronPython or CPython)
+
+INSTALL
+  Copy the folder "Apply Templates.pushbutton" into a panel of your pyRevit
+  extension (e.g. ...\PanelTools.extension\pyRevit.tab\Panel Schedules.panel)
+  and reload pyRevit. script.py needs no other files.
+
+USE
+  1. Open the building project and click Apply Templates.
+  2. Left: one row per kind of board - the start of the board name
+     (SMDB, MDB, DB, LDB, EMCC, ESMDB ...; GF-DB-01 counts as DB), split
+     into switchboards and panels. Each row has a template drop-down:
+       - guessed from the template names: SMDB -> JAC_SMDB_V1,
+         ESMDB -> the SMDB template (unless there is an ESMDB one),
+         EMCC -> an MCC template, LDB -> JAC_DB-V01(LIGHTING),
+         DB / PDB -> the POWER one;
+       - else the template most of that kind already uses;
+       - else "(leave as is)" - pick one, or leave those boards alone.
+     Switchboards are offered only Switchboard templates, other panels
+     Branch / Data templates. Your choices are remembered.
+  3. Tick what to do:
+       - Create schedules for boards that have none
+       - Switch schedules that use another template
+       - Re-apply the template to schedules already on it
+         (picks up changes made to the template)
+       - All boards, or Selected boards only (select boards or their panel
+         schedules in Revit before you click the button)
+  4. Right: the preview lists every board - template now, template after,
+     action (green = create, amber = switch, blue = re-apply). Tick
+     "Only boards that change" to see just those.
+  5. Click "Apply (N changes)". Everything is done in one transaction:
+     one Ctrl+Z undoes it all. The output window lists what was done,
+     anything Revit refused (skipped, the rest still done) and the boards
+     left as is.
+
+NOTES
+  - Switch and re-apply work like Revit's Change Template: the schedule's
+    view name and its sheet placements stay; manual edits made inside
+    those schedules are replaced by the template.
+  - Nothing is changed until you click Apply.
+  - The same tool is item 4 of the Schedule Manager menu.

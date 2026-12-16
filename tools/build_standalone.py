@@ -33,6 +33,11 @@ SIMPLE = [
      "Switch many panel schedules to a template, create missing schedules, "
      "or both automatically from panel names.",
      "manager", "show_menu()"),
+    ("Apply Templates", "Apply\\nTemplates",
+     "One shot: every board gets the panel schedule template of its kind "
+     "(SMDB, MDB, DB, LDB, EMCC ...) - missing schedules created, others "
+     "switched or re-applied. One window with a preview, one undo.",
+     "manager", "run_one_shot()"),
     ("Bulk Delete Templates", "Bulk Delete\\nTemplates",
      "Delete many panel schedule templates; skip used ones or move their "
      "schedules to another template first.",

@@ -9,7 +9,8 @@ reload pyRevit.
 |---|---|
 | Panel Tools.pushbutton | All tools in one window with tabs |
 | Template Editor.pushbutton | Template tools from a menu |
-| Schedule Manager.pushbutton | Switch / create schedules, auto by panel name |
+| Schedule Manager.pushbutton | Switch / create schedules, auto by panel name, apply templates in one shot |
+| Apply Templates.pushbutton (also its own zip: Apply Templates.zip) | One shot: every board gets the panel schedule template of its kind. One window: the boards are grouped by the start of their name (SMDB, MDB, DB, LDB, EMCC, ESMDB ... - GF-DB-01 counts as DB), each group has a template drop-down, guessed from the template names (SMDB -> JAC_SMDB_V1, ESMDB / EMCC -> the SMDB / MCC one when there is no own emergency template, LDB -> the DB (LIGHTING) one, DB -> the POWER one) or else from the template most of that group's schedules use, and remembered for next time; switchboards are offered only Switchboard templates. Options: create schedules for boards that have none, switch schedules on another template, re-apply the template to schedules already on it (picks up template changes), all boards or only the selected ones. A preview lists every board: template now, template after and what happens (create / switch / re-apply / already on it / left as is), coloured; *Apply (N changes)* does it all in one transaction - one undo (Ctrl+Z). Switch and re-apply replace manual edits inside those schedules, like Revit's Change Template; view names and sheet placements stay. The output window lists what was done, what Revit refused and the boards left as is. Also item 4 of the Schedule Manager menu |
 | Bulk Delete Templates.pushbutton | Delete templates (skip or reassign used ones) |
 | Load Calcs.pushbutton | Formulas from an Excel sheet written to parameters |
 | MDB Review Fixes.pushbutton | Applies the MDB review mark-up: headings, location, voltage, IP, incomer busbar, alignment, blank spare/space rows, fault duty |
