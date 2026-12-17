@@ -19,6 +19,35 @@ Window (JR Tools - same look as Batch Export)
   last time are ticked). If the window can not open, the plain pyRevit
   dialog below is used.
 
+From my Excel (no panel schedule needed)
+  DRAW FROM card at the top of the window: pick your Excel next to "My
+  Excel" (or "Draw from my Excel") - the BOARDS list then shows the boards
+  of your Excel; tick them and CREATE SCHEMATICS as usual. "Use the Revit
+  panel schedules" goes back. The choice is kept for next time.
+  Layout - the same as the summary sheet this button writes (Sheet1):
+    Equipment/ Feeder Reference | Pole | A | Cable Size | ECC SIZE | TCL |
+    MDL | Fed from/ Type of Outgoing | Location | Fault Duty | SPD Type |
+    Busbar Detail | Breaker type | MFM | Starter | ELS
+  - the board row: its name, 4P, incomer A, TCL, MDL, fed from, location,
+    fault, SPD Type and Busbar Detail (the row with a Busbar Detail / SPD
+    Type starts a new board);
+  - its ways under it: Pole, A, cable "1 x 4c,10 mm2 Cu/XLPE/LSZH", ECC
+    "1c,10 mm2 Cu/LSZH, ECC", TCL, MDL, type of outgoing 3P ISO / ISOLATOR
+    (isolator), DB (DB symbol), SPARE (arrow); MFM / Starter / ELS as you
+    typed them (empty = the criteria).
+  TCL and MDL of the board row are drawn as they are (MDL / TCL = demand
+  factor). Columns are found by their headings, in any order, on any sheet;
+  without a heading row the A..P order above is assumed. Also read: one
+  table per board with BOARD NAME, FED FROM, LOCATION, INCOMER (MCCB 100A
+  4P), BUSBAR RATING, VOLTAGE, FAULT RATING, SPD TYPE above it (value after
+  ':' or in the next cell) and TOTAL CONNECTED LOAD / DEMAND FACTOR /
+  MAXIMUM DEMAND LOAD under it, columns LOAD NAME, BREAKER RATING, POLE,
+  TCL (kVA) / (kW), NO OF RUNS, CORES, SIZE, ECC SIZE, ISOLATOR (A).
+  "Make an Excel template" writes schematics-excel-template.xlsx (one
+  sample board) into the folder and opens it.
+  A busbar text "300A, 400V, 60Hz, TPN 35kA For 1 Sec" is drawn without
+  the frequency.
+
 Use
   1. Select the boards: panels in a view, their panel schedules in the
      Project Browser, or just open one panel schedule.

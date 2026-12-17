@@ -3,7 +3,11 @@
 schematic (DXF for AutoCAD).
 
 Select the boards in Revit (panels in a view, panel schedules in the
-Project Browser, or an open panel schedule) and run. For every board:
+Project Browser, or an open panel schedule) and run - or 'Draw from my
+Excel': the boards and their ways straight from your Excel (the summary
+sheet layout below: a board row with its ways under it; or one table per
+board with BOARD NAME / FED FROM / INCOMER above it - see 'Your Excel ->
+boards'), no panel schedule needed. For every board:
 
 * rows in summary-schematics-<date>.xlsx - all boards on one sheet
   (Sheet1), columns
@@ -88,7 +92,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-16 v32 (no kA at the incomer, no 60Hz in the busbar text; isolator rating next to the isolator; TCL / DF / MDL from the schedule; JR Tools window)"
+VERSION = u"2026-12-17 v33 (Draw from my Excel - boards and ways straight from your Excel; no kA at the incomer, no 60Hz in the busbar text; JR Tools window)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -2129,6 +2133,806 @@ def write_xlsx(path, sheets):
             archive.writestr(name, files[name].encode("utf-8"))
     finally:
         archive.close()
+
+
+# =============================================================================
+# Your Excel -> boards (Schematics straight from an Excel, no panel schedule)
+# =============================================================================
+# The Excel is read as it is (.xlsx / .xlsm / .csv - Excel need not be
+# installed). Two layouts are understood, on any sheet, columns found by
+# their headings:
+#  * the summary sheet layout (what this button writes): a heading row
+#    Equipment/ Feeder Reference | Pole | A | Cable Size | ECC SIZE | TCL |
+#    MDL | Fed from/ Type of Outgoing | Location | Fault Duty | SPD Type |
+#    Busbar Detail | Breaker type | MFM | Starter | ELS, then per board its
+#    own row (the row with a Busbar Detail / SPD Type) and its ways under it;
+#  * one table per board: labels above it (BOARD NAME, FED FROM, LOCATION,
+#    INCOMER, BUSBAR RATING, VOLTAGE, FAULT RATING, SPD TYPE - the value
+#    after ':' or in the next cell), the ways under a heading row, TOTAL
+#    CONNECTED LOAD / DEMAND FACTOR / MAXIMUM DEMAND LOAD rows under them.
+#    A PANEL / BOARD column (one row per load, all boards in one table)
+#    works too.
+_XR_CELL = re.compile(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', re.S)
+_XR_ATTR = re.compile(r'([\w:]+)="([^"]*)"')
+_XR_TEXT = re.compile(r'<t\b[^>]*>(.*?)</t>', re.S)
+
+
+def _xr_chr(code):
+    try:
+        return unichr(code)          # IronPython 2.7
+    except NameError:
+        return chr(code)
+
+
+def _xr_unescape(text):
+    text = re.sub(u"&#x([0-9a-fA-F]+);",
+                  lambda m: _xr_chr(int(m.group(1), 16)), text)
+    text = re.sub(u"&#([0-9]+);", lambda m: _xr_chr(int(m.group(1))), text)
+    return (text.replace(u"&lt;", u"<").replace(u"&gt;", u">")
+            .replace(u"&quot;", u'"').replace(u"&apos;", u"'")
+            .replace(u"&amp;", u"&"))
+
+
+def _xr_col(letters):
+    index = 0
+    for ch in letters.upper():
+        index = index * 26 + (ord(ch) - 64)
+    return index
+
+
+def _xr_ref(ref):
+    letters = re.match(r"[A-Z]+", ref).group(0)
+    return int(ref[len(letters):]), _xr_col(letters)
+
+
+def _xr_text(archive, name):
+    data = archive.read(name)
+    try:
+        return data.decode("utf-8")
+    except (UnicodeError, AttributeError):
+        return data
+
+
+def _xr_cells(xml, shared):
+    """{(row, col): text} of one worksheet (1-based)"""
+    cells = {}
+    for match in _XR_CELL.finditer(xml):
+        attrs = dict(_XR_ATTR.findall(match.group(1)))
+        ref = attrs.get("r")
+        if not ref:
+            continue
+        r, c = _xr_ref(ref)
+        body = match.group(2) or u""
+        kind = attrs.get("t", "n")
+        if kind == "inlineStr":
+            value = u"".join(_xr_unescape(t) for t in _XR_TEXT.findall(body))
+        else:
+            v = re.search(r"<v>(.*?)</v>", body, re.S)
+            value = _xr_unescape(v.group(1)) if v else u""
+            if kind == "s" and value:
+                value = shared[int(value)]
+            elif kind in ("n", "") and value:
+                try:
+                    number = float(value)
+                    value = (u"{}".format(int(number))
+                             if number == int(number)
+                             else u"{}".format(round(number, 6)))
+                except ValueError:
+                    pass
+            elif kind == "b":
+                value = u"TRUE" if value == u"1" else u"FALSE"
+        cells[(r, c)] = value
+    for ref in re.findall(r'<mergeCell\b[^>]*\bref="([A-Z]+[0-9]+):'
+                          r'([A-Z]+[0-9]+)"', xml):
+        (r0, c0), (r1, c1) = [_xr_ref(x) for x in ref]
+        value = cells.get((r0, c0), u"")
+        if not (value or u"").strip():
+            continue
+        for rr in range(r0, r1 + 1):
+            for cc in range(c0, c1 + 1):
+                if not (cells.get((rr, cc)) or u"").strip():
+                    cells[(rr, cc)] = value
+    return cells
+
+
+def read_workbook(path):
+    """[(sheet name, {(row, col): text})] in the workbook's order -
+    .xlsx / .xlsm (zip + XML) or .csv (one sheet)"""
+    if path.lower().endswith(u".csv"):
+        import csv
+        with io.open(path, "r", encoding="utf-8-sig") as f:
+            text = f.read()
+        dialect = csv.excel
+        if text.count(u";") > text.count(u","):
+            class _Semi(csv.excel):
+                delimiter = ";"
+            dialect = _Semi
+        cells = {}
+        for r, line in enumerate(csv.reader(text.splitlines(), dialect), 1):
+            for c, value in enumerate(line, 1):
+                cells[(r, c)] = value
+        return [(os.path.splitext(os.path.basename(path))[0], cells)]
+    archive = zipfile.ZipFile(path, "r")
+    try:
+        names = archive.namelist()
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            for si in re.findall(r"<si>(.*?)</si>",
+                                 _xr_text(archive, "xl/sharedStrings.xml"),
+                                 re.S):
+                shared.append(u"".join(_xr_unescape(t)
+                                       for t in _XR_TEXT.findall(si)))
+        workbook = _xr_text(archive, "xl/workbook.xml")
+        rels = _xr_text(archive, "xl/_rels/workbook.xml.rels")
+        targets = {}
+        for m in re.finditer(r"<Relationship\b([^>]*)/?>", rels):
+            attrs = dict(_XR_ATTR.findall(m.group(1)))
+            if "Id" in attrs and "Target" in attrs:
+                targets[attrs["Id"]] = attrs["Target"]
+        sheets = []
+        for m in re.finditer(r"<sheet\b([^>]*)/>", workbook):
+            attrs = dict(_XR_ATTR.findall(m.group(1)))
+            rid = attrs.get("r:id") or next(
+                (v for k, v in attrs.items() if k.endswith("id") and
+                 v.startswith("rId")), None)
+            if rid not in targets:
+                continue
+            target = targets[rid].lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            if target not in names:
+                continue
+            sheets.append((_xr_unescape(attrs.get("name", target)),
+                           _xr_cells(_xr_text(archive, target), shared)))
+    finally:
+        archive.close()
+    return sheets
+
+
+BOARD_HEADS = (u"board", u"panel", u"boardname", u"panelname", u"dbname",
+               u"db", u"boardref", u"panelref", u"dbref", u"boardno",
+               u"panelno", u"dbno", u"distributionboard", u"panelboard",
+               u"boardreference", u"panelreference", u"dbreference")
+
+
+def xl_role(key):
+    """role of an Excel column heading (normalised text) or None"""
+    k = key or u""
+    if not k:
+        return None
+    tests = (
+        (u"isolator", u"isolator" in k),
+        (u"mfm", k.startswith(u"mfm") or u"energymeter" in k),
+        (u"starter", u"starter" in k),
+        (u"els", k.startswith(u"els")),
+        (u"busbar", u"busbar" in k),
+        (u"spd", k.startswith(u"spd") or u"surge" in k),
+        (u"location", u"location" in k),
+        (u"fed", u"fedfrom" in k or u"typeofoutgoing" in k or
+         u"feedfrom" in k or u"supplyfrom" in k),
+        (u"board", k in BOARD_HEADS),
+        (u"breaker", u"breakertype" in k or k in (u"type", u"devicetype",
+                                                 u"protection")),
+        (u"ecc", u"ecc" in k or u"earth" in k),
+        (u"runs", u"runs" in k or u"nocable" in k or u"noofcable" in k or
+         u"noofsets" in k),
+        (u"cores", u"core" in k and u"mm" not in k and u"size" not in k),
+        (u"fault", u"fault" in k or u"breakingcapacity" in k),
+        (u"remarks", u"remark" in k or u"comment" in k),
+        (u"df", u"demandfactor" in k or k == u"df"),
+        (u"mdl", k.startswith(u"mdl") or u"maximumdemand" in k or
+         u"demandload" in k),
+        (u"cable", u"cable" in k or u"wiresize" in k or u"size" in k),
+        (u"poles", u"sptp" in k or u"pole" in k or
+         k in (u"sp", u"tp", u"spdptp", u"phase", u"phases", u"p")),
+        (u"rating", u"rating" in k or u"trip" in k or k.startswith(
+            u"breaker") or k in (u"a", u"amps", u"amp", u"ampere", u"in",
+                                 u"ina", u"mccb", u"mcb")),
+        (u"pf", u"powerfactor" in k or k == u"pf"),
+        (u"number", re.match(r"^(circuit|ckt|cct|way)(no|nos|number|num)?$|"
+                             r"^(sno|slno|srno|no|wayno)$", k) is not None),
+        (u"load", u"name" in k or u"description" in k or u"equipment" in k or
+         u"feeder" in k or u"reference" in k or
+         k in (u"load", u"circuit", u"outgoing", u"loads")),
+        (u"tcl", u"tcl" in k or u"kva" in k or u"kw" in k or
+         u"connectedload" in k or u"load" in k or
+         k in (u"va", u"w", u"watts", u"power")),
+    )
+    for role, ok in tests:
+        if ok:
+            return role
+    return None
+
+
+def xl_unit(heading):
+    """kva / kw / va / w of a load column heading (TCL alone: kVA)"""
+    low = (heading or u"").lower()
+    if u"kva" in low:
+        return u"kva"
+    if re.search(r"kw", low):
+        return u"kw"
+    if re.search(r"(^|[^a-z])va([^a-z]|$)", low):
+        return u"va"
+    if re.search(r"(^|[^a-z])(w|watts?)([^a-z]|$)", low):
+        return u"w"
+    return u"kva"
+
+
+def xl_heading(cells, r, max_col):
+    """{role: col}, {col: heading} of row r when it is a heading row (a
+    name column and two more known headings, no numbers), else None"""
+    roles, texts = {}, {}
+    numbers = 0
+    for c in range(1, max_col + 1):
+        text = (cells.get((r, c)) or u"").strip()
+        if not text:
+            continue
+        if re.match(r"^-?[0-9]+(?:[.,][0-9]+)?$", text):
+            numbers += 1
+            continue
+        role = xl_role(norm(text))
+        if role is None:
+            continue
+        if role == u"tcl":                  # TCL (kVA) and TCL (kW)
+            unit = xl_unit(text)
+            role = u"tcl_" + unit
+        if role not in roles:
+            roles[role] = c
+            texts[c] = text
+    if u"load" not in roles or numbers > 1 or len(roles) < 3:
+        return None
+    return roles, texts
+
+
+LABEL_TESTS = (
+    (u"tcl", lambda k: k.startswith(u"totalconnectedload") or k in (
+        u"tcl", u"tclkva", u"tclkw", u"connectedload", u"totalload",
+        u"totalkva", u"totalkw", u"total", u"totaltcl")),
+    (u"df", lambda k: k.startswith(u"demandfactor") or k == u"df"),
+    (u"mdl", lambda k: k.startswith(u"maximumdemand") or k.startswith(
+        u"totaldemand") or k in (u"mdl", u"mdlkva", u"mdlkw", u"md")),
+    (u"name", lambda k: k in BOARD_HEADS or k in (
+        u"name", u"equipmentname", u"boardtag", u"paneltag")),
+    (u"fed", lambda k: k.startswith(u"fedfrom") or k.startswith(
+        u"supplyfrom") or k.startswith(u"feedfrom") or k == u"source"),
+    (u"location", lambda k: k.startswith(u"location") or k == u"room"),
+    (u"incomer", lambda k: k.startswith(u"incom") or k.startswith(
+        u"mainbreaker") or k.startswith(u"mainswitch") or k == u"main"),
+    (u"busbar", lambda k: k.startswith(u"busbar")),
+    (u"fault", lambda k: k.startswith(u"fault") or k.startswith(
+        u"shortcircuit") or k.startswith(u"breakingcapacity")),
+    (u"voltage", lambda k: k.startswith(u"voltage") or k.startswith(
+        u"supplyvoltage") or k == u"volts"),
+    (u"system", lambda k: k.startswith(u"system") or k.startswith(
+        u"phase")),
+    (u"spd", lambda k: k.startswith(u"spd") or k.startswith(u"surge")),
+    (u"fos", lambda k: k.startswith(u"formof") or k == u"fos" or
+     k.startswith(u"formseparation")),
+)
+UNIT_CELLS = (u"", u"kva", u"kw", u"a", u"amps", u"v", u"ka", u"va", u"w",
+              u"hz")
+
+
+def label_kind(text):
+    """(kind, value in the same cell) of a label cell, else (None, '')"""
+    text = (text or u"").strip()
+    if not text or len(text) > 60:
+        return None, u""
+    label, value = text, u""
+    if u":" in text:
+        label, value = text.split(u":", 1)
+    key = norm(re.sub(r"\(.*?\)", u"", label))
+    for kind, test in LABEL_TESTS:
+        if test(key):
+            unit = re.search(r"\((.*?)\)", label)
+            return kind, value.strip() + (
+                u" " + unit.group(1) if unit and value.strip() else u"")
+    return None, u""
+
+
+def xl_label_value(cells, r, c, max_col, inline):
+    """the value of a label at (r, c): after ':' in the cell, else the next
+    cell to the right that is not a unit or ':' (its unit kept)"""
+    if inline:
+        return inline
+    for cc in range(c + 1, min(max_col, c + 6) + 1):
+        text = (cells.get((r, cc)) or u"").strip()
+        if norm(text) in UNIT_CELLS:
+            continue
+        unit = (cells.get((r, cc + 1)) or u"").strip()
+        label = (cells.get((r, c)) or u"")
+        if norm(unit) in UNIT_CELLS[1:]:
+            return text + u" " + unit
+        found = re.search(r"\((k?va|k?w|a|ka|v)\)", label, re.I)
+        return text + (u" " + found.group(1) if found else u"")
+    return u""
+
+
+def row_labels(cells, r, max_col, kinds=None, cols=None):
+    """{kind: value} of the labels in row r"""
+    out = {}
+    for c in (cols or range(1, max_col + 1)):
+        kind, inline = label_kind(cells.get((r, c)))
+        if kind is None or (kinds and kind not in kinds) or kind in out:
+            continue
+        value = xl_label_value(cells, r, c, max_col, inline)
+        if value:
+            out[kind] = value
+    return out
+
+
+def is_board_name(text):
+    return board_type(text) != u"Other" or bool(re.search(
+        r"\b(MCC|PANEL|MSB|SMDB|MDB)\b", (text or u"").upper()))
+
+
+def summary_head():
+    """(roles, texts) of the summary sheet layout (HEADINGS in A..P)"""
+    roles, texts = {}, {}
+    for c, text in enumerate(HEADINGS, 1):
+        role = xl_role(norm(text))
+        if role == u"tcl":
+            role = u"tcl_kva"
+        if role and role not in roles:
+            roles[role] = c
+            texts[c] = text
+    return roles, texts
+
+
+def summary_like(cells, max_row):
+    """the summary layout without its heading row: busbar details
+    ('300A, 400V ...') in column L next to an SPD type in column K"""
+    hits = 0
+    for r in range(1, max_row + 1):
+        if re.search(r"\d\s*A\s*,\s*\d+\s*V", cells.get((r, 12)) or u"") \
+                and (cells.get((r, 11)) or u"").strip():
+            hits += 1
+    return hits >= 1
+
+
+def xl_tables(sheet, cells):
+    """the boards of one sheet -> [info dict] with 'ways' (raw rows)"""
+    if not cells:
+        return []
+    max_row = max(r for r, _ in cells)
+    max_col = max(c for _, c in cells)
+    boards = []
+    head = None                          # (roles, texts) of the table
+    if not any(xl_heading(cells, r, max_col) for r in range(1, max_row + 1)) \
+            and summary_like(cells, max_row):
+        head = summary_head()            # summary layout, heading row gone
+    pending = {}                         # labels for the next table
+    pending_title = []
+    board = None
+    ways_seen = False
+    for r in range(1, max_row + 1):
+        texts = [(c, (cells.get((r, c)) or u"").strip())
+                 for c in range(1, max_col + 1)]
+        texts = [(c, t) for c, t in texts if t]
+        if not texts:
+            continue
+        found = xl_heading(cells, r, max_col)
+        if found is not None:
+            head = found
+            board = None
+            ways_seen = False
+            if pending or pending_title:
+                board = {u"labels": dict(pending), u"ways": [],
+                         u"sheet": sheet, u"title": list(pending_title)}
+                boards.append(board)
+            pending, pending_title = {}, []
+            continue
+        if head is None:                 # above the first table: labels
+            pending.update(dict((k, v) for k, v in row_labels(
+                cells, r, max_col).items() if k not in pending))
+            if len(texts) == 1 and is_board_name(texts[0][1]):
+                pending_title.append(texts[0][1])
+            continue
+        roles, _ = head
+        name_col = roles[u"load"]
+        name = (cells.get((r, name_col)) or u"").strip()
+        totals = row_labels(cells, r, max_col, (u"tcl", u"df", u"mdl"))
+        first = texts[0][1]
+        if totals and label_kind(first)[0] in (u"tcl", u"df", u"mdl"):
+            if board is not None:
+                for k, v in totals.items():
+                    board[u"labels"].setdefault(k, v)
+            continue
+        labels = row_labels(cells, r, max_col)
+        if labels and label_kind(first)[0] is not None and \
+                not totals:              # labels of the next board
+            if ways_seen:
+                pending.update(dict((k, v) for k, v in labels.items()
+                                    if k not in pending))
+            elif board is not None:
+                for k, v in labels.items():
+                    board[u"labels"].setdefault(k, v)
+            else:
+                pending.update(labels)
+            continue
+        values = dict((role, (cells.get((r, c)) or u"").strip())
+                      for role, c in roles.items())
+        values[u"_row"] = r
+        board_row = bool(values.get(u"busbar") or values.get(u"spd"))
+        if board_row and name:           # summary layout: the board row
+            board = {u"labels": dict(pending), u"ways": [], u"sheet": sheet,
+                     u"own": values, u"title": [name]}
+            pending = {}
+            boards.append(board)
+            ways_seen = False
+            continue
+        if u"board" in roles and values.get(u"board"):
+            key = values[u"board"]
+            if board is None or board[u"title"] != [key]:
+                board = next((b for b in boards if b[u"title"] == [key] and
+                              b[u"sheet"] == sheet), None)
+                if board is None:
+                    board = {u"labels": {}, u"ways": [], u"sheet": sheet,
+                             u"title": [key]}
+                    boards.append(board)
+        if not name and not any(values.get(k) for k in (
+                u"rating", u"tcl_kva", u"tcl_kw", u"cable")):
+            continue
+        if pending and ways_seen and board is not None and \
+                u"board" not in roles:   # a new table without headings
+            board = None
+        if board is None:
+            board = {u"labels": dict(pending), u"ways": [], u"sheet": sheet,
+                     u"title": list(pending_title)}
+            pending, pending_title = {}, []
+            boards.append(board)
+        board[u"ways"].append(values)
+        board[u"head"] = head
+        ways_seen = True
+    return [b for b in boards if b[u"ways"] or b.get(u"own")]
+
+
+def parse_cable(text):
+    """'1 x 4c,25 mm2 Cu/XLPE/LSZH' / '1x4Cx25mm2' / '2 x 4C x 240 SQ.MM' /
+    '4x25+1x16' / '25' -> (runs, cores, size, ecc) - None where not said"""
+    t = (text or u"").strip()
+    if not t:
+        return None, u"", None, None
+    x = u"[xX\u00d7*]"
+    m = re.search(r"(?:(\d+)\s*" + x + r"\s*)?(\d+)\s*[cC](?:ores?)?\s*[,"
+                  r"xX\u00d7*]?\s*(\d+(?:[.,]\d+)?)", t)
+    ecc = None
+    plus = re.search(r"\+\s*(?:\d+\s*" + x + r"\s*)?(\d+(?:[.,]\d+)?)", t)
+    if plus:
+        ecc = num(plus.group(1))
+    if m:
+        return (num(m.group(1)) if m.group(1) else 1.0, m.group(2),
+                num(m.group(3)), ecc)
+    m = re.search(r"(\d+)\s*" + x + r"\s*(\d+(?:[.,]\d+)?)", t)
+    if m:
+        return 1.0, m.group(1), num(m.group(2)), ecc
+    return None, u"", num(t), ecc
+
+
+def parse_ecc(text):
+    """'1c,16 mm2 Cu/LSZH, ECC' / '1x16mm2' / '16' -> 16"""
+    t = (text or u"").strip()
+    if not t:
+        return None
+    m = re.search(r"\d+\s*[cC]?\s*[,xX\u00d7*]\s*(\d+(?:[.,]\d+)?)", t)
+    if m:
+        return num(m.group(1))
+    return num(t)
+
+
+def xl_load(values, head_texts, roles):
+    """(kVA, kW) of a way from its load columns"""
+    found = {}
+    for unit in (u"kva", u"kw", u"va", u"w"):
+        value = load_num(values.get(u"tcl_" + unit))
+        if value is not None:
+            found[unit] = value
+    kva = found.get(u"kva")
+    if kva is None and u"va" in found:
+        kva = found[u"va"] / 1000.0
+    kw = found.get(u"kw")
+    if kw is None and u"w" in found:
+        kw = found[u"w"] / 1000.0
+    pf = num(values.get(u"pf"))
+    if pf is not None and not 0 < pf <= 1:
+        pf = None
+    if kva is None and kw is not None:
+        kva = kw / pf if pf else kw
+    if kw is None and kva is not None:
+        kw = kva * pf if pf else kva
+    return kva, kw
+
+
+def given(text):
+    """an MFM / Starter / ELS cell -> its value ('' when empty)"""
+    t = (text or u"").strip().upper()
+    if t in (u"", u"-", u"--"):
+        return u""
+    return u"NO" if t in (u"N", u"NIL", u"NONE", u"NA", u"N/A") else t
+
+
+def xl_way(values, notes):
+    """a way row of the Excel -> row dict as read_board makes them"""
+    name = values.get(u"load") or u""
+    fed = values.get(u"fed") or u""
+    up = u" ".join((name, fed)).upper()
+    kind = u"load"
+    if norm(name) in (u"", u"spare") and (u"SPARE" in up or not name) or \
+            norm(fed) == u"spare":
+        kind = u"spare"
+    if norm(name) == u"space" or norm(fed) == u"space":
+        kind = u"space"
+    row = {u"kind": kind, u"name": name or kind.upper()}
+    row[u"pole"] = (values.get(u"poles") or u"").upper().strip()
+    rating = amps_in(values.get(u"rating"))
+    row[u"rating"] = None if kind == u"space" else rating
+    kva, kw = xl_load(values, None, None)
+    if kind != u"load":
+        kva = kw = 0.0
+    row[u"kva"], row[u"kw"] = kva or 0.0, kw or 0.0
+    mdl = load_num(values.get(u"mdl"))
+    row[u"_mdl"] = mdl if kind == u"load" else 0.0
+    if kind == u"load":
+        runs, cores, size, plus_ecc = parse_cable(values.get(u"cable"))
+        if (size is not None or runs) and not cores:
+            cores = POLE_CORES.get(row[u"pole"], u"")
+        if runs is None and values.get(u"runs"):
+            runs = num(values.get(u"runs"))
+        if values.get(u"cores"):
+            cores = u"{}".format(fmt(num(values[u"cores"])) or
+                                 values[u"cores"])
+        if size is not None and not cores:
+            cores = POLE_CORES.get(row[u"pole"], u"")
+        ecc = parse_ecc(values.get(u"ecc"))
+        if ecc is None:
+            ecc = plus_ecc
+        row[u"cable_parts"] = (runs, cores, size)
+        row[u"cable"] = cable_text(runs, cores, size) if size is not None \
+            else (values.get(u"cable") or u"")
+        row[u"ecc_size"] = ecc
+        row[u"ecc"] = ecc_text(ecc) if ecc is not None else (
+            values.get(u"ecc") or u"")
+        row[u"fault"] = num(values.get(u"fault"))
+    else:
+        row[u"cable"] = row[u"ecc"] = u""
+        row[u"cable_parts"] = (None, u"", None)
+        row[u"ecc_size"] = None
+        row[u"fault"] = None
+    nfed = norm(fed)
+    if kind == u"load":
+        row[u"db"] = nfed in (u"db", u"panel", u"board") or bool(
+            re.search(r"\bDB\b|\bSMDB\b|\bMDB\b|\bPANEL\b", fed.upper())) or \
+            (not fed and board_type(name) != u"Other")
+    else:
+        row[u"db"] = False
+    row[u"fed"] = fed or (u"DB" if row[u"db"] else (
+        kind.upper() if kind != u"load" else u""))
+    row[u"breaker"] = values.get(u"breaker") or BREAKER_TYPE
+    row[u"isolator"] = amps_in(values.get(u"isolator")) \
+        if kind == u"load" and values.get(u"isolator") else None
+    if row[u"isolator"] is None and kind == u"load":
+        row[u"isolator"] = amps_in(re.sub(r"\b[1-4]\s*P\b", u"", fed)) \
+            if re.search(r"[0-9]+\s*A\b", fed, re.I) else None
+    row[u"remarks"] = values.get(u"remarks") or u""
+    row[u"_given"] = (given(values.get(u"mfm")), given(values.get(
+        u"starter")), given(values.get(u"els")))
+    return row
+
+
+def busbar_parts(text):
+    """'300A, 400V, 60Hz, TPN 35kA For 1 Sec' -> (300, 400, 'TPN', 35)"""
+    t = text or u""
+    amps_ = re.search(r"(\d+(?:\.\d+)?)\s*A\b", t)
+    volts = re.search(r"(\d+(?:\.\d+)?)(?:\s*/\s*\d+)?\s*V\b", t)
+    system = re.search(r"\b(TPN|TP\+N|SPN|SP\+N|TP|SP|3PH\+N|3PN)\b",
+                       t.upper())
+    ka = re.search(r"(\d+(?:\.\d+)?)\s*kA\b", t, re.I)
+    return (num(amps_.group(1)) if amps_ else None,
+            num(volts.group(1)) if volts else None,
+            system.group(1) if system else u"",
+            num(ka.group(1)) if ka else None)
+
+
+def xl_board(info, df_setting=None):
+    """an info dict of xl_tables -> board dict as read_board makes them"""
+    notes = []
+    labels = info[u"labels"]
+    own = info.get(u"own") or {}
+    name = (own.get(u"load") or labels.get(u"name") or
+            u" ".join(info.get(u"title") or []) or info[u"sheet"]).strip()
+    board = {u"name": name, u"notes": notes, u"source": u"Excel"}
+    rows = [xl_way(w, notes) for w in info[u"ways"]]
+    board[u"rows"] = rows
+    sum_kva = sum(r[u"kva"] for r in rows)
+    sum_kw = sum(r[u"kw"] for r in rows)
+    # totals: the board's own row (summary layout) or the total labels
+    own_kva, own_kw = xl_load(own, None, None) if own else (None, None)
+    tcl = own_kva
+    if tcl is None and labels.get(u"tcl"):
+        value = load_num(labels[u"tcl"])
+        if value is not None:
+            tcl = kilo(value, labels[u"tcl"], u"")
+            if load_unit(labels[u"tcl"], u"") == u"kw":
+                own_kw, tcl = tcl, None
+    df = factor(num(labels.get(u"df")), labels.get(u"df")) \
+        if labels.get(u"df") else None
+    mdl = load_num(own.get(u"mdl")) if own else None
+    if mdl is None and labels.get(u"mdl"):
+        value = load_num(labels[u"mdl"])
+        if value is not None:
+            mdl = kilo(value, labels[u"mdl"], u"")
+    where = u""
+    if tcl is None:
+        tcl = sum_kva if sum_kva else (own_kw or 0.0)
+        where_tcl = u"sum of the ways"
+    else:
+        where_tcl = u"the Excel"
+    if df is None and mdl is not None and tcl:
+        df = mdl / tcl
+        where = u"the Excel (MDL / TCL)"
+    elif df is not None:
+        where = u"the Excel (DEMAND FACTOR)"
+    if df is None:
+        df = factor_setting(df_setting, name)
+        if df is not None:
+            where = u"the Demand factor setting"
+    if df is None:
+        df = 1.0
+        notes.append(u"no MDL / demand factor in the Excel for this board - "
+                     u"MDL = TCL (set one with the '{}' box)".format(
+                         DEMAND_FACTOR))
+    if mdl is None:
+        mdl = tcl * df
+    board[u"df"] = df
+    board[u"kva"] = tcl
+    board[u"mdl_kva"] = mdl
+    board[u"kw"] = own_kw if own_kw else (sum_kw or tcl)
+    board[u"mdl_kw"] = board[u"kw"] * df
+    board[u"demand"] = u"TCL {} kVA ({}), MDL {} kVA{}".format(
+        fmt(tcl), where_tcl, fmt(mdl), u" (demand factor {} from {})".format(
+            fmt(df, 3), where) if where else u"")
+    if own and sum_kva and abs(sum_kva - tcl) > 0.02 * max(tcl, 1):
+        notes.append(u"the ways add up to {} kVA, the board row says {} kVA "
+                     u"(the board row is used)".format(fmt(sum_kva),
+                                                       fmt(tcl)))
+    for row in rows:
+        given_mdl = row.pop(u"_mdl", None)
+        row[u"mdl_kva"] = given_mdl if given_mdl is not None else \
+            row[u"kva"] * df
+    # the board itself
+    pole_text = (own.get(u"poles") or u"").upper().replace(u" ", u"")
+    bus_text = own.get(u"busbar") or labels.get(u"busbar") or u""
+    bus, volts, system, bus_ka = busbar_parts(bus_text)
+    incomer = labels.get(u"incomer") or u""
+    if not pole_text:
+        found = re.search(r"\b([1-4]P|TPN|TP|SPN|SP|DP)\b",
+                          (incomer + u" " + (labels.get(u"system") or u"") +
+                           u" " + system).upper())
+        pole_text = found.group(1) if found else u""
+    board[u"pole"] = BOARD_POLES.get(pole_text, pole_text)
+    rating = amps_in(own.get(u"rating")) if own.get(u"rating") else None
+    if rating is None and incomer:
+        rating = amps_in(incomer)
+    if bus is None and not re.search(r"[A-Za-z]{3}", bus_text):
+        bus = num(bus_text)
+    board[u"rating"] = rating if rating is not None else bus
+    if bus is None:
+        bus = board[u"rating"]
+    board[u"fed"] = own.get(u"fed") or labels.get(u"fed") or u""
+    board[u"location"] = own.get(u"location") or labels.get(u"location") \
+        or u""
+    fault = num(own.get(u"fault")) if own.get(u"fault") else None
+    if fault is None and labels.get(u"fault"):
+        fault = num(labels[u"fault"])
+    if fault is None:
+        fault = bus_ka
+    if fault is None:
+        fault = next((r[u"fault"] for r in rows if r.get(u"fault")), None)
+    board[u"fault"] = fault
+    spd = own.get(u"spd") or labels.get(u"spd") or u""
+    board[u"spd"] = spd if re.search(r"type|[0-9]", spd, re.I) \
+        else SPD_DEFAULT
+    board[u"fos"] = labels.get(u"fos") or u""
+    breaker = re.search(r"\b(ACB|MCCB|MCB|RCBO|ELCB|SFU|ISOLATOR)\b",
+                        incomer.upper())
+    board[u"breaker"] = own.get(u"breaker") or (
+        breaker.group(1) if breaker else BREAKER_TYPE)
+    if volts is None and labels.get(u"voltage"):
+        volts = num(labels[u"voltage"])
+    if re.search(r"\d\s*A\b", bus_text) and re.search(r"\d\s*V\b", bus_text):
+        # your own busbar text, without the frequency
+        board[u"busbar"] = re.sub(r"\s*\b\d+\s*Hz\b\s*,?", u"",
+                                  bus_text).strip().strip(u",").strip()
+    else:
+        phase_system = system or (u"TPN" if board[u"pole"] in (u"4P", u"")
+                                  else u"TP" if board[u"pole"] == u"3P"
+                                  else u"SPN")
+        board[u"busbar"] = u"{}A, {}V, {} {}kA {}".format(
+            fmt(bus) if bus is not None else u"?",
+            fmt(volts) if volts else u"?", phase_system,
+            fmt(fault) if fault is not None else u"?", FAULT_TIME)
+        if bus is None or not volts or fault is None:
+            notes.append(u"busbar detail incomplete in the Excel (busbar "
+                         u"rating / voltage / fault rating)")
+    board[u"kind"] = board_kind(name, board[u"location"], rows)
+    for row in rows:
+        mfm, starter, els = way_criteria(row, board[u"kind"])
+        g = row.pop(u"_given", (u"", u"", u""))
+        row[u"mfm"] = g[0] or mfm
+        row[u"starter"] = g[1] or starter
+        row[u"els"] = g[2] or els
+    board[u"criteria"] = criteria_text(board) + (
+        u" (MFM / Starter / ELS columns of the Excel win)")
+    no_cable = [r[u"name"] for r in rows if r[u"kind"] == u"load" and
+                not r[u"cable"]]
+    if no_cable:
+        notes.append(u"no cable size in the Excel: " + short_list(no_cable))
+    if board[u"rating"] is None:
+        notes.append(u"no incomer rating in the Excel (board row 'A' / "
+                     u"INCOMER)")
+    return board
+
+
+def excel_boards(path, df_setting=None):
+    """-> ([board dict], [problem text]) of your Excel"""
+    problems = []
+    if path.lower().endswith(u".xls"):
+        return [], [u"Old .xls file - open it in Excel and save it as "
+                    u".xlsx first."]
+    sheets = read_workbook(path)
+    boards, seen = [], {}
+    for sheet, cells in sheets:
+        for info in xl_tables(sheet, cells):
+            try:
+                board = xl_board(info, df_setting)
+            except Exception as error:
+                problems.append(u"sheet '{}': {}".format(sheet, error))
+                continue
+            key = board[u"name"].upper()
+            if key in seen:              # the same board on two sheets
+                seen[key] += 1
+                board[u"name"] = u"{} ({})".format(board[u"name"],
+                                                   seen[key])
+            else:
+                seen[key] = 1
+            board[u"sheet"] = sheet
+            boards.append(board)
+    if not boards:
+        problems.append(u"No board found: the sheet needs a heading row "
+                        u"with a name column (Equipment/ Feeder Reference, "
+                        u"LOAD NAME, DESCRIPTION) and columns like A / "
+                        u"BREAKER RATING, POLE, TCL, CABLE SIZE, ECC SIZE.")
+    return boards, problems
+
+
+def template_rows():
+    """a sample Excel (summary sheet layout) for 'Excel template'"""
+    table = [HEADINGS]
+    table.append([u"DB-A1-L01-01", u"4P", 125, u"", u"", 45.5, 36.4,
+                  u"SMDB-A1-B02-01", u"L01 ELECTRICAL ROOM", 36, u"Type 2",
+                  u"125A, 400V, TPN 36kA For 1 Sec", u"MCCB", u"YES", u"",
+                  u""])
+    for name, pole, amps_, cable, ecc, tcl, fed, mfm, starter, els in (
+            (u"AHU-A1-L01-01", u"TP", 40, u"1 x 4c,10 mm\u00b2 Cu/XLPE/LSZH",
+             u"1c,10 mm\u00b2 Cu/LSZH, ECC", 16.11, u"3P ISO", u"NO", u"VFD",
+             u"ELS1"),
+            (u"LIFT-A1-01", u"TP", 63, u"1 x 4c,16 mm\u00b2 Cu/XLPE/LSZH",
+             u"1c,16 mm\u00b2 Cu/LSZH, ECC", 23.33, u"ISOLATOR", u"YES",
+             u"NO", u"ELS2"),
+            (u"LDB-A1-L01-01", u"TP", 32, u"1 x 4c,6 mm\u00b2 Cu/XLPE/LSZH",
+             u"1c,6 mm\u00b2 Cu/LSZH, ECC", 6.06, u"DB", u"NO", u"NO", u"NO"),
+            (u"SPARE", u"TP", 40, u"", u"", 0, u"SPARE", u"NO", u"NO",
+             u"NO")):
+        table.append([name, pole, amps_, cable, ecc, tcl, round(tcl * 0.8, 2),
+                      fed, u"", 35 if tcl else u"", u"", u"", u"MCCB", mfm,
+                      starter, els])
+    return table
+
+
+def write_template(folder):
+    path = free_path(os.path.join(folder, u"schematics-excel-template.xlsx"))
+    write_xlsx(path, [(SUMMARY_SHEET, template_rows(), set([2]))])
+    return path
 
 
 # =============================================================================
@@ -5953,34 +6757,100 @@ def demand_problem(value):
     return None
 
 
-def ask_jr(views, boards, config, folder, library_path):
+XL_FROM = u"Draw from my Excel"
+XL_REVIT = u"Use the Revit panel schedules"
+XL_TEMPLATE = u"Make an Excel template"
+
+
+def pick_xl(last=u""):
+    """your Excel (xlsx / xlsm / csv) or None"""
+    try:
+        path = forms.pick_file(
+            files_filter=u"Excel workbook (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|"
+                         u"CSV (*.csv)|*.csv",
+            init_dir=os.path.dirname(last) if last else u"",
+            title=u"Your Excel with the boards and their ways")
+    except Exception:
+        path = forms.pick_file(file_ext="xlsx")
+    return path or None
+
+
+def load_xl(path, config):
+    """read your Excel -> {'path', 'boards', 'problems'}"""
+    try:
+        boards, problems = excel_boards(path, demand_setting(config))
+    except Exception as error:
+        boards, problems = [], [u"Could not read the Excel (close it in "
+                                u"Excel and try again): {}".format(error)]
+    return {u"path": path, u"boards": boards, u"problems": problems}
+
+
+def ask_jr(views, boards, config, folder, library_path, xl=None):
     """the JR Tools window -> (boards, folder, library path, action) with
-    action 'go' / 'match', or None (cancelled)"""
-    panels = board_panels(views)
-    if not panels:
-        forms.alert(u"No panel in this model has a panel schedule.",
-                    title=TITLE)
-        return None
-    by_id = dict((id_value(p.Id), p) for p in panels)
-    ticked = [id_value(p.Id) for p in boards if id_value(p.Id) in by_id]
-    if not ticked:                       # nothing selected: as last time
-        last = set(n for n in (config.get_option("sch_boards", u"") or
+    action 'go' / 'match' / 'excel' / 'revit' / 'template', or None
+    (cancelled). xl: your Excel (load_xl) - its boards are listed instead
+    of Revit's panel schedules."""
+    if xl is not None:
+        panels = xl[u"boards"]
+        key_of = lambda b: u"{}".format(panels.index(b))
+        name_of = lambda b: b[u"name"]
+        last = set(n for n in (config.get_option("sch_xl_boards", u"") or
                                u"").split(u";;") if n)
-        ticked = [i for i, p in by_id.items() if panel_name(p) in last]
+        ticked = [key_of(b) for b in panels if b[u"name"] in last] or \
+            [key_of(b) for b in panels]
+    else:
+        panels = board_panels(views)
+        if not panels:
+            forms.alert(u"No panel in this model has a panel schedule - "
+                        u"pick your Excel to draw from it.", title=TITLE)
+            return [], folder, library_path, u"need_excel"
+        key_of = lambda p: id_value(p.Id)
+        name_of = panel_name
+        by_id = dict((id_value(p.Id), p) for p in panels)
+        ticked = [id_value(p.Id) for p in boards if id_value(p.Id) in by_id]
+        if not ticked:                   # nothing selected: as last time
+            last = set(n for n in (config.get_option("sch_boards", u"") or
+                                   u"").split(u";;") if n)
+            ticked = [i for i, p in by_id.items() if panel_name(p) in last]
     form = JRForm(
         u"SCHEMATICS",
-        u"Panel schedules  ->  summary sheet (Excel)  |  single-line "
+        (u"My Excel" if xl is not None else u"Panel schedules") +
+        u"  ->  summary sheet (Excel)  |  single-line "
         u"schematic DXF for AutoCAD   -   nothing in the model is changed",
         u"CREATE SCHEMATICS", version=VERSION, tool=TITLE)
+    # 0 source
+    body = form.card(u"DRAW FROM", u"my Excel" if xl is not None else
+                     u"Revit panel schedules")
+    xl_path = xl[u"path"] if xl is not None else (
+        config.get_option("sch_xl_path", u"") or u"")
+    form.path(body, u"xl_path", u"My Excel", xl_path, pick_xl, width=70,
+              tip=u"Boards and their ways - the summary sheet layout",
+              on_pick=lambda f, new: f.finish(u"excel"))
+    if xl is not None:
+        form.buttons(body, [
+            (u"Read it again", lambda f: f.finish(u"excel")),
+            (XL_REVIT, lambda f: f.finish(u"revit")),
+            (XL_TEMPLATE, lambda f: f.finish(u"template"))], light=True)
+    else:
+        form.buttons(body, [
+            (XL_FROM, lambda f: f.finish(u"excel")),
+            (XL_TEMPLATE, lambda f: f.finish(u"template"))], light=True)
+    form.note(body, u"Excel layout as the summary sheet: a board row (A, "
+                    u"TCL, MDL, Fed from, SPD Type, Busbar Detail) with its "
+                    u"ways under it (Pole, A, Cable Size, ECC SIZE, TCL, "
+                    u"MDL, Type of Outgoing 3P ISO / DB / SPARE, MFM, "
+                    u"Starter, ELS) - or one table per board with BOARD "
+                    u"NAME / FED FROM / INCOMER above it.")
     # 1 boards
     body = form.card(u"BOARDS", key=u"boards_note")
     form.checklist(body, u"boards", [
-        (id_value(p.Id), panel_name(p), id_value(p.Id) in ticked,
-         board_type(panel_name(p))) for p in panels],
-        height=470, groups=BOARD_TYPES, all_label=u"All boards")
-    form.buttons(body, [(u"Selected in Revit", lambda f: f.tick(
-        u"boards", [id_value(p.Id) for p in selected_boards(views)]))],
-        light=True)
+        (key_of(p), name_of(p), key_of(p) in ticked,
+         board_type(name_of(p))) for p in panels],
+        height=330, groups=BOARD_TYPES, all_label=u"All boards")
+    if xl is None:
+        form.buttons(body, [(u"Selected in Revit", lambda f: f.tick(
+            u"boards", [id_value(p.Id) for p in selected_boards(views)]))],
+            light=True)
     form.note(body, u"Board type from the name: SMDB, ESMDB | MDB, EMDB, "
                     u"MSB | DB, LDB, PDB, EDB, ELDB, EPDB. Ticks are kept "
                     u"when you switch the drop-down.")
@@ -6038,7 +6908,7 @@ def ask_jr(views, boards, config, folder, library_path):
 
     def chosen(f):
         ids = set(f.value(u"boards"))
-        return [p for p in panels if id_value(p.Id) in ids]
+        return [p for p in panels if key_of(p) in ids]
 
     def library_ok(f):
         path = f.value(u"library")
@@ -6047,7 +6917,7 @@ def ask_jr(views, boards, config, folder, library_path):
 
     def refresh(f):
         picked = chosen(f)
-        names = [panel_name(p) for p in picked]
+        names = [name_of(p) for p in picked]
         stamp = u"<date>"
         files = []
         if f.value(u"excel") and picked:
@@ -6079,6 +6949,8 @@ def ask_jr(views, boards, config, folder, library_path):
                 f.value(u"library")) if library_ok(f) else
                 u"built-in JR_SCH_* blocks")]))
         problems = []
+        if xl is not None:
+            problems += xl[u"problems"]
         if not picked:
             problems.append(u"Tick at least one board.")
         target = f.value(u"folder")
@@ -6101,7 +6973,8 @@ def ask_jr(views, boards, config, folder, library_path):
     def check(f):
         refresh(f)
         problems = [t for t in f.texts[u"warn"].Text.split(u"\n")
-                    if t and not t.startswith(u"Blocks file not found")]
+                    if t and not t.startswith(u"Blocks file not found") and
+                    (xl is None or t not in xl[u"problems"])]
         return problems[0] if problems else None
 
     form.on_change = refresh
@@ -6110,7 +6983,12 @@ def ask_jr(views, boards, config, folder, library_path):
     if action is None:
         return None
     picked = chosen(form)
-    config.sch_boards = u";;".join(panel_name(p) for p in picked)
+    if xl is not None:
+        config.sch_xl_boards = u";;".join(name_of(p) for p in picked)
+    else:
+        config.sch_boards = u";;".join(panel_name(p) for p in picked)
+    if form.value(u"xl_path"):
+        config.sch_xl_path = form.value(u"xl_path")
     config.sch_excel = form.value(u"excel")
     config.sch_dxf = form.value(u"dxf")
     config.sch_dxf_all = form.value(u"dxf_all")
@@ -6135,14 +7013,20 @@ def ask_jr(views, boards, config, folder, library_path):
     return picked, folder, path or library_path, action
 
 
-def ask_classic(views, boards, config, folder, library_path):
+def ask_classic(views, boards, config, folder, library_path, xl=None):
     """the plain pyRevit dialog (when the JR Tools window can not open)
-    -> (boards, folder, library path, 'go') or None"""
+    -> (boards, folder, library path, action) or None"""
+    if xl is not None:
+        last = set(n for n in (config.get_option("sch_xl_boards", u"") or
+                               u"").split(u";;") if n)
+        boards = [b for b in xl[u"boards"] if b[u"name"] in last] or \
+            list(xl[u"boards"])
     while True:
         has_library = bool(library_path) and os.path.isfile(library_path)
         use_library = has_library and bool(
             config.get_option("sch_use_library", True))
-        names = u", ".join(panel_name(p) for p in boards[:12]) + (
+        names = u", ".join(p[u"name"] if xl is not None else panel_name(p)
+                           for p in boards[:12]) + (
             u" ..." if len(boards) > 12 else u"")
         message = (u"Boards ({}): {}\nFolder: {}\nSymbols: {}".format(
             len(boards), names or u"none selected", folder or u"(choose)",
@@ -6166,6 +7050,10 @@ def ask_classic(views, boards, config, folder, library_path):
                        demand_setting(config)) or u"as the schedule")]
         if has_library:
             buttons.append(MATCH_BLOCKS)
+        buttons += [XL_REVIT if xl is not None else XL_FROM + u" ...",
+                    XL_TEMPLATE]
+        if xl is not None:
+            message = u"From my Excel: {}\n".format(xl[u"path"]) + message
         if boards and folder and os.path.isdir(folder):
             buttons.insert(0, u"Create")
         result = forms.CommandSwitchWindow.show(
@@ -6183,6 +7071,22 @@ def ask_classic(views, boards, config, folder, library_path):
         if has_library:
             config.sch_use_library = bool(switches.get(USE_LIBRARY))
         script.save_config()
+        if picked == XL_REVIT:
+            return [], folder, library_path, u"revit"
+        if picked.startswith(XL_FROM):
+            return [], folder, library_path, u"pick_excel"
+        if picked == XL_TEMPLATE:
+            return boards, folder, library_path, u"template"
+        if picked == u"Pick boards from a list" and xl is not None:
+            names = [b[u"name"] for b in xl[u"boards"]]
+            chosen = forms.SelectFromList.show(
+                names, title=u"Boards of my Excel", multiselect=True,
+                button_name=u"Use these boards")
+            if chosen:
+                boards = [b for b in xl[u"boards"] if b[u"name"] in chosen]
+                config.sch_xl_boards = u";;".join(chosen)
+                script.save_config()
+            continue
         if picked == u"Pick boards from a list":
             boards = pick_boards(views, boards) or boards
             continue
@@ -6220,21 +7124,63 @@ def run():
     folder = config.get_option("sch_folder", u"") or u""
     library_path = config.get_option("sch_library", u"") or u""
     classic = False
+    xl = None
+    xl_path = config.get_option("sch_xl_path", u"") or u""
+    if config.get_option("sch_source", u"revit") == u"excel" and xl_path \
+            and os.path.isfile(xl_path):
+        xl = load_xl(xl_path, config)
     while True:
         got = None
         if not classic:
             try:
-                got = ask_jr(views, boards, config, folder, library_path)
+                got = ask_jr(views, boards, config, folder, library_path, xl)
             except Exception:
                 classic = True
                 output.print_md(u"The JR Tools window could not open - the "
                                 u"plain dialog is used. {}".format(VERSION))
                 output.print_code(traceback.format_exc())
         if classic:
-            got = ask_classic(views, boards, config, folder, library_path)
+            got = ask_classic(views, boards, config, folder, library_path,
+                              xl)
         if got is None:
             return
-        boards, folder, library_path, action = got
+        picked_boards, folder, library_path, action = got
+        if xl is None and action in (u"go", u"match"):
+            boards = picked_boards
+        if action in (u"excel", u"pick_excel", u"need_excel"):
+            xl_path = config.get_option("sch_xl_path", u"") or u""
+            if action != u"excel" or not xl_path or \
+                    not os.path.isfile(xl_path):
+                xl_path = pick_xl(xl_path)
+            if not xl_path and action == u"need_excel":
+                return
+            if xl_path:
+                xl = load_xl(xl_path, config)
+                config.sch_xl_path = xl_path
+                config.sch_source = u"excel"
+                script.save_config()
+            continue
+        if action == u"revit":
+            xl = None
+            config.sch_source = u"revit"
+            script.save_config()
+            continue
+        if action == u"template":
+            target = folder if folder and os.path.isdir(folder) else \
+                forms.pick_folder(title=u"Folder for the Excel template")
+            if target:
+                try:
+                    path = write_template(target)
+                    forms.alert(u"Excel template written:\n{}\n\nFill it "
+                                u"in (one board row, its ways under it; "
+                                u"add boards the same way), save it and "
+                                u"pick it with '{}'.".format(path, XL_FROM),
+                                title=TITLE)
+                    os.startfile(path)
+                except Exception as error:
+                    forms.alert(u"Could not write the template:\n{}"
+                                .format(error), title=TITLE)
+            continue
         if action == u"match":
             path = library_path if library_path and \
                 os.path.isfile(library_path) else pick_library(library_path)
@@ -6267,7 +7213,15 @@ def run():
     if symbols.library is not None and symbols.describe_text():
         output.print_md(u"Taken from your drawing: " +
                         symbols.describe_text())
-    for panel in boards:
+    if xl is not None:
+        # read again (the demand factor setting may have changed)
+        output.print_md(u"From my Excel: `{}`".format(xl[u"path"]))
+        names = [b[u"name"] for b in picked_boards]
+        fresh = load_xl(xl[u"path"], config)
+        for text in fresh[u"problems"]:
+            output.print_md(u"- " + text)
+        read = [b for b in fresh[u"boards"] if b[u"name"] in names]
+    for panel in (boards if xl is None else []):
         try:
             read.append(read_board(panel, views.get(id_value(panel.Id)),
                                    demand_setting(config)))
