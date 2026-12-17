@@ -671,7 +671,7 @@ def run_auto():
 # 4. APPLY TEMPLATES IN ONE SHOT
 # =============================================================================
 APPLY_TITLE = "Apply Templates"
-APPLY_VERSION = u"2026-12-17 v6"
+APPLY_VERSION = u"2026-12-17 v7"
 LEAVE = u"(leave as is)"
 KEEP = u"(keep its own template - re-apply it)"
 
@@ -845,6 +845,28 @@ def load_map():
     return out
 
 
+def load_board_picks():
+    """Saved per-board picks: panel UniqueId -> template name / KEEP /
+    LEAVE."""
+    out = {}
+    for line in (config.get_option("apply_boards", u"") or u"").split(u"\n"):
+        if u"=" in line:
+            key, name = line.split(u"=", 1)
+            if key.strip():
+                out[key.strip()] = name.strip()
+    return out
+
+
+def save_board_picks(picks):
+    """picks: panel UniqueId -> name ('' = none); boards of other projects
+    are kept."""
+    merged = load_board_picks()
+    merged.update(picks)
+    config.apply_boards = u"\n".join(
+        u"{}={}".format(k, v) for k, v in sorted(merged.items()) if v)
+    script.save_config()
+
+
 def load_unticked():
     """Saved kinds of board that were unticked: set of 'SMDB|panel'."""
     text = config.get_option("apply_off", u"") or u""
@@ -893,25 +915,50 @@ def first_choice(group, fitting, saved):
 
 
 class PlanRow(object):
-    def __init__(self, item, group, template, action):
+    def __init__(self, item, group, template, action, picked=False):
         self.item = item
         self.group = group
         self.template = template
         self.action = action
+        self.picked = picked        # chosen for this one board
+
+
+def picked_row(item, group, pick, by_id):
+    """PlanRow for a board with its own pick (create / switch / re-apply
+    are done whatever the tick boxes say - it was picked on purpose)."""
+    if pick == LEAVE:
+        return PlanRow(item, group, None, A_LEAVE, True)
+    if pick is KEEP_OWN:
+        own = by_id.get(item.template_id)
+        if item.schedule is None or own is None:
+            return PlanRow(item, group, None, A_LEAVE, True)
+        return PlanRow(item, group, own, A_REAPPLY, True)
+    if item.schedule is None:
+        return PlanRow(item, group, pick, A_CREATE, True)
+    if item.template_id == element_id_value(pick.template.Id):
+        return PlanRow(item, group, pick, A_REAPPLY, True)
+    return PlanRow(item, group, pick, A_SWITCH, True)
 
 
 def plan_rows(groups, choices, create, switch, reapply, only_ids=None,
-              by_id=None):
+              by_id=None, overrides=None):
     """What one shot would do to every board. choices: group key ->
     TemplateItem, KEEP_OWN or None. only_ids: panel ids (selected boards)
-    or None. by_id: template id -> TemplateItem (for KEEP_OWN)."""
+    or None. by_id: template id -> TemplateItem (for KEEP_OWN).
+    overrides: panel id -> TemplateItem, KEEP_OWN or LEAVE picked for that
+    one board; it wins over the kind's choice and the tick boxes."""
     by_id = by_id or {}
+    overrides = overrides or {}
     rows = []
     for group in groups:
         template = choices.get(group.key)
         for item in group.items:
-            if only_ids is not None and \
-                    element_id_value(item.panel.Id) not in only_ids:
+            panel_id = element_id_value(item.panel.Id)
+            if only_ids is not None and panel_id not in only_ids:
+                continue
+            own_pick = overrides.get(panel_id)
+            if own_pick is not None:
+                rows.append(picked_row(item, group, own_pick, by_id))
                 continue
             if template is KEEP_OWN:
                 own = by_id.get(item.template_id)
@@ -1162,6 +1209,16 @@ APPLY_XAML = u"""
           <TextBlock x:Name="summary_text" DockPanel.Dock="Top"
                      Margin="12,8,12,6" TextWrapping="Wrap"
                      FontWeight="SemiBold" Foreground="#1F3864"/>
+          <TextBlock DockPanel.Dock="Top" Style="{StaticResource Note}"
+                     Margin="12,0,12,4"
+                     Text="Per board: select boards below (Ctrl / Shift + click), pick a template - or keep its own - and click Set. A board's own pick wins over its kind's drop-down and the tick boxes, and is remembered."/>
+          <DockPanel DockPanel.Dock="Top" Margin="12,0,12,8">
+            <Button DockPanel.Dock="Right" Content="Use the kind's choice"
+                    Click="board_clear_click"/>
+            <Button DockPanel.Dock="Right" Content="Set"
+                    Click="board_set_click" Margin="6,0,6,0"/>
+            <ComboBox x:Name="board_pick" VerticalAlignment="Center"/>
+          </DockPanel>
           <DataGrid x:Name="preview_grid" Margin="12,0,12,12"
                     IsReadOnly="True" AutoGenerateColumns="True"
                     CanUserAddRows="False" HeadersVisibility="Column"
@@ -1218,6 +1275,25 @@ class ApplyTemplatesWindow(forms.WPFWindow):
         #                     CheckBox)
         self.by_id = dict((element_id_value(t.template.Id), t)
                           for t in templates)
+        self.templates = templates
+        self.shown = []     # PlanRows in the order of the preview rows
+        self.overrides = {}     # panel id -> TemplateItem / KEEP_OWN / LEAVE
+        by_name = dict((t.name, t) for t in templates)
+        saved_picks = load_board_picks()
+        for group in groups:
+            for item in group.items:
+                name = saved_picks.get(item.panel.UniqueId)
+                if name == KEEP:
+                    pick = KEEP_OWN
+                elif name == LEAVE:
+                    pick = LEAVE
+                else:
+                    pick = by_name.get(name) if name else None
+                if pick is not None:
+                    self.overrides[element_id_value(item.panel.Id)] = pick
+        self.board_pick.ItemsSource = [KEEP, LEAVE] + \
+            [t.display for t in templates]
+        self.board_pick.SelectedIndex = 0
         saved = load_map()
         unticked = load_unticked()
         for group in groups:
@@ -1313,7 +1389,7 @@ class ApplyTemplatesWindow(forms.WPFWindow):
             bool(self.opt_switch.IsChecked),
             bool(self.opt_reapply.IsChecked),
             self.selected_ids if self.scope_sel.IsChecked else None,
-            self.by_id)
+            self.by_id, self.overrides)
         counts = count_actions(self.rows)
         changes = sum(counts[a] for a in CHANGES)
         parts = []
@@ -1338,6 +1414,7 @@ class ApplyTemplatesWindow(forms.WPFWindow):
                        u"Action"):
             table.Columns.Add(column)
         only_changes = bool(self.opt_changes_only.IsChecked)
+        self.shown = []
         for plan in self.rows:
             if only_changes and plan.action not in CHANGES:
                 continue
@@ -1351,13 +1428,15 @@ class ApplyTemplatesWindow(forms.WPFWindow):
                 after = plan.template.name
             row = table.NewRow()
             row[u"Board"] = item.name
-            row[u"Kind"] = u"{} ({})".format(
+            row[u"Kind"] = u"{} ({}){}".format(
                 plan.group.prefix,
-                u"switchboard" if item.switchboard else u"panel")
+                u"switchboard" if item.switchboard else u"panel",
+                u" - own pick" if plan.picked else u"")
             row[u"Template now"] = now
             row[u"Template after"] = after
             row[u"Action"] = plan.action
             table.Rows.Add(row)
+            self.shown.append(plan)
         self.preview_grid.ItemsSource = table.DefaultView
 
     # ---- events ------------------------------------------------------------
@@ -1399,9 +1478,73 @@ class ApplyTemplatesWindow(forms.WPFWindow):
                      self.opt_reapply.IsChecked, self.ticked())
         config.apply_keep_text = bool(self.opt_keep_text.IsChecked)
         script.save_config()
+        save_board_picks(self.board_pick_names())
         self.keep_text = bool(self.opt_keep_text.IsChecked)
         self.result = [r for r in self.rows if r.action in CHANGES]
         self.Close()
+
+    def selected_plans(self):
+        out = []
+        view = self.preview_grid.ItemsSource
+        for selected in self.preview_grid.SelectedItems:
+            try:
+                index = view.Table.Rows.IndexOf(selected.Row)
+            except Exception:
+                continue
+            if 0 <= index < len(self.shown):
+                out.append(self.shown[index])
+        return out
+
+    def board_set_click(self, sender, args):
+        plans = self.selected_plans()
+        if not plans:
+            forms.alert(u"Select one or more boards in the preview list "
+                        u"first (Ctrl / Shift + click).", title=APPLY_TITLE)
+            return
+        index = self.board_pick.SelectedIndex
+        if index == 0:
+            pick = KEEP_OWN
+        elif index == 1:
+            pick = LEAVE
+        elif 2 <= index < len(self.templates) + 2:
+            pick = self.templates[index - 2]
+        else:
+            return
+        refused = []
+        for plan in plans:
+            item = plan.item
+            if pick is not KEEP_OWN and pick != LEAVE and \
+                    not template_fits(pick.template, item.panel):
+                refused.append(item.name)
+                continue
+            self.overrides[element_id_value(item.panel.Id)] = pick
+        if refused:
+            forms.alert(u"{} is a {} template - not set for: {}".format(
+                pick.name, TYPE_LABELS.get(pick.type_key, pick.type_key),
+                u", ".join(refused)), title=APPLY_TITLE)
+        self.refresh()
+
+    def board_clear_click(self, sender, args):
+        for plan in self.selected_plans():
+            self.overrides.pop(element_id_value(plan.item.panel.Id), None)
+        self.refresh()
+
+    def board_pick_names(self):
+        """panel UniqueId -> saved text for every board of this project
+        ('' = no own pick)."""
+        out = {}
+        for group in self.groups:
+            for item in group.items:
+                pick = self.overrides.get(element_id_value(item.panel.Id))
+                if pick is None:
+                    out[item.panel.UniqueId] = u""
+                elif pick is KEEP_OWN:
+                    out[item.panel.UniqueId] = KEEP
+                elif pick == LEAVE:
+                    out[item.panel.UniqueId] = LEAVE
+                else:
+                    out[item.panel.UniqueId] = pick.name
+        return out
 
     def close_click(self, sender, args):
         self.Close()

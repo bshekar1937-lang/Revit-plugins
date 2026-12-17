@@ -1,6 +1,6 @@
 APPLY TEMPLATES - panel schedule templates in one shot
 =======================================================
-Version 2026-12-17 v6 (stand-alone pyRevit button, IronPython or CPython)
+Version 2026-12-17 v7 (stand-alone pyRevit button, IronPython or CPython)
 
 INSTALL
   Copy the folder "Apply Templates.pushbutton" into a panel of your pyRevit
@@ -44,6 +44,11 @@ USE
   4. Right: the preview lists every board - template now, template after,
      action (green = create, amber = switch, blue = re-apply). Tick
      "Only boards that change" to see just those.
+     PER BOARD: select boards in the preview (Ctrl / Shift + click),
+     pick a template - or "(keep its own template - re-apply it)" - in
+     the box above the list and click Set. That board's own pick wins
+     over its kind's drop-down and the tick boxes (Kind shows "own
+     pick"); "Use the kind's choice" removes it. Picks are remembered.
   5. Click "Apply (N changes)". Everything is done in one transaction:
      one Ctrl+Z undoes it all. The output window lists what was done,
      anything Revit refused (skipped, the rest still done) and the boards
