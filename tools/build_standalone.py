@@ -73,8 +73,9 @@ SIMPLE = [
      "parameters of the circuits with that Load Name. One window with a "
      "preview: JAC_EL_LS_ and JCB_LS_P1-Name ... P8-Load shared parameters "
      "on Electrical Circuits and / or Electrical Equipment, values also to "
-     "the board each circuit feeds. Excel does not need to be installed. "
-     "One undo step.",
+     "the board each circuit feeds. INCOMER rows of the Excel go to the "
+     "board itself (the schedule's header INCOMER row). Excel does not need "
+     "to be installed. One undo step.",
      "formatcopy", "run_cable_import()"),
     ("Schematics", "Schematics",
      "Select boards (panels or their panel schedules) and run: the summary "

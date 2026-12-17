@@ -1,6 +1,6 @@
 APPLY TEMPLATES - panel schedule templates in one shot
 =======================================================
-Version 2026-12-16 v1 (stand-alone pyRevit button, IronPython or CPython)
+Version 2026-12-17 v3 (stand-alone pyRevit button, IronPython or CPython)
 
 INSTALL
   Copy the folder "Apply Templates.pushbutton" into a panel of your pyRevit
@@ -20,11 +20,21 @@ USE
        - else "(leave as is)" - pick one, or leave those boards alone.
      Switchboards are offered only Switchboard templates, other panels
      Branch / Data templates. Your choices are remembered.
+     Each kind has a tick box: untick it to leave those boards as they
+     are (its drop-down is kept for next time). "Tick all" / "Untick all"
+     above the list switch every kind at once - e.g. untick all, then
+     tick only the two or three kinds you want to do.
   3. Tick what to do:
        - Create schedules for boards that have none
        - Switch schedules that use another template
        - Re-apply the template to schedules already on it
          (picks up changes made to the template)
+       - Keep text typed in the schedules (on by default): text typed
+         into a schedule's header, totals or footer - e.g. the TOTAL
+         CONNECTED LOAD ... labels or a diversity factor of 1 - is read
+         before switch / re-apply and written back afterwards, into the
+         same cells, only where the template leaves the cell empty.
+         Works the same whatever template is picked.
        - All boards, or Selected boards only (select boards or their panel
          schedules in Revit before you click the button)
   4. Right: the preview lists every board - template now, template after,

@@ -68,7 +68,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-16 v54 (Cable Data window with preview; JAC / JCB shared parameters on Electrical Circuits and / or Equipment; values to the boards fed)"
+VERSION = u"2026-12-17 v58 (Cable Data: INCOMER rows of the Excel -> the board itself, shown in the schedule header INCOMER row)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -3572,7 +3572,8 @@ def run_units_menu():
 # -> JAC_EL_LS_PhaseCableSize, ECC CABLE SIZE -> JAC_EL_LS_ECCCableSize).
 # A column matches when its heading has every word. Columns not listed
 # (FAULT DUTY, ELCB REQ. and all others) are not touched.
-# The Column Parameters button (run_params_only) does exactly these five.
+# The Column Parameters button (run_params_only) shows every column of the
+# templates in a window with a preview; you pick each column's parameter.
 #   1. what each matching column SHOWS now in every placed schedule is noted
 #      per circuit (e.g. 65kA)
 #   2. the parameter is created (in the shared parameter file group of the
@@ -4150,6 +4151,43 @@ def missing_categories(binding):
     return out
 
 
+def unbound_definition(name):
+    """Definition of a parameter element called name that is in the
+    project but bound to no category (e.g. it came in with a template)."""
+    lower = (name or u"").lower()
+    try:
+        elements = list(DB.FilteredElementCollector(doc).OfClass(
+            DB.ParameterElement))
+    except Exception:
+        elements = []
+    for element in elements:
+        try:
+            definition = element.GetDefinition()
+            if definition is not None and definition.Name.lower() == lower:
+                return definition
+        except Exception:
+            pass
+    return None
+
+
+def cell_candidates(info):
+    """Names of the <Name> cells that need doing: <Name> text cells,
+    parameters not on Electrical Circuits, and project parameters in the
+    circuit rows (JAC_EL_LS_..., JCB_LS_P1-Name ...) that lack Electrical
+    Circuits or Electrical Equipment."""
+    out = []
+    for name in sorted(info, key=lambda n: n.lower()):
+        work = name_needs_work(name, info[name])
+        if not work:
+            definition, binding = project_binding(name)
+            work = definition is not None and \
+                not isinstance(binding, DB.TypeBinding) and \
+                bool(missing_categories(binding))
+        if work:
+            out.append(name)
+    return out
+
+
 def cell_param_state(name, act=True):
     """What Apply does for this name, read only:
     'new' (made like the model), 'add' (Electrical Circuits / Equipment
@@ -4162,6 +4200,8 @@ def cell_param_state(name, act=True):
         if not act:
             return u"kept"
         return u"add" if missing_categories(binding) else u"ok"
+    if unbound_definition(name) is not None:
+        return u"add"
     if builtin_ids_named(name):
         return u"builtin"
     return u"new"
@@ -4189,6 +4229,19 @@ def ensure_circuit_param(name, model_name):
                     u" + ".join(c.Name for c in missing), before)
         return [], u"Revit did not add {} (on {})".format(
             u" + ".join(c.Name for c in missing), before)
+    loose = unbound_definition(name)
+    if loose is not None:
+        categories = doc.Application.Create.NewCategorySet()
+        for category in params_categories():
+            categories.Insert(category)
+        if insert_binding(loose, doc.Application.Create.NewInstanceBinding(
+                categories), def_group(loose)):
+            definition, _ = project_binding(name)
+            return [(definition or loose).Id], u"was in the project " \
+                u"without categories (came with a template) - now on " \
+                u"Electrical Circuits + Electrical Equipment"
+        return [], u"in the project without categories - Revit did not " \
+            u"add Electrical Circuits + Equipment"
     builtins = builtin_ids_named(name)
     if builtins:
         return builtins, u"built-in parameter"
@@ -4230,7 +4283,7 @@ def cells_prepare(templates, s, notes):
     model = s.params_model if s.params_model and \
         els_binding(s.params_model)[0] is not None else None
     ids = {}
-    done = 0
+    done = tried = 0
     names = list(info)
     known = set(n.lower() for n in names)
     names += [n for n in chosen or [] if n.lower() not in known]
@@ -4238,10 +4291,12 @@ def cells_prepare(templates, s, notes):
         act = name.lower() in chosen_lower if chosen is not None else \
             name_needs_work(name, info[name])
         if not act:
-            definition, _ = project_binding(name)
-            if definition is not None:
-                ids[name] = [definition.Id]     # only relinks wrong cells
+            if chosen is None:              # automatic: only relink cells
+                definition, _ = project_binding(name)   # set to another
+                if definition is not None:              # category
+                    ids[name] = [definition.Id]
             continue
+        tried += 1
         try:
             found, message = ensure_circuit_param(name, model)
         except Exception as error:
@@ -4250,9 +4305,9 @@ def cells_prepare(templates, s, notes):
             ids[name] = found
             done += 1
         notes.append(u"**<{}>**: {}".format(name, message))
-    if names:
+    if tried:
         notes.append(u"<Name> cells: {} name(s), {} on Electrical Circuits "
-                     u"+ Equipment / built-in now".format(len(names), done))
+                     u"+ Equipment / built-in now".format(tried, done))
     return ids
 
 
@@ -4584,11 +4639,18 @@ def apply_params(items, targets, s):
     return changed
 
 
-def run_params_only():
-    """Column Parameters button: the five schedule columns only - BREAKER
-    RATING, NO OF RUNS, NO OF CORES, PHASE CABLE SIZE, ECC CABLE SIZE - as
-    shared parameters like JAC_EL_LS_CableType. FAULT DUTY, ELCB and every
-    other column are not touched."""
+def run_params_lists():
+    """Column Parameters in plain lists (when the window cannot open) -
+    one run:
+      - the five schedule columns BREAKER RATING, NO OF RUNS, NO OF CORES,
+        PHASE CABLE SIZE, ECC CABLE SIZE -> JAC_EL_LS_BreakerRating ...
+        (linked by column heading, values copied first);
+      - the P1..P8 NAME / COUNT / LOAD parameters JCB_LS_P1-Name ...
+        JCB_LS_P8-Load and any other cells written as <Name> in the
+        circuit rows (linked cell by cell);
+    all as shared parameters like JAC_EL_LS_CableType on Electrical
+    Circuits + Electrical Equipment, the ticked templates re-applied.
+    FAULT DUTY, ELCB and every other column are not touched."""
     title = u"Column Parameters"
     bind()
     s = Settings()
@@ -4596,49 +4658,101 @@ def run_params_only():
     s.params_model = PARAMS_MODEL
     s.params_specs = list(PARAMS_DEFAULTS)
     s.params_copy = s.params_reapply = True
+    s.params_cells = True
     trouble = params_problem(s)
     if trouble:
         forms.alert(trouble, title=title)
         return
     units_reset()
     specs = params_specs(s)
-    names = u"\n".join(u"   {}  ->  {}".format(w, n) for w, n in specs)
     items = all_items()
-    found_rows = []
+    found_rows, report = [], []
+    every, spelled = {}, {}
     for item in items:
         if not item.is_template:
             continue
         try:
             data = item.element.GetTableData()
             found = [w for w, _ in specs if params_columns(data, w)]
+            info = cell_names([data])
         except Exception:
-            found = []
-        found_rows.append((item, found))
-    found_rows.sort(key=lambda x: (-len(x[1]), x[0].display.lower()))
-    only = u"Add the five shared parameters to Electrical Circuits and " \
-        u"Electrical Equipment now ({} settings), without changing any " \
-        u"template?\n\n{}".format(PARAMS_MODEL, names)
+            found, info = [], {}
+        cells = cell_candidates(info)
+        for name in info:
+            every.setdefault(spelled.setdefault(name.lower(), name), True)
+        found_rows.append((item, found, cells))
+        report.append([item.display, u", ".join(found) or u"-",
+                       u"{} names, {} to do".format(len(info), len(cells))
+                       if info else u"-"])
+    # the cell parameters: the 24 JCB_LS_P1..P8 ones + other <Name> cells
+    cell_names_todo = list(CELL_DEFAULT_NAMES)
+    known = set(n.lower() for n in cell_names_todo)
+    for _, _, cells in found_rows:
+        for name in cells:
+            if name.lower() not in known:
+                known.add(name.lower())
+                cell_names_todo.append(name)
+    cell_names_todo = [n for n in cell_names_todo
+                       if cell_param_state(n) not in (u"type", u"builtin")
+                       or n.lower() in set(c.lower() for _, _, cs in
+                                           found_rows for c in cs)]
+    s.params_cell_names = cell_names_todo
+    output.print_md(u"### Column Parameters - what each template has")
+    output.print_table(report, columns=[u"Template", u"Columns found",
+                                        u"<Name> cells in the circuit rows"])
+    found_rows.sort(key=lambda x: (-(len(x[1]) + (1 if x[2] else 0)),
+                                   x[0].display.lower()))
+    plain = [n for n in cell_names_todo
+             if cell_param_state(n) != u"builtin"]
+    builtin = [n for n in cell_names_todo
+               if cell_param_state(n) == u"builtin"]
+    names = u"\n".join(u"   {}  ->  {}".format(w, n) for w, n in specs)
+    names += u"\n   <Name> cells  ->  {} parameter(s): {}{}".format(
+        len(plain), u", ".join(plain[:6]),
+        u" ... {}".format(plain[-1]) if len(plain) > 6 else u"")
+    if builtin:
+        names += u"\n   built-in, only linked: " + u", ".join(builtin)
+    only = u"Add the parameters to Electrical Circuits and Electrical " \
+        u"Equipment now ({} settings), without changing any template?" \
+        u"\n\n{}".format(PARAMS_MODEL, names)
     targets = []
-    if not any(found for _, found in found_rows):
-        params_print_headings([i for i, _ in found_rows])
+    if not any(found or cells for _, found, cells in found_rows):
         if not forms.alert(u"No template has a column headed BREAKER RATING / "
                            u"NO OF RUNS / NO OF CORES / PHASE CABLE SIZE / "
-                           u"ECC CABLE SIZE - the output window lists the "
-                           u"headings each template has.\n\n" + only,
-                           title=title, yes=True, no=True):
+                           u"ECC CABLE SIZE or cells written as <Name> - the "
+                           u"output window lists what each template has."
+                           u"\n\n" + only, title=title, yes=True, no=True):
             return
     else:
-        labels = [u"{}   - {} of {} columns{}".format(
-            item.display, len(found), len(specs),
-            u" ({})".format(u", ".join(found)) if found and
-            len(found) < len(specs) else u"")
-            for item, found in found_rows]
+        labels = []
+        for item, found, cells in found_rows:
+            parts = []
+            if found:
+                parts.append(u"{} of {} columns{}".format(
+                    len(found), len(specs), u" ({})".format(u", ".join(found))
+                    if len(found) < len(specs) else u""))
+            if cells:
+                parts.append(u"{} <Name> cell parameter(s)".format(
+                    len(cells)))
+            labels.append(u"{}   - {}".format(item.display, u"; ".join(parts)
+                                              or u"nothing to link"))
+        try:
+            listed = [forms.TemplateListItem(label,
+                                             checked=bool(found or cells))
+                      for label, (_, found, cells) in zip(labels,
+                                                          found_rows)]
+        except Exception:
+            listed = labels
         chosen = forms.SelectFromList.show(
-            labels, multiselect=True, button_name=u"Next",
-            title=u"Templates - columns found (the parameters are added to "
-                  u"Electrical Circuits + Equipment either way)")
-        targets = [item for (item, _), label in zip(found_rows, labels)
-                   if chosen and label in chosen]
+            listed, multiselect=True, button_name=u"Next",
+            title=u"Templates - columns / <Name> cells found (the "
+                  u"parameters are added to Electrical Circuits + Equipment "
+                  u"either way)", width=900, height=650)
+        if chosen is None:
+            return
+        chosen = set(chosen)
+        targets = [item for (item, _, _), label in zip(found_rows, labels)
+                   if label in chosen]
         if not targets:
             if not forms.alert(u"No template ticked.\n\n" + only,
                                title=title, yes=True, no=True):
@@ -4646,13 +4760,13 @@ def run_params_only():
         elif not forms.alert((
                 u"Shared parameters with the same settings as {}, on "
                 u"Electrical Circuits + Electrical Equipment:\n\n{}\n\n"
-                u"linked to these columns in {} template(s).\n\nWhat the "
-                u"columns show now is copied into the new parameters first "
-                u"(empty ones only), then the templates are re-applied to "
-                u"their schedules - text typed by hand into schedule cells is "
-                u"lost. FAULT DUTY, ELCB and all other columns are not "
-                u"touched.\n\nContinue?").format(PARAMS_MODEL, names,
-                                                 len(targets)),
+                u"linked to these columns / cells in {} template(s).\n\nWhat "
+                u"the five columns show now is copied into their new "
+                u"parameters first (empty ones only), then the templates are "
+                u"re-applied to their schedules - text typed by hand into "
+                u"schedule cells is lost. FAULT DUTY, ELCB and all other "
+                u"columns are not touched.\n\nContinue?").format(
+                    PARAMS_MODEL, names, len(targets)),
                 title=title, yes=True, no=True):
             return
     try:
@@ -4672,7 +4786,6 @@ CELL_TITLE = u"Circuit Parameters"
 # made when no template has <Name> cells yet (as in the ESDP template)
 CELL_DEFAULT_NAMES = [u"JCB_LS_P{}-{}".format(n, w) for n in range(1, 9)
                       for w in (u"Name", u"Count", u"Load")]
-CELL_FAMILY_RX = re.compile(r"_P\d+-(Name|Count|Load)$", re.I)
 
 
 def cell_choice_text(name, like):
@@ -4757,16 +4870,7 @@ def run_cell_params():
     model_ok = els_binding(PARAMS_MODEL)[0] is not None
     like = PARAMS_MODEL if model_ok else u"Text (no {} in this project)" \
         .format(PARAMS_MODEL)
-    candidates = []
-    for name in sorted(info, key=lambda n: n.lower()):
-        work = name_needs_work(name, info[name])
-        if not work and CELL_FAMILY_RX.search(name):
-            definition, binding = project_binding(name)
-            work = definition is not None and \
-                not isinstance(binding, DB.TypeBinding) and \
-                bool(missing_categories(binding))
-        if work:
-            candidates.append(name)
+    candidates = cell_candidates(info)
     if not candidates:
         defaults = [n for n in CELL_DEFAULT_NAMES
                     if cell_param_state(n) in (u"new", u"add")]
@@ -4852,6 +4956,1140 @@ def run_cell_params():
                 title=title)
 
 
+# ---- Column Parameters window: you pick the parameter of each column -------
+MARK_COLUMN = (255, 222, 140)      # amber: the cell gets the parameter
+MARK_FOCUS = (196, 220, 255)       # blue: the column you are choosing for
+MARK_SAME = (208, 238, 208)        # green: already that parameter
+LEAVE_TEXT = u"(leave as it is)"
+# heading words -> parameter, first match wins (ECC before cable size);
+# offices write the same column many ways (NO. CABLES = NO OF RUNS ...)
+COLUMN_SYNONYMS = [
+    (u"JAC_EL_LS_ECCCableSize", [u"ECC CABLE SIZE", u"ECC SIZE", u"ECC"]),
+    (u"JAC_EL_LS_PhaseCableSize", [u"PHASE CABLE SIZE", u"WIRE SIZE",
+                                   u"CABLE SIZE", u"PHASE SIZE"]),
+    (u"JAC_EL_LS_NoOfRuns", [u"NO OF RUNS", u"RUNS", u"NO OF CABLES",
+                             u"NO CABLES"]),
+    (u"JAC_EL_LS_NoOfCores", [u"NO OF CORES", u"CORES"]),
+    (u"JAC_EL_LS_BreakerRating", [u"BREAKER RATING", u"BREAKER"]),
+]
+MORE_NAMES = [u"JAC_EL_LS_ShortCircuitRating", u"JAC_EL_LS_ELCB",
+              u"JAC_EL_LS_CableType"]
+
+
+def row_kinds(body):
+    return dict((r, row_kind(body, r)) for r in rows(body))
+
+
+def column_rows(body, c, kinds):
+    """Rows of body column c a column parameter goes into: the circuit
+    rows (and <Name> cells in rows of only text)."""
+    out = []
+    for r in rows(body):
+        if is_child(body, r, c):
+            continue
+        if kinds.get(r) == u"heading" and not PLACEHOLDER_RX.match(
+                text_of(body, r, c)):
+            continue
+        out.append(r)
+    return out
+
+
+def cell_category(section, r, c):
+    try:
+        cid = section.GetCellCategoryId(r, c)
+        if cid is not None and cid != DB.ElementId.InvalidElementId:
+            return id_value(cid)
+    except Exception:
+        pass
+    return None
+
+
+def heading_guess(data):
+    """{body column: parameter} from the headings (COLUMN_SYNONYMS)"""
+    out = {}
+    for name, spellings in COLUMN_SYNONYMS:
+        for words in spellings:
+            try:
+                found = params_columns(data, words)
+            except Exception:
+                found = []
+            for c in found:
+                out.setdefault(c, name)
+    return out
+
+
+def template_columns(data):
+    """Body columns of a template: [{'col', 'number', 'heading', 'now',
+    'auto'}]. auto = the parameter its cells already name (<Name> text or
+    a project parameter), else the one its heading suggests, else None."""
+    body = data.GetSectionData(DB.SectionType.Body)
+    if body is None or body.NumberOfRows == 0:
+        return []
+    try:
+        headings = column_headings(data)
+    except Exception:
+        headings = {}
+    known = set(n.lower() for n in [n for _, n in PARAMS_DEFAULTS] +
+                MORE_NAMES + list(CELL_DEFAULT_NAMES))
+    votes = {}
+    for _, c, name, pid, _ in circuit_param_cells(data):
+        if pid is not None and name.lower() not in known:
+            continue       # other parameters: only when you pick them
+        count = votes.setdefault(c, {})
+        count[name] = count.get(name, 0) + 1
+    auto = dict((c, sorted(count, key=lambda n: (-count[n], n.lower()))[0])
+                for c, count in votes.items())
+    for c, name in heading_guess(data).items():
+        auto.setdefault(c, name)
+    kinds = row_kinds(body)
+    header = data.GetSectionData(DB.SectionType.Header)
+    try:
+        head_cells = header_column_cells(data)
+    except Exception:
+        head_cells = {}
+    out = []
+    for c in cols(body):
+        cells = column_rows(body, c, kinds)
+        if not cells:
+            continue
+        head_now = u" | ".join(
+            shown_text(header, DB.SectionType.Header, r, hc, None).strip()
+            or u"(empty)" for r, hc in head_cells.get(c, []))
+        now = u""
+        for r in cells:
+            now = shown_text(body, DB.SectionType.Body, r, c, None).strip()
+            if now:
+                break
+        heading = u" / ".join(text.replace(u"\n", u" ").strip()
+                              for _, text in headings.get(c, []))
+        out.append({u"col": c, u"number": c - body.FirstColumnNumber + 1,
+                    u"heading": heading, u"now": now, u"auto": auto.get(c),
+                    u"header": head_now})
+    return out
+
+
+def header_cell_ok(header, r, c):
+    """A header cell a column parameter may go into: a parameter /
+    formula cell, a <Name> text, or a blank / '-' text - not a label
+    like INCOMER :"""
+    kind = cell_type(header, r, c)
+    if kind in PARAM_TYPES:
+        return True
+    if kind != u"Text":
+        return False
+    text = text_of(header, r, c).strip()
+    if PLACEHOLDER_RX.match(text):
+        return True
+    return not re.search(u"[A-Za-z0-9]", text)
+
+
+def header_value_row(header, r):
+    if row_kind(header, r) == u"value":
+        return True
+    return any(PLACEHOLDER_RX.match(text_of(header, r, c))
+               for c in cols(header) if not is_child(header, r, c))
+
+
+def header_column_cells(data):
+    """{body column: [(r, c)]} - the Header cells in the rows under the
+    column headings (the INCOMER row ...), each one under one circuit
+    table column by position. Rows above the headings (Panel Tag No.,
+    Busbar Rating ...) and from the next title row (OUTGOING) on are
+    left as they are."""
+    out = {}
+    header = data.GetSectionData(DB.SectionType.Header)
+    body = data.GetSectionData(DB.SectionType.Body)
+    if header is None or body is None or header.NumberOfRows == 0 or \
+            body.NumberOfRows == 0:
+        return out
+    body_x = column_x_ranges(body)
+    head_x = column_x_ranges(header)
+    try:
+        headings = column_headings(data)
+    except Exception:
+        headings = {}
+    keys = dict((bc, set(k for k, _ in found))
+                for bc, found in headings.items())
+    if not keys:
+        return out
+
+    def under(r, c):
+        _, left, _, right = merged_area(header, r, c)
+        x0, x1 = head_x[left][0], head_x[right][1]
+        inside = [bc for bc, (b0, b1) in body_x.items()
+                  if x0 - 1e-6 <= (b0 + b1) / 2.0 <= x1 + 1e-6]
+        if len(inside) == 1:
+            return inside[0]
+        if inside:
+            return None                 # spans more than one column
+        middle = (x0 + x1) / 2.0
+        for bc, (b0, b1) in body_x.items():
+            if b0 <= middle < b1:
+                return bc
+        return None
+
+    start = None                        # first header row of headings
+    for r in rows(header):              # that are the column headings
+        if row_kind(header, r) != u"heading" or title_row(header, r):
+            continue
+        found = 0
+        for c in cols(header):
+            if is_child(header, r, c):
+                continue
+            key = norm(text_of(header, r, c))
+            bc = under(r, c) if key else None
+            if bc is not None and key in keys.get(bc, ()):
+                found += 1
+        if found >= 2:
+            start = r
+            break
+    if start is None:
+        return out
+    for r in rows(header):
+        if r <= start:
+            continue
+        if title_row(header, r):
+            break
+        if not header_value_row(header, r):
+            continue
+        for c in cols(header):
+            if is_child(header, r, c) or not header_cell_ok(header, r, c):
+                continue
+            bc = under(r, c)
+            if bc is not None:
+                out.setdefault(bc, []).append((r, c))
+    return out
+
+
+def equipment_category():
+    return DB.ElementId(DB.BuiltInCategory.OST_ElectricalEquipment)
+
+
+def header_same(header, r, c, ids):
+    """The header cell already shows that parameter of the panel."""
+    if not ids or param_key(header, r, c) not in ids:
+        return False
+    category = cell_category(header, r, c)
+    return category is None or category == id_value(equipment_category())
+
+
+def name_ids(name):
+    """Ids the cells of name hold when linked (project or built-in)."""
+    definition, _ = project_binding(name)
+    if definition is not None:
+        return [id_value(definition.Id)]
+    return [id_value(i) for i in builtin_ids_named(name)]
+
+
+def column_marks(data, mapping, focus=None, body_on=True, header_on=True):
+    """{(section, r, c): (fill, text, tooltip)} of the chosen columns -
+    circuit rows (body_on, Electrical Circuits) and / or the header
+    row(s) under the column headings (header_on, Electrical Equipment)."""
+    marks = {}
+    body = data.GetSectionData(DB.SectionType.Body)
+    if body is None or body.NumberOfRows == 0:
+        return marks
+    header = data.GetSectionData(DB.SectionType.Header)
+    try:
+        head_cells = header_column_cells(data) if header_on else {}
+    except Exception:
+        head_cells = {}
+    kinds = row_kinds(body) if body_on else {}
+    circuits = id_value(DB.ElementId(DB.BuiltInCategory.OST_ElectricalCircuit))
+    first = body.FirstColumnNumber
+    for c, name in mapping.items():
+        if not name:
+            continue
+        ids = name_ids(name)
+        for r in (column_rows(body, c, kinds) if body_on else []):
+            now = shown_text(body, DB.SectionType.Body, r, c, None)
+            same = bool(ids) and param_key(body, r, c) in ids and \
+                cell_category(body, r, c) == circuits
+            marks[(u"Body", r, c)] = (
+                MARK_SAME if same else MARK_COLUMN, u"<{}>".format(name),
+                u"Column {}\nNow: {}\nAfter: <{}>{}".format(
+                    c - first + 1, now or u"(empty)", name,
+                    u"  (already)" if same else u""))
+        for r, hc in head_cells.get(c, []):
+            now = shown_text(header, DB.SectionType.Header, r, hc, None)
+            same = header_same(header, r, hc, ids)
+            marks[(u"Header", r, hc)] = (
+                MARK_SAME if same else MARK_COLUMN, u"<{}>".format(name),
+                u"Header - column {} (the panel's value)\nNow: {}\n"
+                u"After: <{}>{}".format(
+                    c - first + 1, now or u"(empty)", name,
+                    u"  (already)" if same else u""))
+    if focus is not None:
+        for r in (column_rows(body, focus, kinds) if body_on else []):
+            key = (u"Body", r, focus)
+            if key in marks:
+                marks[key] = (MARK_FOCUS,) + tuple(marks[key][1:])
+            else:
+                marks[key] = (MARK_FOCUS, None, u"Column {} - not changed"
+                              .format(focus - first + 1))
+        for r, hc in head_cells.get(focus, []):
+            key = (u"Header", r, hc)
+            if key in marks:
+                marks[key] = (MARK_FOCUS,) + tuple(marks[key][1:])
+            else:
+                marks[key] = (MARK_FOCUS, None, u"Header - column {} - not "
+                              u"changed".format(focus - first + 1))
+    return marks
+
+
+def circuit_param_names():
+    """Instance project parameters on Electrical Circuits."""
+    out = []
+    try:
+        circuits = els_circuit_category()
+        iterator = doc.ParameterBindings.ForwardIterator()
+        iterator.Reset()
+        while iterator.MoveNext():
+            try:
+                if isinstance(iterator.Current, DB.InstanceBinding) and \
+                        iterator.Current.Categories.Contains(circuits):
+                    out.append(iterator.Key.Name)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def columns_plan(items):
+    """Every template with its columns and the parameter found for each,
+    read only. -> {'templates': [...], 'names': [...], 'like': text}"""
+    model_ok = els_binding(PARAMS_MODEL)[0] is not None
+    like = PARAMS_MODEL if model_ok else u"Text"
+    templates, found = [], []
+    for item in items:
+        if not item.is_template:
+            continue
+        try:
+            data = item.element.GetTableData()
+            columns = template_columns(data)
+            mapping = dict((col[u"col"], col[u"auto"]) for col in columns
+                           if col[u"auto"])
+            changes = sum(1 for m in column_marks(data, mapping).values()
+                          if m[0] != MARK_SAME)
+        except Exception:
+            columns, mapping, changes = [], {}, 0
+        found += list(mapping.values())
+        templates.append({u"item": item, u"columns": columns,
+                          u"map": mapping, u"changes": changes})
+    names, seen = [], set()
+    for name in [n for _, n in PARAMS_DEFAULTS] + MORE_NAMES + \
+            list(CELL_DEFAULT_NAMES) + sorted(
+                found + circuit_param_names(), key=lambda n: n.lower()):
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            names.append(name)
+    return {u"templates": templates, u"names": names, u"like": like}
+
+
+def name_state_text(name, like):
+    if not name:
+        return u"not changed"
+    bad = [ch for ch in name if ch in PARAMS_BAD_CHARS]
+    if bad:
+        return u"Revit does not allow {} in parameter names".format(
+            u" ".join(bad))
+    return cell_choice_text(name, like)
+
+
+def column_snapshot(view, live, body_on=True, header_on=True):
+    """{parameter name: {circuit id / panel id: text the column shows}} of
+    a placed schedule (circuit rows + the header row under the column
+    headings, which shows the panel) - <Name> texts are skipped."""
+    out = {}
+    try:
+        data = view.GetTableData()
+        body = data.GetSectionData(DB.SectionType.Body)
+    except Exception:
+        return out
+    try:
+        panel_id = id_value(view.GetPanel())
+        head_cells = header_column_cells(data) if header_on else {}
+    except Exception:
+        panel_id, head_cells = None, {}
+    if panel_id is not None and panel_id > 0:
+        for c, name in live:
+            for r, hc in head_cells.get(c, []):
+                try:
+                    text = (view.GetCellText(DB.SectionType.Header, r, hc)
+                            or u"").strip()
+                except Exception:
+                    continue
+                if text and not PLACEHOLDER_RX.match(text) and \
+                        re.search(u"[A-Za-z0-9]", text):
+                    out.setdefault(name, {}).setdefault(panel_id, text)
+    if not body_on or body is None or body.NumberOfRows == 0:
+        return out
+    for c, name in live:
+        values = out.setdefault(name, {})
+        for r in rows(body):
+            try:
+                text = (view.GetCellText(DB.SectionType.Body, r, c)
+                        or u"").strip()
+                if not text or PLACEHOLDER_RX.match(text):
+                    continue
+                circuit = view.GetCircuitByCell(r, c)
+            except Exception:
+                continue
+            if circuit is not None:
+                values.setdefault(id_value(circuit.Id), text)
+    return out
+
+
+def link_cell(section, r, c, candidates, category):
+    """One cell -> the first acceptable parameter id. -> True / False"""
+    for candidate in candidates:
+        try:
+            acceptable = section.IsAcceptableParamIdAndCategoryId(
+                r, candidate, category)
+        except Exception:
+            acceptable = True
+        if not acceptable:
+            continue
+        try:
+            section.SetCellParamIdAndCategoryId(r, c, candidate, category)
+            return True
+        except Exception:
+            try:
+                section.SetCellType(r, c, DB.CellType.Parameter)
+                section.SetCellParamIdAndCategoryId(r, c, candidate,
+                                                    category)
+                return True
+            except Exception:
+                pass
+    return False
+
+
+def link_column(data, c, candidates, head_cells=None, body_on=True):
+    """Body column c -> the first acceptable parameter id; the header
+    cells under it (head_cells, from header_column_cells) too, on
+    Electrical Equipment (they show the panel).
+    -> {'linked', 'already', 'refused', 'header', 'header already',
+    'header refused'}"""
+    out = {u"linked": 0, u"already": 0, u"refused": 0, u"header": 0,
+           u"header already": 0, u"header refused": 0}
+    body = data.GetSectionData(DB.SectionType.Body)
+    if body is None or body.NumberOfRows == 0:
+        return out
+    header = data.GetSectionData(DB.SectionType.Header)
+    wanted_ids = [id_value(p) for p in candidates]
+    for r, hc in (head_cells or {}).get(c, []) if header is not None \
+            else []:
+        if header_same(header, r, hc, wanted_ids):
+            out[u"header already"] += 1
+        elif link_cell(header, r, hc, candidates, equipment_category()):
+            out[u"header"] += 1
+            out[u"linked"] += 1
+        else:
+            out[u"header refused"] += 1
+    if not body_on:
+        return out
+    circuits = DB.ElementId(DB.BuiltInCategory.OST_ElectricalCircuit)
+    wanted = [id_value(p) for p in candidates]
+    kinds = row_kinds(body)
+    for r in column_rows(body, c, kinds):
+        if param_key(body, r, c) in wanted and \
+                cell_category(body, r, c) == id_value(circuits):
+            out[u"already"] += 1
+            continue
+        done = False
+        for candidate in candidates:
+            try:
+                acceptable = body.IsAcceptableParamIdAndCategoryId(
+                    r, candidate, circuits)
+            except Exception:
+                acceptable = True
+            if not acceptable:
+                continue
+            try:
+                body.SetCellParamIdAndCategoryId(r, c, candidate, circuits)
+                done = True
+            except Exception:
+                try:
+                    body.SetCellType(r, c, DB.CellType.Parameter)
+                    body.SetCellParamIdAndCategoryId(r, c, candidate,
+                                                     circuits)
+                    done = True
+                except Exception:
+                    done = False
+            if done:
+                break
+        out[u"linked" if done else u"refused"] += 1
+    return out
+
+
+def kept_count(template, c, candidates, head_cells=None, body_on=True):
+    """Cells of column c (and its header cells) that hold one of
+    candidates - read back from the saved template (what Revit really
+    kept)."""
+    try:
+        data = template.GetTableData()
+        body = data.GetSectionData(DB.SectionType.Body)
+        header = data.GetSectionData(DB.SectionType.Header)
+    except Exception:
+        return None
+    wanted = [id_value(p) for p in candidates]
+    kinds = row_kinds(body)
+    kept = sum(1 for r in column_rows(body, c, kinds)
+               if param_key(body, r, c) in wanted) if body_on else 0
+    if header is not None:
+        kept += sum(1 for r, hc in (head_cells or {}).get(c, [])
+                    if param_key(header, r, hc) in wanted)
+    return kept
+
+
+def apply_columns(choice):
+    """Make / bind the parameters, link the chosen columns, re-apply, copy
+    the values. -> (templates changed, cells linked, parameters ready)"""
+    jobs = []
+    for item, mapping in choice[u"jobs"]:
+        mapping = dict((c, n) for c, n in mapping.items() if n)
+        if mapping:
+            jobs.append((item, mapping))
+    names, seen = [], set()
+    extra = [n for _, n in PARAMS_DEFAULTS] + list(CELL_DEFAULT_NAMES) \
+        if choice.get(u"extra") else []
+    for name in [n for _, m in jobs for _, n in sorted(m.items())] + extra:
+        if name.lower() not in seen:
+            seen.add(name.lower())
+            names.append(name)
+    model = PARAMS_MODEL if els_binding(PARAMS_MODEL)[0] is not None \
+        else None
+    units_reset()
+    notes, results = [], []
+    changed = total = 0
+    ids = {}
+    transaction = DB.Transaction(doc, u"Column parameters")
+    transaction.Start()
+    try:
+        for name in names:
+            try:
+                found, message = ensure_circuit_param(name, model)
+            except Exception as error:
+                found, message = [], u"not possible - {}".format(error)
+            if found:
+                ids[name.lower()] = found
+            notes.append(u"**{}**: {}".format(name, message))
+        doc.Regenerate()
+        for item, mapping in jobs:
+            template = item.element
+            users = template_users(template)
+            data = template.GetTableData()
+            body = data.GetSectionData(DB.SectionType.Body)
+            if body is None:
+                continue
+            first = body.FirstColumnNumber
+            live = [(c, n) for c, n in sorted(mapping.items())
+                    if n.lower() in ids]
+            body_on = choice.get(u"body", True)
+            header_on = choice.get(u"header", True)
+            snapshots = [column_snapshot(v, live, body_on, header_on)
+                         for v in users] \
+                if choice.get(u"copy") else []
+            try:
+                head_cells = header_column_cells(data) if header_on else {}
+            except Exception:
+                head_cells = {}
+            linked = 0
+            counts = []
+            for c, name in sorted(mapping.items()):
+                found = ids.get(name.lower())
+                if not found:
+                    results.append((item.display, u"{}".format(
+                        c - first + 1), name, u"parameter not available - "
+                        u"see the notes", u""))
+                    continue
+                got = link_column(data, c, found, head_cells, body_on)
+                linked += got[u"linked"]
+                counts.append((c, name, found, got))
+            if linked:
+                template.SetTableData(data)
+                changed += 1
+            for c, name, found, got in counts:
+                kept = kept_count(template, c, found, head_cells,
+                                  body_on) \
+                    if got[u"linked"] else None
+                total += got[u"linked"]
+                results.append((
+                    item.display, u"{}".format(c - first + 1), name,
+                    u"{} linked{}{}{}".format(
+                        got[u"linked"],
+                        u", {} already".format(got[u"already"] +
+                                               got[u"header already"])
+                        if got[u"already"] + got[u"header already"]
+                        else u"",
+                        u", {} refused by Revit".format(
+                            got[u"refused"] + got[u"header refused"])
+                        if got[u"refused"] + got[u"header refused"]
+                        else u"",
+                        u" (header: {} linked to the panel)".format(
+                            got[u"header"]) if got[u"header"] else u""),
+                    u"" if kept is None else u"{} of {}".format(
+                        kept, got[u"linked"] + got[u"already"] +
+                        got[u"header already"])))
+            if linked and choice.get(u"reapply"):
+                for view in users:
+                    try:
+                        view.GenerateInstanceFromTemplate(template.Id)
+                    except Exception as error:
+                        notes.append(u"{}: not re-applied - {}".format(
+                            element_name(view), error))
+            doc.Regenerate()
+            if snapshots:
+                definitions = {}
+                for _, name in live:
+                    definition, _ = project_binding(name)
+                    if definition is not None:
+                        definitions[name] = definition
+                copied = {u"set": 0, u"kept": 0, u"skipped": 0}
+                for snapshot in snapshots:
+                    for key, value in params_fill(snapshot,
+                                                  definitions).items():
+                        copied[key] += value
+                notes.append(u"{}: values copied into the parameters - {} "
+                             u"set, {} had a value, {} not possible".format(
+                                 item.display, copied[u"set"],
+                                 copied[u"kept"], copied[u"skipped"]))
+        transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    output.print_md(u"## Column Parameters - {}".format(VERSION))
+    for line in notes:
+        output.print_md(u"- " + md_safe(line))
+    if results:
+        output.print_table([list(r) for r in results],
+                           columns=[u"Template", u"Column", u"Parameter",
+                                    u"Cells", u"In the saved template"])
+    output.print_md(u"Parameters like {}, on Electrical Circuits + "
+                    u"Electrical Equipment. One undo step (Ctrl+Z)."
+                    .format(model or u"Text"))
+    return changed, total, len(ids)
+
+
+CP_XAML = u"""
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="JR Tools - Column Parameters" Width="1520" Height="900"
+        MinWidth="1100" MinHeight="620" WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False" ResizeMode="CanResizeWithGrip"
+        Background="#F4F7FB" FontFamily="Segoe UI" FontSize="12.5"
+        Foreground="#22324D">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+    </Style>
+    <Style x:Key="CardHead" TargetType="Border">
+      <Setter Property="Background" Value="#DCE8F6"/>
+      <Setter Property="CornerRadius" Value="6,6,0,0"/>
+      <Setter Property="Padding" Value="10,7"/>
+    </Style>
+    <Style x:Key="HeadText" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+    </Style>
+    <Style x:Key="Note" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#5B6B84"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style x:Key="Num" TargetType="Border">
+      <Setter Property="Background" Value="#1F3864"/>
+      <Setter Property="Width" Value="20"/>
+      <Setter Property="Height" Value="20"/>
+      <Setter Property="CornerRadius" Value="10"/>
+    </Style>
+    <Style x:Key="NumText" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C9D6E8"/>
+      <Setter Property="Foreground" Value="#1F3864"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="Margin" Value="0,0,6,4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button">
+      <Setter Property="Background" Value="#1F3864"/>
+      <Setter Property="BorderBrush" Value="#1F3864"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Padding" Value="22,8"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Margin" Value="0,3,0,3"/>
+      <Setter Property="VerticalContentAlignment" Value="Top"/>
+    </Style>
+  </Window.Resources>
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Background="#1F3864" Padding="16,10">
+      <DockPanel>
+        <TextBlock x:Name="version_text" DockPanel.Dock="Right"
+                   Foreground="#C9D6E8" VerticalAlignment="Center"/>
+        <TextBlock Text="JR Tools  |  Column Parameters" Foreground="White"
+                   FontSize="17" FontWeight="Bold"/>
+      </DockPanel>
+    </Border>
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#C9D6E8"
+            BorderThickness="0,1,0,0" Padding="14,10">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <Button Content="Close" Click="close_click" IsCancel="True" Margin="0,0,6,0"/>
+          <Button x:Name="apply_button" Content="Apply"
+                  Style="{StaticResource Primary}" Click="apply_click"/>
+        </StackPanel>
+        <TextBlock x:Name="status_text" VerticalAlignment="Center"
+                   TextWrapping="Wrap" Foreground="#5B6B84"
+                   Text="Nothing is changed until you click Apply. One undo step (Ctrl+Z)."/>
+      </DockPanel>
+    </Border>
+    <Grid Margin="12">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="290"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="430"/>
+      </Grid.ColumnDefinitions>
+      <Border Grid.Column="0" Style="{StaticResource Card}" Margin="0,0,10,0">
+        <DockPanel>
+          <Border DockPanel.Dock="Top" Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+            <Border Style="{StaticResource Num}"><TextBlock Text="1" Style="{StaticResource NumText}"/></Border>
+            <TextBlock Text="Templates to change" Style="{StaticResource HeadText}"/>
+          </StackPanel></Border>
+          <TextBlock DockPanel.Dock="Top" Style="{StaticResource Note}" Margin="10,8,10,4"
+                     Text="Ticked: templates where a column gets a new parameter. Click a template to see it and choose its columns."/>
+          <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,0,0,8">
+            <StackPanel x:Name="templates_panel" Margin="10,0,10,0"/>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+      <Border Grid.Column="1" Style="{StaticResource Card}" Margin="0,0,10,0">
+        <DockPanel>
+          <Border DockPanel.Dock="Top" Style="{StaticResource CardHead}">
+            <DockPanel>
+              <ComboBox x:Name="preview_box" DockPanel.Dock="Right" Width="320"
+                        SelectionChanged="preview_changed"/>
+              <StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Num}"><TextBlock Text="2" Style="{StaticResource NumText}"/></Border>
+                <TextBlock Text="Preview of the template" Style="{StaticResource HeadText}"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="10,8,10,0">
+            <Border Background="#FFDE8C" Width="14" Height="14" Margin="0,0,4,0"/>
+            <TextBlock Text="cell gets the parameter you picked" Margin="0,0,14,0"/>
+            <Border Background="#D0EED0" Width="14" Height="14" Margin="0,0,4,0"/>
+            <TextBlock Text="already that parameter" Margin="0,0,14,0"/>
+            <Border Background="#C4DCFF" Width="14" Height="14" Margin="0,0,4,0"/>
+            <TextBlock Text="the column you are choosing for"/>
+          </StackPanel>
+          <TextBlock x:Name="preview_note" DockPanel.Dock="Top" Style="{StaticResource Note}" Margin="10,4,10,4"/>
+          <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" Margin="10,0,10,10">
+            <ContentControl x:Name="preview_host"/>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+      <Border Grid.Column="2" Style="{StaticResource Card}">
+        <DockPanel>
+          <Border DockPanel.Dock="Top" Style="{StaticResource CardHead}"><StackPanel Orientation="Horizontal">
+            <Border Style="{StaticResource Num}"><TextBlock Text="3" Style="{StaticResource NumText}"/></Border>
+            <TextBlock Text="Columns - pick the parameter for each" Style="{StaticResource HeadText}"/>
+          </StackPanel></Border>
+          <StackPanel DockPanel.Dock="Bottom" Margin="10,6,10,10">
+            <TextBlock Text="Link the picked parameter in:" FontWeight="SemiBold" Margin="0,0,0,2"/>
+            <CheckBox x:Name="opt_body" Click="changed">
+              <TextBlock TextWrapping="Wrap" Text="Circuit rows - Electrical Circuits (each circuit's value)"/>
+            </CheckBox>
+            <CheckBox x:Name="opt_header" Click="changed" Margin="0,0,0,6">
+              <TextBlock TextWrapping="Wrap" Text="Header - INCOMER row under the column headings - Electrical Equipment (the panel's value)"/>
+            </CheckBox>
+            <CheckBox x:Name="opt_copy" Click="changed">
+              <TextBlock TextWrapping="Wrap" Text="Copy what the columns show now (40 A, 4C, 6.00 mm ...) into the new parameters - empty ones only"/>
+            </CheckBox>
+            <CheckBox x:Name="opt_reapply" Click="changed">
+              <TextBlock TextWrapping="Wrap" Text="Re-apply the templates to their schedules (text typed by hand into schedule cells is lost)"/>
+            </CheckBox>
+            <CheckBox x:Name="opt_extra" Click="changed">
+              <TextBlock TextWrapping="Wrap" Text="Also add the five JAC_EL_LS and the 24 JCB_LS_P1..P8 parameters to Electrical Circuits + Equipment where no column uses them"/>
+            </CheckBox>
+          </StackPanel>
+          <WrapPanel DockPanel.Dock="Top" Margin="10,8,10,0">
+            <Button Content="As found" Click="auto_click"
+                    ToolTip="The parameters the cells / headings suggest"/>
+            <Button Content="Leave all" Click="leave_click"/>
+            <Button Content="Same in the ticked templates" Click="same_click"
+                    ToolTip="Copy these choices to the ticked templates that have the same heading in the same column"/>
+          </WrapPanel>
+          <TextBlock x:Name="columns_note" DockPanel.Dock="Top" Style="{StaticResource Note}" Margin="10,2,10,4"/>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel x:Name="columns_panel" Margin="10,0,10,0"/>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+    </Grid>
+  </DockPanel>
+</Window>
+"""
+
+
+class ColumnParamsWindow(forms.WPFWindow):
+    def __init__(self, plan):
+        self._ready = False
+        forms.WPFWindow.__init__(self, CP_XAML, literal_string=True)
+        from System.Windows import TextWrapping, Thickness
+        from System.Windows.Controls import CheckBox, TextBlock
+        self.version_text.Text = VERSION
+        self.plan = plan
+        self.result = None
+        self.focus_col = None
+        self.states = {}
+        self.combos = []
+        self.template_checks = []
+        for entry in plan[u"templates"]:
+            check = CheckBox()
+            label = TextBlock()
+            label.TextWrapping = TextWrapping.Wrap
+            check.Content = label
+            check.IsChecked = entry[u"changes"] > 0
+            check.Margin = Thickness(0, 3, 0, 3)
+            check.Click += self.template_clicked
+            self.template_checks.append((check, entry, label))
+            self.templates_panel.Children.Add(check)
+        self.preview_box.ItemsSource = [e[u"item"].display
+                                        for e in plan[u"templates"]]
+        start = [k for k, e in enumerate(plan[u"templates"])
+                 if e[u"changes"]]
+        self.preview_box.SelectedIndex = start[0] if start else (
+            0 if plan[u"templates"] else -1)
+        self.opt_copy.IsChecked = True
+        self.opt_reapply.IsChecked = True
+        self.opt_extra.IsChecked = False
+        self.opt_body.IsChecked = True
+        self.opt_header.IsChecked = True
+        self.build_columns()
+        self._ready = True
+        self.refresh()
+
+    # ---- helpers -----------------------------------------------------------
+    def entry(self):
+        index = self.preview_box.SelectedIndex
+        entries = self.plan[u"templates"]
+        return entries[index] if 0 <= index < len(entries) else None
+
+    def state_text(self, name):
+        key = (name or u"").lower()
+        if key not in self.states:
+            try:
+                self.states[key] = name_state_text(name, self.plan[u"like"])
+            except Exception:
+                self.states[key] = u""
+        return self.states[key]
+
+    def build_columns(self):
+        from System.Windows import FontWeights, TextWrapping, Thickness
+        from System.Windows.Controls import ComboBox, StackPanel, TextBlock
+        self.columns_panel.Children.Clear()
+        self.combos = []
+        self.focus_col = None
+        entry = self.entry()
+        if entry is None:
+            self.columns_note.Text = u"No panel schedule template in this " \
+                u"project."
+            return
+        if not entry[u"columns"]:
+            self.columns_note.Text = u"No circuit table columns found in " \
+                u"this template."
+            return
+        self.columns_note.Text = (
+            u"{}: {} columns. Pick a parameter, type a new name (made like "
+            u"{}), or {}. Click a list to see its column in blue.".format(
+                element_name(entry[u"item"].element),
+                len(entry[u"columns"]), self.plan[u"like"], LEAVE_TEXT))
+        choices = [LEAVE_TEXT] + list(self.plan[u"names"])
+        for col in entry[u"columns"]:
+            block = StackPanel()
+            block.Margin = Thickness(0, 4, 0, 8)
+            head = TextBlock()
+            head.Text = u"Column {}   {}".format(
+                col[u"number"], col[u"heading"] or u"(no heading)")
+            head.FontWeight = FontWeights.SemiBold
+            head.TextWrapping = TextWrapping.Wrap
+            now = TextBlock()
+            now.Text = u"now: {}{}".format(
+                col[u"now"] or u"(empty)",
+                u"   |   header: {}".format(col[u"header"])
+                if col.get(u"header") else u"")
+            now.FontSize = 11
+            now.Foreground = wpf_brush((91, 107, 132))
+            now.TextWrapping = TextWrapping.Wrap
+            combo = ComboBox()
+            combo.IsEditable = True
+            combo.ItemsSource = choices
+            combo.Margin = Thickness(0, 2, 0, 0)
+            chosen = entry[u"map"].get(col[u"col"])
+            if chosen and chosen in choices:
+                combo.SelectedItem = chosen
+            elif chosen:
+                combo.Text = chosen
+            else:
+                combo.SelectedIndex = 0
+            state = TextBlock()
+            state.FontSize = 11
+            state.TextWrapping = TextWrapping.Wrap
+            state.Text = self.state_text(chosen) if chosen else u""
+            combo.SelectionChanged += self.combo_changed
+            combo.LostFocus += self.combo_typed
+            combo.GotFocus += self.combo_focus
+            for child in (head, now, combo, state):
+                block.Children.Add(child)
+            self.columns_panel.Children.Add(block)
+            self.combos.append((combo, col, state))
+
+    def find(self, sender):
+        for combo, col, state in self.combos:
+            if combo is sender:
+                return combo, col, state
+        return None, None, None
+
+    def set_choice(self, col, state, value):
+        entry = self.entry()
+        if entry is None:
+            return
+        value = (value or u"").strip()
+        if not value or value == LEAVE_TEXT:
+            entry[u"map"].pop(col[u"col"], None)
+            state.Text = u""
+        else:
+            entry[u"map"][col[u"col"]] = value
+            state.Text = self.state_text(value)
+        if self._ready:
+            self.refresh()
+
+    def chosen_jobs(self):
+        return [(e[u"item"], dict(e[u"map"])) for check, e, _ in
+                self.template_checks if check.IsChecked]
+
+    def refresh(self):
+        entry = self.entry()
+        if entry is not None:
+            data = entry[u"item"].element.GetTableData()
+            marks = column_marks(data, entry[u"map"], self.focus_col,
+                                 bool(self.opt_body.IsChecked),
+                                 bool(self.opt_header.IsChecked))
+            changing = [k for k, m in marks.items()
+                        if m[0] == MARK_COLUMN or (
+                            m[0] == MARK_FOCUS and m[1])]
+            change = len(changing)
+            in_header = len([k for k in changing if k[0] == u"Header"])
+            self.preview_host.Content = draw_table(data, None, marks)
+            ticked = any(check.IsChecked for check, e, _ in
+                         self.template_checks if e is entry)
+            self.preview_note.Text = (
+                u"{} cell(s) of {} get a new parameter ({} in the header)"
+                u"{}. Point at a coloured cell to see what it shows now "
+                u"and after.".format(
+                    change, element_name(entry[u"item"].element), in_header,
+                    u"" if ticked else
+                    u" - but this template is NOT ticked, so it stays as "
+                    u"it is"))
+        else:
+            self.preview_host.Content = message_block(
+                u"No template to preview.")
+            self.preview_note.Text = u""
+        for check, e, label in self.template_checks:
+            count = len([n for n in e[u"map"].values() if n])
+            label.Text = u"{}   ({} column{})".format(
+                element_name(e[u"item"].element), count,
+                u"" if count == 1 else u"s")
+        jobs = self.chosen_jobs()
+        columns = sum(len([n for n in m.values() if n]) for _, m in jobs)
+        self.apply_button.Content = u"Apply ({} column{} in {} " \
+            u"template{})".format(columns, u"" if columns == 1 else u"s",
+                                  len(jobs), u"" if len(jobs) == 1 else u"s")
+        where = bool(self.opt_body.IsChecked) or \
+            bool(self.opt_header.IsChecked)
+        self.apply_button.IsEnabled = (columns > 0 and where) or \
+            bool(self.opt_extra.IsChecked)
+
+    # ---- events ------------------------------------------------------------
+    def combo_changed(self, sender, args):
+        combo, col, state = self.find(sender)
+        if combo is None or not self._ready:
+            return
+        item = combo.SelectedItem
+        if item is not None:
+            self.set_choice(col, state, item)
+
+    def combo_typed(self, sender, args):
+        combo, col, state = self.find(sender)
+        if combo is None or not self._ready:
+            return
+        current = self.entry()[u"map"].get(col[u"col"]) or LEAVE_TEXT
+        text = (combo.Text or u"").strip()
+        if text != current:
+            self.set_choice(col, state, text)
+
+    def combo_focus(self, sender, args):
+        combo, col, state = self.find(sender)
+        if combo is None or not self._ready or \
+                self.focus_col == col[u"col"]:
+            return
+        self.focus_col = col[u"col"]
+        self.refresh()
+
+    def changed(self, sender, args):
+        if self._ready:
+            self.refresh()
+
+    def preview_changed(self, sender, args):
+        if self._ready:
+            self._ready = False
+            self.build_columns()
+            self._ready = True
+            self.refresh()
+
+    def template_clicked(self, sender, args):
+        for k, (check, _, _) in enumerate(self.template_checks):
+            if check is sender and self.preview_box.SelectedIndex != k:
+                self._ready = False
+                self.preview_box.SelectedIndex = k
+                self.build_columns()
+                self._ready = True
+        self.changed(sender, args)
+
+    def rebuild(self, message):
+        self._ready = False
+        self.build_columns()
+        self._ready = True
+        self.refresh()
+        self.status_text.Text = message
+
+    def auto_click(self, sender, args):
+        entry = self.entry()
+        if entry is not None:
+            entry[u"map"] = dict((col[u"col"], col[u"auto"])
+                                 for col in entry[u"columns"] if col[u"auto"])
+            self.rebuild(u"Columns set back to what was found.")
+
+    def leave_click(self, sender, args):
+        entry = self.entry()
+        if entry is not None:
+            entry[u"map"] = {}
+            self.rebuild(u"All columns of this template left as they are.")
+
+    def same_click(self, sender, args):
+        source = self.entry()
+        if source is None:
+            return
+        heads = dict((col[u"col"], norm(col[u"heading"]))
+                     for col in source[u"columns"])
+        templates = 0
+        for check, entry, _ in self.template_checks:
+            if entry is source or not check.IsChecked:
+                continue
+            other = dict((col[u"col"], norm(col[u"heading"]))
+                         for col in entry[u"columns"])
+            same = [c for c, key in heads.items()
+                    if key and other.get(c) == key]
+            for c in same:
+                if source[u"map"].get(c):
+                    entry[u"map"][c] = source[u"map"][c]
+                else:
+                    entry[u"map"].pop(c, None)
+            templates += 1 if same else 0
+        self.refresh()
+        self.status_text.Text = u"Choices copied to {} ticked template(s) " \
+            u"(columns with the same heading in the same place).".format(
+                templates)
+
+    def apply_click(self, sender, args):
+        jobs = self.chosen_jobs()
+        for _, mapping in jobs:
+            for name in mapping.values():
+                bad = [ch for ch in name or u"" if ch in PARAMS_BAD_CHARS]
+                if bad:
+                    self.status_text.Text = u"'{}': Revit does not allow {} " \
+                        u"in parameter names.".format(name, u" ".join(bad))
+                    return
+        body_on = bool(self.opt_body.IsChecked)
+        header_on = bool(self.opt_header.IsChecked)
+        if not body_on and not header_on:
+            if not self.opt_extra.IsChecked:
+                self.status_text.Text = u"Tick Circuit rows and / or " \
+                    u"Header to say where the parameters go."
+                return
+            jobs = []
+        if not any(m for _, m in jobs) and not self.opt_extra.IsChecked:
+            return
+        self.result = {u"jobs": jobs,
+                       u"extra": bool(self.opt_extra.IsChecked),
+                       u"copy": bool(self.opt_copy.IsChecked),
+                       u"reapply": bool(self.opt_reapply.IsChecked),
+                       u"body": body_on, u"header": header_on}
+        self.Close()
+
+    def close_click(self, sender, args):
+        self.Close()
+
+
+def run_params_only():
+    """Column Parameters button: a window with every template, a preview
+    of it and its circuit table columns; for each column you pick the
+    parameter (found from its cells / heading: NO. CABLES -> NoOfRuns,
+    WIRE SIZE -> PhaseCableSize, <JCB_LS_P1-Name> ...), or type a new
+    name. Apply makes them shared parameters like JAC_EL_LS_CableType on
+    Electrical Circuits + Electrical Equipment and links the columns.
+    Plain lists if the window cannot open."""
+    title = u"Column Parameters"
+    bind()
+    units_reset()
+    items = all_items()
+    try:
+        plan = columns_plan(items)
+        window = ColumnParamsWindow(plan)
+    except Exception:
+        output.print_md(u"Column Parameters window could not open - using "
+                        u"the lists instead.")
+        output.print_code(traceback.format_exc())
+        run_params_lists()
+        return
+    window.ShowDialog()
+    choice = window.result
+    if not choice:
+        return
+    try:
+        changed, cells, ready = apply_columns(choice)
+    except Exception as error:
+        output.print_md(u"### Column Parameters stopped with an error")
+        output.print_code(traceback.format_exc())
+        forms.alert(u"Stopped with an error - nothing was changed:\n\n{}"
+                    .format(error), title=title)
+        return
+    forms.alert(u"{} parameter(s) on Electrical Circuits + Electrical "
+                u"Equipment; {} cell(s) linked in {} template(s). The "
+                u"output window shows each column and what the saved "
+                u"template kept. One undo step (Ctrl+Z).".format(
+                    ready, cells, changed), title=title)
+
+
 def run_params_menu():
     """Step-by-step Column parameters (when the window cannot open)."""
     config = script.get_config()
@@ -4909,6 +6147,11 @@ CABLE_COLUMNS = [(u"PHASE CABLE SIZE", u"JAC_EL_LS_PhaseCableSize"),
 CABLE_KEYS = ((u"circuit", u"feeder"), (u"feeder", u"no"),
               (u"circuit", u"no"), (u"load", u"name"))
 CABLE_SKIP_NAMES = (u"SPARE", u"SPACE", u"")
+# INCOMER rows of the Excel table: the board's own cable (its header).
+CABLE_INCOMER_WORDS = (u"incom",)            # INCOMER, INCOMING, MAIN INCOMER
+CABLE_INCOMER_KEYS = (u"ic", u"mains")       # whole cell only: I/C, MAINS
+CABLE_OUTGOING_WORDS = (u"outgo",)           # OUTGOING title row
+CABLE_FROM_WORDS = (u"from", u"fedby", u"suppliedby", u"source")
 CABLE_TITLE = u"Cable Data from Excel"
 _XL_CELL = re.compile(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', re.S)
 _XL_ATTR = re.compile(r'([\w:]+)="([^"]*)"')
@@ -5077,25 +6320,172 @@ def cable_table(cells):
                 unused.append(headings[c].strip())
         if not columns:
             continue                 # a title line, not the heading row
-        data_rows, empty = [], 0
+        data_rows, empty, incomers = [], 0, []
+        value_cols = set(c for c, _, _ in columns)
+        titles = [v.strip() for (rr, c), v in sorted(cells.items())
+                  if rr < r and (v or u"").strip()]   # title lines above
+        incoming = False             # under an INCOMING title row
+        row_cols = {}
+        for (r2, c2) in cells:
+            row_cols.setdefault(r2, []).append(c2)
         for rr in range(r + 1, max_row + 1):
             feeder = (cells.get((rr, key_col)) or u"").strip()
-            if not feeder:
-                continue
+            texts = [(cells.get((rr, c)) or u"").strip()
+                     for c in sorted(row_cols.get(rr, []))
+                     if c not in value_cols]
+            texts = [t for t in texts if t]
             values = {}
             for c, _, name in columns:
                 value = (cells.get((rr, c)) or u"").replace(
                     u"\r\n", u" ").replace(u"\n", u" ").strip()
                 if value:
                     values[name] = value
-            if values:
-                data_rows.append((rr, feeder, values))
-            else:
-                empty += 1           # sub-title or feeder without data
+            marked = cable_incomer_row(feeder, texts)
+            if not values:
+                if marked:
+                    incoming = True          # INCOMING title row
+                elif any(w in norm(t) for t in texts
+                         for w in CABLE_OUTGOING_WORDS):
+                    incoming = False
+                if texts:
+                    titles.append(u" ".join(texts))
+                if feeder and not marked:
+                    empty += 1       # sub-title or feeder without data
+                continue
+            if marked or incoming:
+                incomers.append({u"row": rr, u"feeder": feeder,
+                                 u"texts": texts, u"titles": list(titles),
+                                 u"values": values,
+                                 u"at": len(data_rows)})
+                incoming = False     # one incomer per INCOMING title
+                titles = []
+                continue
+            if not feeder:
+                continue
+            titles = []
+            data_rows.append((rr, feeder, values))
         return {u"header_row": r, u"key_col": key_col,
                 u"key_text": headings[key_col].strip(), u"columns": columns,
-                u"rows": data_rows, u"unused": unused, u"empty": empty}
+                u"rows": data_rows, u"unused": unused, u"empty": empty,
+                u"incomers": incomers}
     return None
+
+
+def cable_incomer_row(feeder, texts):
+    """True when the row is an INCOMER / INCOMING row: the feeder cell
+    says so, or (feeder cell empty) another text cell does, or another
+    cell is just INCOMER / MAIN INCOMER (not 'Incoming water pump' next to
+    a feeder name)."""
+    key = norm(feeder)
+    if key in CABLE_INCOMER_KEYS or any(w in key
+                                        for w in CABLE_INCOMER_WORDS):
+        return True
+    for text in texts:
+        other = norm(text)
+        if not any(w in other for w in CABLE_INCOMER_WORDS):
+            continue
+        if not key or re.sub(u"^main", u"", other) in (
+                u"incomer", u"incoming", u"incomers", u"incomersupply",
+                u"incomingsupply", u"incomingfeeder", u"incomercable"):
+            return True
+    return False
+
+
+def boards_by_name():
+    """{load key of the Panel Name: [board]} of all Electrical Equipment"""
+    out = {}
+    for board in DB.FilteredElementCollector(doc).OfCategory(
+            DB.BuiltInCategory.OST_ElectricalEquipment) \
+            .WhereElementIsNotElementType():
+        key = load_key(els_panel_name(board))
+        if key:
+            out.setdefault(key, []).append(board)
+    return out
+
+
+def cable_name_hint(text, boards):
+    """Board named in a text: 'INCOMER DB-01' / 'DB-01' -> [board]; texts
+    saying where it is fed FROM are not used."""
+    key = norm(text)
+    if not key or any(w in key for w in CABLE_FROM_WORDS):
+        return []
+    plain = re.sub(r"(?i)\b(main|incomer|incoming|incomers|supply|i/c|"
+                   r"panel|board|to|for|of|name|tag|no)\b[\s:.\-]*", u" ",
+                   text)
+    for candidate in (text, plain):
+        found = boards.get(load_key(candidate))
+        if found:
+            return found
+    return []
+
+
+def cable_incomer_board(table, index, circuits, boards):
+    """The board an INCOMER row belongs to -> (board or None, how).
+    1. the board that most feeders under it (up to the next INCOMER) are
+       circuits of
+    2. a board named in the row, the title lines above it or the sheet name
+    3. INCOMER row with no feeders under it (at the end of its block): the
+       board of the feeders above it
+    """
+    incomers = table[u"incomers"]
+    rows = table[u"rows"]
+    start = incomers[index][u"at"]
+    end = incomers[index + 1][u"at"] if index + 1 < len(incomers) \
+        else len(rows)
+
+    def vote(group, where):
+        votes, by_id = {}, {}
+        for _, feeder, _ in group:
+            for system in circuits.get(load_key(feeder), []):
+                try:
+                    base = system.BaseEquipment
+                except Exception:
+                    base = None
+                if base is None:
+                    continue
+                key = id_value(base.Id)
+                votes[key] = votes.get(key, 0) + 1
+                by_id[key] = base
+        if not votes:
+            return None, None
+        best = max(votes, key=lambda k: votes[k])
+        return by_id[best], u"{} of the {} feeder(s) {} are circuits of " \
+            u"this board".format(votes[best], len(group), where)
+
+    board, how = vote(rows[start:end], u"under it")
+    if board is not None:
+        return board, how
+    incomer = incomers[index]
+    hints = [(incomer[u"feeder"], u"named in the row")] + \
+        [(t, u"named in the row") for t in incomer[u"texts"]] + \
+        [(t, u"named in the title above") for t in
+         reversed(incomer[u"titles"])] + \
+        [(table[u"sheet"], u"sheet name")]
+    for text, how in hints:
+        found = cable_name_hint(text, boards)
+        if len(found) == 1:
+            return found[0], how
+    if start == end:
+        board, how = vote(rows[incomers[index - 1][u"at"] if index else 0:
+                               start], u"above it")
+        if board is not None:
+            return board, how
+    return None, u"no board found - no feeder under it is a Revit " \
+        u"circuit and no board name in the row, the title or the sheet name"
+
+
+def cable_incomer_plan(tables, circuits, boards):
+    """[(table, incomer, board or None, how)] of every INCOMER row"""
+    out = []
+    for table in tables:
+        for index, incomer in enumerate(table.get(u"incomers") or []):
+            board, how = cable_incomer_board(table, index, circuits, boards)
+            out.append((table, incomer, board, how))
+    return out
+
+
+def cable_incomer_label(incomer):
+    return incomer[u"feeder"] or u" ".join(incomer[u"texts"]) or u"INCOMER"
 
 
 def load_key(name):
@@ -5197,9 +6587,37 @@ def fed_equipment(system):
     return out
 
 
-def cable_import(tables, overwrite, add_params, to_equipment=False):
+def cable_write_values(targets, values, guids, overwrite, counts, problems):
+    """values -> the parameters of every (element, label) target"""
+    for element, where in targets:
+        for name, value in values.items():
+            param = circuit_param(element, name, guids.get(name))
+            if param is None:
+                problems.append(u"{}{} missing".format(where, name))
+                continue
+            if param.IsReadOnly:
+                problems.append(u"{}{} read-only".format(where, name))
+                continue
+            try:
+                counts[cable_set(param, value, overwrite)] += 1
+            except Exception as error:
+                problems.append(u"{}{} = '{}': {}".format(
+                    where, name, value, error))
+
+
+def cable_counts_text(counts):
+    return u"{} written{}{}".format(
+        counts[u"set"],
+        u", {} same".format(counts[u"same"]) if counts[u"same"] else u"",
+        u", {} kept (had a value)".format(counts[u"kept"])
+        if counts[u"kept"] else u"")
+
+
+def cable_import(tables, overwrite, add_params, to_equipment=False,
+                 incomers=True):
     """Write every table into the circuits (inside its own transaction) -
-    with to_equipment also into the boards those circuits feed.
+    with to_equipment also into the boards those circuits feed, with
+    incomers the INCOMER rows into the board itself (schedule header).
     add_params: missing parameters made like JAC_EL_LS_CableType and the
     ticked categories (PARAMS_TARGETS) added to existing ones.
     -> (results, notes)"""
@@ -5233,6 +6651,10 @@ def cable_import(tables, overwrite, add_params, to_equipment=False):
                 all_names[key] = systems[0].LoadName
             except Exception:
                 all_names[key] = key
+        plan = cable_incomer_plan(tables, circuits, boards_by_name()) \
+            if incomers else []
+        own_header = set(id_value(b.Id) for _, _, b, _ in plan
+                         if b is not None)
         seen = {}
         for table in tables:
             for row, feeder, _ in table[u"rows"]:
@@ -5262,40 +6684,49 @@ def cable_import(tables, overwrite, add_params, to_equipment=False):
                     targets.append((system, u""))
                     if to_equipment:
                         for board in fed_equipment(system):
+                            if id_value(board.Id) in own_header:
+                                problems.append(
+                                    u"board {}: its INCOMER row is used"
+                                    .format(els_panel_name(board)))
+                                continue
                             if all(id_value(board.Id) != id_value(b.Id)
                                    for b in boards):
                                 boards.append(board)
                                 targets.append((board, u"board {}: ".format(
                                     els_panel_name(board))))
-                for element, where in targets:
-                    for name, value in values.items():
-                        param = circuit_param(element, name, guids.get(name))
-                        if param is None:
-                            problems.append(u"{}{} missing".format(where,
-                                                                   name))
-                            continue
-                        if param.IsReadOnly:
-                            problems.append(u"{}{} read-only".format(where,
-                                                                     name))
-                            continue
-                        try:
-                            counts[cable_set(param, value, overwrite)] += 1
-                        except Exception as error:
-                            problems.append(u"{}{} = '{}': {}".format(
-                                where, name, value, error))
+                cable_write_values(targets, values, guids, overwrite, counts,
+                                   problems)
                 results.append((
                     table[u"sheet"], row, feeder,
                     u", ".join(circuit_label(s) for s in found) + (
                         u" + board " + u", ".join(
                             els_panel_name(b) for b in boards)
                         if boards else u""),
-                    u"{} written{}{}".format(
-                        counts[u"set"],
-                        u", {} same".format(counts[u"same"])
-                        if counts[u"same"] else u"",
-                        u", {} kept (had a value)".format(counts[u"kept"])
-                        if counts[u"kept"] else u""),
+                    cable_counts_text(counts),
                     u"; ".join(sorted(set(problems)))))
+        header_done = {}
+        for table, incomer, board, how in plan:
+            label = u"INCOMER: " + cable_incomer_label(incomer)
+            if board is None:
+                results.append((table[u"sheet"], incomer[u"row"], label,
+                                u"NOT FOUND - " + how, u"-", u""))
+                continue
+            name = els_panel_name(board)
+            problems = []
+            key = id_value(board.Id)
+            if key in header_done:
+                problems.append(u"board also has the INCOMER row {} - the "
+                                u"lower row wins".format(header_done[key]))
+            header_done[key] = u"{} row {}".format(table[u"sheet"],
+                                                   incomer[u"row"])
+            counts = {u"set": 0, u"same": 0, u"kept": 0}
+            cable_write_values([(board, u"board {}: ".format(name))],
+                               incomer[u"values"], guids, overwrite, counts,
+                               problems)
+            results.append((table[u"sheet"], incomer[u"row"], label,
+                            u"board {} (header) - {}".format(name, how),
+                            cable_counts_text(counts),
+                            u"; ".join(sorted(set(problems)))))
         transaction.Commit()
     except Exception:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
@@ -5525,16 +6956,18 @@ def extra_apply(source, path, entries):
     return notes
 
 
-CABLE_VERSION = u"Cable Data v2.3 - 2026-12-16"
+CABLE_VERSION = u"Cable Data v2.4 - 2026-12-17"
 CABLE_DEFAULTS = (("overwrite", "cable_overwrite", True),
                   ("add_params", "cable_add", True),
                   ("make_cells", "cable_cells", False),
                   ("on_circuits", "cable_on_circuits", True),
                   ("on_equipment", "cable_on_equipment", True),
-                  ("to_boards", "cable_to_boards", False))
+                  ("to_boards", "cable_to_boards", False),
+                  ("incomers", "cable_incomers", True))
 CABLE_WRITE = u"Write"
 CABLE_MISSING = u"Not found"
 CABLE_TWICE = u"Listed twice"
+CABLE_INCOMER = u"Incomer -> board"
 CABLE_P_NEW = u"New shared parameter"
 CABLE_P_ADD = u"Categories added"
 CABLE_P_OK = u"Already there"
@@ -5542,14 +6975,18 @@ CABLE_P_SKIP = u"Not in project - skipped"
 CABLE_P_TYPE = u"Type parameter - not changed"
 
 
-def cable_targets(options):
+def cable_targets(options, tables=None):
     """PARAMS_TARGETS for the ticked categories (Equipment is added when
-    values also go to the boards). -> label text, or None (none ticked)"""
+    values also go to the boards, or INCOMER rows of the tables go to
+    their board). -> label text, or None (none ticked)"""
+    has_incomers = any(t.get(u"incomers") for t in tables or [])
     wanted = []
     if options.get("on_circuits"):
         wanted.append(u"OST_ElectricalCircuit")
-    if options.get("on_equipment") or (options.get("to_boards") and
-                                       options.get("add_params")):
+    if options.get("on_equipment") or (
+            (options.get("to_boards") or
+             (options.get("incomers") and has_incomers)) and
+            options.get("add_params")):
         wanted.append(u"OST_ElectricalEquipment")
     if not wanted:
         PARAMS_TARGETS[:] = [n for n, _ in PARAMS_CATEGORIES]
@@ -5586,7 +7023,8 @@ def cable_load(path):
     tables = []
     for sheet, cells in sheets.items():
         table = cable_table(cells)
-        if table and table[u"columns"] and table[u"rows"]:
+        if table and table[u"columns"] and (table[u"rows"] or
+                                            table[u"incomers"]):
             table[u"sheet"] = sheet
             tables.append(table)
     if not tables:
@@ -5647,9 +7085,15 @@ def cable_param_rows(tables, options, cell_names_now):
     return rows
 
 
-def cable_feeder_rows(tables, circuits, to_boards):
-    """Preview of the feeders: [(sheet, row, feeder, circuits, boards,
-    values, action)]"""
+def cable_values_text(values):
+    return u"  |  ".join(u"{} {}".format(n.replace(u"JAC_EL_LS_", u""), v)
+                         for n, v in sorted(values.items()))
+
+
+def cable_feeder_rows(tables, circuits, to_boards, incomers=True,
+                      boards=None):
+    """Preview of the feeders (INCOMER rows after them): [(sheet, row,
+    feeder, circuits, boards, values, action)]"""
     seen = {}
     for table in tables:
         for row, feeder, _ in table[u"rows"]:
@@ -5666,9 +7110,7 @@ def cable_feeder_rows(tables, circuits, to_boards):
                         name = els_panel_name(board)
                         if name not in boards:
                             boards.append(name)
-            shown = u"  |  ".join(u"{} {}".format(
-                n.replace(u"JAC_EL_LS_", u""), v)
-                for n, v in sorted(values.items()))
+            shown = cable_values_text(values)
             if not found:
                 action = CABLE_MISSING
             elif len(seen.get(load_key(feeder), [])) > 1:
@@ -5679,6 +7121,19 @@ def cable_feeder_rows(tables, circuits, to_boards):
                         u", ".join(circuit_label(s) for s in found) or u"-",
                         u", ".join(boards) or (u"-" if to_boards else u""),
                         shown, action))
+    if not incomers:
+        return out
+    if boards is None:
+        boards = boards_by_name()
+    for table, incomer, board, how in cable_incomer_plan(tables, circuits,
+                                                          boards):
+        out.append((table[u"sheet"], incomer[u"row"],
+                    u"INCOMER: " + cable_incomer_label(incomer),
+                    u"board {} (header) - {}".format(
+                        els_panel_name(board), how) if board is not None
+                    else u"- ({})".format(how),
+                    u"", cable_values_text(incomer[u"values"]),
+                    CABLE_INCOMER if board is not None else CABLE_MISSING))
     return out
 
 
@@ -5911,6 +7366,10 @@ CABLE_XAML = u"""
                           Content="Also write to the board (equipment) each circuit feeds"/>
                 <TextBlock Style="{StaticResource Note}" Margin="20,0,0,0"
                            Text="E.g. the SMDB feeder cable also on the SMDB itself."/>
+                <CheckBox x:Name="opt_incomers" Click="option_changed"
+                          Content="INCOMER rows -> the board itself (schedule header)"/>
+                <TextBlock Style="{StaticResource Note}" Margin="20,0,0,0"
+                           Text="A row with INCOMER / INCOMING (or under an INCOMING title) goes to its board's Electrical Equipment, so the header INCOMER row of the panel schedule shows it. The board: the one most feeders under that row are circuits of, else a board named in the row, the title above it or the sheet name. Boards with an INCOMER row are not given the feeder values by the option above."/>
               </StackPanel>
             </StackPanel>
           </Border>
@@ -5922,7 +7381,7 @@ CABLE_XAML = u"""
             <DockPanel>
               <CheckBox x:Name="opt_problems_only" DockPanel.Dock="Right"
                         Margin="0" Click="option_changed"
-                        Content="Only feeders with problems"/>
+                        Content="Only rows with problems"/>
               <StackPanel Orientation="Horizontal">
                 <Border Style="{StaticResource Num}"><TextBlock Text="5" Style="{StaticResource NumText}"/></Border>
                 <TextBlock Text="Preview" Style="{StaticResource HeadText}"/>
@@ -5940,6 +7399,9 @@ CABLE_XAML = u"""
                     <Style.Triggers>
                       <DataTrigger Binding="{Binding Action}" Value="Write">
                         <Setter Property="Background" Value="#E3F4EA"/>
+                      </DataTrigger>
+                      <DataTrigger Binding="{Binding Action}" Value="Incomer -> board">
+                        <Setter Property="Background" Value="#DCE8F6"/>
                       </DataTrigger>
                       <DataTrigger Binding="{Binding Action}" Value="Listed twice">
                         <Setter Property="Background" Value="#FFF1D6"/>
@@ -5997,6 +7459,7 @@ class CableDataWindow(forms.WPFWindow):
         self.path = None
         self.last_path = last_path
         self.circuits = circuits
+        self.boards = boards_by_name()
         self.cell_info = cell_info          # (info, where) of the templates
         self.result = None
         self.sheet_boxes = []
@@ -6152,9 +7615,11 @@ class CableDataWindow(forms.WPFWindow):
             found = sum(1 for _, feeder, _ in table[u"rows"]
                         if load_key(feeder) in self.circuits)
             box = CheckBox()
-            box.Content = u"{}  -  {} feeders, {} found, {} columns".format(
+            box.Content = u"{}  -  {} feeders, {} found, {} columns{}".format(
                 table[u"sheet"], len(table[u"rows"]), found,
-                len(table[u"columns"]))
+                len(table[u"columns"]),
+                u", {} INCOMER row(s)".format(len(table[u"incomers"]))
+                if table[u"incomers"] else u"")
             box.ToolTip = u"\n".join(
                 [u"{}  ->  {}".format(h, n) for _, h, n in table[u"columns"]]
                 + ([u"not used: " + u", ".join(table[u"unused"])]
@@ -6194,7 +7659,7 @@ class CableDataWindow(forms.WPFWindow):
         from System.Data import DataTable
         options = self.options()
         tables = self.chosen_tables()
-        on_text = cable_targets(options)
+        on_text = cable_targets(options, tables)
         cells = []
         if options["make_cells"] and on_text:
             cells, _ = cell_param_plan_from(*self.cell_info)
@@ -6206,10 +7671,12 @@ class CableDataWindow(forms.WPFWindow):
             if info else u"No template has <Name> cells yet - the 24 "
             u"parameters JCB_LS_P1-Name ... JCB_LS_P8-Load are made.")
         rows = cable_feeder_rows(tables, self.circuits,
-                                 options["to_boards"])
+                                 options["to_boards"], options["incomers"],
+                                 self.boards)
         writes = sum(1 for r in rows if r[6] != CABLE_MISSING)
         counts = dict((a, sum(1 for r in rows if r[6] == a))
-                      for a in (CABLE_WRITE, CABLE_TWICE, CABLE_MISSING))
+                      for a in (CABLE_WRITE, CABLE_TWICE, CABLE_MISSING,
+                                CABLE_INCOMER))
         prows = cable_param_rows(tables, options, cells)
         source_label = u"Excel list" if self.extra_source == EXTRA_EXCEL \
             else u"Shared parameter file"
@@ -6229,8 +7696,12 @@ class CableDataWindow(forms.WPFWindow):
             prows.append((entry[u"name"], source_label, what, now))
         made = sum(1 for p in prows if p[2].startswith(CABLE_P_NEW))
         added = sum(1 for p in prows if p[2].startswith(CABLE_P_ADD))
-        parts = [u"{} feeders".format(len(rows)),
+        heads = sum(1 for r in rows if r[2].startswith(u"INCOMER: "))
+        parts = [u"{} feeders".format(len(rows) - heads),
                  u"{} to write".format(counts[CABLE_WRITE])]
+        if counts[CABLE_INCOMER]:
+            parts.append(u"{} INCOMER row(s) to their board".format(
+                counts[CABLE_INCOMER]))
         if counts[CABLE_TWICE]:
             parts.append(u"{} listed twice (lower row wins)".format(
                 counts[CABLE_TWICE]))
@@ -6277,7 +7748,7 @@ class CableDataWindow(forms.WPFWindow):
             table.Columns.Add(column)
         only = bool(self.opt_problems_only.IsChecked)
         for sheet, row, feeder, found, boards, values, action in rows:
-            if only and action == CABLE_WRITE:
+            if only and action in (CABLE_WRITE, CABLE_INCOMER):
                 continue
             item = table.NewRow()
             for column, value in zip(
@@ -6324,12 +7795,15 @@ class CableDataWindow(forms.WPFWindow):
 
 def cable_print_preview(tables, options, circuits, cell_info):
     """The window's preview, as tables in the output window."""
-    cable_targets(options)
-    rows = cable_feeder_rows(tables, circuits, options["to_boards"])
-    output.print_md(u"## Cable Data - preview ({} feeders: {} to write, {} "
+    cable_targets(options, tables)
+    rows = cable_feeder_rows(tables, circuits, options["to_boards"],
+                             options["incomers"])
+    output.print_md(u"## Cable Data - preview ({} rows: {} to write, {} "
+                    u"INCOMER rows to their board, {} "
                     u"listed twice, {} not found)".format(
                         len(rows),
                         sum(1 for r in rows if r[6] == CABLE_WRITE),
+                        sum(1 for r in rows if r[6] == CABLE_INCOMER),
                         sum(1 for r in rows if r[6] == CABLE_TWICE),
                         sum(1 for r in rows if r[6] == CABLE_MISSING)))
     output.print_table(
@@ -6377,7 +7851,9 @@ def cable_fallback(order, options, circuits=None, cell_info=None):
                            u"P8-Load)",
              "on_circuits": u"Parameters on Electrical Circuits",
              "on_equipment": u"Parameters on Electrical Equipment",
-             "to_boards": u"Also write to the board each circuit feeds"}
+             "to_boards": u"Also write to the board each circuit feeds",
+             "incomers": u"INCOMER rows -> the board itself (schedule "
+                         u"header)"}
     result = forms.CommandSwitchWindow.show(
         [u"Write to the circuits"],
         switches=dict((texts[k], options[k]) for k in texts),
@@ -6462,7 +7938,7 @@ def run_cable_import():
     for key, option, _ in CABLE_DEFAULTS:
         setattr(config, option, options[key])
     script.save_config()
-    on_text = cable_targets(options)
+    on_text = cable_targets(options, order)
     if (options["add_params"] or options["make_cells"] or
             extra[u"entries"]) and not on_text:
         forms.alert(u"Tick Electrical Circuits and / or Electrical "
@@ -6502,7 +7978,8 @@ def run_cable_import():
             apply_params(items, cell_targets, s)
         results, notes = cable_import(order, options["overwrite"],
                                       options["add_params"],
-                                      options["to_boards"])
+                                      options["to_boards"],
+                                      options["incomers"])
         group.Assimilate()
     except Exception as error:
         if group.GetStatus() == DB.TransactionStatus.Started:
@@ -6516,8 +7993,12 @@ def run_cable_import():
         md_safe(os.path.basename(path)) if path else u"parameters only",
         VERSION))
     for t in order:
-        output.print_md(u"- Sheet '{}': {} feeders - {}".format(
-            md_safe(t[u"sheet"]), len(t[u"rows"]), md_safe(u", ".join(
+        output.print_md(u"- Sheet '{}': {} feeders{} - {}".format(
+            md_safe(t[u"sheet"]), len(t[u"rows"]),
+            u", {} INCOMER row(s){}".format(
+                len(t[u"incomers"]), u"" if options["incomers"]
+                else u" (not used - option off)")
+            if t.get(u"incomers") else u"", md_safe(u", ".join(
                 u"{} -> {}".format(h, n) for _, h, n in t[u"columns"]))))
     if options["add_params"] or options["make_cells"] or extra[u"entries"]:
         output.print_md(u"- Parameters on: " + md_safe(on_text))
@@ -6547,10 +8028,13 @@ def run_cable_import():
     output.print_table(
         [[md_safe(u"{}".format(x)) for x in r] for r in results],
         columns=[u"Sheet", u"Row", u"CIRCUIT/FEEDER NO.",
-                 u"Revit circuits (panel : no.)" + (
+                 u"Revit circuits (panel : no.) / board" + (
                      u" + boards fed" if options["to_boards"] else u""),
                  u"Values", u"Problems"])
     missing = [r for r in results if r[3].startswith(u"NOT FOUND")]
+    heads = [r for r in results if r[2].startswith(u"INCOMER: ")]
+    heads_missing = [r for r in heads if r in missing]
+    missing = [r for r in missing if r not in heads_missing]
     output.print_md(u"The panel schedules show the values where their "
                     u"columns use these parameters (Column Parameters "
                     u"button). One undo step (Ctrl+Z).")
@@ -6561,9 +8045,16 @@ def run_cable_import():
         except (ValueError, IndexError):
             pass
     forms.alert(u"{} Excel row(s) matched to Revit circuits, {} value(s) "
-                u"written.\n{} feeder(s) not found by Load Name.{}\n\n"
+                u"written.\n{} feeder(s) not found by Load Name.{}{}\n\n"
                 u"Details in the output window.".format(
-                    len(results) - len(missing), written, len(missing),
+                    len(results) - len(heads) - len(missing), written,
+                    len(missing),
+                    u"\n{} INCOMER row(s) written to their board (header)"
+                    u"{}.".format(len(heads) - len(heads_missing),
+                                  u", {} without a board".format(
+                                      len(heads_missing))
+                                  if heads_missing else u"")
+                    if heads else u"",
                     u"\n{} JCB_LS_ parameter(s) on {}.".format(
                         len(cell_names_list), on_text)
                     if cell_names_list else u""),
@@ -8387,8 +9878,10 @@ def shown_text(section, section_type, r, c, view):
     return _PARAM_NAMES[pid]
 
 
-def draw_table(data, view=None):
-    """WPF picture of a panel schedule table (all sections)."""
+def draw_table(data, view=None, marks=None):
+    """WPF picture of a panel schedule table (all sections).
+    marks: {(section name, r, c): (fill rgb, text or None, tooltip)} -
+    cells drawn in that colour (the Column Parameters preview)."""
     from System.Windows import (GridLength, Thickness, TextAlignment,
                                 VerticalAlignment, HorizontalAlignment,
                                 FontWeights, FontStyles, TextWrapping,
@@ -8428,11 +9921,17 @@ def draw_table(data, view=None):
         extra = 0
         if name == "Body" and section.NumberOfRows > PREVIEW_BODY_ROWS:
             last = section.FirstRowNumber + PREVIEW_BODY_ROWS - 1
+            keys = [k for k in (marks or {}) if k[0] == name]
+            seen = set(k[2] for k in keys if k[1] <= last)
+            hidden = [k[1] for k in keys if k[1] > last and k[2] not in seen]
+            if hidden:          # a marked cell further down: show it too
+                last = max(last, min(max(hidden), section.FirstRowNumber +
+                                     59, section.LastRowNumber))
             extra = section.LastRowNumber - last
         title = TextBlock()
         title.Text = labels.get(name, name) + (
-            u"   (first {} rows of {})".format(PREVIEW_BODY_ROWS,
-                                               section.NumberOfRows)
+            u"   (first {} rows of {})".format(
+                last - section.FirstRowNumber + 1, section.NumberOfRows)
             if extra else u"")
         title.FontSize = 10
         title.FontWeight = FontWeights.Bold
@@ -8466,6 +9965,9 @@ def draw_table(data, view=None):
                 except Exception:
                     continue
                 fill, ink = drawn_colors(style)
+                mark = marks.get((name, r, c)) if marks else None
+                if mark is not None:
+                    fill = mark[0]
                 cell = Border()
                 cell.Background = wpf_brush(fill)
                 outer_cell = cell
@@ -8492,7 +9994,10 @@ def draw_table(data, view=None):
                         0 if widths["Bottom"] else 0.5)
                     outer_cell.Child = cell
                 text = TextBlock()
-                text.Text = shown_text(section, section_type, r, c, view)
+                text.Text = mark[1] if mark is not None and mark[1] else \
+                    shown_text(section, section_type, r, c, view)
+                if mark is not None and mark[2]:
+                    outer_cell.ToolTip = mark[2]
                 text.Foreground = wpf_brush(ink)
                 try:
                     text.FontFamily = FontFamily(style.FontName or u"Arial")
