@@ -1,6 +1,6 @@
 APPLY TEMPLATES - panel schedule templates in one shot
 =======================================================
-Version 2026-12-16 v1 (stand-alone pyRevit button, IronPython or CPython)
+Version 2026-12-17 v2 (stand-alone pyRevit button, IronPython or CPython)
 
 INSTALL
   Copy the folder "Apply Templates.pushbutton" into a panel of your pyRevit
@@ -20,6 +20,10 @@ USE
        - else "(leave as is)" - pick one, or leave those boards alone.
      Switchboards are offered only Switchboard templates, other panels
      Branch / Data templates. Your choices are remembered.
+     Each kind has a tick box: untick it to leave those boards as they
+     are (its drop-down is kept for next time). "Tick all" / "Untick all"
+     above the list switch every kind at once - e.g. untick all, then
+     tick only the two or three kinds you want to do.
   3. Tick what to do:
        - Create schedules for boards that have none
        - Switch schedules that use another template
