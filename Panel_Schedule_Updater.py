@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 __title__ = "Panel Schedule Updater"
 __doc__ = (
-    "Fill in the DB Description shown in the panel schedule header from the "
-    "Panel Name: a PDB board gets 'SMALL POWER', an LDB board gets "
-    "'LIGHTING'. Works on the selected boards, or on every board in the "
-    "project when nothing is selected."
+    "Fill in the panel schedule from the Panel Name of each board: "
+    "DB Description (PDB = 'SMALL POWER', LDB = 'LIGHTING'), plus the "
+    "AFDD (Yes/No, picked when you run it) and ELS Rating (30mA) of every "
+    "circuit on the board. Works on the selected boards, or on every board "
+    "in the project when nothing is selected."
 )
 
 # =============================================================================
-# PANEL SCHEDULE UPDATER  -  DB description from the panel name
+# PANEL SCHEDULE UPDATER  -  DB description, AFDD and ELS rating
 # -----------------------------------------------------------------------------
 # What it does
 #   1. Collects electrical equipment (distribution boards): the current
@@ -21,37 +22,64 @@ __doc__ = (
 #      is not a letter, e.g. "PDB-01", "GF-LDB-2", "L01 PDB A", "PDB1".
 #      "SLDB" or "PDBX" are NOT matched. Names holding both codes are skipped
 #      and reported, never guessed.
-#   3. Writes the description into the instance parameter
-#      JAC_EL_LS_DBDescription (the <JAC_EL_LS_DBDescription> field of the
-#      panel schedule header). The panel schedule shows the new text at once.
-#   4. You choose whether boards that already have a description are
-#      overwritten or left alone.
-#   5. A report lists every board: updated, unchanged, skipped and why.
+#   3. BOARD (panel schedule header):
+#         JAC_EL_LS_DBDescription  <- SMALL POWER / LIGHTING
+#   4. EVERY CIRCUIT on that board (panel schedule rows; spares included,
+#      spaces skipped):
+#         JAC_EL_LS_AFDD  (Yes/No) <- picked in a dialog when you run it:
+#                                     PDB Yes + LDB No, Yes on all, No on
+#                                     all, PDB No + LDB Yes, or unchanged
+#         ELS Rating               <- 30mA
+#      ELS Rating is written to suit the parameter: as text "30mA", or as a
+#      number (30 mA for a Current parameter, otherwise 30).
+#   5. If any description / ELS Rating already holds a different value, you
+#      choose to overwrite it or only fill empty ones.
+#   6. A report lists everything: updated, kept, skipped and why.
 #
 # MODIFIES THE MODEL - one transaction; a single Undo (Ctrl+Z) reverts it.
-# Only JAC_EL_LS_DBDescription on electrical equipment is ever written.
+# Only the three parameters above are ever written.
 #
-# To add or change board types, edit DESCRIPTIONS below.
+# To change board codes, texts, parameter names or the ELS value, edit the
+# SETTINGS block below.
 #
 # Revit versions: 2023, 2024, 2025, 2026, 2027 (pyRevit, IronPython engine).
 #   - Element ids are read through element_id_value(): ElementId.IntegerValue
 #     was removed in Revit 2026 (ElementId.Value exists from 2024).
+#   - Units use UnitTypeId / SpecTypeId (available from Revit 2021).
 # =============================================================================
 
 import re
 
 from Autodesk.Revit import DB
+from Autodesk.Revit.DB.Electrical import CircuitType
 from pyrevit import forms, revit, script
 
 TITLE = __title__
 
+# =============================================================================
+# SETTINGS
+# =============================================================================
 # Board-type code found in the Panel Name -> DB description to write.
 DESCRIPTIONS = [
     ("PDB", "SMALL POWER"),
     ("LDB", "LIGHTING"),
 ]
 
-DESCRIPTION_PARAMETER = "JAC_EL_LS_DBDescription"
+DESCRIPTION_PARAMETER = "JAC_EL_LS_DBDescription"   # on the board
+AFDD_PARAMETER = "JAC_EL_LS_AFDD"                    # on each circuit, Yes/No
+ELS_PARAMETER = "ELS Rating"                         # on each circuit
+ELS_VALUE_MA = 30                                    # 30mA
+ELS_TEXT = "30mA"                                    # used if it is text
+
+# AFDD choices shown in the dialog -> {board code: True/False}.
+# A code missing from the dict is left unchanged.
+AFDD_CHOICES = [
+    ("PDB Yes, LDB No", {"PDB": True, "LDB": False}),
+    ("Yes on all circuits", {"PDB": True, "LDB": True}),
+    ("No on all circuits", {"PDB": False, "LDB": False}),
+    ("PDB No, LDB Yes", {"PDB": False, "LDB": True}),
+    ("Leave AFDD unchanged", {}),
+]
 
 doc = revit.doc
 uidoc = revit.uidoc
@@ -118,68 +146,238 @@ def collect_boards():
               .OfCategory(DB.BuiltInCategory.OST_ElectricalEquipment)
               .WhereElementIsNotElementType()
               .ToElements())
-    return [board for board in boards if isinstance(board, DB.FamilyInstance)], \
-        "all"
+    return [board for board in boards
+            if isinstance(board, DB.FamilyInstance)], "all"
+
+
+def board_circuits(board):
+    """Circuits fed FROM this board (its panel schedule rows), in circuit
+    order. Spaces are skipped; spares are kept."""
+    mep = board.MEPModel
+    if mep is None:
+        return []
+    try:
+        systems = list(mep.GetAssignedElectricalSystems())
+    except AttributeError:
+        systems = list(mep.ElectricalSystems or [])
+    circuits = []
+    for system in systems:
+        base = system.BaseEquipment
+        if base is None or base.Id != board.Id:
+            continue
+        try:
+            if system.CircuitType == CircuitType.Space:
+                continue
+        except AttributeError:
+            pass
+        circuits.append(system)
+
+    def order(system):
+        try:
+            return (0, int(system.StartSlot))
+        except Exception:
+            return (1, 0)
+    return sorted(circuits, key=order)
+
+
+def circuit_label(circuit):
+    try:
+        number = circuit.CircuitNumber
+    except Exception:
+        number = ""
+    return "Circuit {}".format(number or element_id_value(circuit.Id))
+
+
+def find_parameter(element, name):
+    """-> (parameter, None) or (None, reason)."""
+    parameter = element.LookupParameter(name)
+    if parameter is None:
+        element_type = doc.GetElement(element.GetTypeId())
+        if (element_type is not None
+                and element_type.LookupParameter(name) is not None):
+            return None, ("{} is a TYPE parameter - make it an instance "
+                          "parameter".format(name))
+        return None, "no {} parameter".format(name)
+    if parameter.IsReadOnly:
+        return None, "{} is read-only".format(name)
+    return parameter, None
+
+
+def is_yes_no(parameter):
+    try:
+        return parameter.Definition.GetDataType() == DB.SpecTypeId.Boolean.YesNo
+    except AttributeError:
+        return parameter.Definition.ParameterType == DB.ParameterType.YesNo
+
+
+def is_current(parameter):
+    try:
+        return parameter.Definition.GetDataType() == DB.SpecTypeId.Current
+    except AttributeError:
+        return False
+
+
+def current_display(parameter):
+    """Value as the user sees it, '' when empty."""
+    if not parameter.HasValue:
+        return ""
+    if parameter.StorageType == DB.StorageType.String:
+        return (parameter.AsString() or "").strip()
+    if parameter.StorageType == DB.StorageType.Integer and is_yes_no(parameter):
+        return "Yes" if parameter.AsInteger() == 1 else "No"
+    return (parameter.AsValueString() or "").strip()
+
+
+# Each change: dict(element, board, item, label, parameter, old, new,
+#                   new_display, ask) - 'ask' = an existing different value
+# that the user may choose to keep.
+def plan_text(parameter, text):
+    if parameter.StorageType != DB.StorageType.String:
+        return None, "not a text parameter"
+    return text, None
+
+
+def plan_els(parameter):
+    storage = parameter.StorageType
+    if storage == DB.StorageType.String:
+        return ELS_TEXT, ELS_TEXT, None
+    if storage == DB.StorageType.Double:
+        if is_current(parameter):
+            value = DB.UnitUtils.ConvertToInternalUnits(
+                float(ELS_VALUE_MA), DB.UnitTypeId.Milliamperes)
+        else:
+            value = float(ELS_VALUE_MA)
+        return value, ELS_TEXT, None
+    if storage == DB.StorageType.Integer and not is_yes_no(parameter):
+        return int(ELS_VALUE_MA), ELS_TEXT, None
+    return None, None, "{} cannot hold {}".format(ELS_PARAMETER, ELS_TEXT)
+
+
+def plan_afdd(parameter, value):
+    if parameter.StorageType == DB.StorageType.Integer:
+        return (1 if value else 0), None
+    if parameter.StorageType == DB.StorageType.String:
+        return ("Yes" if value else "No"), None
+    return None, "{} is not a Yes/No parameter".format(AFDD_PARAMETER)
+
+
+def same_value(parameter, new_value, new_display):
+    storage = parameter.StorageType
+    if not parameter.HasValue:
+        return False
+    if storage == DB.StorageType.String:
+        return (parameter.AsString() or "").strip() == new_value
+    if storage == DB.StorageType.Integer:
+        return parameter.AsInteger() == new_value
+    if storage == DB.StorageType.Double:
+        return abs(parameter.AsDouble() - new_value) < 1e-9
+    return False
 
 
 # =============================================================================
-# Plan
+# Pick AFDD option
 # =============================================================================
 boards, scope = collect_boards()
 if not boards:
     forms.alert("No electrical equipment (distribution boards) found.",
                 title=TITLE, exitscript=True)
 
-plan = []           # (board, name, parameter, old, new)
-skipped = []        # (board, name, reason)
+afdd_label = forms.CommandSwitchWindow.show(
+    [label for label, _ in AFDD_CHOICES],
+    message="AFDD ({}) for the circuits of PDB / LDB boards:".format(
+        AFDD_PARAMETER),
+)
+if not afdd_label:
+    script.exit()
+afdd_map = dict(AFDD_CHOICES)[afdd_label]
+
+# =============================================================================
+# Plan
+# =============================================================================
+changes = []
+skipped = []        # (element, board name, item, reason)
+correct = 0
+circuit_count = 0
+
+
+def add_change(element, board, item, label, parameter, new_value,
+               new_display, can_keep):
+    global correct
+    if same_value(parameter, new_value, new_display):
+        correct += 1
+        return
+    old = current_display(parameter)
+    changes.append(dict(
+        element=element, board=board, item=item, label=label,
+        parameter=parameter, old=old, new=new_value,
+        new_display=new_display, ask=bool(can_keep and old),
+    ))
+
+
 for board in boards:
     name = panel_name(board)
     if not name:
-        skipped.append((board, name, "no panel name"))
+        skipped.append((board, name, "Board", "no panel name"))
         continue
-    new_text, info = description_for(name)
-    if new_text is None:
-        skipped.append((board, name, info))
+    description, code = description_for(name)
+    if description is None:
+        skipped.append((board, name, "Board", code))
         continue
-    parameter = board.LookupParameter(DESCRIPTION_PARAMETER)
-    if parameter is None:
-        type_parameter = doc.GetElement(board.GetTypeId()).LookupParameter(
-            DESCRIPTION_PARAMETER)
-        reason = ("{} is a TYPE parameter - make it an instance parameter"
-                  .format(DESCRIPTION_PARAMETER)
-                  if type_parameter is not None
-                  else "board has no {} parameter".format(
-                      DESCRIPTION_PARAMETER))
-        skipped.append((board, name, reason))
-        continue
-    if parameter.IsReadOnly:
-        skipped.append((board, name, "{} is read-only".format(
-            DESCRIPTION_PARAMETER)))
-        continue
-    if parameter.StorageType != DB.StorageType.String:
-        skipped.append((board, name, "{} is not a text parameter".format(
-            DESCRIPTION_PARAMETER)))
-        continue
-    old_text = (parameter.AsString() or "").strip()
-    plan.append((board, name, parameter, old_text, new_text))
 
-to_change = [item for item in plan if item[3] != item[4]]
-if not to_change:
+    # --- board: DB description -------------------------------------------
+    parameter, reason = find_parameter(board, DESCRIPTION_PARAMETER)
+    if parameter is not None:
+        value, reason = plan_text(parameter, description)
+    if reason:
+        skipped.append((board, name, "Board", reason))
+    else:
+        add_change(board, name, "Board", "DB Description", parameter,
+                   value, value, True)
+
+    # --- circuits: AFDD + ELS rating --------------------------------------
+    circuits = board_circuits(board)
+    if not circuits:
+        skipped.append((board, name, "Circuits", "no circuits on this board"))
+    for circuit in circuits:
+        circuit_count += 1
+        item = circuit_label(circuit)
+
+        if code in afdd_map:
+            parameter, reason = find_parameter(circuit, AFDD_PARAMETER)
+            if parameter is not None:
+                value, reason = plan_afdd(parameter, afdd_map[code])
+            if reason:
+                skipped.append((circuit, name, item, reason))
+            else:
+                add_change(circuit, name, item, "AFDD", parameter, value,
+                           "Yes" if afdd_map[code] else "No", False)
+
+        parameter, reason = find_parameter(circuit, ELS_PARAMETER)
+        if parameter is not None:
+            value, display, reason = plan_els(parameter)
+        if reason:
+            skipped.append((circuit, name, item, reason))
+        else:
+            add_change(circuit, name, item, "ELS Rating", parameter, value,
+                       display, True)
+
+if not changes:
     forms.alert(
-        "Nothing to update: {} board(s) checked, every PDB / LDB board "
-        "already has the right description.\n{} board(s) skipped (see "
-        "report).".format(len(boards), len(skipped)),
+        "Nothing to update: every value on the PDB / LDB boards is already "
+        "right.\n{} item(s) skipped (see report).".format(len(skipped)),
         title=TITLE)
     if not skipped:
         script.exit()
 
 overwrite = True
-filled = [item for item in to_change if item[3]]
+filled = [change for change in changes if change["ask"]]
 if filled:
+    example = filled[0]
     choice = forms.alert(
-        "{} board(s) already have a different DB description, e.g.\n"
-        "  {}: '{}' -> '{}'\n\nOverwrite them?".format(
-            len(filled), filled[0][1], filled[0][3], filled[0][4]),
+        "{} value(s) already hold something different, e.g.\n"
+        "  {} / {} {}: '{}' -> '{}'\n\nOverwrite them?".format(
+            len(filled), example["board"], example["item"], example["label"],
+            example["old"], example["new_display"]),
         title=TITLE,
         options=["Overwrite all", "Only fill empty ones", "Cancel"])
     if not choice or choice == "Cancel":
@@ -191,16 +389,16 @@ if filled:
 # =============================================================================
 updated = []
 kept = []
-if to_change:
+if changes:
     transaction = DB.Transaction(doc, "Panel Schedule Updater")
     transaction.Start()
     try:
-        for board, name, parameter, old_text, new_text in to_change:
-            if old_text and not overwrite:
-                kept.append((board, name, old_text, new_text))
+        for change in changes:
+            if change["ask"] and not overwrite:
+                kept.append(change)
                 continue
-            parameter.Set(new_text)
-            updated.append((board, name, old_text, new_text))
+            change["parameter"].Set(change["new"])
+            updated.append(change)
         transaction.Commit()
     except Exception as error:
         if transaction.GetStatus() == DB.TransactionStatus.Started:
@@ -212,28 +410,30 @@ if to_change:
 # Report
 # =============================================================================
 output.print_md("## {}".format(TITLE))
-output.print_md("Scope: **{}** - {} board(s) checked.".format(
-    "selected boards" if scope == "selected" else "whole project",
-    len(boards)))
+output.print_md(
+    "Scope: **{}** - {} board(s), {} circuit(s) checked. AFDD: **{}**. "
+    "ELS Rating: **{}**.".format(
+        "selected boards" if scope == "selected" else "whole project",
+        len(boards), circuit_count, afdd_label, ELS_TEXT))
 
 if updated:
     output.print_table(
-        [[output.linkify(board.Id), name, old or "-", new]
-         for board, name, old, new in updated],
-        columns=["Board", "Panel Name", "Old description", "New description"],
+        [[output.linkify(c["element"].Id), c["board"], c["item"], c["label"],
+          c["old"] or "-", c["new_display"]] for c in updated],
+        columns=["Element", "Panel Name", "Item", "Parameter", "Old", "New"],
         title="Updated ({})".format(len(updated)))
 if kept:
     output.print_table(
-        [[output.linkify(board.Id), name, old, new]
-         for board, name, old, new in kept],
-        columns=["Board", "Panel Name", "Kept description", "Would be"],
+        [[output.linkify(c["element"].Id), c["board"], c["item"], c["label"],
+          c["old"], c["new_display"]] for c in kept],
+        columns=["Element", "Panel Name", "Item", "Parameter", "Kept",
+                 "Would be"],
         title="Kept - already filled ({})".format(len(kept)))
-unchanged = len(plan) - len(to_change)
-if unchanged:
-    output.print_md("Already correct: {} board(s).".format(unchanged))
+if correct:
+    output.print_md("Already correct: {} value(s).".format(correct))
 if skipped:
     output.print_table(
-        [[output.linkify(board.Id), name or "-", reason]
-         for board, name, reason in skipped],
-        columns=["Board", "Panel Name", "Skipped because"],
+        [[output.linkify(element.Id), name or "-", item, reason]
+         for element, name, item, reason in skipped],
+        columns=["Element", "Panel Name", "Item", "Skipped because"],
         title="Skipped ({})".format(len(skipped)))
