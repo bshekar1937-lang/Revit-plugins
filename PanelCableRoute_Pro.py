@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17c"
+SCRIPT_VERSION = "v2026.12.17d"
 
 
 # =============================================================================
@@ -355,6 +355,7 @@ DEFAULT_SETTINGS = {
     "riser_words": DEFAULT_RISER_WORDS,
     "conduit_words": DEFAULT_CONDUIT_WORDS,
     "conduit_levels": DEFAULT_CONDUIT_LEVELS,
+    "debug": "0",               # save the network for checking (support)
 }
 
 
@@ -542,6 +543,27 @@ class RouteNetwork(object):
         self.service_risers = 0     # riser tray stacks named by Service Type
         self.conduit_count = 0
         self.conduit_links = 0
+
+    # ----- debug recording: the calls that built this network ---------------
+    calls = None
+    _depth = 0
+
+    def start_recording(self, tolerance_mm):
+        self.calls = [["init", [tolerance_mm], {}, None]]
+
+    def set_attr(self, name, value):
+        setattr(self, name, value)
+        if self.calls is not None:
+            self.calls.append(["set", [name, _plain(value)], {}, None])
+
+    def unfeed_conduit(self, node):
+        self.conduit_fed.discard(node)
+        if self.calls is not None:
+            self.calls.append(["unfeed_conduit", [node], {}, None])
+
+    def note(self, kind, data):
+        if self.calls is not None:
+            self.calls.append(["note", [kind, _plain(data)], {}, None])
 
     # ----- nodes and edges ---------------------------------------------------
     def _bucket(self, point, space, offset=(0, 0, 0)):
@@ -1473,6 +1495,75 @@ class RouteNetwork(object):
         return edges
 
 
+def _plain(value):
+    """JSON-safe copy: tuples as lists, floats rounded, other objects
+    (Revit elements, tests) as markers."""
+    if value is None or isinstance(value, (bool, int, type(2 ** 64))):
+        return value
+    if isinstance(value, float):
+        return round(value, 5)
+    if isinstance(value, (str, type(u""))):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    if isinstance(value, dict):
+        return dict((u"{}".format(key), _plain(item))
+                    for key, item in value.items())
+    if callable(value):
+        return u"<prefer_busbar>"
+    return None
+
+
+def _recorded(name, method):
+    def wrapper(self, *args, **kwargs):
+        if self.calls is None or self._depth:
+            return method(self, *args, **kwargs)
+        self._depth += 1
+        try:
+            result = method(self, *args, **kwargs)
+        finally:
+            self._depth -= 1
+        kwargs = dict(kwargs)
+        kwargs.pop("element", None)
+        self.calls.append([name, _plain(list(args)), _plain(kwargs),
+                           _plain(result)])
+        return result
+    wrapper.__name__ = name
+    return wrapper
+
+
+for _name in ("add_segment", "add_conduit", "link_conduits_to_trays",
+              "add_fitting", "join_detail_lines", "attach_equipment",
+              "add_shaft", "link_busbar_to_trays",
+              "weight_cable_after_busbar", "finalize", "bridge_gaps"):
+    setattr(RouteNetwork, _name,
+            _recorded(_name, getattr(RouteNetwork, _name).__func__
+                      if hasattr(getattr(RouteNetwork, _name), "__func__")
+                      else getattr(RouteNetwork, _name)))
+
+DEBUG_DUMPS = []
+DEBUG_FILE = os.path.join(tempfile.gettempdir(),
+                          "PanelCableRoute_Pro_debug.json")
+
+
+def save_debug(network, busbar):
+    """Write every network recorded in this run to DEBUG_FILE."""
+    if network.calls is None:
+        return
+    DEBUG_DUMPS.append({"busbar": bool(busbar), "calls": network.calls})
+    try:
+        import json
+        stream = open(DEBUG_FILE, "w")
+        try:
+            json.dump({"version": SCRIPT_VERSION, "networks": DEBUG_DUMPS},
+                      stream, separators=(",", ":"))
+        finally:
+            stream.close()
+        log_step(u"debug data saved: {}".format(DEBUG_FILE))
+    except Exception as error:
+        log_step(u"debug data not saved: {}".format(error))
+
+
 def measure(network, reach, source_node, destination_node, add_drops=False):
     """Tray, detail line and drop lengths of the shortest route."""
     if destination_node not in reach["distances"] and reach.get("one_way"):
@@ -2065,8 +2156,13 @@ class LevelBands(object):
 
     def __init__(self, detail_heights):
         levels = []
+        self.names = {}
         for level in FilteredElementCollector(doc).OfClass(Level):
             key = element_id_value(level.Id)
+            try:
+                self.names[key] = level.Name
+            except Exception:
+                pass
             # A detail line lies on its view's level plane, so its height is
             # the most reliable figure for the level in model coordinates.
             if key in detail_heights:
@@ -2591,7 +2687,7 @@ def add_trays_and_fittings(network, keep, busbar=False, riser_test=None):
     """Cable trays and their fittings for which keep(element) is True
     (busbar: they are busbar runs, marked so on the network).
     riser_test: Service Type test for the riser trays."""
-    network.edge_tag = {"busbar": True} if busbar else None
+    network.set_attr("edge_tag", {"busbar": True} if busbar else None)
     for tray in collect_trays():
         if not keep(tray):
             continue
@@ -2637,7 +2733,7 @@ def add_trays_and_fittings(network, keep, busbar=False, riser_test=None):
         except Exception:
             corner = None
         network.add_fitting(element_id_value(fitting.Id), points, corner)
-    network.edge_tag = None
+    network.set_attr("edge_tag", None)
 
 
 def conduit_level(level_name, values):
@@ -2708,7 +2804,7 @@ def add_busbar_risers(network, values, bands):
     level_bands = list(bands.band.values())
     stacks = vertical_tray_stacks(network, busbar=True)
     network.busbar_riser_count = len(stacks)
-    network.edge_tag = {"busbar": True}
+    network.set_attr("edge_tag", {"busbar": True})
     for key, stack in stacks.items():
         half = max(stack["half"], feet(150.0))
         box = ((stack["x"] - half, stack["y"] - half),
@@ -2717,7 +2813,7 @@ def add_busbar_risers(network, values, bands):
                           values["shaft_reach"],
                           (stack["low"] - feet(1500.0),
                            stack["high"] + feet(1500.0)), modelled=True)
-    network.edge_tag = None
+    network.set_attr("edge_tag", None)
 
 
 def build_busbar_network(values, bands, group=None, info=None):
@@ -2726,9 +2822,11 @@ def build_busbar_network(values, bands, group=None, info=None):
     the busbar, the riser included. group: only that busbar (by name)."""
     use_busbar, matcher = busbar_settings(values)
     network = RouteNetwork(values["tolerance"])
+    if values.get("debug"):
+        network.start_recording(values["tolerance"])
     network.tray_elements = {}
-    network.is_busbar = True
-    network.busbar_name = group
+    network.set_attr("is_busbar", True)
+    network.set_attr("busbar_name", group)
     add_trays_and_fittings(network, busbar_keep(matcher, info, group),
                            busbar=True)
     add_busbar_risers(network, values, bands)
@@ -2745,6 +2843,8 @@ def build_network(values, detail_lines, bands, with_busbar=False,
     run on the busbar as far as it goes and on the cable trays from
     there."""
     network = RouteNetwork(values["tolerance"])
+    if values.get("debug"):
+        network.start_recording(values["tolerance"])
     network.tray_elements = {}
     use_busbar, matcher = busbar_settings(values)
     riser_test = busbar_matcher(values.get("riser_words",
@@ -2786,8 +2886,8 @@ def build_network(values, detail_lines, bands, with_busbar=False,
     network.riser_tray_count = len(stacks)
     # riser trays named by Service Type (RISER TO B1): the levels are
     # changed on them; other risers / shafts only where nothing else goes
-    network.service_risers = sum(1 for stack in stacks.values()
-                                 if stack.get("service"))
+    network.set_attr("service_risers", sum(1 for stack in stacks.values()
+                                           if stack.get("service")))
     other_penalty = (feet(OTHER_RISER_PENALTY_MM)
                      if network.service_risers else None)
     network.named_shafts_used = 0
@@ -2823,8 +2923,8 @@ def build_network(values, detail_lines, bands, with_busbar=False,
                                busbar=True)
         add_busbar_risers(network, values, bands)
         network.link_busbar_to_trays(BUSBAR_TO_TRAY_MM)
-        network.prefer_busbar = True
-        network.busbar_name = busbar_group
+        network.set_attr("prefer_busbar", True)
+        network.set_attr("busbar_name", busbar_group)
     return network
 
 
@@ -3401,7 +3501,10 @@ def measure_connections(network, values, bands, connections, busbar=False,
             values["detail_reach"], prefer)
         if node in network.conduit_fed and not conduit_level(
                 get_level_name(element), values):
-            network.conduit_fed.discard(node)   # basement: along the trays
+            network.unfeed_conduit(node)    # basement: along the trays
+        network.note("equipment", {"key": key, "name": get_name(element),
+                                   "level": get_level_name(element),
+                                   "node": node, "how": how})
         if how is None:
             unreachable.append((element, "no cable tray in the model"))
             continue
@@ -3411,17 +3514,17 @@ def measure_connections(network, values, bands, connections, busbar=False,
     # A gap in a busbar (a piece or fitting left out) is joined end on only,
     # never sideways across to another busbar running alongside it.
     if busbar:
-        network.edge_tag = {"busbar": True}     # a gap in the busbar
+        network.set_attr("edge_tag", {"busbar": True})     # a gap in the busbar
         network.bridge_gaps(max(values["bridge_gap"], BUSBAR_BRIDGE_MM),
                             facing=True)
-        network.edge_tag = None
+        network.set_attr("edge_tag", None)
     else:
         if getattr(network, "prefer_busbar", False):
             # the busbar's own gaps first, as on the busbar alone
-            network.edge_tag = {"busbar": True}
+            network.set_attr("edge_tag", {"busbar": True})
             network.bridge_gaps(max(values["bridge_gap"], BUSBAR_BRIDGE_MM),
                                 busbar_only=True, facing=True)
-            network.edge_tag = None
+            network.set_attr("edge_tag", None)
         network.bridge_gaps(values["bridge_gap"])
     if getattr(network, "prefer_busbar", False):
         network.weight_cable_after_busbar(CABLE_AFTER_BUSBAR_WEIGHT)
@@ -3520,12 +3623,23 @@ def measure_connections(network, values, bands, connections, busbar=False,
                 route["legs"] = legs_text(measurement.get("legs", []), bands)
                 route["leg_list"] = measurement.get("legs", [])
                 route["level_marks"] = level_marks(bands, measurement)
+                network.note("route", {
+                    "source": route["source_name"],
+                    "destination": route["destination_name"],
+                    "source_node": source_node,
+                    "destination_node": destination_node, "mode": mode,
+                    "total_m": round(metres(route["total"]), 2),
+                    "legs": route["legs"], "note": route["note"]})
                 routes.append(route)
             reach = None
     finally:
         close_progress(progress)
     routes.sort(key=lambda item: (item["source_name"].lower(),
                                   item["destination_name"].lower()))
+    if network.calls is not None:
+        network.note("bands", {"bands": bands.band,
+                               "names": getattr(bands, "names", None)})
+        save_debug(network, busbar)
     return {"routes": routes, "unreachable": unreachable, "bands": bands,
             "cancelled": cancelled}
 
@@ -4402,6 +4516,9 @@ SETUP_XAML = """
                        Style="{StaticResource Label}" Margin="0,6,0,5"/>
             <TextBox x:Name="tbConduitLevels"
                      ToolTip="The LV conduits are used only for equipment on these levels (e.g. GF, GROUND). On the other levels (basements) the cable goes from the riser along the trays. Empty: every level."/>
+            <CheckBox x:Name="cbDebug" Margin="0,12,0,0"
+                      Content="Save debug data (tray layout and routes, to send for checking wrong lengths)"
+                      ToolTip="Writes PanelCableRoute_Pro_debug.json in your TEMP folder: tray and conduit centre lines, levels, equipment points and the routes found. Names of boards and equipment are included. Leave off normally."/>
             <CheckBox x:Name="cbDrops" Margin="0,12,0,0"
                       Content="Also add the vertical drop from tray to each panel / equipment"
                       ToolTip="Off: vertical length is added only for the level difference when the destination is on another level. On: the drop from tray height down to the panel / equipment connector is added at both ends too."/>
@@ -4464,6 +4581,7 @@ class SetupWindow(forms.WPFWindow):
         self.cbDrops.IsChecked = settings["add_drops"] == "1"
         self.cbBranchOnly.IsChecked = settings["branch_only"] == "1"
         self.cbTreeView.IsChecked = settings["tree_view"] == "1"
+        self.cbDebug.IsChecked = settings["debug"] == "1"
         self.cbBusbar.IsChecked = settings["busbar"] == "1"
         self.tbBusbarWords.Text = settings["busbar_words"]
         self.tbBusbarBoards.Text = settings["busbar_boards"]
@@ -4598,6 +4716,7 @@ class SetupWindow(forms.WPFWindow):
             "add_drops": self.cbDrops.IsChecked == True,
             "branch_only": self.cbBranchOnly.IsChecked == True,
             "tree_view": self.cbTreeView.IsChecked == True,
+            "debug": self.cbDebug.IsChecked == True,
             "busbar": self.cbBusbar.IsChecked == True,
             "busbar_words": (self.tbBusbarWords.Text or u"").strip()
             or DEFAULT_BUSBAR_WORDS,
@@ -4668,8 +4787,8 @@ def values_to_settings(values):
     settings = {}
     for key in ("dest_feeds", "dest_equipment", "dest_isolators",
                 "dest_other", "draw_lines", "add_drops", "branch_only",
-                "tree_view", "busbar"):
-        settings[key] = "1" if values[key] else "0"
+                "tree_view", "busbar", "debug"):
+        settings[key] = "1" if values.get(key) else "0"
     settings["busbar_words"] = values["busbar_words"]
     settings["busbar_boards"] = values.get("busbar_boards", u"")
     settings["riser_words"] = values.get("riser_words", u"")
@@ -7798,6 +7917,14 @@ def run_logged():
         log_step(u"start")
     try:
         main()
+        if DEBUG_DUMPS:
+            forms.alert(u"Debug data saved:\n{}\n\nSend this file for "
+                        u"checking (it can be zipped).".format(DEBUG_FILE),
+                        title=TITLE)
+            try:
+                os.startfile(os.path.dirname(DEBUG_FILE))
+            except Exception:
+                pass
     except Exception as error:
         log_step(u"stopped with an error: {}".format(error))
         raise
