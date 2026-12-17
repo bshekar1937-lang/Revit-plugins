@@ -3564,7 +3564,7 @@ def run_auto():
 # 4. APPLY TEMPLATES IN ONE SHOT
 # =============================================================================
 APPLY_TITLE = "Apply Templates"
-APPLY_VERSION = u"2026-12-17 v9"
+APPLY_VERSION = u"2026-12-17 v10"
 NO_CHANGE = u"(no change)"
 REAPPLY_SAME = u"(re-apply the same template)"
 
@@ -3774,6 +3774,21 @@ APPLY_XAML = u"""
                  VerticalAlignment="Center" FontWeight="SemiBold"
                  Foreground="#1F3864" TextTrimming="CharacterEllipsis"/>
     </DockPanel>
+    <StackPanel DockPanel.Dock="Top" Orientation="Horizontal"
+                Margin="0,0,0,6">
+      <TextBlock Text="Template applied:" Style="{StaticResource Label}"/>
+      <ComboBox x:Name="status_pick" Width="230" VerticalAlignment="Center"
+                SelectionChanged="filter_changed"/>
+      <TextBlock Text="Template type:" Style="{StaticResource Label}"
+                 Margin="14,0,6,0"/>
+      <ComboBox x:Name="type_pick" Width="150" VerticalAlignment="Center"
+                SelectionChanged="filter_changed"/>
+      <TextBlock Text="Template now:" Style="{StaticResource Label}"
+                 Margin="14,0,6,0"/>
+      <ComboBox x:Name="template_pick" Width="360"
+                VerticalAlignment="Center"
+                SelectionChanged="filter_changed"/>
+    </StackPanel>
     <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
       <TextBlock Text="Set 'Template after' to:" Style="{StaticResource Label}"/>
       <Button DockPanel.Dock="Right" Content="for all listed boards"
@@ -3850,6 +3865,7 @@ class ApplyTemplatesWindow(forms.WPFWindow):
                            key=lambda r: (r.kind, r.item.name.lower()))
         for row in self.rows:
             plan_board(row, self.by_name, self.by_id)
+        self.fill_filters()
         self.shown = []
         self.table = None
         self.result = None
@@ -3858,6 +3874,61 @@ class ApplyTemplatesWindow(forms.WPFWindow):
             "apply_keep_text", True))
         self._ready = True
         self.fill_table()
+
+    # ---- filters -----------------------------------------------------------
+    STATUS = (u"All boards", u"With a template applied",
+              u"Without a template (no schedule)")
+
+    def own_template(self, row):
+        """TemplateItem the board is on now, or None."""
+        if row.item.schedule is None:
+            return None
+        return self.by_id.get(row.item.template_id)
+
+    def fill_filters(self):
+        """Drop-downs with the number of boards of each choice."""
+        with_t = sum(1 for r in self.rows if self.own_template(r))
+        self.status_pick.ItemsSource = [
+            u"{}  ({})".format(self.STATUS[0], len(self.rows)),
+            u"{}  ({})".format(self.STATUS[1], with_t),
+            u"{}  ({})".format(self.STATUS[2], len(self.rows) - with_t)]
+        self.status_pick.SelectedIndex = 0
+        type_count, name_count = {}, {}
+        for row in self.rows:
+            template = self.own_template(row)
+            if template is None:
+                continue
+            type_count[template.type_key] = \
+                type_count.get(template.type_key, 0) + 1
+            name_count[template.name] = name_count.get(template.name, 0) + 1
+        self.type_keys = [None] + sorted(type_count)
+        self.type_pick.ItemsSource = [u"All types"] + [
+            u"{}  ({})".format(TYPE_LABELS.get(k, k), type_count[k])
+            for k in self.type_keys[1:]]
+        self.type_pick.SelectedIndex = 0
+        self.template_names = [None] + sorted(name_count,
+                                              key=lambda n: n.lower())
+        self.template_pick.ItemsSource = [u"All templates"] + [
+            u"{}  ({})".format(n, name_count[n])
+            for n in self.template_names[1:]]
+        self.template_pick.SelectedIndex = 0
+
+    def passes_filters(self, row):
+        template = self.own_template(row)
+        status = self.status_pick.SelectedIndex
+        if status == 1 and template is None:
+            return False
+        if status == 2 and template is not None:
+            return False
+        index = self.type_pick.SelectedIndex
+        if index > 0 and (template is None or
+                          template.type_key != self.type_keys[index]):
+            return False
+        index = self.template_pick.SelectedIndex
+        if index > 0 and (template is None or
+                          template.name != self.template_names[index]):
+            return False
+        return True
 
     # ---- list --------------------------------------------------------------
     def update_summary(self):
@@ -3872,6 +3943,8 @@ class ApplyTemplatesWindow(forms.WPFWindow):
                              (A_NOTHING, u"{} without schedule")):
             if counts.get(action):
                 parts.append(text.format(counts[action]))
+        if self.table is not None and len(self.shown) != len(self.rows):
+            parts.insert(1, u"{} listed".format(len(self.shown)))
         self.summary_text.Text = u"  |  ".join(parts)
         changes = sum(counts.get(a, 0) for a in CHANGES)
         self.apply_button.Content = u"Apply ({} change{})".format(
@@ -3892,6 +3965,8 @@ class ApplyTemplatesWindow(forms.WPFWindow):
                     text not in row.kind.upper():
                 continue
             if only_changes and row.action not in CHANGES:
+                continue
+            if not self.passes_filters(row):
                 continue
             data = table.NewRow()
             data[u"Board"] = row.item.name

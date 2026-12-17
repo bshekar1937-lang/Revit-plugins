@@ -1,6 +1,6 @@
 APPLY TEMPLATES - panel schedule templates in one shot
 =======================================================
-Version 2026-12-17 v9 (stand-alone pyRevit button, IronPython or CPython)
+Version 2026-12-17 v10 (stand-alone pyRevit button, IronPython or CPython)
 
 INSTALL
   Copy the folder "Apply Templates.pushbutton" into a panel of your pyRevit
@@ -13,6 +13,12 @@ USE
        Board | Kind | Template now | Template after | Action
      e.g. all SMDBs together, each with the template it is on now
      (SMDB MANUAL, SMDB AUTOMATIC ...).
+     Filters above the list (each with the number of boards):
+       - Template applied: all boards / with a template applied /
+         without a template (no schedule yet)
+       - Template type: Branch Panel / Switchboard / Data Panel
+       - Template now: only the boards on one template, e.g.
+         JAC_SMDB/MCC/BB-V1(SMDB MANUAL)
   3. Pick "Template after" in each row:
        - (no change)                    - the board is left as it is
        - (re-apply the same template)   - picks up changes made to the
