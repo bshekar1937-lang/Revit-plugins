@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17j"
+SCRIPT_VERSION = "v2026.12.17k"
 
 
 # =============================================================================
@@ -305,6 +305,10 @@ LEVEL_MISMATCH_MM = 300.0
 # Same level: no riser that goes more than this beyond the level's heights
 # (a short step in the level's own trays is kept).
 SAME_LEVEL_SLACK_MM = 1500.0
+# The imaginary vertical line: to the trays this many nearest the equipment
+# on each other level, searched this far (then anywhere).
+STRAIGHT_OPTIONS = 8
+STRAIGHT_FAR_MM = 60000.0
 
 
 def ceiling_tray(tray_point, point):
@@ -1445,38 +1449,51 @@ class RouteNetwork(object):
 
     def attach_straight(self, node, point, band, other_bands, limit_mm):
         """An imaginary vertical line from the equipment straight up / down
-        to the nearest tray on each of the other levels (in plan, within
-        limit_mm): used only between levels set as close together."""
-        limit = feet(limit_mm)
+        to the trays of each of the other levels, at the points nearest it
+        in plan (several trays, so one joined to the rest is among them:
+        the nearest may be a loose piece). Searched within STRAIGHT_FAR_MM
+        (or limit_mm if more), then anywhere."""
         made = 0
-        for other_band in other_bands:
-            if band is not None and tuple(other_band) == tuple(band):
-                continue
-            options = []
-            for tray_index in self.segments_near(point, limit, "tray"):
+        found = {}          # radius -> [(plan, tray, t, tray height)]
+
+        def candidates(radius_mm):
+            if radius_mm in found:
+                return found[radius_mm]
+            if radius_mm is None:
+                indices = [index for index, segment in enumerate(self.segments)
+                           if segment["kind"] == "tray"]
+            else:
+                indices = self.segments_near(point, feet(radius_mm), "tray")
+            result = []
+            for tray_index in indices:
                 tray = self.segments[tray_index]
                 if (self.is_vertical(tray) or tray.get("conduit")
                         or tray.get("busbar")):
                     continue
                 t = self.plan_parameter(tray, point, point[2])
                 tray_point = lerp(tray["a"], tray["b"], t)
-                if not in_band(tray_point[2], other_band):
-                    continue
                 if band is not None and in_band(tray_point[2], band):
                     continue
                 if ceiling_tray(tray_point, point):
-                    continue        # its own ceiling: the normal branch
+                    continue            # its own ceiling: the normal branch
                 plan = branch_length(tray, tray_point, point)[0]
-                if plan > limit:
+                if radius_mm is not None and plan > feet(radius_mm):
                     continue
-                options.append((plan, tray_index, t))
-            if not options:
+                result.append((plan, tray_index, t, tray_point[2]))
+            found[radius_mm] = result
+            return result
+
+        for other_band in other_bands:
+            if band is not None and tuple(other_band) == tuple(band):
                 continue
-            options.sort()
-            reach = options[0][0] + feet(BRANCH_SLACK_MM)
-            for plan, tray_index, t in options[:3]:
-                if plan > reach:
+            options = []
+            for radius_mm in (max(limit_mm, STRAIGHT_FAR_MM), None):
+                options = [(plan, tray_index, t) for plan, tray_index, t, z
+                           in candidates(radius_mm) if in_band(z, other_band)]
+                if options:
                     break
+            options.sort()
+            for plan, tray_index, t in options[:STRAIGHT_OPTIONS]:
                 tray_node = self.station(tray_index, t)
                 tray_point = self.points[tray_node]
                 plan, corner = branch_length(self.segments[tray_index],
@@ -1603,8 +1620,8 @@ class RouteNetwork(object):
         from the equipment (the imaginary vertical line), no riser trays or
         shafts; those vertical lines are used in this mode only."""
         if edge.get("attach") == "straight":
-            return mode != "straight"
-        if mode == "straight" and edge["kind"] == "riser" \
+            return mode not in ("straight", "straight_any")
+        if mode in ("straight", "straight_any") and edge["kind"] == "riser" \
                 and not edge.get("busbar") and not edge.get("conduit"):
             return True         # an LV conduit going up is still used
         if not self.conduit_count:
@@ -3909,7 +3926,14 @@ def measure_connections(network, values, bands, connections, busbar=False,
                 if mode == "level" and straight_up \
                         and source_key not in on_busbar:
                     mode = "straight"
-                for attempt in (mode, "level"):
+                # Another level: the imaginary line (into the LV conduit
+                # where there is one, else straight to the equipment) -
+                # never the risers. The first that is not an estimate, else
+                # the shortest.
+                attempts = (("straight", "straight_any") if mode == "straight"
+                            else (mode,))
+                found = []
+                for attempt in attempts:
                     if attempt not in reaches:
                         reaches[attempt] = network.shortest_from(
                             source_node, mode=attempt,
@@ -3919,11 +3943,19 @@ def measure_connections(network, values, bands, connections, busbar=False,
                     measurement = measure(network, reach, source_node,
                                           destination_node,
                                           values.get("add_drops", False))
-                    if attempt != "straight" or (
-                            measurement is not None
-                            and not measurement["estimated"]):
+                    if measurement is None:
+                        continue
+                    found.append((measurement["estimated"],
+                                  measurement["total"], len(found), attempt,
+                                  reach, measurement))
+                    if not measurement["estimated"]:
                         break
-                mode = attempt
+                if found:
+                    _, _, _, mode, reach, measurement = min(found)
+                else:
+                    mode = attempts[-1]
+                    reach = reaches[mode]
+                    measurement = None
                 if busbar:
                     # a board on a floor the busbar does not reach is fed
                     # along the cable trays there, not straight up / down
@@ -4868,7 +4900,7 @@ SETUP_XAML = """
                      ToolTip="The LV conduits are used only for equipment on these levels (e.g. GF, GROUND). On the other levels (basements) the cable goes from the riser along the trays. Empty: every level."/>
             <CheckBox x:Name="cbStraight" Margin="0,8,0,0"
                       Content="Level changes - straight up / down at the source or destination (imaginary line), not the risers"
-                      ToolTip="On: a cable to another level follows the trays and goes straight up / down once (an imaginary vertical line) - at the source to the trays of the other level, or under / over the destination - whichever is shorter. Ground-floor equipment with an LV conduit is entered through the conduit. The riser trays are used only where there is no such way. Off: always along the riser trays."/>
+                      ToolTip="On: a cable to another level follows the trays and goes straight up / down once (an imaginary vertical line) - at the source to the trays of the other level, or under / over the destination - whichever is shorter. Ground-floor equipment with an LV conduit is entered through the conduit (straight to it if the conduit is not joined to a tray). The riser trays are never used. Same-level cables follow the trays and never go to another level. Off: level changes along the riser trays."/>
             <CheckBox x:Name="cbDebug" Margin="0,12,0,0"
                       Content="Save debug data (tray layout and routes, to send for checking wrong lengths)"
                       ToolTip="Writes PanelCableRoute_Pro_debug.json in your TEMP folder: tray and conduit centre lines, levels, equipment points and the routes found. Names of boards and equipment are included. Leave off normally."/>
