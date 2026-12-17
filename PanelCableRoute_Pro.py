@@ -96,6 +96,8 @@ view = doc.ActiveView
 output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
+# shown in the window titles, so a screenshot tells which version ran
+SCRIPT_VERSION = "v2026.12.17c"
 
 
 # =============================================================================
@@ -263,9 +265,10 @@ CONDUIT_TO_TRAY_MM = 1500.0     # a conduit end this close to a tray joins it
 CONDUIT_REACH_MM = 1500.0       # a conduit end this close (plan) feeds equipment
 CONDUIT_HEIGHT_MM = 5000.0      # ... and this close in height
 # Source and destination close in plan (within the branch limit): if the
-# route along the trays is a long way round (over twice the direct length
-# and this much longer), the cable goes straight up / down and across.
-DIRECT_EXTRA_MM = 10000.0
+# route along the trays is a long way round (over 1.5 times the direct
+# length and this much longer), the cable goes straight up / down and across.
+DIRECT_EXTRA_MM = 5000.0
+DIRECT_FACTOR = 1.5
 
 # A level's band runs from a little below it up to the next level: trays and
 # detail lines in that band serve equipment on that level.
@@ -1672,15 +1675,15 @@ def direct_measurement(source_point, destination_point):
 def take_direct(measurement, source_point, destination_point, limit_mm):
     """The direct measurement instead, when source and destination are close
     in plan (within the branch limit) and the route found is a long way
-    round: more than twice the direct length and over DIRECT_EXTRA_MM
-    longer. Else None."""
+    round: more than DIRECT_FACTOR times the direct length and over
+    DIRECT_EXTRA_MM longer. Else None."""
     if source_point is None or destination_point is None:
         return None
     if plan_distance(source_point, destination_point) > feet(limit_mm):
         return None
     direct = direct_measurement(source_point, destination_point)
     if measurement is not None and (
-            measurement["total"] <= 2.0 * direct["total"]
+            measurement["total"] <= DIRECT_FACTOR * direct["total"]
             or measurement["total"] - direct["total"]
             <= feet(DIRECT_EXTRA_MM)):
         return None
@@ -4440,6 +4443,10 @@ class SetupWindow(forms.WPFWindow):
 
     def __init__(self, settings, panels, styles, summary):
         forms.WPFWindow.__init__(self, SETUP_XAML, literal_string=True)
+        try:
+            self.Title = u"{}   [{}]".format(self.Title, SCRIPT_VERSION)
+        except Exception:
+            pass
         self.panels = panels
         self.panel_ids = None
         self.tree_level_ids = None      # None: every level
@@ -4862,6 +4869,10 @@ class ResultWindow(forms.WPFWindow):
 
     def __init__(self, result, values, network, can_draw):
         forms.WPFWindow.__init__(self, RESULT_XAML, literal_string=True)
+        try:
+            self.Title = u"{}   [{}]".format(self.Title, SCRIPT_VERSION)
+        except Exception:
+            pass
         self.result = result
         self.values = values
         self.network = network
@@ -5487,6 +5498,10 @@ class Route3DWindow(forms.WPFWindow):
 
     def __init__(self, routes, segments, allow_save=True):
         forms.WPFWindow.__init__(self, ROUTE3D_XAML, literal_string=True)
+        try:
+            self.Title = u"{}   [{}]".format(self.Title, SCRIPT_VERSION)
+        except Exception:
+            pass
         from System.Windows.Media.Media3D import PerspectiveCamera
         from System.Windows.Threading import DispatcherTimer
         from System import TimeSpan
@@ -7777,8 +7792,8 @@ def run_logged():
         if step_name in globals():
             globals()[step_name] = logged(step_name, globals()[step_name])
     try:
-        log_step(u"start: {} - Revit {}".format(
-            doc.Title, doc.Application.VersionNumber))
+        log_step(u"start {}: {} - Revit {}".format(
+            SCRIPT_VERSION, doc.Title, doc.Application.VersionNumber))
     except Exception:
         log_step(u"start")
     try:
