@@ -256,6 +256,9 @@ OTHER_RISER_PENALTY_MM = 50000.0
 # words (e.g. "LV CONDUIT"). The cable leaves the tray into the conduit and
 # runs in it to the equipment.
 DEFAULT_CONDUIT_WORDS = u"LV"
+# ... only for equipment on these levels (level name has one of the words):
+# in the basements the cable goes along the trays from the riser.
+DEFAULT_CONDUIT_LEVELS = u"GF, GROUND"
 CONDUIT_TO_TRAY_MM = 1500.0     # a conduit end this close to a tray joins it
 CONDUIT_REACH_MM = 1500.0       # a conduit end this close (plan) feeds equipment
 CONDUIT_HEIGHT_MM = 5000.0      # ... and this close in height
@@ -348,6 +351,7 @@ DEFAULT_SETTINGS = {
     "busbar_boards": DEFAULT_BUSBAR_BOARDS,
     "riser_words": DEFAULT_RISER_WORDS,
     "conduit_words": DEFAULT_CONDUIT_WORDS,
+    "conduit_levels": DEFAULT_CONDUIT_LEVELS,
 }
 
 
@@ -1365,6 +1369,10 @@ class RouteNetwork(object):
         if not self.conduit_count:
             return False
         if mode == "level":
+            if edge.get("attach") == "conduit":
+                # only equipment on a conduit level is fed by a conduit
+                return (edge["to"] not in self.conduit_fed
+                        and edge["from"] not in self.conduit_fed)
             return (edge["kind"] == "drop" and edge["to"] in self.conduit_fed
                     and edge.get("attach") not in ("conduit", "detail"))
         return bool(edge.get("conduit")) or edge.get("attach") == "conduit"
@@ -2596,7 +2604,8 @@ def add_trays_and_fittings(network, keep, busbar=False, riser_test=None):
                                     element=tray)
         if riser_test is not None and not busbar:
             try:
-                if riser_test(service_type(tray)):
+                if riser_test(service_type(tray)) or riser_test(
+                        get_comments(tray)):
                     network.segments[index]["riser_service"] = True
             except Exception:
                 pass
@@ -2626,6 +2635,14 @@ def add_trays_and_fittings(network, keep, busbar=False, riser_test=None):
             corner = None
         network.add_fitting(element_id_value(fitting.Id), points, corner)
     network.edge_tag = None
+
+
+def conduit_level(level_name, values):
+    """True if equipment on this level is fed through the LV conduits."""
+    words = values.get("conduit_levels", DEFAULT_CONDUIT_LEVELS)
+    if not (words or u"").strip():
+        return True             # no level names given: every level
+    return busbar_matcher(words)(level_name or u"")
 
 
 def add_conduits(network, words):
@@ -3379,6 +3396,9 @@ def measure_connections(network, values, bands, connections, busbar=False,
         node, how = network.attach_equipment(
             point, plan_box(element), band, space, limit,
             values["detail_reach"], prefer)
+        if node in network.conduit_fed and not conduit_level(
+                get_level_name(element), values):
+            network.conduit_fed.discard(node)   # basement: along the trays
         if how is None:
             unreachable.append((element, "no cable tray in the model"))
             continue
@@ -4367,7 +4387,7 @@ SETUP_XAML = """
             <TextBox x:Name="tbBusbarBoards" Margin="20,0,0,0"
                      IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"
                      ToolTip="A board standing for the busbar in the Revit circuits, e.g. BB-A1-02: every circuit from it runs along the busbar (its own busbar, by ELE_SequenceNumber) to the tap-off, and along the cable trays on a floor the busbar does not reach."/>
-            <TextBlock Text="Level changes - riser tray Service Type contains (comma separated)"
+            <TextBlock Text="Level changes - riser tray Service Type or Comments contain (comma separated)"
                        Style="{StaticResource Label}" Margin="0,12,0,5"/>
             <TextBox x:Name="tbRiserWords"
                      ToolTip="Only for a cable going to another level. Vertical cable trays whose Service Type has one of these words (e.g. RISER TO B1) are the risers: the cable goes up / down on them. Other vertical trays and shafts are used only where these do not go. Same-level cables follow the trays as before."/>
@@ -4375,6 +4395,10 @@ SETUP_XAML = """
                        Style="{StaticResource Label}" Margin="0,6,0,5"/>
             <TextBox x:Name="tbConduitWords"
                      ToolTip="Only for a cable going to another level. Conduits whose Comments have one of these words run from the tray to the final equipment: the cable leaves the tray into the conduit and follows it to the equipment. Same-level cables branch off the tray as before. Words of 4 letters or less match whole words only."/>
+            <TextBlock Text="Level changes - LV conduits only for equipment on levels named (comma separated)"
+                       Style="{StaticResource Label}" Margin="0,6,0,5"/>
+            <TextBox x:Name="tbConduitLevels"
+                     ToolTip="The LV conduits are used only for equipment on these levels (e.g. GF, GROUND). On the other levels (basements) the cable goes from the riser along the trays. Empty: every level."/>
             <CheckBox x:Name="cbDrops" Margin="0,12,0,0"
                       Content="Also add the vertical drop from tray to each panel / equipment"
                       ToolTip="Off: vertical length is added only for the level difference when the destination is on another level. On: the drop from tray height down to the panel / equipment connector is added at both ends too."/>
@@ -4438,6 +4462,7 @@ class SetupWindow(forms.WPFWindow):
         self.tbBusbarBoards.Text = settings["busbar_boards"]
         self.tbRiserWords.Text = settings["riser_words"]
         self.tbConduitWords.Text = settings["conduit_words"]
+        self.tbConduitLevels.Text = settings["conduit_levels"]
         self.tbTolerance.Text = settings["tolerance"]
         self.tbBridge.Text = settings["bridge_gap"]
         self.tbBranchMax.Text = settings["branch_max"]
@@ -4572,6 +4597,7 @@ class SetupWindow(forms.WPFWindow):
             "busbar_boards": (self.tbBusbarBoards.Text or u"").strip(),
             "riser_words": (self.tbRiserWords.Text or u"").strip(),
             "conduit_words": (self.tbConduitWords.Text or u"").strip(),
+            "conduit_levels": (self.tbConduitLevels.Text or u"").strip(),
             "panel_ids": self.panel_ids,
             "tree_levels": self.tree_level_ids,
             "tree_boards": self.tree_board_ids,
@@ -4641,6 +4667,7 @@ def values_to_settings(values):
     settings["busbar_boards"] = values.get("busbar_boards", u"")
     settings["riser_words"] = values.get("riser_words", u"")
     settings["conduit_words"] = values.get("conduit_words", u"")
+    settings["conduit_levels"] = values.get("conduit_levels", u"")
     for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
                 "detail_reach"):
         settings[key] = "{:g}".format(values[key])
