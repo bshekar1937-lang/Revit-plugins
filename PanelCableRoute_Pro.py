@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17f"
+SCRIPT_VERSION = "v2026.12.17g"
 
 
 # =============================================================================
@@ -290,6 +290,25 @@ BRANCH_SLACK_MM = 3000.0
 # nearest the equipment instead of cutting across rooms to another tray.
 # Only the choice is weighted - the lengths reported are the real ones.
 BRANCH_WEIGHT = 3.0
+# ... but the first metres of a branch count at their real length, so the
+# cable leaves the tray at the point nearest the equipment instead of riding
+# past it to the end of the tray and coming back.
+BRANCH_FREE_MM = 5000.0
+
+
+def ceiling_tray(tray_point, point):
+    """A tray up to TOP_ENTRY_MM above the equipment is in its own ceiling,
+    even where it is just past the next level's height."""
+    rise = tray_point[2] - point[2]
+    return 0.0 < rise <= feet(TOP_ENTRY_MM)
+
+
+def branch_cost(plan):
+    """What a branch of this plan length costs when the route is chosen."""
+    free = feet(BRANCH_FREE_MM)
+    if plan <= free:
+        return plan
+    return free + (plan - free) * BRANCH_WEIGHT
 
 # Rooms / spaces whose name contains one of these are treated as shafts.
 SHAFT_WORDS = ("shaft", "riser")
@@ -970,7 +989,8 @@ class RouteNetwork(object):
                     continue
                 t = self.plan_parameter(tray, point, point[2])
                 tray_point = lerp(tray["a"], tray["b"], t)
-                if band is not None and not in_band(tray_point[2], band):
+                if band is not None and not in_band(tray_point[2], band) \
+                        and not ceiling_tray(tray_point, point):
                     continue
                 plan = branch_length(tray, tray_point, point)[0]
                 options.append((plan + abs(tray_point[2] - point[2]), plan,
@@ -1115,13 +1135,18 @@ class RouteNetwork(object):
         plan, corner = branch_length(self.segments[tray_index], tray_point,
                                      point)
         vertical = abs(tray_point[2] - point[2])
-        cross_level = band is not None and not in_band(tray_point[2], band)
+        cross_level = (band is not None
+                       and not in_band(tray_point[2], band)
+                       and not ceiling_tray(tray_point, point))
         self.add_edge(node, tray_node, plan + vertical, "drop", -1,
                       [point, (point[0], point[1], tray_point[2]), corner,
                        tray_point],
                       attach=attach, plan=plan, vertical=vertical,
                       cross_level=cross_level,
-                      weight=plan * BRANCH_WEIGHT
+                      weight=(plan * BRANCH_WEIGHT
+                              if getattr(self, "is_busbar", False)
+                              or self.segments[tray_index].get("busbar")
+                              else branch_cost(plan))
                       + vertical * (BRANCH_WEIGHT if cross_level else 1.0)
                       + (BACKUP_WEIGHT if attach == "backup" else 0.0))
 
