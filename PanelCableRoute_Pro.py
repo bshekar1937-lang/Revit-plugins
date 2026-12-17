@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17l"
+SCRIPT_VERSION = "v2026.12.17m"
 
 
 # =============================================================================
@@ -303,8 +303,8 @@ TIER_LAYER_MM = 500.0       # trays this much apart in height: two layers
 # Equipment whose Revit level disagrees with where it really is (more than
 # this outside its level's heights) is taken as on the level it is at.
 LEVEL_MISMATCH_MM = 300.0
-# Same level: no riser that goes more than this beyond the level's heights
-# (a short step in the level's own trays is kept).
+# Same level: nothing (riser, tray, drop) more than this beyond the level's
+# heights - the route keeps to the level's own trays.
 SAME_LEVEL_SLACK_MM = 1500.0
 # The imaginary vertical line: to the trays this many nearest the equipment
 # on each other level, searched this far (then anywhere).
@@ -1662,17 +1662,24 @@ class RouteNetwork(object):
         return bool(edge.get("conduit")) or edge.get("attach") == "conduit"
 
     def leaves_level(self, edge, band):
-        """True for a riser (vertical tray or shaft) that goes beyond this
-        level's heights: a cable between two pieces of equipment on the
-        same level never goes up to another level and back. A short
-        vertical step in the trays of the level itself is kept."""
-        if band is None or edge["kind"] != "riser" or edge.get("busbar") \
-                or edge.get("conduit"):
+        """True for a piece of the network beyond this level's heights (a
+        riser, a tray of another level, a drop to such a tray): a cable
+        between two pieces of equipment on the same level stays on that
+        level's trays. A short step in the level's own trays, and its
+        ceiling trays, are kept. Busbar and LV conduit are left alone."""
+        if band is None or edge.get("busbar") or edge.get("conduit") \
+                or edge["kind"] in ("detail", "link", "tap"):
             return False
-        slack = feet(SAME_LEVEL_SLACK_MM)
-        heights = [point[2] for point in edge["points"]]
-        return min(heights) < band[0] - slack or \
-            max(heights) > band[1] + slack
+        low = band[0]           # below the floor: the level below's trays
+        high = band[1] + feet(SAME_LEVEL_SLACK_MM)  # its ceiling trays
+        if edge["kind"] == "drop":
+            # only the tray end counts (the equipment is on the level)
+            ends = [node for node in (edge["from"], edge["to"])
+                    if node not in self.equipment_nodes]
+            heights = [self.points[node][2] for node in ends]
+        else:
+            heights = [point[2] for point in edge["points"]]
+        return any(height < low or height > high for height in heights)
 
     def shortest_from(self, source, one_way=True, mode="plain", band=None):
         """Dijkstra on real lengths. Other equipment is never passed through.
