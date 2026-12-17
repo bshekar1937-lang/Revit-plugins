@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17n"
+SCRIPT_VERSION = "v2026.12.17o"
 
 
 # =============================================================================
@@ -295,6 +295,7 @@ BRANCH_FREE_MM = 5000.0
 TIER_GAP_MM = 1500.0
 TIER_PLAN_MM = 100.0        # plan slack beyond the two trays' half widths
 TIER_LAYER_MM = 500.0       # trays this much apart in height: two layers
+BRANCH_OPTIONS = 30         # at most this many branches from one equipment
 # Equipment whose Revit level disagrees with where it really is (more than
 # this outside its level's heights) is taken as on the level it is at.
 LEVEL_MISMATCH_MM = 300.0
@@ -304,6 +305,7 @@ SAME_LEVEL_SLACK_MM = 1500.0
 # The imaginary vertical line: to the trays this many nearest the equipment
 # on each other level, searched this far (then anywhere).
 STRAIGHT_OPTIONS = 8
+STRAIGHT_MAX = 60           # at most this many (all within the branch limit)
 STRAIGHT_FAR_MM = 60000.0
 
 
@@ -925,12 +927,14 @@ class RouteNetwork(object):
         # branch: they always reach the equipment's height, so they would
         # otherwise win every time and pull every route to the riser.
         options = None
+        only = None             # the test the trays passed (busbar first)
         if prefer is not None:
             preferred = self._tray_options(point, band,
                                            self.branch_from_vertical, prefer)
             if preferred and min(option[1] for option in preferred) \
                     <= feet(branch_max_mm):
                 options = preferred
+                only = prefer
         if options is None:
             options = self._tray_options(point, band,
                                          self.branch_from_vertical)
@@ -972,7 +976,7 @@ class RouteNetwork(object):
             options = [option for option in options if option[1] <= reach]
             if attach == "tray":
                 every = self._tray_options(point, band,
-                                           self.branch_from_vertical,
+                                           self.branch_from_vertical, only,
                                            radii=(branch_max_mm,))
                 # Trays in layers at different heights: a branch from the
                 # nearest tray of each layer too (within the limit), so the
@@ -988,8 +992,18 @@ class RouteNetwork(object):
                            for height in heights):
                         options.append(option)
                         heights.append(option[4][2])
+                # Where trays are crowded the nearest few can all be loose
+                # pieces: every tray within BRANCH_FREE_MM is offered too
+                # (the route search takes the one the cable comes along).
+                have = set(option[2] for option in options)
+                for option in sorted(every, key=lambda item: item[1]):
+                    if option[1] > feet(BRANCH_FREE_MM):
+                        break
+                    if option[2] not in have:
+                        options.append(option)
+                        have.add(option[2])
         options.sort(key=lambda item: item[0])
-        for _, plan, tray_index, t, tray_point in options[:6 + 4]:
+        for _, plan, tray_index, t, tray_point in options[:BRANCH_OPTIONS]:
             self._drop_to_tray(node, point, tray_index, t, tray_point, plan,
                                attach, band)
         return node, (joined or attach)
@@ -1460,9 +1474,9 @@ class RouteNetwork(object):
     def attach_straight(self, node, point, band, other_bands, limit_mm):
         """An imaginary vertical line from the equipment straight up / down
         to the trays of each of the other levels, at the points nearest it
-        in plan (several trays, so one joined to the rest is among them:
-        the nearest may be a loose piece). Searched within STRAIGHT_FAR_MM
-        (or limit_mm if more), then anywhere."""
+        in plan: every tray within limit_mm (the nearest may be loose
+        pieces), or the STRAIGHT_OPTIONS nearest within STRAIGHT_FAR_MM,
+        then anywhere."""
         made = 0
         found = {}          # radius -> [(plan, tray, t, tray height)]
 
@@ -1503,7 +1517,14 @@ class RouteNetwork(object):
                 if options:
                     break
             options.sort()
-            for plan, tray_index, t in options[:STRAIGHT_OPTIONS]:
+            # every tray within the branch limit (the route search picks the
+            # one the cable comes along - where trays are crowded the
+            # nearest few can all be loose pieces), at least the few nearest
+            within = [option for option in options
+                      if option[0] <= feet(limit_mm)]
+            options = (within if len(within) > STRAIGHT_OPTIONS
+                       else options[:STRAIGHT_OPTIONS])[:STRAIGHT_MAX]
+            for plan, tray_index, t in options:
                 tray_node = self.station(tray_index, t)
                 tray_point = self.points[tray_node]
                 plan, corner = branch_length(self.segments[tray_index],
