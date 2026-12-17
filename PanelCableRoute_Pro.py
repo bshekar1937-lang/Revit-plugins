@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17m"
+SCRIPT_VERSION = "v2026.12.17n"
 
 
 # =============================================================================
@@ -249,11 +249,6 @@ SHAFT_WEIGHT = 1.0
 SHAFT_PENALTY = 3.28        # feet (1 m)
 # A shaft / riser tray piece shorter than this is not a change of level.
 RISE_MIN_MM = 500.0
-# Riser trays: cable trays whose Service Type has one of these words (e.g.
-# "RISER TO B1"). Where there are any, the levels are changed on them; other
-# vertical trays and named shafts are used only where they are the only way.
-DEFAULT_RISER_WORDS = u"RISER"
-OTHER_RISER_PENALTY_MM = 50000.0
 # Conduits to the final equipment: conduits whose Comments have one of these
 # words (e.g. "LV CONDUIT"). The cable leaves the tray into the conduit and
 # runs in it to the equipment.
@@ -391,10 +386,8 @@ DEFAULT_SETTINGS = {
     "busbar": "1",              # MDB / busbar -> board feeders on the busbar
     "busbar_words": DEFAULT_BUSBAR_WORDS,
     "busbar_boards": DEFAULT_BUSBAR_BOARDS,
-    "riser_words": DEFAULT_RISER_WORDS,
     "conduit_words": DEFAULT_CONDUIT_WORDS,
     "conduit_levels": DEFAULT_CONDUIT_LEVELS,
-    "straight_up": "1",         # level change: straight up from the source
     "debug": "0",               # save the network for checking (support)
 }
 
@@ -580,7 +573,6 @@ class RouteNetwork(object):
         self.edge_tag = None        # extra keys for the edges being added
         self.conduit_ends = []      # (node, point) of the LV conduits
         self.conduit_fed = set()    # equipment nodes at a conduit end
-        self.service_risers = 0     # riser tray stacks named by Service Type
         self.conduit_count = 0
         self.conduit_links = 0
 
@@ -1311,14 +1303,6 @@ class RouteNetwork(object):
                         self.add_edge(previous, node, length, kind,
                                       segment["id"], [first, second],
                                       weight=length * BRANCH_WEIGHT)
-                    elif (kind == "riser" and self.service_risers
-                          and not segment.get("riser_service")):
-                        # another vertical tray: only where the riser
-                        # trays (by Service Type) do not go
-                        self.add_edge(previous, node, length, kind,
-                                      segment["id"], [first, second],
-                                      level_penalty=feet(
-                                          OTHER_RISER_PENALTY_MM))
                     else:
                         self.add_edge(previous, node, length, kind,
                                       segment["id"], [first, second])
@@ -1638,13 +1622,12 @@ class RouteNetwork(object):
 
     def skip_edge(self, edge, mode):
         """mode "plain" (source and destination on the same level): the
-        trays as always - no LV conduits, no riser preference.
-        mode "level" (another level): the riser trays by Service Type are
-        preferred, and equipment fed by an LV conduit is entered only
-        through it.
-        mode "straight" (levels set as close together): straight up / down
-        from the equipment (the imaginary vertical line), no riser trays or
-        shafts; those vertical lines are used in this mode only."""
+        trays only - no LV conduits, no imaginary line.
+        mode "straight" (another level): the imaginary vertical line at the
+        source or destination, never a riser tray or shaft; equipment fed by
+        an LV conduit is entered only through it ("straight_any": the
+        conduit may be passed by).
+        mode "level" (busbar feeders only): the shafts / vertical trays."""
         if edge.get("attach") == "straight":
             return mode not in ("straight", "straight_any")
         if mode in ("straight", "straight_any") and edge["kind"] == "riser" \
@@ -2989,10 +2972,10 @@ def service_type(element):
     return u""
 
 
-def add_trays_and_fittings(network, keep, busbar=False, riser_test=None):
+def add_trays_and_fittings(network, keep, busbar=False):
     """Cable trays and their fittings for which keep(element) is True
     (busbar: they are busbar runs, marked so on the network).
-    riser_test: Service Type test for the riser trays."""
+    """
     network.set_attr("edge_tag", {"busbar": True} if busbar else None)
     for tray in collect_trays():
         if not keep(tray):
@@ -3007,13 +2990,6 @@ def add_trays_and_fittings(network, keep, busbar=False, riser_test=None):
         index = network.add_segment("tray", tray_id, start, end, TRAY_SPACE,
                                     half_width=tray_half_width(tray),
                                     element=tray)
-        if riser_test is not None and not busbar:
-            try:
-                if riser_test(service_type(tray)) or riser_test(
-                        get_comments(tray)):
-                    network.segments[index]["riser_service"] = True
-            except Exception:
-                pass
         if busbar:
             network.segments[index]["busbar"] = True
             network.busbar_count = getattr(network, "busbar_count", 0) + 1
@@ -3178,16 +3154,12 @@ def build_network(values, detail_lines, bands, with_busbar=False,
         network.start_recording(values["tolerance"])
     network.tray_elements = {}
     use_busbar, matcher = busbar_settings(values)
-    riser_test = busbar_matcher(values.get("riser_words",
-                                           DEFAULT_RISER_WORDS))
     if use_busbar:
         # cables never run inside a busbar
         add_trays_and_fittings(network,
-                               lambda element: not is_busbar(element, matcher),
-                               riser_test=riser_test)
+                               lambda element: not is_busbar(element, matcher))
     else:
-        add_trays_and_fittings(network, lambda element: True,
-                               riser_test=riser_test)
+        add_trays_and_fittings(network, lambda element: True)
     # LV conduits to the final equipment (used only from another level)
     network.conduit_runs = add_conduits(
         network, values.get("conduit_words", DEFAULT_CONDUIT_WORDS))
@@ -3220,12 +3192,6 @@ def build_network(values, detail_lines, bands, with_busbar=False,
     level_bands = list(bands.band.values())
     stacks = vertical_tray_stacks(network)
     network.riser_tray_count = len(stacks)
-    # riser trays named by Service Type (RISER TO B1): the levels are
-    # changed on them; other risers / shafts only where nothing else goes
-    network.set_attr("service_risers", sum(1 for stack in stacks.values()
-                                           if stack.get("service")))
-    other_penalty = (feet(OTHER_RISER_PENALTY_MM)
-                     if network.service_risers else None)
     network.named_shafts_used = 0
     network.named_shafts_ignored = 0
     for shaft_id, box in collect_shafts():
@@ -3238,7 +3204,7 @@ def build_network(values, detail_lines, bands, with_busbar=False,
             network.named_shafts_ignored += 1
             continue
         if network.add_shaft(shaft_id, box, level_bands,
-                             values["shaft_reach"], penalty=other_penalty):
+                             values["shaft_reach"]):
             network.named_shafts_used += 1
     # Vertical cable trays (riser trays in a shaft) join every level they
     # pass: the horizontal tray on each level comes off the riser near it,
@@ -3250,9 +3216,7 @@ def build_network(values, detail_lines, bands, with_busbar=False,
         network.add_shaft(("riser tray", key), box, level_bands,
                           values["shaft_reach"],
                           (stack["low"] - feet(1500.0),
-                           stack["high"] + feet(1500.0)), modelled=True,
-                          penalty=(None if stack.get("service")
-                                   else other_penalty))
+                           stack["high"] + feet(1500.0)), modelled=True)
     if with_busbar and use_busbar:
         add_trays_and_fittings(network,
                                busbar_keep(matcher, info, busbar_group),
@@ -3295,11 +3259,8 @@ def vertical_tray_stacks(network, busbar=False):
         low, high = min(a[2], b[2]), max(a[2], b[2])
         if stack is None:
             stacks[key] = {"x": x, "y": y, "low": low, "high": high,
-                           "half": segment.get("half_width", 0.0),
-                           "service": bool(segment.get("riser_service"))}
+                           "half": segment.get("half_width", 0.0)}
         else:
-            if segment.get("riser_service"):
-                stack["service"] = True
             stack["low"] = min(stack["low"], low)
             stack["high"] = max(stack["high"], high)
             stack["half"] = max(stack["half"], segment.get("half_width", 0.0))
@@ -3869,7 +3830,7 @@ def measure_connections(network, values, bands, connections, busbar=False,
             continue
         attached[key] = (node, how)
 
-    straight_up = not busbar and values.get("straight_up", True)
+    straight_up = not busbar        # every level change: no risers
     on_busbar = set()
     if busbar_sources and getattr(network, "prefer_busbar", False):
         # feeders from the busbar boards keep to the busbar between levels
@@ -4018,11 +3979,9 @@ def measure_connections(network, values, bands, connections, busbar=False,
                 if measurement is None:
                     unreachable.append((
                         destination,
-                        u"no continuous path from {} along the trays. If it "
-                        u"is on another level: put a shaft opening (or a "
-                        u"room / space named shaft or riser) where the trays "
-                        u"rise, or model the vertical tray. Otherwise draw a "
-                        u"detail line across the gap".format(
+                        u"no continuous path from {} along the trays: join "
+                        u"the trays, or draw a detail line across the "
+                        u"gap".format(
                             get_name(source))))
                     continue
                 route = make_route(source, destination, circuit,
@@ -4921,21 +4880,14 @@ SETUP_XAML = """
             <TextBox x:Name="tbBusbarBoards" Margin="20,0,0,0"
                      IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"
                      ToolTip="A board standing for the busbar in the Revit circuits, e.g. BB-A1-02: every circuit from it runs along the busbar (its own busbar, by ELE_SequenceNumber) to the tap-off, and along the cable trays on a floor the busbar does not reach."/>
-            <TextBlock Text="Level changes - riser tray Service Type or Comments contain (comma separated)"
-                       Style="{StaticResource Label}" Margin="0,12,0,5"/>
-            <TextBox x:Name="tbRiserWords"
-                     ToolTip="Only for a cable going to another level. Vertical cable trays whose Service Type has one of these words (e.g. RISER TO B1) are the risers: the cable goes up / down on them. Other vertical trays and shafts are used only where these do not go. Same-level cables follow the trays as before."/>
             <TextBlock Text="Level changes - LV conduit Comments contain (comma separated)"
-                       Style="{StaticResource Label}" Margin="0,6,0,5"/>
+                       Style="{StaticResource Label}" Margin="0,12,0,5"/>
             <TextBox x:Name="tbConduitWords"
                      ToolTip="Only for a cable going to another level. Conduits whose Comments have one of these words run from the tray to the final equipment: the cable leaves the tray into the conduit and follows it to the equipment. Same-level cables branch off the tray as before. Words of 4 letters or less match whole words only."/>
             <TextBlock Text="Level changes - LV conduits only for equipment on levels named (comma separated)"
                        Style="{StaticResource Label}" Margin="0,6,0,5"/>
             <TextBox x:Name="tbConduitLevels"
-                     ToolTip="The LV conduits are used only for equipment on these levels (e.g. GF, GROUND). On the other levels (basements) the cable goes from the riser along the trays. Empty: every level."/>
-            <CheckBox x:Name="cbStraight" Margin="0,8,0,0"
-                      Content="Level changes - straight up / down at the source or destination (imaginary line), not the risers"
-                      ToolTip="On: a cable to another level follows the trays and goes straight up / down once (an imaginary vertical line) - at the source to the trays of the other level, or under / over the destination - whichever is shorter. Ground-floor equipment with an LV conduit is entered through the conduit (straight to it if the conduit is not joined to a tray). The riser trays are never used. Same-level cables follow the trays and never go to another level. Off: level changes along the riser trays."/>
+                     ToolTip="The LV conduits are used only for equipment on these levels (e.g. GF, GROUND). On the other levels (basements) the cable goes along the trays to the equipment. Empty: every level."/>
             <CheckBox x:Name="cbDebug" Margin="0,12,0,0"
                       Content="Save debug data (tray layout and routes, to send for checking wrong lengths)"
                       ToolTip="Writes PanelCableRoute_Pro_debug.json in your TEMP folder: tray and conduit centre lines, levels, equipment points and the routes found. Names of boards and equipment are included. Leave off normally."/>
@@ -4954,7 +4906,7 @@ SETUP_XAML = """
           <StackPanel>
             <TextBlock Text="How the length is measured" Style="{StaticResource CardTitle}"/>
             <TextBlock TextWrapping="Wrap" Foreground="#334155"
-                       Text="Total = tray route + level difference + branch (+ drops if ticked). The cable stays on the tray and leaves it at the point nearest the destination, then runs square to the tray to it (or along your detail line). Level difference is added only when the destination is on another level: the route rises through the risers that carry electrical cable trays (vertical cable trays) and follows any transfer trays on the way. Named shafts without cable trays are ignored. No allowance."/>
+                       Text="Total = tray route + level difference + branch (+ drops if ticked). The cable stays on the tray and leaves it at the point nearest the destination, then runs square to the tray to it (or along your detail line). Same level: the shortest way along that level's own trays. Another level: along the trays and straight up / down once (an imaginary vertical line) at the source or under / over the destination, whichever is shorter - no risers; ground-floor equipment with an LV conduit through the conduit. No allowance."/>
             <TextBlock x:Name="tbModelSummary" Style="{StaticResource Hint}"
                        Margin="0,10,0,0"/>
           </StackPanel>
@@ -5005,10 +4957,8 @@ class SetupWindow(forms.WPFWindow):
         self.cbBusbar.IsChecked = settings["busbar"] == "1"
         self.tbBusbarWords.Text = settings["busbar_words"]
         self.tbBusbarBoards.Text = settings["busbar_boards"]
-        self.tbRiserWords.Text = settings["riser_words"]
         self.tbConduitWords.Text = settings["conduit_words"]
         self.tbConduitLevels.Text = settings["conduit_levels"]
-        self.cbStraight.IsChecked = settings["straight_up"] == "1"
         self.tbTolerance.Text = settings["tolerance"]
         self.tbBridge.Text = settings["bridge_gap"]
         self.tbBranchMax.Text = settings["branch_max"]
@@ -5142,10 +5092,8 @@ class SetupWindow(forms.WPFWindow):
             "busbar_words": (self.tbBusbarWords.Text or u"").strip()
             or DEFAULT_BUSBAR_WORDS,
             "busbar_boards": (self.tbBusbarBoards.Text or u"").strip(),
-            "riser_words": (self.tbRiserWords.Text or u"").strip(),
             "conduit_words": (self.tbConduitWords.Text or u"").strip(),
             "conduit_levels": (self.tbConduitLevels.Text or u"").strip(),
-            "straight_up": bool(self.cbStraight.IsChecked),
             "panel_ids": self.panel_ids,
             "tree_levels": self.tree_level_ids,
             "tree_boards": self.tree_board_ids,
@@ -5213,10 +5161,8 @@ def values_to_settings(values):
         settings[key] = "1" if values.get(key) else "0"
     settings["busbar_words"] = values["busbar_words"]
     settings["busbar_boards"] = values.get("busbar_boards", u"")
-    settings["riser_words"] = values.get("riser_words", u"")
     settings["conduit_words"] = values.get("conduit_words", u"")
     settings["conduit_levels"] = values.get("conduit_levels", u"")
-    settings["straight_up"] = "1" if values.get("straight_up", True) else "0"
     for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
                 "detail_reach"):
         settings[key] = "{:g}".format(values[key])
