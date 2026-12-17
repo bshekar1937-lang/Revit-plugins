@@ -671,7 +671,7 @@ def run_auto():
 # 4. APPLY TEMPLATES IN ONE SHOT
 # =============================================================================
 APPLY_TITLE = "Apply Templates"
-APPLY_VERSION = u"2026-12-17 v7"
+APPLY_VERSION = u"2026-12-17 v8"
 LEAVE = u"(leave as is)"
 KEEP = u"(keep its own template - re-apply it)"
 
@@ -912,6 +912,21 @@ def first_choice(group, fitting, saved):
             if template.name == name:
                 return template, u"your choice last time"
     return guess_template(group, fitting)
+
+
+def DataGridLengthAuto():
+    from System.Windows.Controls import DataGridLength
+    return DataGridLength.Auto
+
+
+class GroupOf(object):
+    """One board with its group's prefix / key (to re-plan a single row)."""
+
+    def __init__(self, group, item):
+        self.prefix = group.prefix
+        self.switchboard = group.switchboard
+        self.key = group.key
+        self.items = [item]
 
 
 class PlanRow(object):
@@ -1212,6 +1227,21 @@ APPLY_XAML = u"""
           <TextBlock DockPanel.Dock="Top" Style="{StaticResource Note}"
                      Margin="12,0,12,4"
                      Text="Per board: select boards below (Ctrl / Shift + click), pick a template - or keep its own - and click Set. A board's own pick wins over its kind's drop-down and the tick boxes, and is remembered."/>
+          <DockPanel DockPanel.Dock="Top" Margin="12,0,12,6">
+            <TextBlock DockPanel.Dock="Left" Text="Show boards with:"
+                       VerticalAlignment="Center" Foreground="#5B6B84"
+                       Margin="0,0,6,0"/>
+            <TextBox x:Name="filter_box" DockPanel.Dock="Left" Width="120"
+                     VerticalAlignment="Center" TextChanged="filter_changed"
+                     ToolTip="e.g. SMDB - only the boards whose name has this"/>
+            <Button DockPanel.Dock="Right" Content="Untick all listed"
+                    Click="untick_listed_click"/>
+            <Button DockPanel.Dock="Right" Content="Re-apply all listed"
+                    Click="tick_listed_click" Margin="6,0,6,0"/>
+            <TextBlock Text="Re-apply? ticked = re-apply the template it is on now; unticked = leave it"
+                       VerticalAlignment="Center" Foreground="#5B6B84"
+                       Margin="10,0,0,0" TextTrimming="CharacterEllipsis"/>
+          </DockPanel>
           <DockPanel DockPanel.Dock="Top" Margin="12,0,12,8">
             <Button DockPanel.Dock="Right" Content="Use the kind's choice"
                     Click="board_clear_click"/>
@@ -1220,8 +1250,10 @@ APPLY_XAML = u"""
             <ComboBox x:Name="board_pick" VerticalAlignment="Center"/>
           </DockPanel>
           <DataGrid x:Name="preview_grid" Margin="12,0,12,12"
-                    IsReadOnly="True" AutoGenerateColumns="True"
-                    CanUserAddRows="False" HeadersVisibility="Column"
+                    IsReadOnly="False" AutoGenerateColumns="True"
+                    AutoGeneratingColumn="grid_autocol"
+                    CanUserAddRows="False" CanUserDeleteRows="False"
+                    HeadersVisibility="Column"
                     GridLinesVisibility="Horizontal"
                     HorizontalGridLinesBrush="#E3EAF4"
                     BorderBrush="#C9D6E8" Background="White"
@@ -1277,6 +1309,8 @@ class ApplyTemplatesWindow(forms.WPFWindow):
                           for t in templates)
         self.templates = templates
         self.shown = []     # PlanRows in the order of the preview rows
+        self.table = None
+        self._filling = False
         self.overrides = {}     # panel id -> TemplateItem / KEEP_OWN / LEAVE
         by_name = dict((t.name, t) for t in templates)
         saved_picks = load_board_picks()
@@ -1383,13 +1417,16 @@ class ApplyTemplatesWindow(forms.WPFWindow):
         return out
 
     def refresh(self):
-        from System.Data import DataTable
         self.rows = plan_rows(
             self.groups, self.choices(), bool(self.opt_create.IsChecked),
             bool(self.opt_switch.IsChecked),
             bool(self.opt_reapply.IsChecked),
             self.selected_ids if self.scope_sel.IsChecked else None,
             self.by_id, self.overrides)
+        self.update_summary()
+        self.fill_table()
+
+    def update_summary(self):
         counts = count_actions(self.rows)
         changes = sum(counts[a] for a in CHANGES)
         parts = []
@@ -1409,35 +1446,135 @@ class ApplyTemplatesWindow(forms.WPFWindow):
         self.apply_button.Content = u"Apply ({} change{})".format(
             changes, u"" if changes == 1 else u"s")
         self.apply_button.IsEnabled = changes > 0
+
+    @staticmethod
+    def row_texts(plan):
+        """(kind, template now, template after) shown for a plan row."""
+        item = plan.item
+        now = u"(no schedule)" if item.schedule is None else \
+            (item.template_name or u"-")
+        after = plan.template.name if plan.action in CHANGES else now
+        kind = u"{} ({}){}".format(
+            plan.group.prefix,
+            u"switchboard" if item.switchboard else u"panel",
+            u" - own pick" if plan.picked else u"")
+        return kind, now, after
+
+    def fill_table(self):
+        from System import Boolean
+        from System.Data import DataTable
+        self._filling = True
         table = DataTable("plan")
-        for column in (u"Board", u"Kind", u"Template now", u"Template after",
-                       u"Action"):
+        for column in (u"Board", u"Kind", u"Template now"):
+            table.Columns.Add(column)
+        table.Columns.Add(u"Reapply", Boolean)
+        for column in (u"Template after", u"Action"):
             table.Columns.Add(column)
         only_changes = bool(self.opt_changes_only.IsChecked)
+        text = (self.filter_box.Text or u"").strip().upper()
         self.shown = []
         for plan in self.rows:
             if only_changes and plan.action not in CHANGES:
                 continue
-            item = plan.item
-            if item.schedule is None:
-                now = u"(no schedule)"
-            else:
-                now = item.template_name or u"-"
-            after = now
-            if plan.action in CHANGES:
-                after = plan.template.name
+            if text and text not in plan.item.name.upper() and \
+                    text not in plan.group.prefix.upper():
+                continue
+            kind, now, after = self.row_texts(plan)
             row = table.NewRow()
-            row[u"Board"] = item.name
-            row[u"Kind"] = u"{} ({}){}".format(
-                plan.group.prefix,
-                u"switchboard" if item.switchboard else u"panel",
-                u" - own pick" if plan.picked else u"")
+            row[u"Board"] = plan.item.name
+            row[u"Kind"] = kind
             row[u"Template now"] = now
+            row[u"Reapply"] = plan.action == A_REAPPLY
             row[u"Template after"] = after
             row[u"Action"] = plan.action
             table.Rows.Add(row)
             self.shown.append(plan)
+        table.ColumnChanged += self.cell_changed
+        self.table = table
         self.preview_grid.ItemsSource = table.DefaultView
+        self._filling = False
+
+    def set_board_pick(self, index, pick, data_row=None):
+        """Give the board of preview row `index` its own pick and update
+        that row in place (no rebuild - the list keeps its scroll)."""
+        old = self.shown[index]
+        item = old.item
+        if pick is None:
+            self.overrides.pop(element_id_value(item.panel.Id), None)
+            new = plan_rows([GroupOf(old.group, item)], self.choices(),
+                            bool(self.opt_create.IsChecked),
+                            bool(self.opt_switch.IsChecked),
+                            bool(self.opt_reapply.IsChecked), None,
+                            self.by_id, self.overrides)[0]
+        else:
+            self.overrides[element_id_value(item.panel.Id)] = pick
+            new = picked_row(item, old.group, pick, self.by_id)
+        new.group = old.group
+        self.shown[index] = new
+        self.rows = [new if r is old else r for r in self.rows]
+        row = data_row if data_row is not None else self.table.Rows[index]
+        kind, now, after = self.row_texts(new)
+        self._filling = True
+        try:
+            row[u"Kind"] = kind
+            row[u"Template after"] = after
+            row[u"Action"] = new.action
+            if data_row is None:
+                row[u"Reapply"] = new.action == A_REAPPLY
+        finally:
+            self._filling = False
+        self.update_summary()
+        return new
+
+    def cell_changed(self, sender, args):
+        """The Re-apply tick box of a row: ticked = re-apply the template
+        the board is on now; unticked = leave the board as it is."""
+        if self._filling or args.Column.ColumnName != u"Reapply":
+            return
+        index = self.table.Rows.IndexOf(args.Row)
+        if not 0 <= index < len(self.shown):
+            return
+        on = bool(args.ProposedValue)
+        new = self.set_board_pick(index, KEEP_OWN if on else LEAVE, args.Row)
+        if on and new.action != A_REAPPLY:
+            forms.alert(u"{} has no schedule (or no template) - nothing to "
+                        u"re-apply.".format(new.item.name), title=APPLY_TITLE)
+
+    def grid_autocol(self, sender, args):
+        """Re-apply column = a tick box that works with one click; the
+        other columns are read only."""
+        if args.PropertyName != u"Reapply":
+            args.Column.IsReadOnly = True
+            return
+        from System.Windows.Controls import DataGridTemplateColumn
+        from System.Windows.Markup import XamlReader
+        column = DataGridTemplateColumn()
+        column.Header = u"Re-apply?"
+        column.CellTemplate = XamlReader.Parse(
+            u'<DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/'
+            u'xaml/presentation"><CheckBox HorizontalAlignment="Center" '
+            u'VerticalAlignment="Center" IsChecked="{Binding Reapply, '
+            u'Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>'
+            u'</DataTemplate>')
+        column.Width = DataGridLengthAuto()
+        args.Column = column
+
+    def tick_listed(self, value):
+        for index in range(len(self.shown)):
+            item = self.shown[index].item
+            if value and item.schedule is None:
+                continue
+            self.set_board_pick(index, KEEP_OWN if value else LEAVE)
+
+    def tick_listed_click(self, sender, args):
+        self.tick_listed(True)
+
+    def untick_listed_click(self, sender, args):
+        self.tick_listed(False)
+
+    def filter_changed(self, sender, args):
+        if self._ready:
+            self.fill_table()
 
     # ---- events ------------------------------------------------------------
     def sync_ticks(self):
