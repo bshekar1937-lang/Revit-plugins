@@ -663,8 +663,19 @@ def run_auto():
 # 4. APPLY TEMPLATES IN ONE SHOT
 # =============================================================================
 APPLY_TITLE = "Apply Templates"
-APPLY_VERSION = u"2026-12-17 v5"
+APPLY_VERSION = u"2026-12-17 v6"
 LEAVE = u"(leave as is)"
+KEEP = u"(keep its own template - re-apply it)"
+
+
+class KeepOwn(object):
+    """Drop-down choice: every board of the kind stays on the template it
+    already uses, and that template is re-applied (picks up its changes).
+    Boards of one kind on different templates each keep their own."""
+    name = KEEP
+
+
+KEEP_OWN = KeepOwn()
 
 # words in a template name that say lighting / power
 LIGHT_WORDS = (u"LIGHTING", u"LIGHT", u"LIGHTS", u"LTG")
@@ -864,6 +875,8 @@ def first_choice(group, fitting, saved):
     name = saved.get(group.key)
     if name == LEAVE:
         return None, u"left as is last time"
+    if name == KEEP:
+        return KEEP_OWN, u"your choice last time"
     if name:
         for template in fitting:
             if template.name == name:
@@ -879,15 +892,25 @@ class PlanRow(object):
         self.action = action
 
 
-def plan_rows(groups, choices, create, switch, reapply, only_ids=None):
+def plan_rows(groups, choices, create, switch, reapply, only_ids=None,
+              by_id=None):
     """What one shot would do to every board. choices: group key ->
-    TemplateItem or None. only_ids: panel ids (selected boards) or None."""
+    TemplateItem, KEEP_OWN or None. only_ids: panel ids (selected boards)
+    or None. by_id: template id -> TemplateItem (for KEEP_OWN)."""
+    by_id = by_id or {}
     rows = []
     for group in groups:
         template = choices.get(group.key)
         for item in group.items:
             if only_ids is not None and \
                     element_id_value(item.panel.Id) not in only_ids:
+                continue
+            if template is KEEP_OWN:
+                own = by_id.get(item.template_id)
+                if item.schedule is None or own is None:
+                    rows.append(PlanRow(item, group, None, A_LEAVE))
+                else:
+                    rows.append(PlanRow(item, group, own, A_REAPPLY))
                 continue
             if template is None:
                 action = A_LEAVE
@@ -1183,12 +1206,15 @@ class ApplyTemplatesWindow(forms.WPFWindow):
         self.rows = []
         self.result = None
         self.keep_text = True
-        self.boxes = []     # (ComboBox, group, [None, templates], CheckBox)
+        self.boxes = []     # (ComboBox, group, [None, KEEP_OWN, templates],
+        #                     CheckBox)
+        self.by_id = dict((element_id_value(t.template.Id), t)
+                          for t in templates)
         saved = load_map()
         unticked = load_unticked()
         for group in groups:
             fitting = fitting_templates(templates, group.switchboard)
-            choices = [None] + fitting
+            choices = [None, KEEP_OWN] + fitting
             template, why = first_choice(group, fitting, saved)
             row = Grid()
             row.Margin = Thickness(0, 5, 0, 5)
@@ -1219,7 +1245,7 @@ class ApplyTemplatesWindow(forms.WPFWindow):
             Grid.SetColumn(tick, 0)
             Grid.SetColumn(label, 1)
             box = ComboBox()
-            box.ItemsSource = [LEAVE] + [t.name for t in fitting]
+            box.ItemsSource = [LEAVE, KEEP] + [t.name for t in fitting]
             box.SelectedIndex = choices.index(template) \
                 if template in choices else 0
             box.ToolTip = why if fitting else \
@@ -1278,7 +1304,8 @@ class ApplyTemplatesWindow(forms.WPFWindow):
             self.groups, self.choices(), bool(self.opt_create.IsChecked),
             bool(self.opt_switch.IsChecked),
             bool(self.opt_reapply.IsChecked),
-            self.selected_ids if self.scope_sel.IsChecked else None)
+            self.selected_ids if self.scope_sel.IsChecked else None,
+            self.by_id)
         counts = count_actions(self.rows)
         changes = sum(counts[a] for a in CHANGES)
         parts = []
