@@ -1,6 +1,6 @@
 COLUMN PARAMETERS - pick the shared parameter of each column
 ============================================================
-Copy Format 2026-12-16 v55 (stand-alone pyRevit button, IronPython or CPython)
+Copy Format 2026-12-17 v56 (stand-alone pyRevit button, IronPython or CPython)
 
 WHAT IT DOES
   For each column of the circuit table of your panel schedule templates
@@ -8,6 +8,11 @@ WHAT IT DOES
   parameter with the SAME settings as JAC_EL_LS_CableType (Text, Instance,
   same "group parameter under") on Electrical Circuits + Electrical
   Equipment, and links every circuit cell of that column to it.
+  The HEADER gets it too: the row(s) under the column headings (the
+  INCOMER row) - the cell under the same column is linked to the same
+  parameter, on Electrical Equipment, so it shows the panel's value.
+  Rows above the headings (Panel Tag No., Busbar Rating, Fault Rating ...)
+  and labels like "INCOMER :" are not touched.
   Nothing changes until you click Apply. One undo step (Ctrl+Z).
 
 INSTALL
@@ -24,7 +29,9 @@ USE
               green  already that parameter
               blue   the column whose list you are in
             Point at a coloured cell: what it shows now and after.
-    RIGHT   every column: "Column 5  NO. CABLES..", what it shows now,
+            The header cells (INCOMER row) are coloured the same way.
+    RIGHT   every column: "Column 5  NO. CABLES..", what it shows now
+            (and "header: ..." = what its INCOMER cell shows now),
             and a list. Pick the parameter, type a new name (it is made
             like JAC_EL_LS_CableType), or "(leave as it is)".
             The lists start with what was found:

@@ -76,7 +76,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-16 v55 (Column Parameters: you pick the parameter of each column - NO. CABLES, CORES, WIRE SIZE, ECCSIZE found too)"
+VERSION = u"2026-12-17 v56 (Column Parameters: the header row under the column headings - INCOMER - gets the parameter too)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -5000,11 +5000,19 @@ def template_columns(data):
     for c, name in heading_guess(data).items():
         auto.setdefault(c, name)
     kinds = row_kinds(body)
+    header = data.GetSectionData(DB.SectionType.Header)
+    try:
+        head_cells = header_column_cells(data)
+    except Exception:
+        head_cells = {}
     out = []
     for c in cols(body):
         cells = column_rows(body, c, kinds)
         if not cells:
             continue
+        head_now = u" | ".join(
+            shown_text(header, DB.SectionType.Header, r, hc, None).strip()
+            or u"(empty)" for r, hc in head_cells.get(c, []))
         now = u""
         for r in cells:
             now = shown_text(body, DB.SectionType.Body, r, c, None).strip()
@@ -5013,8 +5021,114 @@ def template_columns(data):
         heading = u" / ".join(text.replace(u"\n", u" ").strip()
                               for _, text in headings.get(c, []))
         out.append({u"col": c, u"number": c - body.FirstColumnNumber + 1,
-                    u"heading": heading, u"now": now, u"auto": auto.get(c)})
+                    u"heading": heading, u"now": now, u"auto": auto.get(c),
+                    u"header": head_now})
     return out
+
+
+def header_cell_ok(header, r, c):
+    """A header cell a column parameter may go into: a parameter /
+    formula cell, a <Name> text, or a blank / '-' text - not a label
+    like INCOMER :"""
+    kind = cell_type(header, r, c)
+    if kind in PARAM_TYPES:
+        return True
+    if kind != u"Text":
+        return False
+    text = text_of(header, r, c).strip()
+    if PLACEHOLDER_RX.match(text):
+        return True
+    return not re.search(u"[A-Za-z0-9]", text)
+
+
+def header_value_row(header, r):
+    if row_kind(header, r) == u"value":
+        return True
+    return any(PLACEHOLDER_RX.match(text_of(header, r, c))
+               for c in cols(header) if not is_child(header, r, c))
+
+
+def header_column_cells(data):
+    """{body column: [(r, c)]} - the Header cells in the rows under the
+    column headings (the INCOMER row ...), each one under one circuit
+    table column by position. Rows above the headings (Panel Tag No.,
+    Busbar Rating ...) and from the next title row (OUTGOING) on are
+    left as they are."""
+    out = {}
+    header = data.GetSectionData(DB.SectionType.Header)
+    body = data.GetSectionData(DB.SectionType.Body)
+    if header is None or body is None or header.NumberOfRows == 0 or \
+            body.NumberOfRows == 0:
+        return out
+    body_x = column_x_ranges(body)
+    head_x = column_x_ranges(header)
+    try:
+        headings = column_headings(data)
+    except Exception:
+        headings = {}
+    keys = dict((bc, set(k for k, _ in found))
+                for bc, found in headings.items())
+    if not keys:
+        return out
+
+    def under(r, c):
+        _, left, _, right = merged_area(header, r, c)
+        x0, x1 = head_x[left][0], head_x[right][1]
+        inside = [bc for bc, (b0, b1) in body_x.items()
+                  if x0 - 1e-6 <= (b0 + b1) / 2.0 <= x1 + 1e-6]
+        if len(inside) == 1:
+            return inside[0]
+        if inside:
+            return None                 # spans more than one column
+        middle = (x0 + x1) / 2.0
+        for bc, (b0, b1) in body_x.items():
+            if b0 <= middle < b1:
+                return bc
+        return None
+
+    start = None                        # first header row of headings
+    for r in rows(header):              # that are the column headings
+        if row_kind(header, r) != u"heading" or title_row(header, r):
+            continue
+        found = 0
+        for c in cols(header):
+            if is_child(header, r, c):
+                continue
+            key = norm(text_of(header, r, c))
+            bc = under(r, c) if key else None
+            if bc is not None and key in keys.get(bc, ()):
+                found += 1
+        if found >= 2:
+            start = r
+            break
+    if start is None:
+        return out
+    for r in rows(header):
+        if r <= start:
+            continue
+        if title_row(header, r):
+            break
+        if not header_value_row(header, r):
+            continue
+        for c in cols(header):
+            if is_child(header, r, c) or not header_cell_ok(header, r, c):
+                continue
+            bc = under(r, c)
+            if bc is not None:
+                out.setdefault(bc, []).append((r, c))
+    return out
+
+
+def equipment_category():
+    return DB.ElementId(DB.BuiltInCategory.OST_ElectricalEquipment)
+
+
+def header_same(header, r, c, ids):
+    """The header cell already shows that parameter of the panel."""
+    if not ids or param_key(header, r, c) not in ids:
+        return False
+    category = cell_category(header, r, c)
+    return category is None or category == id_value(equipment_category())
 
 
 def name_ids(name):
@@ -5026,11 +5140,17 @@ def name_ids(name):
 
 
 def column_marks(data, mapping, focus=None):
-    """{(section, r, c): (fill, text, tooltip)} of the chosen columns."""
+    """{(section, r, c): (fill, text, tooltip)} of the chosen columns -
+    circuit rows and the header row(s) under the column headings."""
     marks = {}
     body = data.GetSectionData(DB.SectionType.Body)
     if body is None or body.NumberOfRows == 0:
         return marks
+    header = data.GetSectionData(DB.SectionType.Header)
+    try:
+        head_cells = header_column_cells(data)
+    except Exception:
+        head_cells = {}
     kinds = row_kinds(body)
     circuits = id_value(DB.ElementId(DB.BuiltInCategory.OST_ElectricalCircuit))
     first = body.FirstColumnNumber
@@ -5047,6 +5167,15 @@ def column_marks(data, mapping, focus=None):
                 u"Column {}\nNow: {}\nAfter: <{}>{}".format(
                     c - first + 1, now or u"(empty)", name,
                     u"  (already)" if same else u""))
+        for r, hc in head_cells.get(c, []):
+            now = shown_text(header, DB.SectionType.Header, r, hc, None)
+            same = header_same(header, r, hc, ids)
+            marks[(u"Header", r, hc)] = (
+                MARK_SAME if same else MARK_COLUMN, u"<{}>".format(name),
+                u"Header - column {} (the panel's value)\nNow: {}\n"
+                u"After: <{}>{}".format(
+                    c - first + 1, now or u"(empty)", name,
+                    u"  (already)" if same else u""))
     if focus is not None:
         for r in column_rows(body, focus, kinds):
             key = (u"Body", r, focus)
@@ -5055,6 +5184,13 @@ def column_marks(data, mapping, focus=None):
             else:
                 marks[key] = (MARK_FOCUS, None, u"Column {} - not changed"
                               .format(focus - first + 1))
+        for r, hc in head_cells.get(focus, []):
+            key = (u"Header", r, hc)
+            if key in marks:
+                marks[key] = (MARK_FOCUS,) + tuple(marks[key][1:])
+            else:
+                marks[key] = (MARK_FOCUS, None, u"Header - column {} - not "
+                              u"changed".format(focus - first + 1))
     return marks
 
 
@@ -5119,13 +5255,31 @@ def name_state_text(name, like):
 
 
 def column_snapshot(view, live):
-    """{parameter name: {circuit id: text the column shows}} of a placed
-    schedule - <Name> texts are skipped."""
+    """{parameter name: {circuit id / panel id: text the column shows}} of
+    a placed schedule (circuit rows + the header row under the column
+    headings, which shows the panel) - <Name> texts are skipped."""
     out = {}
     try:
-        body = view.GetTableData().GetSectionData(DB.SectionType.Body)
+        data = view.GetTableData()
+        body = data.GetSectionData(DB.SectionType.Body)
     except Exception:
         return out
+    try:
+        panel_id = id_value(view.GetPanel())
+        head_cells = header_column_cells(data)
+    except Exception:
+        panel_id, head_cells = None, {}
+    if panel_id is not None and panel_id > 0:
+        for c, name in live:
+            for r, hc in head_cells.get(c, []):
+                try:
+                    text = (view.GetCellText(DB.SectionType.Header, r, hc)
+                            or u"").strip()
+                except Exception:
+                    continue
+                if text and not PLACEHOLDER_RX.match(text) and \
+                        re.search(u"[A-Za-z0-9]", text):
+                    out.setdefault(name, {}).setdefault(panel_id, text)
     if body is None or body.NumberOfRows == 0:
         return out
     for c, name in live:
@@ -5144,13 +5298,52 @@ def column_snapshot(view, live):
     return out
 
 
-def link_column(data, c, candidates):
-    """Body column c -> the first acceptable parameter id.
-    -> {'linked', 'already', 'refused'}"""
-    out = {u"linked": 0, u"already": 0, u"refused": 0}
+def link_cell(section, r, c, candidates, category):
+    """One cell -> the first acceptable parameter id. -> True / False"""
+    for candidate in candidates:
+        try:
+            acceptable = section.IsAcceptableParamIdAndCategoryId(
+                r, candidate, category)
+        except Exception:
+            acceptable = True
+        if not acceptable:
+            continue
+        try:
+            section.SetCellParamIdAndCategoryId(r, c, candidate, category)
+            return True
+        except Exception:
+            try:
+                section.SetCellType(r, c, DB.CellType.Parameter)
+                section.SetCellParamIdAndCategoryId(r, c, candidate,
+                                                    category)
+                return True
+            except Exception:
+                pass
+    return False
+
+
+def link_column(data, c, candidates, head_cells=None):
+    """Body column c -> the first acceptable parameter id; the header
+    cells under it (head_cells, from header_column_cells) too, on
+    Electrical Equipment (they show the panel).
+    -> {'linked', 'already', 'refused', 'header', 'header already',
+    'header refused'}"""
+    out = {u"linked": 0, u"already": 0, u"refused": 0, u"header": 0,
+           u"header already": 0, u"header refused": 0}
     body = data.GetSectionData(DB.SectionType.Body)
     if body is None or body.NumberOfRows == 0:
         return out
+    header = data.GetSectionData(DB.SectionType.Header)
+    wanted_ids = [id_value(p) for p in candidates]
+    for r, hc in (head_cells or {}).get(c, []) if header is not None \
+            else []:
+        if header_same(header, r, hc, wanted_ids):
+            out[u"header already"] += 1
+        elif link_cell(header, r, hc, candidates, equipment_category()):
+            out[u"header"] += 1
+            out[u"linked"] += 1
+        else:
+            out[u"header refused"] += 1
     circuits = DB.ElementId(DB.BuiltInCategory.OST_ElectricalCircuit)
     wanted = [id_value(p) for p in candidates]
     kinds = row_kinds(body)
@@ -5185,17 +5378,24 @@ def link_column(data, c, candidates):
     return out
 
 
-def kept_count(template, c, candidates):
-    """Cells of column c that hold one of candidates - read back from the
-    saved template (what Revit really kept)."""
+def kept_count(template, c, candidates, head_cells=None):
+    """Cells of column c (and its header cells) that hold one of
+    candidates - read back from the saved template (what Revit really
+    kept)."""
     try:
-        body = template.GetTableData().GetSectionData(DB.SectionType.Body)
+        data = template.GetTableData()
+        body = data.GetSectionData(DB.SectionType.Body)
+        header = data.GetSectionData(DB.SectionType.Header)
     except Exception:
         return None
     wanted = [id_value(p) for p in candidates]
     kinds = row_kinds(body)
-    return sum(1 for r in column_rows(body, c, kinds)
+    kept = sum(1 for r in column_rows(body, c, kinds)
                if param_key(body, r, c) in wanted)
+    if header is not None:
+        kept += sum(1 for r, hc in (head_cells or {}).get(c, [])
+                    if param_key(header, r, hc) in wanted)
+    return kept
 
 
 def apply_columns(choice):
@@ -5243,6 +5443,10 @@ def apply_columns(choice):
                     if n.lower() in ids]
             snapshots = [column_snapshot(v, live) for v in users] \
                 if choice.get(u"copy") else []
+            try:
+                head_cells = header_column_cells(data)
+            except Exception:
+                head_cells = {}
             linked = 0
             counts = []
             for c, name in sorted(mapping.items()):
@@ -5252,26 +5456,33 @@ def apply_columns(choice):
                         c - first + 1), name, u"parameter not available - "
                         u"see the notes", u""))
                     continue
-                got = link_column(data, c, found)
+                got = link_column(data, c, found, head_cells)
                 linked += got[u"linked"]
                 counts.append((c, name, found, got))
             if linked:
                 template.SetTableData(data)
                 changed += 1
             for c, name, found, got in counts:
-                kept = kept_count(template, c, found) if got[u"linked"] \
-                    else None
+                kept = kept_count(template, c, found, head_cells) \
+                    if got[u"linked"] else None
                 total += got[u"linked"]
                 results.append((
                     item.display, u"{}".format(c - first + 1), name,
-                    u"{} linked{}{}".format(
+                    u"{} linked{}{}{}".format(
                         got[u"linked"],
-                        u", {} already".format(got[u"already"])
-                        if got[u"already"] else u"",
-                        u", {} refused by Revit".format(got[u"refused"])
-                        if got[u"refused"] else u""),
+                        u", {} already".format(got[u"already"] +
+                                               got[u"header already"])
+                        if got[u"already"] + got[u"header already"]
+                        else u"",
+                        u", {} refused by Revit".format(
+                            got[u"refused"] + got[u"header refused"])
+                        if got[u"refused"] + got[u"header refused"]
+                        else u"",
+                        u" (header: {} linked to the panel)".format(
+                            got[u"header"]) if got[u"header"] else u""),
                     u"" if kept is None else u"{} of {}".format(
-                        kept, got[u"linked"] + got[u"already"])))
+                        kept, got[u"linked"] + got[u"already"] +
+                        got[u"header already"])))
             if linked and choice.get(u"reapply"):
                 for view in users:
                     try:
@@ -5564,7 +5775,10 @@ class ColumnParamsWindow(forms.WPFWindow):
             head.FontWeight = FontWeights.SemiBold
             head.TextWrapping = TextWrapping.Wrap
             now = TextBlock()
-            now.Text = u"now: {}".format(col[u"now"] or u"(empty)")
+            now.Text = u"now: {}{}".format(
+                col[u"now"] or u"(empty)",
+                u"   |   header: {}".format(col[u"header"])
+                if col.get(u"header") else u"")
             now.FontSize = 11
             now.Foreground = wpf_brush((91, 107, 132))
             now.TextWrapping = TextWrapping.Wrap
@@ -5620,16 +5834,19 @@ class ColumnParamsWindow(forms.WPFWindow):
         if entry is not None:
             data = entry[u"item"].element.GetTableData()
             marks = column_marks(data, entry[u"map"], self.focus_col)
-            change = sum(1 for m in marks.values()
-                         if m[0] == MARK_COLUMN or (
-                             m[0] == MARK_FOCUS and m[1]))
+            changing = [k for k, m in marks.items()
+                        if m[0] == MARK_COLUMN or (
+                            m[0] == MARK_FOCUS and m[1])]
+            change = len(changing)
+            in_header = len([k for k in changing if k[0] == u"Header"])
             self.preview_host.Content = draw_table(data, None, marks)
             ticked = any(check.IsChecked for check, e, _ in
                          self.template_checks if e is entry)
             self.preview_note.Text = (
-                u"{} cell(s) of {} get a new parameter{}. Point at a "
-                u"coloured cell to see what it shows now and after.".format(
-                    change, element_name(entry[u"item"].element),
+                u"{} cell(s) of {} get a new parameter ({} in the header)"
+                u"{}. Point at a coloured cell to see what it shows now "
+                u"and after.".format(
+                    change, element_name(entry[u"item"].element), in_header,
                     u"" if ticked else
                     u" - but this template is NOT ticked, so it stays as "
                     u"it is"))
