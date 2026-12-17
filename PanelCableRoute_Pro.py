@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17e"
+SCRIPT_VERSION = "v2026.12.17f"
 
 
 # =============================================================================
@@ -268,6 +268,10 @@ CONDUIT_HEIGHT_MM = 5000.0      # ... and this close in height
 # route along the trays is a long way round (over 1.5 times the direct
 # length and this much longer), the cable goes straight up / down and across.
 DIRECT_EXTRA_MM = 5000.0
+# With "<Any line style>", a detail line longer than this is not taken as a
+# cable route (outlines, markups); pick the cable route line style to use
+# longer ones.
+DETAIL_ANY_MAX_MM = 30000.0
 DIRECT_FACTOR = 1.5
 
 # A level's band runs from a little below it up to the next level: trays and
@@ -623,7 +627,7 @@ class RouteNetwork(object):
 
     # ----- segments ----------------------------------------------------------
     def add_segment(self, kind, owner_id, start, end, space,
-                    half_width=0.0, band=None, element=None):
+                    half_width=0.0, band=None, element=None, loose=False):
         """A tray centre line or one straight piece of a detail line."""
         index = len(self.segments)
         node_a = self.node_at(start, space)
@@ -633,6 +637,10 @@ class RouteNetwork(object):
             "space": space, "half_width": half_width, "band": band,
             "element": element, "stations": [(0.0, node_a), (1.0, node_b)],
         }
+        if loose:
+            # a detail line of any style: maybe not drawn as a cable route,
+            # so it costs like a branch when the route is chosen
+            segment["loose"] = True
         self.segments.append(segment)
         pad = half_width + self.tolerance
         for cell in self._plan_cells(
@@ -1238,6 +1246,10 @@ class RouteNetwork(object):
                         self.add_edge(previous, node, length, kind,
                                       segment["id"], [first, second],
                                       conduit=True)
+                    elif segment.get("loose"):
+                        self.add_edge(previous, node, length, kind,
+                                      segment["id"], [first, second],
+                                      weight=length * BRANCH_WEIGHT)
                     elif (kind == "riser" and self.service_risers
                           and not segment.get("riser_service")):
                         # another vertical tray: only where the riser
@@ -2927,12 +2939,17 @@ def build_network(values, detail_lines, bands, with_busbar=False,
         level_id = item["level_id"]
         band = bands.band.get(level_id)
         space = ("D", level_id)
-        for start, end in curve_pieces(item["curve"]):
-            if plan_distance(start, end) < 1e-6:
-                continue
+        pieces = [(start, end) for start, end in curve_pieces(item["curve"])
+                  if plan_distance(start, end) >= 1e-6]
+        loose = style == ANY_STYLE
+        if loose and sum(plan_distance(start, end) for start, end
+                         in pieces) > feet(DETAIL_ANY_MAX_MM):
+            continue        # a long line of any style: an outline, not a
+                            # cable route drawn to a piece of equipment
+        for start, end in pieces:
             network.add_segment("detail", element_id_value(item["element"].Id),
                                 start, end, space, band=band,
-                                element=item["element"])
+                                element=item["element"], loose=loose)
     network.join_detail_lines()
 
     # Shafts: where the cables go from one level to the next.
@@ -4546,7 +4563,7 @@ SETUP_XAML = """
             <ComboBox x:Name="cmbStyle"
                       ToolTip="Pick the line style you draw cable routes with, so other detail lines are ignored."/>
             <TextBlock Style="{StaticResource Hint}"
-                       Text="Without detail lines the cable branches straight off the nearest tray to each item. To force a different path, draw a detail line in plan: start it ON the tray, end it AT the equipment. The red lines this tool draws are never used."/>
+                       Text="Without detail lines the cable branches straight off the nearest tray to each item. To force a different path, draw a detail line in plan: start it ON the tray, end it AT the equipment. The red lines this tool draws are never used. With &lt;Any line style&gt;, lines over 30 m are ignored and the trays are preferred - pick your cable route line style to use every line of it."/>
             <CheckBox x:Name="cbBusbar" Margin="0,12,0,0"
                       Content="Feeders from the MDB / busbar board to boards follow the busbar (bus duct)"
                       ToolTip="Every circuit from a busbar board (name starting with BB-, e.g. BB-A1-02), and feeders to SMDBs / DBs from the MDB, are measured along the busbar runs and busbar risers - each busbar (its ELE_SequenceNumber) on its own. On a floor the busbar does not reach, the route leaves the busbar at a tap-off and goes on along the cable trays. Where the busbar cannot be used at all, the cable trays are used and the row is flagged CHECK. Other cables never run in a busbar."/>
