@@ -834,7 +834,7 @@ def _corner(radius):
     return CornerRadius(radius)
 # ---- end of jrform.py ------------------------------------------------------
 
-VERSION = u"2026-12-17 v33 (Draw from my Excel - boards and ways straight from your Excel; no kA at the incomer, no 60Hz in the busbar text; JR Tools window)"
+VERSION = u"2026-12-17 v34 (Create Schematics button in Excel - no Revit needed; Draw from my Excel in Revit; no kA at the incomer, no 60Hz in the busbar text)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -3521,7 +3521,8 @@ def xl_board(info, df_setting=None):
     if df is None:
         df = 1.0
         notes.append(u"no MDL / demand factor in the Excel for this board - "
-                     u"MDL = TCL (set one with the '{}' box)".format(
+                     u"MDL = TCL (set a demand factor: the '{}' box in Revit, "
+                     u"DEMAND in schematics_settings.txt from Excel)".format(
                          DEMAND_FACTOR))
     if mdl is None:
         mdl = tcl * df
@@ -3622,8 +3623,13 @@ def excel_boards(path, df_setting=None):
         return [], [u"Old .xls file - open it in Excel and save it as "
                     u".xlsx first."]
     sheets = read_workbook(path)
+    # log sheets (e.g. 'Cable update log') only when nothing else has boards
+    logs = [x for x in sheets if re.search(r"\blog\b", x[0], re.I)]
+    sheets = [x for x in sheets if x not in logs] + logs
     boards, seen = [], {}
     for sheet, cells in sheets:
+        if boards and (sheet, cells) in logs:
+            break
         for info in xl_tables(sheet, cells):
             try:
                 board = xl_board(info, df_setting)
