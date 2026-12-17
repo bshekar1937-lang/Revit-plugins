@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17o"
+SCRIPT_VERSION = "v2026.12.17p"
 
 
 # =============================================================================
@@ -257,6 +257,7 @@ DEFAULT_CONDUIT_WORDS = u"LV"
 # in the basements the cable goes along the trays from the riser.
 DEFAULT_CONDUIT_LEVELS = u"GF, GROUND"
 CONDUIT_TO_TRAY_MM = 1500.0     # a conduit end this close to a tray joins it
+CONDUIT_BRANCH_MM = 5000.0      # other trays this near (plan) feed it too
 CONDUIT_REACH_MM = 1500.0       # a conduit end this close (plan) feeds equipment
 CONDUIT_HEIGHT_MM = 5000.0      # ... and this close in height
 # Source and destination close in plan (within the branch limit): if the
@@ -704,6 +705,9 @@ class RouteNetwork(object):
         the tray point nearest the end."""
         reach = feet(reach_mm)
         made = 0
+        shared = {}
+        for node, _ in self.conduit_ends:
+            shared[node] = shared.get(node, 0) + 1
         for node, point in self.conduit_ends:
             best = None
             for tray_index in self.segments_near(point, reach, "tray"):
@@ -715,13 +719,40 @@ class RouteNetwork(object):
                 gap = distance3(point, tray_point)
                 if gap <= reach and (best is None or gap < best[0]):
                     best = (gap, tray_index, t)
-            if best is None:
-                continue
-            tray_node = self.station(best[1], best[2])
-            tray_point = self.points[tray_node]
-            self.add_edge(node, tray_node, best[0], "tray", -1,
-                          [point, tray_point], conduit=True)
-            made += 1
+            if best is not None:
+                tray_node = self.station(best[1], best[2])
+                tray_point = self.points[tray_node]
+                self.add_edge(node, tray_node, best[0], "tray", -1,
+                              [point, tray_point], conduit=True)
+                made += 1
+            # Every other tray passing near the conduit end feeds it too
+            # (a short branch, counted as tray): the cable leaves the tray
+            # it comes along on, instead of riding round to the one tray
+            # the conduit happens to touch.
+            near = feet(CONDUIT_BRANCH_MM)
+            if shared.get(node, 0) > 1 or any(
+                    edge["kind"] == "fitting" for edge in
+                    self.graph.get(node, ())):
+                continue        # a joint between conduit pieces: no way in
+            for tray_index in self.segments_near(point, near, "tray"):
+                tray = self.segments[tray_index]
+                if (tray.get("conduit") or tray.get("busbar")
+                        or self.is_vertical(tray)
+                        or (best is not None and tray_index == best[1])):
+                    continue
+                t = self.plan_parameter(tray, point, point[2])
+                tray_point = lerp(tray["a"], tray["b"], t)
+                plan = plan_distance(point, tray_point)
+                vertical = abs(point[2] - tray_point[2])
+                if plan > near or vertical > feet(CONDUIT_TO_TRAY_MM):
+                    continue        # a tray at about the conduit end's height
+                tray_node = self.station(tray_index, t)
+                tray_point = self.points[tray_node]
+                self.add_edge(node, tray_node, plan + vertical, "tray", -1,
+                              [point, (point[0], point[1], tray_point[2]),
+                               tray_point], conduit=True, conduit_link=True,
+                              weight=branch_cost(plan) + vertical)
+                made += 1
         self.conduit_links = made
         return made
 
@@ -1650,7 +1681,10 @@ class RouteNetwork(object):
         conduit may be passed by).
         mode "level" (busbar feeders only): the shafts / vertical trays."""
         if edge.get("attach") == "straight":
-            return mode not in ("straight", "straight_any")
+            if mode not in ("straight", "straight_any"):
+                return True
+            # equipment fed by an LV conduit is entered through it
+            return mode == "straight" and edge["to"] in self.conduit_fed
         if mode in ("straight", "straight_any") and edge["kind"] == "riser" \
                 and not edge.get("busbar") and not edge.get("conduit"):
             return True         # an LV conduit going up is still used
@@ -1881,7 +1915,7 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
     for edge in edges:
         kind = edge["kind"]
         edge_points = edge["points"]
-        if edge.get("conduit"):
+        if edge.get("conduit") and not edge.get("conduit_link"):
             conduit += edge["length"]
         if edge.get("busbar") and kind in ("tray", "fitting", "gap"):
             busbar += edge["length"]
