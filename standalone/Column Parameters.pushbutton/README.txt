@@ -1,6 +1,6 @@
 COLUMN PARAMETERS - pick the shared parameter of each column
 ============================================================
-Copy Format 2026-12-17 v56 (stand-alone pyRevit button, IronPython or CPython)
+Copy Format 2026-12-17 v57 (stand-alone pyRevit button, IronPython or CPython)
 
 WHAT IT DOES
   For each column of the circuit table of your panel schedule templates
@@ -13,6 +13,10 @@ WHAT IT DOES
   parameter, on Electrical Equipment, so it shows the panel's value.
   Rows above the headings (Panel Tag No., Busbar Rating, Fault Rating ...)
   and labels like "INCOMER :" are not touched.
+  Two tick boxes (both ticked to start) say where the parameter goes:
+    [x] Circuit rows - Electrical Circuits (each circuit's value)
+    [x] Header - INCOMER row - Electrical Equipment (the panel's value)
+  Untick one to link only the other; the preview follows the ticks.
   Nothing changes until you click Apply. One undo step (Ctrl+Z).
 
 INSTALL

@@ -76,7 +76,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import PanelScheduleTemplate, PanelScheduleView
 from pyrevit import forms, revit, script
 
-VERSION = u"2026-12-17 v56 (Column Parameters: the header row under the column headings - INCOMER - gets the parameter too)"
+VERSION = u"2026-12-17 v57 (Column Parameters: tick Circuit rows (Electrical Circuits) and / or Header INCOMER row (Electrical Equipment) separately)"
 TITLE = u"Copy Format"
 doc = revit.doc
 output = script.get_output()
@@ -5139,26 +5139,27 @@ def name_ids(name):
     return [id_value(i) for i in builtin_ids_named(name)]
 
 
-def column_marks(data, mapping, focus=None):
+def column_marks(data, mapping, focus=None, body_on=True, header_on=True):
     """{(section, r, c): (fill, text, tooltip)} of the chosen columns -
-    circuit rows and the header row(s) under the column headings."""
+    circuit rows (body_on, Electrical Circuits) and / or the header
+    row(s) under the column headings (header_on, Electrical Equipment)."""
     marks = {}
     body = data.GetSectionData(DB.SectionType.Body)
     if body is None or body.NumberOfRows == 0:
         return marks
     header = data.GetSectionData(DB.SectionType.Header)
     try:
-        head_cells = header_column_cells(data)
+        head_cells = header_column_cells(data) if header_on else {}
     except Exception:
         head_cells = {}
-    kinds = row_kinds(body)
+    kinds = row_kinds(body) if body_on else {}
     circuits = id_value(DB.ElementId(DB.BuiltInCategory.OST_ElectricalCircuit))
     first = body.FirstColumnNumber
     for c, name in mapping.items():
         if not name:
             continue
         ids = name_ids(name)
-        for r in column_rows(body, c, kinds):
+        for r in (column_rows(body, c, kinds) if body_on else []):
             now = shown_text(body, DB.SectionType.Body, r, c, None)
             same = bool(ids) and param_key(body, r, c) in ids and \
                 cell_category(body, r, c) == circuits
@@ -5177,7 +5178,7 @@ def column_marks(data, mapping, focus=None):
                     c - first + 1, now or u"(empty)", name,
                     u"  (already)" if same else u""))
     if focus is not None:
-        for r in column_rows(body, focus, kinds):
+        for r in (column_rows(body, focus, kinds) if body_on else []):
             key = (u"Body", r, focus)
             if key in marks:
                 marks[key] = (MARK_FOCUS,) + tuple(marks[key][1:])
@@ -5254,7 +5255,7 @@ def name_state_text(name, like):
     return cell_choice_text(name, like)
 
 
-def column_snapshot(view, live):
+def column_snapshot(view, live, body_on=True, header_on=True):
     """{parameter name: {circuit id / panel id: text the column shows}} of
     a placed schedule (circuit rows + the header row under the column
     headings, which shows the panel) - <Name> texts are skipped."""
@@ -5266,7 +5267,7 @@ def column_snapshot(view, live):
         return out
     try:
         panel_id = id_value(view.GetPanel())
-        head_cells = header_column_cells(data)
+        head_cells = header_column_cells(data) if header_on else {}
     except Exception:
         panel_id, head_cells = None, {}
     if panel_id is not None and panel_id > 0:
@@ -5280,7 +5281,7 @@ def column_snapshot(view, live):
                 if text and not PLACEHOLDER_RX.match(text) and \
                         re.search(u"[A-Za-z0-9]", text):
                     out.setdefault(name, {}).setdefault(panel_id, text)
-    if body is None or body.NumberOfRows == 0:
+    if not body_on or body is None or body.NumberOfRows == 0:
         return out
     for c, name in live:
         values = out.setdefault(name, {})
@@ -5322,7 +5323,7 @@ def link_cell(section, r, c, candidates, category):
     return False
 
 
-def link_column(data, c, candidates, head_cells=None):
+def link_column(data, c, candidates, head_cells=None, body_on=True):
     """Body column c -> the first acceptable parameter id; the header
     cells under it (head_cells, from header_column_cells) too, on
     Electrical Equipment (they show the panel).
@@ -5344,6 +5345,8 @@ def link_column(data, c, candidates, head_cells=None):
             out[u"linked"] += 1
         else:
             out[u"header refused"] += 1
+    if not body_on:
+        return out
     circuits = DB.ElementId(DB.BuiltInCategory.OST_ElectricalCircuit)
     wanted = [id_value(p) for p in candidates]
     kinds = row_kinds(body)
@@ -5378,7 +5381,7 @@ def link_column(data, c, candidates, head_cells=None):
     return out
 
 
-def kept_count(template, c, candidates, head_cells=None):
+def kept_count(template, c, candidates, head_cells=None, body_on=True):
     """Cells of column c (and its header cells) that hold one of
     candidates - read back from the saved template (what Revit really
     kept)."""
@@ -5391,7 +5394,7 @@ def kept_count(template, c, candidates, head_cells=None):
     wanted = [id_value(p) for p in candidates]
     kinds = row_kinds(body)
     kept = sum(1 for r in column_rows(body, c, kinds)
-               if param_key(body, r, c) in wanted)
+               if param_key(body, r, c) in wanted) if body_on else 0
     if header is not None:
         kept += sum(1 for r, hc in (head_cells or {}).get(c, [])
                     if param_key(header, r, hc) in wanted)
@@ -5441,10 +5444,13 @@ def apply_columns(choice):
             first = body.FirstColumnNumber
             live = [(c, n) for c, n in sorted(mapping.items())
                     if n.lower() in ids]
-            snapshots = [column_snapshot(v, live) for v in users] \
+            body_on = choice.get(u"body", True)
+            header_on = choice.get(u"header", True)
+            snapshots = [column_snapshot(v, live, body_on, header_on)
+                         for v in users] \
                 if choice.get(u"copy") else []
             try:
-                head_cells = header_column_cells(data)
+                head_cells = header_column_cells(data) if header_on else {}
             except Exception:
                 head_cells = {}
             linked = 0
@@ -5456,14 +5462,15 @@ def apply_columns(choice):
                         c - first + 1), name, u"parameter not available - "
                         u"see the notes", u""))
                     continue
-                got = link_column(data, c, found, head_cells)
+                got = link_column(data, c, found, head_cells, body_on)
                 linked += got[u"linked"]
                 counts.append((c, name, found, got))
             if linked:
                 template.SetTableData(data)
                 changed += 1
             for c, name, found, got in counts:
-                kept = kept_count(template, c, found, head_cells) \
+                kept = kept_count(template, c, found, head_cells,
+                                  body_on) \
                     if got[u"linked"] else None
                 total += got[u"linked"]
                 results.append((
@@ -5665,6 +5672,13 @@ CP_XAML = u"""
             <TextBlock Text="Columns - pick the parameter for each" Style="{StaticResource HeadText}"/>
           </StackPanel></Border>
           <StackPanel DockPanel.Dock="Bottom" Margin="10,6,10,10">
+            <TextBlock Text="Link the picked parameter in:" FontWeight="SemiBold" Margin="0,0,0,2"/>
+            <CheckBox x:Name="opt_body" Click="changed">
+              <TextBlock TextWrapping="Wrap" Text="Circuit rows - Electrical Circuits (each circuit's value)"/>
+            </CheckBox>
+            <CheckBox x:Name="opt_header" Click="changed" Margin="0,0,0,6">
+              <TextBlock TextWrapping="Wrap" Text="Header - INCOMER row under the column headings - Electrical Equipment (the panel's value)"/>
+            </CheckBox>
             <CheckBox x:Name="opt_copy" Click="changed">
               <TextBlock TextWrapping="Wrap" Text="Copy what the columns show now (40 A, 4C, 6.00 mm ...) into the new parameters - empty ones only"/>
             </CheckBox>
@@ -5726,6 +5740,8 @@ class ColumnParamsWindow(forms.WPFWindow):
         self.opt_copy.IsChecked = True
         self.opt_reapply.IsChecked = True
         self.opt_extra.IsChecked = False
+        self.opt_body.IsChecked = True
+        self.opt_header.IsChecked = True
         self.build_columns()
         self._ready = True
         self.refresh()
@@ -5833,7 +5849,9 @@ class ColumnParamsWindow(forms.WPFWindow):
         entry = self.entry()
         if entry is not None:
             data = entry[u"item"].element.GetTableData()
-            marks = column_marks(data, entry[u"map"], self.focus_col)
+            marks = column_marks(data, entry[u"map"], self.focus_col,
+                                 bool(self.opt_body.IsChecked),
+                                 bool(self.opt_header.IsChecked))
             changing = [k for k, m in marks.items()
                         if m[0] == MARK_COLUMN or (
                             m[0] == MARK_FOCUS and m[1])]
@@ -5864,7 +5882,9 @@ class ColumnParamsWindow(forms.WPFWindow):
         self.apply_button.Content = u"Apply ({} column{} in {} " \
             u"template{})".format(columns, u"" if columns == 1 else u"s",
                                   len(jobs), u"" if len(jobs) == 1 else u"s")
-        self.apply_button.IsEnabled = columns > 0 or \
+        where = bool(self.opt_body.IsChecked) or \
+            bool(self.opt_header.IsChecked)
+        self.apply_button.IsEnabled = (columns > 0 and where) or \
             bool(self.opt_extra.IsChecked)
 
     # ---- events ------------------------------------------------------------
@@ -5967,12 +5987,21 @@ class ColumnParamsWindow(forms.WPFWindow):
                     self.status_text.Text = u"'{}': Revit does not allow {} " \
                         u"in parameter names.".format(name, u" ".join(bad))
                     return
+        body_on = bool(self.opt_body.IsChecked)
+        header_on = bool(self.opt_header.IsChecked)
+        if not body_on and not header_on:
+            if not self.opt_extra.IsChecked:
+                self.status_text.Text = u"Tick Circuit rows and / or " \
+                    u"Header to say where the parameters go."
+                return
+            jobs = []
         if not any(m for _, m in jobs) and not self.opt_extra.IsChecked:
             return
         self.result = {u"jobs": jobs,
                        u"extra": bool(self.opt_extra.IsChecked),
                        u"copy": bool(self.opt_copy.IsChecked),
-                       u"reapply": bool(self.opt_reapply.IsChecked)}
+                       u"reapply": bool(self.opt_reapply.IsChecked),
+                       u"body": body_on, u"header": header_on}
         self.Close()
 
     def close_click(self, sender, args):
