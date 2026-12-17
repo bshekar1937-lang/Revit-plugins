@@ -1059,9 +1059,9 @@ class RouteNetwork(object):
             # where no modelled riser tray does the job.
             self.add_edge(lower, upper, length, "riser", shaft_id,
                           [first, (first[0], first[1], second[2]), second],
-                          weight=(length if modelled
-                                  else length * SHAFT_WEIGHT + SHAFT_PENALTY)
-                          + (penalty or 0.0))
+                          weight=length if modelled
+                          else length * SHAFT_WEIGHT + SHAFT_PENALTY,
+                          level_penalty=penalty or 0.0)
             joined += 1
         if joined:
             self.shaft_count += 1
@@ -1211,8 +1211,8 @@ class RouteNetwork(object):
                         # trays (by Service Type) do not go
                         self.add_edge(previous, node, length, kind,
                                       segment["id"], [first, second],
-                                      weight=length
-                                      + feet(OTHER_RISER_PENALTY_MM))
+                                      level_penalty=feet(
+                                          OTHER_RISER_PENALTY_MM))
                     else:
                         self.add_edge(previous, node, length, kind,
                                       segment["id"], [first, second])
@@ -1353,9 +1353,11 @@ class RouteNetwork(object):
         return 1 if dz > 0 else -1
 
     def skip_edge(self, edge, mode):
-        """mode "plain": the LV conduits are not used (same level).
-        mode "level": the cable changes level - equipment fed by an LV
-        conduit is entered only through it."""
+        """mode "plain" (source and destination on the same level): the
+        trays as always - no LV conduits, no riser preference.
+        mode "level" (another level): the riser trays by Service Type are
+        preferred, and equipment fed by an LV conduit is entered only
+        through it."""
         if not self.conduit_count:
             return False
         if mode == "level":
@@ -1390,6 +1392,8 @@ class RouteNetwork(object):
                     continue        # up then down again (or down then up)
                 state = (edge["to"], step or way)
                 cost = current + edge.get("weight", edge["length"])
+                if mode == "level":
+                    cost += edge.get("level_penalty", 0.0)
                 if cost < best.get(state, float("inf")) - EPSILON:
                     best[state] = cost
                     previous[state] = (edge, (node, way))
@@ -1418,6 +1422,8 @@ class RouteNetwork(object):
                 if self.skip_edge(edge, mode):
                     continue
                 cost = current + edge.get("weight", edge["length"])
+                if mode == "level":
+                    cost += edge.get("level_penalty", 0.0)
                 if cost < distances.get(edge["to"], float("inf")) - EPSILON:
                     distances[edge["to"]] = cost
                     previous[edge["to"]] = edge
