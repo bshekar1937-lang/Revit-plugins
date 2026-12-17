@@ -247,6 +247,18 @@ SHAFT_WEIGHT = 1.0
 SHAFT_PENALTY = 3.28        # feet (1 m)
 # A shaft / riser tray piece shorter than this is not a change of level.
 RISE_MIN_MM = 500.0
+# Riser trays: cable trays whose Service Type has one of these words (e.g.
+# "RISER TO B1"). Where there are any, the levels are changed on them; other
+# vertical trays and named shafts are used only where they are the only way.
+DEFAULT_RISER_WORDS = u"RISER"
+OTHER_RISER_PENALTY_MM = 50000.0
+# Conduits to the final equipment: conduits whose Comments have one of these
+# words (e.g. "LV CONDUIT"). The cable leaves the tray into the conduit and
+# runs in it to the equipment.
+DEFAULT_CONDUIT_WORDS = u"LV"
+CONDUIT_TO_TRAY_MM = 1500.0     # a conduit end this close to a tray joins it
+CONDUIT_REACH_MM = 1500.0       # a conduit end this close (plan) feeds equipment
+CONDUIT_HEIGHT_MM = 5000.0      # ... and this close in height
 
 # A level's band runs from a little below it up to the next level: trays and
 # detail lines in that band serve equipment on that level.
@@ -330,6 +342,8 @@ DEFAULT_SETTINGS = {
     "busbar": "1",              # MDB / busbar -> board feeders on the busbar
     "busbar_words": DEFAULT_BUSBAR_WORDS,
     "busbar_boards": DEFAULT_BUSBAR_BOARDS,
+    "riser_words": DEFAULT_RISER_WORDS,
+    "conduit_words": DEFAULT_CONDUIT_WORDS,
 }
 
 
@@ -512,6 +526,11 @@ class RouteNetwork(object):
         # branches off a vertical riser tray
         self.branch_from_vertical = False
         self.edge_tag = None        # extra keys for the edges being added
+        self.conduit_ends = []      # (node, point) of the LV conduits
+        self.conduit_fed = set()    # equipment nodes at a conduit end
+        self.service_risers = 0     # riser tray stacks named by Service Type
+        self.conduit_count = 0
+        self.conduit_links = 0
 
     # ----- nodes and edges ---------------------------------------------------
     def _bucket(self, point, space, offset=(0, 0, 0)):
@@ -595,6 +614,45 @@ class RouteNetwork(object):
                 cell = self._plan_cell(self.points[node])
                 self.detail_end_cells.setdefault(cell, []).append(node)
         return index
+
+    def add_conduit(self, owner_id, start, end, half_width=0.0,
+                    element=None):
+        """A conduit to the final equipment: part of the network, but only
+        for the equipment at its end (never a branch / shaft for others)."""
+        index = self.add_segment("tray", owner_id, start, end, TRAY_SPACE,
+                                 half_width=half_width, element=element)
+        segment = self.segments[index]
+        segment["conduit"] = True
+        self.conduit_count += 1
+        for _, node in segment["stations"][:2]:
+            self.conduit_ends.append((node, self.points[node]))
+        return index
+
+    def link_conduits_to_trays(self, reach_mm):
+        """Each conduit end near a cable tray (not the busbar) joins it at
+        the tray point nearest the end."""
+        reach = feet(reach_mm)
+        made = 0
+        for node, point in self.conduit_ends:
+            best = None
+            for tray_index in self.segments_near(point, reach, "tray"):
+                tray = self.segments[tray_index]
+                if tray.get("conduit") or tray.get("busbar"):
+                    continue
+                t = parameter_on(tray["a"], tray["b"], point)
+                tray_point = lerp(tray["a"], tray["b"], t)
+                gap = distance3(point, tray_point)
+                if gap <= reach and (best is None or gap < best[0]):
+                    best = (gap, tray_index, t)
+            if best is None:
+                continue
+            tray_node = self.station(best[1], best[2])
+            tray_point = self.points[tray_node]
+            self.add_edge(node, tray_node, best[0], "tray", -1,
+                          [point, tray_point], conduit=True)
+            made += 1
+        self.conduit_links = made
+        return made
 
     def _plan_cell(self, point):
         return (int(math.floor(point[0] / self.cell)),
@@ -690,7 +748,8 @@ class RouteNetwork(object):
                 for tray_index in self.segments_near(point, feet(1500.0),
                                                      "tray"):
                     tray = self.segments[tray_index]
-                    if self.is_vertical(tray) or tray.get("busbar"):
+                    if (self.is_vertical(tray) or tray.get("busbar")
+                            or tray.get("conduit")):
                         continue
                     t = self.plan_parameter(tray, point)
                     tray_point = lerp(tray["a"], tray["b"], t)
@@ -764,6 +823,32 @@ class RouteNetwork(object):
                            end_point],
                           attach="detail", plan=gap, vertical=0.0)
             found_detail = True
+        # --- 1b. an LV conduit ending at this equipment ---
+        found_conduit = False
+        candidates = []
+        for end_node, end_point in self.conduit_ends:
+            if box is not None:
+                gap = plan_gap_to_box(end_point, box)
+            else:
+                gap = plan_distance(end_point, point)
+            vertical = abs(end_point[2] - point[2])
+            if gap > feet(CONDUIT_REACH_MM) or \
+                    vertical > feet(CONDUIT_HEIGHT_MM):
+                continue
+            candidates.append((gap + vertical, end_node, end_point, gap,
+                               vertical))
+        # the conduit end AT the equipment (not the far end of the conduit)
+        candidates.sort(key=lambda item: item[0])
+        for _, end_node, end_point, gap, vertical in candidates[:1]:
+            self.add_edge(node, end_node, gap + vertical, "drop", -1,
+                          [point, (point[0], point[1], end_point[2]),
+                           end_point],
+                          attach="conduit", plan=gap, vertical=vertical)
+            found_conduit = True
+        if found_conduit:
+            # only used when the cable comes from another level; on the
+            # same level the normal tray branch below is used
+            self.conduit_fed.add(node)
         # --- 2. branch from the nearest tray on this level ---
         # (with a detail line found, this is only a backup with a heavy
         # weight: it is used only if that detail line reaches no tray)
@@ -799,8 +884,10 @@ class RouteNetwork(object):
         if not options:
             options = self._tray_options(point, None, True)
             attach = "estimate"
+        joined = ("detail" if found_detail
+                  else "conduit" if found_conduit else None)
         if not options:
-            return node, ("detail" if found_detail else None)
+            return node, joined
         nearest = min(option[1] for option in options)
         if nearest > limit:
             attach = "estimate"
@@ -818,7 +905,7 @@ class RouteNetwork(object):
         for _, plan, tray_index, t, tray_point in options[:6]:
             self._drop_to_tray(node, point, tray_index, t, tray_point, plan,
                                attach, band)
-        return node, ("detail" if found_detail else attach)
+        return node, (joined or attach)
 
     def _tray_options(self, point, band, allow_vertical, only=None):
         """(branch + drop, plan branch, tray, t, tray point) for the trays
@@ -833,6 +920,8 @@ class RouteNetwork(object):
             options = []
             for tray_index in indices:
                 tray = self.segments[tray_index]
+                if tray.get("conduit"):
+                    continue        # a conduit serves only its equipment
                 if only is not None and not only(tray):
                     continue
                 if (not allow_vertical and not tray.get("busbar")
@@ -866,7 +955,7 @@ class RouteNetwork(object):
         other = []
         for tray_index in self.segments_near(point, reach, "tray"):
             tray = self.segments[tray_index]
-            if self.is_vertical(tray):
+            if self.is_vertical(tray) or tray.get("conduit"):
                 continue
             t = self.plan_parameter(tray, point, point[2])
             tray_point = lerp(tray["a"], tray["b"], t)
@@ -900,7 +989,7 @@ class RouteNetwork(object):
             options = []
             for tray_index in indices:
                 tray = self.segments[tray_index]
-                if self.is_vertical(tray):
+                if self.is_vertical(tray) or tray.get("conduit"):
                     continue
                 t = self.plan_parameter(tray, point, point[2])
                 tray_point = lerp(tray["a"], tray["b"], t)
@@ -925,7 +1014,7 @@ class RouteNetwork(object):
 
     # ----- shafts: where the trays go from one level to the next ---------------
     def add_shaft(self, shaft_id, box, bands, reach_mm, z_range=None,
-                  modelled=False):
+                  modelled=False, penalty=None):
         """Join the trays of every level at a shaft.
 
         On each level the tray point nearest the shaft (within its footprint
@@ -944,7 +1033,7 @@ class RouteNetwork(object):
             best = None
             for tray_index in self.segments_near(centre, radius, "tray"):
                 tray = self.segments[tray_index]
-                if self.is_vertical(tray):
+                if self.is_vertical(tray) or tray.get("conduit"):
                     continue
                 if bool(tray.get("busbar")) != busbar_shaft:
                     continue    # a busbar riser joins busbars, a cable
@@ -970,8 +1059,9 @@ class RouteNetwork(object):
             # where no modelled riser tray does the job.
             self.add_edge(lower, upper, length, "riser", shaft_id,
                           [first, (first[0], first[1], second[2]), second],
-                          weight=length if modelled
-                          else length * SHAFT_WEIGHT + SHAFT_PENALTY)
+                          weight=(length if modelled
+                                  else length * SHAFT_WEIGHT + SHAFT_PENALTY)
+                          + (penalty or 0.0))
             joined += 1
         if joined:
             self.shaft_count += 1
@@ -1036,7 +1126,7 @@ class RouteNetwork(object):
             radius = plan_distance(bus["a"], bus["b"]) / 2.0 + far
             for tray_index in self.segments_near(middle, radius, "tray"):
                 tray = self.segments[tray_index]
-                if tray.get("busbar"):
+                if tray.get("busbar") or tray.get("conduit"):
                     continue
                 pairs = [closest_on_segments(bus["a"], bus["b"],
                                              tray["a"], tray["b"])]
@@ -1111,6 +1201,18 @@ class RouteNetwork(object):
                         self.add_edge(previous, node, length, kind,
                                       segment["id"], [first, second],
                                       busbar=True)
+                    elif segment.get("conduit"):
+                        self.add_edge(previous, node, length, kind,
+                                      segment["id"], [first, second],
+                                      conduit=True)
+                    elif (kind == "riser" and self.service_risers
+                          and not segment.get("riser_service")):
+                        # another vertical tray: only where the riser
+                        # trays (by Service Type) do not go
+                        self.add_edge(previous, node, length, kind,
+                                      segment["id"], [first, second],
+                                      weight=length
+                                      + feet(OTHER_RISER_PENALTY_MM))
                     else:
                         self.add_edge(previous, node, length, kind,
                                       segment["id"], [first, second])
@@ -1250,7 +1352,18 @@ class RouteNetwork(object):
             return 0
         return 1 if dz > 0 else -1
 
-    def shortest_from(self, source, one_way=True):
+    def skip_edge(self, edge, mode):
+        """mode "plain": the LV conduits are not used (same level).
+        mode "level": the cable changes level - equipment fed by an LV
+        conduit is entered only through it."""
+        if not self.conduit_count:
+            return False
+        if mode == "level":
+            return (edge["kind"] == "drop" and edge["to"] in self.conduit_fed
+                    and edge.get("attach") not in ("conduit", "detail"))
+        return bool(edge.get("conduit")) or edge.get("attach") == "conduit"
+
+    def shortest_from(self, source, one_way=True, mode="plain"):
         """Dijkstra on real lengths. Other equipment is never passed through.
 
         one_way: once the cable has gone up (or down) a shaft it never comes
@@ -1258,7 +1371,7 @@ class RouteNetwork(object):
         - it takes the shaft that goes straight to the destination's level,
         and every metre is counted once."""
         if not one_way:
-            return self._shortest_free(source)
+            return self._shortest_free(source, mode)
         start = (source, 0)
         best = {start: 0.0}
         previous = {}           # state -> (edge, state before)
@@ -1270,6 +1383,8 @@ class RouteNetwork(object):
             if node != source and node in self.equipment_nodes:
                 continue
             for edge in self.graph.get(node, ()):
+                if self.skip_edge(edge, mode):
+                    continue
                 step = self.rise_direction(edge)
                 if step and way and step != way:
                     continue        # up then down again (or down then up)
@@ -1287,9 +1402,9 @@ class RouteNetwork(object):
                 chosen[node] = (node, way)
         return {"distances": distances, "states": chosen,
                 "state_previous": previous, "source": source,
-                "one_way": True}
+                "one_way": True, "mode": mode}
 
-    def _shortest_free(self, source):
+    def _shortest_free(self, source, mode="plain"):
         distances = {source: 0.0}
         previous = {}
         queue = [(0.0, source)]
@@ -1300,12 +1415,14 @@ class RouteNetwork(object):
             if node != source and node in self.equipment_nodes:
                 continue
             for edge in self.graph.get(node, ()):
+                if self.skip_edge(edge, mode):
+                    continue
                 cost = current + edge.get("weight", edge["length"])
                 if cost < distances.get(edge["to"], float("inf")) - EPSILON:
                     distances[edge["to"]] = cost
                     previous[edge["to"]] = edge
                     heapq.heappush(queue, (cost, edge["to"]))
-        return {"distances": distances, "previous": previous}
+        return {"distances": distances, "previous": previous, "mode": mode}
 
     @staticmethod
     def path_to(reach, node):
@@ -1340,7 +1457,8 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
     if destination_node not in reach["distances"] and reach.get("one_way"):
         # no way there without going up and down again: allow it
         if "free" not in reach:
-            reach["free"] = network.shortest_from(reach["source"], False)
+            reach["free"] = network.shortest_from(
+                reach["source"], False, reach.get("mode", "plain"))
         reach = reach["free"]
     if destination_node not in reach["distances"]:
         return None
@@ -1348,11 +1466,13 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
     if not edges:
         return None
     tray = riser = branch = drops = gap = detail = busbar = tap = 0.0
-    busbar_run = 0.0
+    busbar_run = conduit = 0.0
     legs = []           # (kind, length, z from, z to): the route leg by leg
     for edge in edges:
         kind = edge["kind"]
         edge_points = edge["points"]
+        if edge.get("conduit"):
+            conduit += edge["length"]
         if edge.get("busbar") and kind in ("tray", "fitting", "gap"):
             busbar += edge["length"]
             busbar_run += edge["length"]
@@ -1480,7 +1600,7 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
         "transfers": transfers, "legs": legs, "busbar": busbar, "tap": tap,
         "busbar_run": busbar_run, "cable_before": cable_before,
         "cable_after": cable_after, "busbar_entry": busbar_entry,
-        "busbar_exit": busbar_exit,
+        "busbar_exit": busbar_exit, "conduit": conduit,
     }
 
 
@@ -1515,7 +1635,8 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
     they help, and cross the shortest gap between the two networks in a
     straight line (plan, then up / down). The gap is reported so it can be
     checked or closed with a detail line."""
-    destination_reach = network.shortest_from(destination_node)
+    destination_reach = network.shortest_from(
+        destination_node, mode=source_reach.get("mode", "plain"))
     from_source = _gap_candidates(network, source_reach, source_node)
     from_destination = _gap_candidates(network, destination_reach,
                                        destination_node)
@@ -1602,6 +1723,7 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
                          for group, points in reversed(second["pieces"])])
     result["estimated"] = first["estimated"] or second["estimated"]
     result["backup"] = first.get("backup") or second.get("backup")
+    result["conduit"] = first.get("conduit", 0.0) + second.get("conduit", 0.0)
     result["legs"] = (list(first.get("legs", [])) +
                       [("gap", jump, point_a[2], point_a[2])] +
                       ([("rise", jump_vertical, point_a[2], point_b[2])]
@@ -2394,9 +2516,20 @@ def busbar_length_text(item):
         u"" if runs == 1 else u"s")
 
 
-def add_trays_and_fittings(network, keep, busbar=False):
+def service_type(element):
+    for parameter in (_builtin_parameter(
+            element, getattr(BuiltInParameter, "RBS_CTC_SERVICE_TYPE", None)),
+            _named_parameter(element, "Service Type")):
+        text = _parameter_text(parameter)
+        if text:
+            return text
+    return u""
+
+
+def add_trays_and_fittings(network, keep, busbar=False, riser_test=None):
     """Cable trays and their fittings for which keep(element) is True
-    (busbar: they are busbar runs, marked so on the network)."""
+    (busbar: they are busbar runs, marked so on the network).
+    riser_test: Service Type test for the riser trays."""
     network.edge_tag = {"busbar": True} if busbar else None
     for tray in collect_trays():
         if not keep(tray):
@@ -2411,6 +2544,12 @@ def add_trays_and_fittings(network, keep, busbar=False):
         index = network.add_segment("tray", tray_id, start, end, TRAY_SPACE,
                                     half_width=tray_half_width(tray),
                                     element=tray)
+        if riser_test is not None and not busbar:
+            try:
+                if riser_test(service_type(tray)):
+                    network.segments[index]["riser_service"] = True
+            except Exception:
+                pass
         if busbar:
             network.segments[index]["busbar"] = True
             network.busbar_count = getattr(network, "busbar_count", 0) + 1
@@ -2437,6 +2576,61 @@ def add_trays_and_fittings(network, keep, busbar=False):
             corner = None
         network.add_fitting(element_id_value(fitting.Id), points, corner)
     network.edge_tag = None
+
+
+def add_conduits(network, words):
+    """Conduits (and their fittings) whose Comments have one of the words:
+    the LV conduits to the final equipment."""
+    test = busbar_matcher(words)
+    kept = set()
+    try:
+        conduits = list(FilteredElementCollector(doc)
+                        .OfCategory(BuiltInCategory.OST_Conduit)
+                        .WhereElementIsNotElementType())
+    except Exception:
+        conduits = []
+    for conduit in conduits:
+        if not test(get_comments(conduit)):
+            continue
+        try:
+            curve = conduit.Location.Curve
+            start = to_tuple(curve.GetEndPoint(0))
+            end = to_tuple(curve.GetEndPoint(1))
+        except Exception:
+            continue
+        key = element_id_value(conduit.Id)
+        kept.add(key)
+        network.add_conduit(key, start, end, feet(25.0), conduit)
+    if not kept:
+        return 0
+    try:
+        fittings = list(FilteredElementCollector(doc)
+                        .OfCategory(BuiltInCategory.OST_ConduitFitting)
+                        .WhereElementIsNotElementType())
+    except Exception:
+        fittings = []
+    for fitting in fittings:
+        points = []
+        joined = test(get_comments(fitting))
+        for connector in get_connectors(fitting):
+            try:
+                points.append(to_tuple(connector.Origin))
+            except Exception:
+                continue
+            try:
+                for reference in connector.AllRefs:
+                    if element_id_value(reference.Owner.Id) in kept:
+                        joined = True
+            except Exception:
+                pass
+        if not joined or len(points) < 2:
+            continue
+        # a bend in the conduit: its ends are joined like conduit
+        hub = tuple(sum(point[axis] for point in points) / len(points)
+                    for axis in range(3))
+        for point in points:
+            network.add_conduit(element_id_value(fitting.Id), point, hub)
+    return len(kept)
 
 
 def add_busbar_risers(network, values, bands):
@@ -2483,12 +2677,21 @@ def build_network(values, detail_lines, bands, with_busbar=False,
     network = RouteNetwork(values["tolerance"])
     network.tray_elements = {}
     use_busbar, matcher = busbar_settings(values)
+    riser_test = busbar_matcher(values.get("riser_words",
+                                           DEFAULT_RISER_WORDS))
     if use_busbar:
         # cables never run inside a busbar
         add_trays_and_fittings(network,
-                               lambda element: not is_busbar(element, matcher))
+                               lambda element: not is_busbar(element, matcher),
+                               riser_test=riser_test)
     else:
-        add_trays_and_fittings(network, lambda element: True)
+        add_trays_and_fittings(network, lambda element: True,
+                               riser_test=riser_test)
+    # LV conduits to the final equipment (used only from another level)
+    network.conduit_runs = add_conduits(
+        network, values.get("conduit_words", DEFAULT_CONDUIT_WORDS))
+    if network.conduit_runs:
+        network.link_conduits_to_trays(CONDUIT_TO_TRAY_MM)
 
     style = values["detail_style"]
     for item in detail_lines:
@@ -2511,6 +2714,12 @@ def build_network(values, detail_lines, bands, with_busbar=False,
     level_bands = list(bands.band.values())
     stacks = vertical_tray_stacks(network)
     network.riser_tray_count = len(stacks)
+    # riser trays named by Service Type (RISER TO B1): the levels are
+    # changed on them; other risers / shafts only where nothing else goes
+    network.service_risers = sum(1 for stack in stacks.values()
+                                 if stack.get("service"))
+    other_penalty = (feet(OTHER_RISER_PENALTY_MM)
+                     if network.service_risers else None)
     network.named_shafts_used = 0
     network.named_shafts_ignored = 0
     for shaft_id, box in collect_shafts():
@@ -2523,7 +2732,7 @@ def build_network(values, detail_lines, bands, with_busbar=False,
             network.named_shafts_ignored += 1
             continue
         if network.add_shaft(shaft_id, box, level_bands,
-                             values["shaft_reach"]):
+                             values["shaft_reach"], penalty=other_penalty):
             network.named_shafts_used += 1
     # Vertical cable trays (riser trays in a shaft) join every level they
     # pass: the horizontal tray on each level comes off the riser near it,
@@ -2535,7 +2744,9 @@ def build_network(values, detail_lines, bands, with_busbar=False,
         network.add_shaft(("riser tray", key), box, level_bands,
                           values["shaft_reach"],
                           (stack["low"] - feet(1500.0),
-                           stack["high"] + feet(1500.0)), modelled=True)
+                           stack["high"] + feet(1500.0)), modelled=True,
+                          penalty=(None if stack.get("service")
+                                   else other_penalty))
     if with_busbar and use_busbar:
         add_trays_and_fittings(network,
                                busbar_keep(matcher, info, busbar_group),
@@ -2565,7 +2776,7 @@ def vertical_tray_stacks(network, busbar=False):
     stacks = {}
     size = feet(300.0)
     for segment in network.segments:
-        if segment["kind"] != "tray":
+        if segment["kind"] != "tray" or segment.get("conduit"):
             continue
         if bool(segment.get("busbar")) != busbar:
             continue
@@ -2578,8 +2789,11 @@ def vertical_tray_stacks(network, busbar=False):
         low, high = min(a[2], b[2]), max(a[2], b[2])
         if stack is None:
             stacks[key] = {"x": x, "y": y, "low": low, "high": high,
-                           "half": segment.get("half_width", 0.0)}
+                           "half": segment.get("half_width", 0.0),
+                           "service": bool(segment.get("riser_service"))}
         else:
+            if segment.get("riser_service"):
+                stack["service"] = True
             stack["low"] = min(stack["low"], low)
             stack["high"] = max(stack["high"], high)
             stack["half"] = max(stack["half"], segment.get("half_width", 0.0))
@@ -2984,6 +3198,9 @@ def make_route(source, destination, circuit, measurement, joins):
             metres(measurement["gap"] - jump)))
     if measurement["detail"] > EPSILON:
         notes.append("follows detail lines")
+    if measurement.get("conduit", 0.0) > EPSILON:
+        notes.append(u"includes {:.2f} m in the LV conduit".format(
+            metres(measurement["conduit"])))
     try:
         dummy = DUMMY_LINKS.get(element_id_value(destination.Id))
     except Exception:
@@ -3072,6 +3289,8 @@ def measure_connections(network, values, bands, connections, busbar=False,
     sources = set(element_id_value(source.Id)
                   for source, _, _ in connections)
 
+    element_levels = {}
+
     def element_band(element, point):
         level_id = get_element_level_id(element)
         if level_id is None or level_id not in bands.band:
@@ -3089,6 +3308,7 @@ def measure_connections(network, values, bands, connections, busbar=False,
             unreachable.append((element, "no location in the model"))
             continue
         level_id = element_band(element, point)
+        element_levels[key] = level_id
         band = bands.band.get(level_id)
         if band is None:
             band = (point[2] - feet(LEVEL_BELOW_MM),
@@ -3155,12 +3375,21 @@ def measure_connections(network, values, bands, connections, busbar=False,
             log_step(u"    from {} ({} route(s))".format(
                 get_name(items[0][0]), len(items)))
             source_node, source_how = attached[source_key]
-            reach = network.shortest_from(source_node)
+            reaches = {}
             for source, destination, circuit in items:
                 destination_key = element_id_value(destination.Id)
                 if destination_key not in attached:
                     continue
                 destination_node, destination_how = attached[destination_key]
+                # Another level: up / down the riser trays, and into an LV
+                # conduit where one goes to the equipment. Same level: the
+                # normal tray routing.
+                mode = ("level" if element_levels.get(source_key)
+                        != element_levels.get(destination_key) else "plain")
+                if mode not in reaches:
+                    reaches[mode] = network.shortest_from(source_node,
+                                                          mode=mode)
+                reach = reaches[mode]
                 measurement = measure(network, reach, source_node,
                                       destination_node,
                                       values.get("add_drops", False))
@@ -4074,6 +4303,14 @@ SETUP_XAML = """
             <TextBox x:Name="tbBusbarBoards" Margin="20,0,0,0"
                      IsEnabled="{Binding IsChecked, ElementName=cbBusbar}"
                      ToolTip="A board standing for the busbar in the Revit circuits, e.g. BB-A1-02: every circuit from it runs along the busbar (its own busbar, by ELE_SequenceNumber) to the tap-off, and along the cable trays on a floor the busbar does not reach."/>
+            <TextBlock Text="Level changes - riser tray Service Type contains (comma separated)"
+                       Style="{StaticResource Label}" Margin="0,12,0,5"/>
+            <TextBox x:Name="tbRiserWords"
+                     ToolTip="Only for a cable going to another level. Vertical cable trays whose Service Type has one of these words (e.g. RISER TO B1) are the risers: the cable goes up / down on them. Other vertical trays and shafts are used only where these do not go. Same-level cables follow the trays as before."/>
+            <TextBlock Text="Level changes - LV conduit Comments contain (comma separated)"
+                       Style="{StaticResource Label}" Margin="0,6,0,5"/>
+            <TextBox x:Name="tbConduitWords"
+                     ToolTip="Only for a cable going to another level. Conduits whose Comments have one of these words run from the tray to the final equipment: the cable leaves the tray into the conduit and follows it to the equipment. Same-level cables branch off the tray as before. Words of 4 letters or less match whole words only."/>
             <CheckBox x:Name="cbDrops" Margin="0,12,0,0"
                       Content="Also add the vertical drop from tray to each panel / equipment"
                       ToolTip="Off: vertical length is added only for the level difference when the destination is on another level. On: the drop from tray height down to the panel / equipment connector is added at both ends too."/>
@@ -4135,6 +4372,8 @@ class SetupWindow(forms.WPFWindow):
         self.cbBusbar.IsChecked = settings["busbar"] == "1"
         self.tbBusbarWords.Text = settings["busbar_words"]
         self.tbBusbarBoards.Text = settings["busbar_boards"]
+        self.tbRiserWords.Text = settings["riser_words"]
+        self.tbConduitWords.Text = settings["conduit_words"]
         self.tbTolerance.Text = settings["tolerance"]
         self.tbBridge.Text = settings["bridge_gap"]
         self.tbBranchMax.Text = settings["branch_max"]
@@ -4267,6 +4506,8 @@ class SetupWindow(forms.WPFWindow):
             "busbar_words": (self.tbBusbarWords.Text or u"").strip()
             or DEFAULT_BUSBAR_WORDS,
             "busbar_boards": (self.tbBusbarBoards.Text or u"").strip(),
+            "riser_words": (self.tbRiserWords.Text or u"").strip(),
+            "conduit_words": (self.tbConduitWords.Text or u"").strip(),
             "panel_ids": self.panel_ids,
             "tree_levels": self.tree_level_ids,
             "tree_boards": self.tree_board_ids,
@@ -4334,6 +4575,8 @@ def values_to_settings(values):
         settings[key] = "1" if values[key] else "0"
     settings["busbar_words"] = values["busbar_words"]
     settings["busbar_boards"] = values.get("busbar_boards", u"")
+    settings["riser_words"] = values.get("riser_words", u"")
+    settings["conduit_words"] = values.get("conduit_words", u"")
     for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
                 "detail_reach"):
         settings[key] = "{:g}".format(values[key])
