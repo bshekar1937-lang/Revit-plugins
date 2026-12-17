@@ -8,7 +8,9 @@ __doc__ = ("Excel cable schedule -> circuits. Reads the CIRCUIT/FEEDER NO. "
            "P8-Load shared parameters on Electrical Circuits and / or "
            "Electrical Equipment, values also to the board each circuit "
            "feeds. INCOMER rows of the Excel go to the board itself "
-           "(the schedule's header INCOMER row). Excel does not need to "
+           "(the schedule's header INCOMER row). Matches cross-checked "
+           "(panel tag, circuit no., poles, breaker, loads +/- 1 kW); close "
+           "names (90 %) found when nothing differs. Excel does not need to "
            "be installed. One undo step.")
 
 from panelsched import formatcopy
