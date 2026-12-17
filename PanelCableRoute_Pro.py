@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17i"
+SCRIPT_VERSION = "v2026.12.17j"
 
 
 # =============================================================================
@@ -302,6 +302,9 @@ TIER_PLAN_MM = 100.0        # plan slack beyond the two trays' half widths
 # Equipment whose Revit level disagrees with where it really is (more than
 # this outside its level's heights) is taken as on the level it is at.
 LEVEL_MISMATCH_MM = 300.0
+# Same level: no riser that goes more than this beyond the level's heights
+# (a short step in the level's own trays is kept).
+SAME_LEVEL_SLACK_MM = 1500.0
 
 
 def ceiling_tray(tray_point, point):
@@ -1615,15 +1618,30 @@ class RouteNetwork(object):
                     and edge.get("attach") not in ("conduit", "detail"))
         return bool(edge.get("conduit")) or edge.get("attach") == "conduit"
 
-    def shortest_from(self, source, one_way=True, mode="plain"):
+    def leaves_level(self, edge, band):
+        """True for a riser (vertical tray or shaft) that goes beyond this
+        level's heights: a cable between two pieces of equipment on the
+        same level never goes up to another level and back. A short
+        vertical step in the trays of the level itself is kept."""
+        if band is None or edge["kind"] != "riser" or edge.get("busbar") \
+                or edge.get("conduit"):
+            return False
+        slack = feet(SAME_LEVEL_SLACK_MM)
+        heights = [point[2] for point in edge["points"]]
+        return min(heights) < band[0] - slack or \
+            max(heights) > band[1] + slack
+
+    def shortest_from(self, source, one_way=True, mode="plain", band=None):
         """Dijkstra on real lengths. Other equipment is never passed through.
 
         one_way: once the cable has gone up (or down) a shaft it never comes
         back the other way, so it is not taken up one shaft and down another
         - it takes the shaft that goes straight to the destination's level,
         and every metre is counted once."""
+        if mode != "plain":
+            band = None         # the level band only keeps same-level routes
         if not one_way:
-            return self._shortest_free(source, mode)
+            return self._shortest_free(source, mode, band)
         start = (source, 0)
         best = {start: 0.0}
         previous = {}           # state -> (edge, state before)
@@ -1640,6 +1658,8 @@ class RouteNetwork(object):
                 if (edge.get("attach") == "straight" and node != source
                         and edge["to"] not in self.equipment_nodes):
                     continue        # the imaginary line ends at equipment
+                if band is not None and self.leaves_level(edge, band):
+                    continue        # same level: never via another level
                 step = self.rise_direction(edge)
                 if step and way and step != way:
                     continue        # up then down again (or down then up)
@@ -1659,9 +1679,9 @@ class RouteNetwork(object):
                 chosen[node] = (node, way)
         return {"distances": distances, "states": chosen,
                 "state_previous": previous, "source": source,
-                "one_way": True, "mode": mode}
+                "one_way": True, "mode": mode, "band": band}
 
-    def _shortest_free(self, source, mode="plain"):
+    def _shortest_free(self, source, mode="plain", band=None):
         distances = {source: 0.0}
         previous = {}
         queue = [(0.0, source)]
@@ -1677,6 +1697,8 @@ class RouteNetwork(object):
                 if (edge.get("attach") == "straight" and node != source
                         and edge["to"] not in self.equipment_nodes):
                     continue
+                if band is not None and self.leaves_level(edge, band):
+                    continue
                 cost = current + edge.get("weight", edge["length"])
                 if mode == "level":
                     cost += edge.get("level_penalty", 0.0)
@@ -1684,7 +1706,8 @@ class RouteNetwork(object):
                     distances[edge["to"]] = cost
                     previous[edge["to"]] = edge
                     heapq.heappush(queue, (cost, edge["to"]))
-        return {"distances": distances, "previous": previous, "mode": mode}
+        return {"distances": distances, "previous": previous, "mode": mode,
+                "band": band}
 
     @staticmethod
     def path_to(reach, node):
@@ -1790,7 +1813,8 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
         # no way there without going up and down again: allow it
         if "free" not in reach:
             reach["free"] = network.shortest_from(
-                reach["source"], False, reach.get("mode", "plain"))
+                reach["source"], False, reach.get("mode", "plain"),
+                reach.get("band"))
         reach = reach["free"]
     if destination_node not in reach["distances"]:
         return None
@@ -2017,7 +2041,8 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
     straight line (plan, then up / down). The gap is reported so it can be
     checked or closed with a detail line."""
     destination_reach = network.shortest_from(
-        destination_node, mode=source_reach.get("mode", "plain"))
+        destination_node, mode=source_reach.get("mode", "plain"),
+        band=source_reach.get("band"))
     from_source = _gap_candidates(network, source_reach, source_node)
     from_destination = _gap_candidates(network, destination_reach,
                                        destination_node)
@@ -3887,7 +3912,9 @@ def measure_connections(network, values, bands, connections, busbar=False,
                 for attempt in (mode, "level"):
                     if attempt not in reaches:
                         reaches[attempt] = network.shortest_from(
-                            source_node, mode=attempt)
+                            source_node, mode=attempt,
+                            band=None if busbar
+                            else bands.band.get(source_level))
                     reach = reaches[attempt]
                     measurement = measure(network, reach, source_node,
                                           destination_node,
