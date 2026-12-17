@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17g"
+SCRIPT_VERSION = "v2026.12.17h"
 
 
 # =============================================================================
@@ -294,6 +294,16 @@ BRANCH_WEIGHT = 3.0
 # cable leaves the tray at the point nearest the equipment instead of riding
 # past it to the end of the tray and coming back.
 BRANCH_FREE_MM = 5000.0
+# Two layers of cable trays: where one tray crosses over (or runs over)
+# another up to this far above it, the cable drops straight from one to the
+# other there, instead of staying on its layer to a fitting far away.
+TIER_GAP_MM = 1500.0
+TIER_PLAN_MM = 100.0        # plan slack beyond the two trays' half widths
+# Levels close together (set in the window, e.g. B01, BM1, GF): between
+# them the cable goes straight up / down from the equipment to the nearest
+# tray on the other level (an imaginary vertical line), never to a riser.
+DEFAULT_STRAIGHT_LEVELS = u"B01, BM1, GF, GROUND"
+STRAIGHT_LEVEL_MAX_MM = 15000.0     # those levels at most this far apart
 
 
 def ceiling_tray(tray_point, point):
@@ -378,6 +388,7 @@ DEFAULT_SETTINGS = {
     "riser_words": DEFAULT_RISER_WORDS,
     "conduit_words": DEFAULT_CONDUIT_WORDS,
     "conduit_levels": DEFAULT_CONDUIT_LEVELS,
+    "straight_levels": DEFAULT_STRAIGHT_LEVELS,
     "debug": "0",               # save the network for checking (support)
 }
 
@@ -1374,6 +1385,111 @@ class RouteNetwork(object):
         self.end_joins = made
         return made
 
+    def link_crossings(self, max_rise_mm):
+        """Before finalize: where two cable trays cross (or pass) one above
+        the other - two layers of trays - the cable drops straight from one
+        to the other there (up to max_rise_mm apart, counted as tray).
+        Without this a route keeps to its layer as far as a fitting that
+        joins them, which can be at the far end of the building."""
+        rise_max = feet(max(max_rise_mm, 0.0))
+        slack = feet(TIER_PLAN_MM)
+
+        def usable(segment):
+            return (segment["kind"] == "tray" and not segment.get("busbar")
+                    and not segment.get("conduit")
+                    and not self.is_vertical(segment))
+
+        def flat(point):
+            return (point[0], point[1], 0.0)
+
+        done = set()
+        made = 0
+        for index, tray in enumerate(self.segments):
+            if not usable(tray):
+                continue
+            middle = lerp(tray["a"], tray["b"], 0.5)
+            radius = plan_distance(tray["a"], tray["b"]) / 2.0 + feet(1000.0)
+            for other_index in self.segments_near(middle, radius, "tray"):
+                pair = (min(index, other_index), max(index, other_index))
+                if other_index == index or pair in done:
+                    continue
+                done.add(pair)
+                other = self.segments[other_index]
+                if not usable(other):
+                    continue
+                s, t = closest_on_segments(flat(tray["a"]), flat(tray["b"]),
+                                           flat(other["a"]), flat(other["b"]))
+                p = lerp(tray["a"], tray["b"], s)
+                q = lerp(other["a"], other["b"], t)
+                plan = plan_distance(p, q)
+                if plan > (tray.get("half_width", 0.0)
+                           + other.get("half_width", 0.0) + slack):
+                    continue
+                rise = abs(p[2] - q[2])
+                if rise > rise_max:
+                    continue
+                first = self.station(index, s)
+                second = self.station(other_index, t)
+                if first == second or any(
+                        edge["to"] == second
+                        for edge in self.graph.get(first, ())):
+                    continue
+                a, b = self.points[first], self.points[second]
+                self.add_edge(first, second,
+                              plan_distance(a, b) + abs(a[2] - b[2]), "tray",
+                              -1, [a, (a[0], a[1], b[2]), b], crossing=True)
+                made += 1
+        self.crossings = made
+        return made
+
+    def attach_straight(self, node, point, band, other_bands, limit_mm):
+        """An imaginary vertical line from the equipment straight up / down
+        to the nearest tray on each of the other levels (in plan, within
+        limit_mm): used only between levels set as close together."""
+        limit = feet(limit_mm)
+        made = 0
+        for other_band in other_bands:
+            if band is not None and tuple(other_band) == tuple(band):
+                continue
+            options = []
+            for tray_index in self.segments_near(point, limit, "tray"):
+                tray = self.segments[tray_index]
+                if (self.is_vertical(tray) or tray.get("conduit")
+                        or tray.get("busbar")):
+                    continue
+                t = self.plan_parameter(tray, point, point[2])
+                tray_point = lerp(tray["a"], tray["b"], t)
+                if not in_band(tray_point[2], other_band):
+                    continue
+                if band is not None and in_band(tray_point[2], band):
+                    continue
+                if ceiling_tray(tray_point, point):
+                    continue        # its own ceiling: the normal branch
+                plan = branch_length(tray, tray_point, point)[0]
+                if plan > limit:
+                    continue
+                options.append((plan, tray_index, t))
+            if not options:
+                continue
+            options.sort()
+            reach = options[0][0] + feet(BRANCH_SLACK_MM)
+            for plan, tray_index, t in options[:3]:
+                if plan > reach:
+                    break
+                tray_node = self.station(tray_index, t)
+                tray_point = self.points[tray_node]
+                plan, corner = branch_length(self.segments[tray_index],
+                                             tray_point, point)
+                vertical = abs(tray_point[2] - point[2])
+                self.add_edge(node, tray_node, plan + vertical, "drop", -1,
+                              [point, (point[0], point[1], tray_point[2]),
+                               corner, tray_point],
+                              attach="straight", plan=plan, vertical=vertical,
+                              cross_level=True,
+                              weight=branch_cost(plan) + vertical)
+                made += 1
+        return made
+
     def open_end_direction(self, node):
         """Pointing out of an open end of a run (a node with one edge), or
         None where the node is not an open end."""
@@ -1481,7 +1597,15 @@ class RouteNetwork(object):
         trays as always - no LV conduits, no riser preference.
         mode "level" (another level): the riser trays by Service Type are
         preferred, and equipment fed by an LV conduit is entered only
-        through it."""
+        through it.
+        mode "straight" (levels set as close together): straight up / down
+        from the equipment (the imaginary vertical line), no riser trays or
+        shafts; those vertical lines are used in this mode only."""
+        if edge.get("attach") == "straight":
+            return mode != "straight"
+        if mode == "straight" and edge["kind"] == "riser" \
+                and not edge.get("busbar"):
+            return True
         if not self.conduit_count:
             return False
         if mode == "level":
@@ -1624,7 +1748,7 @@ def _recorded(name, method):
 
 
 for _name in ("add_segment", "add_conduit", "link_conduits_to_trays",
-              "join_open_ends",
+              "join_open_ends", "link_crossings", "attach_straight",
               "add_fitting", "join_detail_lines", "attach_equipment",
               "add_shaft", "link_busbar_to_trays",
               "weight_cable_after_busbar", "finalize", "bridge_gaps"):
@@ -1790,18 +1914,27 @@ def measure(network, reach, source_node, destination_node, add_drops=False):
                     for edge in (first, last))
     backup = any(edge.get("attach") == "backup" for edge in (first, last))
     transfers = []      # (end, equipment height above the tray it uses)
+    straights = []      # (end, tray height above the equipment): the
+                        # imaginary vertical line to a level close by
     if first.get("cross_level"):
-        transfers.append(("source", first["points"][0][2]
-                          - first["points"][-1][2]))
+        rise = first["points"][0][2] - first["points"][-1][2]
+        if first.get("attach") == "straight":
+            straights.append(("source", -rise))
+        else:
+            transfers.append(("source", rise))
     if last.get("cross_level") and (last is not first or len(edges) > 1):
-        transfers.append(("destination", last["points"][-1][2]
-                          - last["points"][0][2]))
+        rise = last["points"][-1][2] - last["points"][0][2]
+        if last.get("attach") == "straight":
+            straights.append(("destination", -rise))
+        else:
+            transfers.append(("destination", rise))
     return {
         "tray": tray, "riser": riser, "branch": branch, "drops": drops,
         "gap": gap, "detail": detail,
         "total": tray + riser + branch + drops, "points": points,
         "pieces": pieces, "estimated": estimated, "backup": backup,
-        "transfers": transfers, "legs": legs, "busbar": busbar, "tap": tap,
+        "transfers": transfers, "straights": straights, "legs": legs,
+        "busbar": busbar, "tap": tap,
         "busbar_run": busbar_run, "cable_before": cable_before,
         "cable_after": cable_after, "busbar_entry": busbar_entry,
         "busbar_exit": busbar_exit, "conduit": conduit,
@@ -1976,6 +2109,8 @@ def measure_across_gap(network, source_reach, source_node, destination_node,
                        in reversed(second.get("legs", []))])
     result["transfers"] = list(first.get("transfers", [])) + [
         ("destination", rise) for _, rise in second.get("transfers", [])]
+    result["straights"] = list(first.get("straights", [])) + [
+        ("destination", up) for _, up in second.get("straights", [])]
     return result
 
 
@@ -2828,6 +2963,17 @@ def add_trays_and_fittings(network, keep, busbar=False, riser_test=None):
     network.set_attr("edge_tag", None)
 
 
+def straight_level_ids(bands, values):
+    """Ids of the levels set as close together (straight up / down between
+    them, no riser): their names have one of the words."""
+    words = values.get("straight_levels", DEFAULT_STRAIGHT_LEVELS)
+    if not (words or u"").strip():
+        return set()
+    test = busbar_matcher(words)
+    return set(key for key, name in getattr(bands, "names", {}).items()
+               if key in bands.band and test(name or u""))
+
+
 def conduit_level(level_name, values):
     """True if equipment on this level is fed through the LV conduits."""
     words = values.get("conduit_levels", DEFAULT_CONDUIT_LEVELS)
@@ -3478,7 +3624,15 @@ def make_route(source, destination, circuit, measurement, joins):
     if dummy:
         notes.append(u"fed through dummy load {} (circuit to the dummy "
                      u"load at this board)".format(dummy))
-    if measurement["riser"] > EPSILON and not measurement.get("direct"):
+    straight = 0.0
+    for end, up in measurement.get("straights", ()):
+        straight += abs(up)
+        notes.append(u"{}: straight {} {:.2f} m to the tray on the level "
+                     u"{} (imaginary line, no riser)".format(
+                         end, u"up" if up > 0 else u"down", metres(abs(up)),
+                         u"above" if up > 0 else u"below"))
+    if measurement["riser"] - straight > EPSILON \
+            and not measurement.get("direct"):
         notes.append("through shaft")
     return {
         "source": source,
@@ -3572,6 +3726,12 @@ def measure_connections(network, values, bands, connections, busbar=False,
         for element in (source, destination):
             elements[element_id_value(element.Id)] = element
 
+    # levels close together: straight up / down between them, no riser
+    straight = set()
+    if not busbar:
+        straight = straight_level_ids(bands, values)
+        network.note("straight_levels", sorted(straight))
+
     unreachable = []
     for key, element in elements.items():
         point = equipment_point(element)
@@ -3599,6 +3759,14 @@ def measure_connections(network, values, bands, connections, busbar=False,
         if node in network.conduit_fed and not conduit_level(
                 get_level_name(element), values):
             network.unfeed_conduit(node)    # basement: along the trays
+        if how is not None and level_id in straight:
+            network.attach_straight(
+                node, point, band,
+                [bands.band[other] for other in sorted(straight)
+                 if other != level_id and abs(
+                     bands.height[other] - bands.height[level_id])
+                 <= feet(STRAIGHT_LEVEL_MAX_MM)],
+                values["branch_max"])
         network.note("equipment", {"key": key, "name": get_name(element),
                                    "level": get_level_name(element),
                                    "node": node, "how": how})
@@ -3610,6 +3778,8 @@ def measure_connections(network, values, bands, connections, busbar=False,
     if not busbar:
         # tray ends butted against the side of another tray, small gaps
         network.join_open_ends(values["bridge_gap"])
+        # two layers of trays: drop from one to the other where they cross
+        network.link_crossings(TIER_GAP_MM)
     network.finalize()
     # A gap in a busbar (a piece or fitting left out) is joined end on only,
     # never sideways across to another busbar running alongside it.
@@ -3665,15 +3835,28 @@ def measure_connections(network, values, bands, connections, busbar=False,
                 # Another level: up / down the riser trays, and into an LV
                 # conduit where one goes to the equipment. Same level: the
                 # normal tray routing.
-                mode = ("level" if element_levels.get(source_key)
-                        != element_levels.get(destination_key) else "plain")
-                if mode not in reaches:
-                    reaches[mode] = network.shortest_from(source_node,
-                                                          mode=mode)
-                reach = reaches[mode]
-                measurement = measure(network, reach, source_node,
-                                      destination_node,
-                                      values.get("add_drops", False))
+                source_level = element_levels.get(source_key)
+                destination_level = element_levels.get(destination_key)
+                mode = ("level" if source_level != destination_level
+                        else "plain")
+                if (mode == "level" and source_level in straight
+                        and destination_level in straight):
+                    # levels close together: straight up / down from the
+                    # equipment to the other level's trays, no riser
+                    mode = "straight"
+                for attempt in (mode, "level"):
+                    if attempt not in reaches:
+                        reaches[attempt] = network.shortest_from(
+                            source_node, mode=attempt)
+                    reach = reaches[attempt]
+                    measurement = measure(network, reach, source_node,
+                                          destination_node,
+                                          values.get("add_drops", False))
+                    if attempt != "straight" or (
+                            measurement is not None
+                            and not measurement["estimated"]):
+                        break
+                mode = attempt
                 if busbar:
                     # a board on a floor the busbar does not reach is fed
                     # along the cable trays there, not straight up / down
@@ -4616,6 +4799,10 @@ SETUP_XAML = """
                        Style="{StaticResource Label}" Margin="0,6,0,5"/>
             <TextBox x:Name="tbConduitLevels"
                      ToolTip="The LV conduits are used only for equipment on these levels (e.g. GF, GROUND). On the other levels (basements) the cable goes from the riser along the trays. Empty: every level."/>
+            <TextBlock Text="Level changes - straight up / down (no riser) between levels named (comma separated)"
+                       Style="{StaticResource Label}" Margin="0,6,0,5"/>
+            <TextBox x:Name="tbStraightLevels"
+                     ToolTip="Between two of these levels (e.g. B01, BM1, GF) the cable goes straight up / down from the equipment to the nearest tray on the other level (an imaginary vertical line) and follows that level's trays - never to a riser. Other level changes use the risers. Empty: always the risers."/>
             <CheckBox x:Name="cbDebug" Margin="0,12,0,0"
                       Content="Save debug data (tray layout and routes, to send for checking wrong lengths)"
                       ToolTip="Writes PanelCableRoute_Pro_debug.json in your TEMP folder: tray and conduit centre lines, levels, equipment points and the routes found. Names of boards and equipment are included. Leave off normally."/>
@@ -4688,6 +4875,7 @@ class SetupWindow(forms.WPFWindow):
         self.tbRiserWords.Text = settings["riser_words"]
         self.tbConduitWords.Text = settings["conduit_words"]
         self.tbConduitLevels.Text = settings["conduit_levels"]
+        self.tbStraightLevels.Text = settings["straight_levels"]
         self.tbTolerance.Text = settings["tolerance"]
         self.tbBridge.Text = settings["bridge_gap"]
         self.tbBranchMax.Text = settings["branch_max"]
@@ -4824,6 +5012,7 @@ class SetupWindow(forms.WPFWindow):
             "riser_words": (self.tbRiserWords.Text or u"").strip(),
             "conduit_words": (self.tbConduitWords.Text or u"").strip(),
             "conduit_levels": (self.tbConduitLevels.Text or u"").strip(),
+            "straight_levels": (self.tbStraightLevels.Text or u"").strip(),
             "panel_ids": self.panel_ids,
             "tree_levels": self.tree_level_ids,
             "tree_boards": self.tree_board_ids,
@@ -4894,6 +5083,7 @@ def values_to_settings(values):
     settings["riser_words"] = values.get("riser_words", u"")
     settings["conduit_words"] = values.get("conduit_words", u"")
     settings["conduit_levels"] = values.get("conduit_levels", u"")
+    settings["straight_levels"] = values.get("straight_levels", u"")
     for key in ("tolerance", "bridge_gap", "branch_max", "shaft_reach",
                 "detail_reach"):
         settings[key] = "{:g}".format(values[key])
