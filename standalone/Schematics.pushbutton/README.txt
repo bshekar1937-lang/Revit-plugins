@@ -19,6 +19,23 @@ Window (JR Tools - same look as Batch Export)
   last time are ticked). If the window can not open, the plain pyRevit
   dialog below is used.
 
+All boards file in frames (v35)
+  "All boards file in frames" (OUTPUT card, on by default): the boards go
+  into the frame in rows, left to right; when a row is full the next row,
+  when the frame is full the next frame (to the right). Every frame gets
+  your table in its top right corner - the rows next to it stay clear of
+  it. Frame and table are blocks of your blocks file: "Match my blocks" >
+  "Sheet frame" and "Table in each frame" (names with FRAME / BORDER /
+  TITLE / A1 and TABLE / LEGEND / NOTES are found by themselves). Is your
+  table not a block yet: in AutoCAD select it, BLOCK, name it e.g.
+  SCH_TABLE, save the DXF again. Without a frame block an A1 frame is
+  drawn. The files per board are not framed.
+Long cable texts (fire rated wording): the line between the dashed
+outline and the load symbols is made as long as the longest cable / ECC
+text of the board, so the text never runs into the isolator / DB symbol.
+MCCB and isolator ratings are always written as text (40A) - a RATING
+attribute of your MCCB / isolator block is left empty.
+
 From my Excel (no panel schedule needed)
   DRAW FROM card at the top of the window: pick your Excel next to "My
   Excel" (or "Draw from my Excel") - the BOARDS list then shows the boards

@@ -25,6 +25,10 @@ LOAD_UNIT = kVA
 # Folder for the files (empty = a folder 'Schematics' next to the Excel)
 OUTPUT =
 
+# All boards file in frames: rows, a new frame when one is full, your
+# table top right in each (frame / table: blocks of your BLOCKS file)
+SHEETS = yes
+
 # Also write the summary sheet (yes / no) and open the folder when done
 SUMMARY = yes
 OPEN_FOLDER = yes
@@ -107,6 +111,8 @@ def runner_settings(script_dir):
     if own.get(u"LOAD_UNIT"):
         values[u"sch_kva"] = u"kw" not in own[u"LOAD_UNIT"].lower()
     values[u"output"] = own.get(u"OUTPUT", u"")
+    values[u"sch_sheets"] = own.get(u"SHEETS", u"yes").lower() not in (
+        u"no", u"n", u"0", u"false")
     values[u"summary"] = own.get(u"SUMMARY", u"yes").lower() not in (
         u"no", u"n", u"0", u"false")
     values[u"open"] = own.get(u"OPEN_FOLDER", u"yes").lower() not in (
@@ -211,7 +217,9 @@ def run_excel(argv):
         for group, name in jobs:
             path = free_path(os.path.join(folder, name))
             try:
-                write_dxf(group, path, symbols)
+                write_dxf(group, path, symbols, sheets=bool(
+                    config.get_option(u"sch_sheets", True)) and
+                    name.startswith(u"schematics-"))
                 files.append(path)
             except Exception:
                 problems.append(u"{}:\n{}".format(name,

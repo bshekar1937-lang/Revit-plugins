@@ -148,7 +148,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-17 v34 (Create Schematics button in Excel - no Revit needed; Draw from my Excel in Revit; no kA at the incomer, no 60Hz in the busbar text)"
+VERSION = u"2026-12-17 v35 (all boards file in frames with your table; long fire rated cable texts clear of the symbols; MCCB / isolator ratings always as text; Draw from my Excel)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -3005,7 +3005,8 @@ class Dxf(object):
               (u"JR-SCH-CIRCUIT", 7, u"CONTINUOUS"),
               (u"JR-SCH-SYMBOL", 7, u"CONTINUOUS"),
               (u"JR-SCH-TEXT", 7, u"CONTINUOUS"),
-              (u"JR-SCH-BOUNDARY", 7, u"DASHED")]
+              (u"JR-SCH-BOUNDARY", 7, u"DASHED"),
+              (u"JR-SCH-FRAME", 7, u"CONTINUOUS")]
     STYLE = u"JR_SCH"
 
     def __init__(self):
@@ -3304,7 +3305,21 @@ def layout(drawing, board=None):
     out[u"stack_top"] = top
     if top > brk[3] and top + 14.0 > out[u"dash_y"]:
         out[u"dash_y"] = top + 14.0
-    out[u"symbol_y"] = max(SYMBOL_Y, out[u"dash_y"] + 52.0)
+    # the riser between the dashed outline and the load symbols: long
+    # enough for the longest cable / ECC text of the board (fire rated
+    # wording is long) so it never runs into the isolator / DB symbol
+    longest = 0.0
+    for r in ways:
+        for kind in (u"cable", u"ecc"):
+            try:
+                value = drawing_cable(sym, board, r, kind)
+            except Exception:
+                value = r.get(kind) or u""
+            longest = max(longest, len(value or u"") * heights[u"cable"] *
+                          0.72)
+    below = -min(0.0, sym.box(u"isolator")[1], sym.box(u"db")[1])
+    out[u"symbol_y"] = max(SYMBOL_Y, out[u"dash_y"] + 52.0,
+                           out[u"dash_y"] + longest + 16.0 + below)
     out[u"sym_top"] = max(sym.top(u"isolator"), sym.top(u"db"))
     out[u"top_space"] = TOP_SPACE + (out[u"symbol_y"] - SYMBOL_Y) + \
         (out[u"sym_top"] - 6.0)
@@ -3358,8 +3373,10 @@ def draw_board(dxf, board, oy=0.0):
         rating = amps(row[u"rating"])
         if lift > 0 and by + brk[1] > oy:        # busbar up to the breaker
             dxf.line(x, oy, x, by + brk[1], circuit)
+        # the rating is always written as text next to the MCCB (a RATING
+        # attribute of your block is left empty - it did not always show)
         used = dxf.insert(u"breaker", x, by, symbol, {
-            u"type": row[u"breaker"], u"rating": rating,
+            u"type": row[u"breaker"], u"rating": None,
             u"poles": row[u"pole"], u"ka": kilo_amps(row.get(u"fault"))})
         texts = [v for f, v in ((u"type", row[u"breaker"]),
                                 (u"rating", rating),
@@ -3400,9 +3417,9 @@ def draw_board(dxf, board, oy=0.0):
                                       row[u"name"], way - 6.0, H[u"name"])
                                   else None,
                                   u"tcl": tcl, u"cable": cable, u"ecc": ecc,
-                                  u"rating": rating, u"poles": row[u"pole"]})
-            # isolator rating right of the isolator (40A), unless your
-            # isolator block shows it itself
+                                  u"rating": None, u"poles": row[u"pole"]})
+            # isolator rating right of the isolator (40A) - always as text
+            # (a RATING attribute of your isolator block is left empty)
             if not row[u"db"] and u"rating" not in used:
                 iso_amps = amps(row.get(u"isolator") or row[u"rating"])
                 if iso_amps:
@@ -3420,7 +3437,7 @@ def draw_board(dxf, board, oy=0.0):
                     (u"ecc", ecc, x + 0.9 + H[u"cable"])):
                 if key in used or not value:
                     continue
-                length = len(value) * H[u"cable"] * 0.62
+                length = len(value) * H[u"cable"] * 0.72
                 if length + 8.0 <= high - low:
                     dxf.text(tx, (low + high) / 2.0, H[u"cable"], value,
                              text, align=u"center", rotation=90.0)
@@ -3669,12 +3686,204 @@ def make_drawing(boards, drawing):
     return drawing
 
 
-def write_dxf(boards, path, symbols=None):
-    """built-in symbols: a new R12 DXF; your blocks: a copy of your DXF"""
-    if symbols is not None and symbols.library is not None:
-        make_drawing(boards, LibraryDxf(symbols)).save(path)
+# ---- the all-boards file as sheets: boards in rows inside a frame -----------
+SHEET_SIZE = (841.0, 594.0)    # drawn frame (A1) when you have no frame block
+SHEET_GAP_X = 12.0             # between boards in a row
+SHEET_GAP_Y = 16.0             # between rows
+SHEET_SPACE = 60.0             # between frames (side by side)
+
+
+class Measure(object):
+    """takes the drawing calls of draw_board and keeps only the extents"""
+
+    def __init__(self, symbols):
+        self.symbols = symbols
+        self.box = [None, None, None, None]
+
+    def _grow(self, x, y):
+        b = self.box
+        b[0] = x if b[0] is None else min(b[0], x)
+        b[1] = y if b[1] is None else min(b[1], y)
+        b[2] = x if b[2] is None else max(b[2], x)
+        b[3] = y if b[3] is None else max(b[3], y)
+
+    def line(self, x1, y1, x2, y2, layer, ltype=None, target=None):
+        self._grow(x1, y1)
+        self._grow(x2, y2)
+
+    def circle(self, x, y, r, layer, target=None):
+        self._grow(x - r, y - r)
+        self._grow(x + r, y + r)
+
+    def arc(self, x, y, r, start, end, layer, target=None):
+        self.circle(x, y, r, layer)
+
+    def solid(self, points, layer, target=None):
+        for x, y in points:
+            self._grow(x, y)
+
+    def pline(self, points, width, layer, closed=False, ltype=None):
+        for x, y in points:
+            self._grow(x, y)
+
+    def text(self, x, y, height, value, layer, align=u"left", rotation=0.0,
+             target=None):
+        value = re.sub(r"[\r\n]+", u" ", u"{}".format(value)).strip()
+        if not value:
+            return
+        width = len(value) * height * 0.62
+        if rotation:
+            self._grow(x - height, y)
+            self._grow(x, y + width)
+            return
+        left = x - (width if align == u"right" else width / 2.0
+                    if align == u"center" else 0.0)
+        self._grow(left, y)
+        self._grow(left + width, y + height)
+
+    def define_block(self, role, draw):
+        pass
+
+    def insert(self, role, x, y, layer, values=None):
+        x0, y0, x1, y1 = self.symbols.box(role)
+        self._grow(x + x0, y + y0)
+        self._grow(x + x1, y + y1)
+        if not self.symbols.mapped(role):
+            return set()
+        return attribute_values(self.symbols.parts[role][1],
+                                values or {})[1]
+
+
+class Shifted(object):
+    """passes the drawing calls on, moved dx to the right"""
+
+    def __init__(self, drawing, dx):
+        self._drawing = drawing
+        self._dx = dx
+        self.symbols = drawing.symbols
+
+    def __getattr__(self, name):
+        return getattr(self._drawing, name)
+
+    def line(self, x1, y1, x2, y2, layer, ltype=None, target=None):
+        return self._drawing.line(x1 + self._dx, y1, x2 + self._dx, y2,
+                                  layer, ltype=ltype, target=target)
+
+    def solid(self, points, layer, target=None):
+        return self._drawing.solid([(x + self._dx, y) for x, y in points],
+                                   layer, target=target)
+
+    def pline(self, points, width, layer, closed=False, ltype=None):
+        return self._drawing.pline([(x + self._dx, y) for x, y in points],
+                                   width, layer, closed=closed, ltype=ltype)
+
+    def text(self, x, y, height, value, layer, align=u"left", rotation=0.0,
+             target=None):
+        return self._drawing.text(x + self._dx, y, height, value, layer,
+                                  align=align, rotation=rotation,
+                                  target=target)
+
+    def insert(self, role, x, y, layer, values=None):
+        return self._drawing.insert(role, x + self._dx, y, layer, values)
+
+
+def board_extent(board, symbols):
+    """(x0, y0, x1, y1) of a board drawn at (0, 0)"""
+    measure = Measure(symbols)
+    low = draw_board(measure, board, 0.0)
+    x0, y0, x1, y1 = [v or 0.0 for v in measure.box]
+    return x0, min(y0, low), x1, y1
+
+
+def sheet_layout(extents, frame, table, margin):
+    """[(frame number, x, y)] - where each board's (0, 0) goes: in rows
+    left to right inside the frame (frame = (width, height), its top left
+    corner at (frame number * (width + space), 0)), a new row when the row
+    is full, a new frame when the frame is full; the table (width, height)
+    keeps the top right corner free. -> (places, frames used)"""
+    fw, fh = frame
+    tw, th = table or (0.0, 0.0)
+    places = []
+    k, cx, ry, row_h = 0, None, None, 0.0
+
+    def start(k):
+        left = k * (fw + SHEET_SPACE) + margin
+        return left, -margin
+    left, top = start(k)
+    cx, ry = left, top
+    for x0, y0, x1, y1 in extents:
+        w, h = x1 - x0, y1 - y0
+
+        def limit(ry, h):
+            right = k * (fw + SHEET_SPACE) + fw - margin
+            if tw and ry - h < top and ry > top - th - SHEET_GAP_Y:
+                return right - tw - SHEET_GAP_X
+            return right
+        if cx > left and cx + w > limit(ry, h):          # row full
+            ry -= row_h + SHEET_GAP_Y
+            cx, row_h = left, 0.0
+        if ry - h < -fh + margin and not (cx == left and ry == top):
+            k += 1                                        # frame full
+            left, top = start(k)
+            cx, ry, row_h = left, top, 0.0
+        if cx == left and tw and cx + w > limit(ry, h) and ry == top:
+            # too wide next to the table: below it
+            ry = top - th - SHEET_GAP_Y
+        places.append((k, cx - x0, ry - y1))
+        cx += w + SHEET_GAP_X
+        row_h = max(row_h, h)
+    return places, k + 1
+
+
+def make_sheets(boards, drawing):
+    """all boards in frames (your frame block, else an A1 frame), each
+    frame with your table block in its top right corner"""
+    for key, draw in SYMBOLS:
+        drawing.define_block(key, draw)
+    sym = drawing.symbols
+    extents = [board_extent(b, sym) for b in boards]
+    frame_box = sym.box(u"frame") if sym.mapped(u"frame") else None
+    table_box = sym.box(u"table") if sym.mapped(u"table") else None
+    if frame_box is not None:
+        fw, fh = frame_box[2] - frame_box[0], frame_box[3] - frame_box[1]
+        margin = max(6.0, 0.025 * min(fw, fh))
     else:
-        make_drawing(boards, Dxf()).save(path)
+        fw, fh = SHEET_SIZE
+        margin = 12.0
+        widest = max([e[2] - e[0] for e in extents] + [0.0]) + 2 * margin
+        tallest = max([e[3] - e[1] for e in extents] + [0.0]) + 2 * margin
+        fw, fh = max(fw, widest), max(fh, tallest)
+    table = None
+    if table_box is not None:
+        table = (table_box[2] - table_box[0], table_box[3] - table_box[1])
+    places, frames = sheet_layout(extents, (fw, fh), table, margin)
+    for board, (k, ox, oy) in zip(boards, places):
+        draw_board(Shifted(drawing, ox), board, oy)
+    for k in range(frames):
+        fx = k * (fw + SHEET_SPACE)
+        if frame_box is not None:
+            drawing.insert(u"frame", fx - frame_box[0], -frame_box[3],
+                           u"JR-SCH-FRAME", {})
+        else:
+            drawing.pline([(fx, 0.0), (fx + fw, 0.0), (fx + fw, -fh),
+                           (fx, -fh)], 0.0, u"JR-SCH-FRAME", closed=True)
+        if table_box is not None:
+            drawing.insert(u"table", fx + fw - margin - table_box[2],
+                           -margin - table_box[3], u"JR-SCH-FRAME", {})
+    return drawing
+
+
+def write_dxf(boards, path, symbols=None, sheets=False):
+    """built-in symbols: a new R12 DXF; your blocks: a copy of your DXF.
+    sheets: the boards in rows inside frames (make_sheets)"""
+    make = make_sheets if sheets else make_drawing
+    if symbols is not None and symbols.library is not None:
+        make(boards, LibraryDxf(symbols)).save(path)
+    else:
+        drawing = Dxf()
+        if symbols is not None:
+            drawing.symbols = symbols
+        make(boards, drawing).save(path)
 
 
 # ---- preview: the same drawing as SVG (output window / any browser) ----------
@@ -3857,7 +4066,14 @@ ROLE_LABELS = {u"breaker": u"MCCB / breaker",
                u"spd": u"SPD",
                u"lamps": u"Indicator lamps R Y B",
                u"earth": u"Earth bar",
-               u"incomer": u"Incomer group (MFM + MCCB + lamps)"}
+               u"incomer": u"Incomer group (MFM + MCCB + lamps)",
+               u"frame": u"Sheet frame (all boards file)",
+               u"table": u"Table in each frame (top right)"}
+# the all-boards DXF: boards in rows inside your frame, a new frame when one
+# is full, your table in the top right corner of every frame
+SHEET_ROLES = [u"frame", u"table"]
+SHEET_EMPTY = {u"frame": u"(drawn frame - A1 size)",
+               u"table": u"(no table)"}
 BUILTIN = u"(built-in symbol)"
 NO_GROUP = u"(none - MFM, MCCB, lamps drawn one by one)"
 ARROW_BLOCKS = set(u"_" + n.upper() for n in (
@@ -3881,6 +4097,11 @@ ROLE_WORDS = [
     (u"db", (u"PANEL", u"BOARD"), (u"PANEL", u"BOARD", u"DISTRIBUTION")),
     (u"incomer", (u"INCOMER", u"INCOMING", u"INCOMMER", u"INC", u"MAIN"),
      (u"INCOM",)),
+    (u"frame", (u"FRAME", u"BORDER", u"SHEET", u"TITLE", u"TB", u"A0", u"A1",
+                u"A2", u"A3"), (u"FRAME", u"BORDER", u"TITLE")),
+    (u"table", (u"TABLE", u"TBL", u"LEGEND", u"NOTES", u"NOTE", u"KEY",
+                u"ABBREVIATIONS"), (u"TABLE", u"LEGEND", u"NOTE", u"ABBREV",
+                                    u"SCHEDULE")),
 ]
 # texts next to a block in your drawing -> what the block is
 USAGE_TESTS = [
@@ -3894,7 +4115,8 @@ USAGE_TESTS = [
 ]
 USAGE_OF_ROLE = {u"breaker": u"breaker", u"isolator": u"load", u"db": u"load",
                  u"mfm": u"mfm", u"spd": u"spd", u"lamps": u"lamps",
-                 u"earth": u"earth", u"incomer": u"incomer"}
+                 u"earth": u"earth", u"incomer": u"incomer",
+                 u"frame": u"frame", u"table": u"table"}
 # attribute tag (letters / digits, lower case) -> the value we put in it
 FIELD_TESTS = [
     (u"ecc", lambda t: u"ecc" in t),
@@ -4987,6 +5209,13 @@ def auto_map(library):
             continue
         mapping[role] = name
         used.add(name)
+    for role in SHEET_ROLES:
+        best = sorted((-role_score(role, n), -sizes.get(n, 0.0), n.lower(), n)
+                      for n in names if n not in used and
+                      role_score(role, n) > 0)
+        if best:
+            mapping[role] = best[0][3]
+            used.add(best[0][3])
     return mapping
 
 
@@ -5356,7 +5585,7 @@ def parse_mapping(text):
 
 def mapping_text(mapping):
     return u"|".join(u"{}={}".format(role, mapping.get(role) or u"")
-                     for role in ROLE_ORDER if role in mapping)
+                     for role in ROLE_ORDER + SHEET_ROLES if role in mapping)
 
 
 def resolve_mapping(library, saved):
@@ -5466,7 +5695,7 @@ class Symbols(object):
         self.drawing = {}
         if library is None:
             return
-        for role in ROLE_ORDER:
+        for role in ROLE_ORDER + SHEET_ROLES:
             block = library.find((mapping or {}).get(role))
             if block is None:
                 continue
@@ -5741,6 +5970,8 @@ class Symbols(object):
             return u"built-in symbols"
         used = [u"{} = {}".format(ROLE_LABELS[r], self.blocks[r].name)
                 for r in ROLE_ORDER if r in self.blocks]
+        used += [u"{} = {}".format(ROLE_LABELS[r], self.blocks[r].name)
+                 for r in SHEET_ROLES if r in self.blocks]
         rest = [ROLE_LABELS[r] for r in ROLE_ORDER
                 if r not in self.blocks and r != u"incomer"]
         text = u"your blocks from {}: {}".format(
@@ -6389,10 +6620,11 @@ def choose_blocks(library, mapping, manual=None):
     manual = manual if manual is not None else set()
     while True:
         lookup, buttons = {}, []
-        for role in ROLE_ORDER:
+        for role in ROLE_ORDER + SHEET_ROLES:
             label = u"{}  =  {}".format(
                 ROLE_LABELS[role], mapping.get(role) or (
-                    NO_GROUP if role == u"incomer" else BUILTIN))
+                    NO_GROUP if role == u"incomer" else
+                    SHEET_EMPTY.get(role, BUILTIN)))
             lookup[label] = role
             buttons.append(label)
         done = u"Done - use these blocks"
@@ -6406,7 +6638,8 @@ def choose_blocks(library, mapping, manual=None):
             return mapping
         ranked = sorted(names, key=lambda n: (
             -block_score(library, role, n), n.lower()))
-        options, labels = [NO_GROUP if role == u"incomer" else BUILTIN], {}
+        options, labels = [NO_GROUP if role == u"incomer" else
+                           SHEET_EMPTY.get(role, BUILTIN)], {}
         for name in ranked:
             label = describe_block(library, name)
             labels[label] = name
@@ -6739,6 +6972,8 @@ def set_load_unit(config):
 
 DXF_EACH = u"DXF - one file per board"
 DXF_ALL = u"DXF - all boards in one file"
+DXF_SHEETS = u"All boards file in frames (rows; a new frame when one is " \
+    u"full; my table top right in each)"
 
 
 def saved_mapping(config):
@@ -6924,6 +7159,10 @@ def ask_jr(views, boards, config, folder, library_path, xl=None):
     form.check(body, u"dxf", DXF_EACH, config.get_option("sch_dxf", True))
     form.check(body, u"dxf_all", DXF_ALL,
                config.get_option("sch_dxf_all", True))
+    form.check(body, u"sheets", DXF_SHEETS,
+               config.get_option("sch_sheets", True), indent=1,
+               tip=u"Frame and table: your blocks file - 'Match my blocks' "
+                   u"> Sheet frame / Table (else an A1 frame, no table)")
     form.path(body, u"folder", u"Folder", folder,
               lambda current: forms.pick_folder(
                   title=u"Folder for the summary sheet and schematics"),
@@ -7054,6 +7293,7 @@ def ask_jr(views, boards, config, folder, library_path, xl=None):
     config.sch_excel = form.value(u"excel")
     config.sch_dxf = form.value(u"dxf")
     config.sch_dxf_all = form.value(u"dxf_all")
+    config.sch_sheets = form.value(u"sheets")
     config.sch_open = form.value(u"open")
     config.sch_kva = form.value(u"kva")
     config.sch_use_library = form.value(u"use_library")
@@ -7098,6 +7338,7 @@ def ask_classic(views, boards, config, folder, library_path, xl=None):
             u"Excel summary sheet": bool(config.get_option("sch_excel", True)),
             DXF_EACH: bool(config.get_option("sch_dxf", True)),
             DXF_ALL: bool(config.get_option("sch_dxf_all", True)),
+            DXF_SHEETS: bool(config.get_option("sch_sheets", True)),
             LOADS_KVA: bool(config.get_option("sch_kva", True)),
             u"Open the folder when done":
                 bool(config.get_option("sch_open", True))}
@@ -7127,6 +7368,7 @@ def ask_classic(views, boards, config, folder, library_path, xl=None):
         config.sch_excel = bool(switches.get(u"Excel summary sheet"))
         config.sch_dxf = bool(switches.get(DXF_EACH))
         config.sch_dxf_all = bool(switches.get(DXF_ALL))
+        config.sch_sheets = bool(switches.get(DXF_SHEETS))
         config.sch_open = bool(switches.get(u"Open the folder when done"))
         config.sch_kva = bool(switches.get(LOADS_KVA))
         set_load_unit(config)
@@ -7306,10 +7548,12 @@ def run():
             safe_file_name(board[u"name"]))) for board in read]
     if dxf_all and len(read) > 1:
         jobs.append((read, u"schematics-{}.dxf".format(stamp)))
+    sheets = bool(config.get_option("sch_sheets", True))
     for group, name in jobs:
         path = free_path(os.path.join(folder, name))
         try:
-            write_dxf(group, path, symbols)
+            write_dxf(group, path, symbols, sheets=sheets and
+                      name.startswith(u"schematics-"))
             files.append(path)
         except Exception:
             problems.append((name, traceback.format_exc()))
@@ -7396,6 +7640,10 @@ LOAD_UNIT = kVA
 # Folder for the files (empty = a folder 'Schematics' next to the Excel)
 OUTPUT =
 
+# All boards file in frames: rows, a new frame when one is full, your
+# table top right in each (frame / table: blocks of your BLOCKS file)
+SHEETS = yes
+
 # Also write the summary sheet (yes / no) and open the folder when done
 SUMMARY = yes
 OPEN_FOLDER = yes
@@ -7478,6 +7726,8 @@ def runner_settings(script_dir):
     if own.get(u"LOAD_UNIT"):
         values[u"sch_kva"] = u"kw" not in own[u"LOAD_UNIT"].lower()
     values[u"output"] = own.get(u"OUTPUT", u"")
+    values[u"sch_sheets"] = own.get(u"SHEETS", u"yes").lower() not in (
+        u"no", u"n", u"0", u"false")
     values[u"summary"] = own.get(u"SUMMARY", u"yes").lower() not in (
         u"no", u"n", u"0", u"false")
     values[u"open"] = own.get(u"OPEN_FOLDER", u"yes").lower() not in (
@@ -7582,7 +7832,9 @@ def run_excel(argv):
         for group, name in jobs:
             path = free_path(os.path.join(folder, name))
             try:
-                write_dxf(group, path, symbols)
+                write_dxf(group, path, symbols, sheets=bool(
+                    config.get_option(u"sch_sheets", True)) and
+                    name.startswith(u"schematics-"))
                 files.append(path)
             except Exception:
                 problems.append(u"{}:\n{}".format(name,
