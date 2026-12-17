@@ -33,6 +33,15 @@ __doc__ = (
 #   Optional: Total Diversified Load = MDL x factor (or MDL / factor),
 #   written to a parameter of your choice after the factors are set.
 #
+# Project parameters (pre-selected, can be changed in the dialog):
+#   JAC_EL_LS_CableType  cable type - panel (incoming) and circuits (outgoing)
+#   JAC_EL_DF            overall diversity factor (panel)
+#   MDL                  maximum demand load, kVA (read)
+#   MDIFL                total diversified load, kVA (written, unless it is
+#                        a family formula - then it updates by itself)
+#   <Total Demand Factor> is Revit's own calculated value and is read-only;
+#   it comes from the Demand Factor definitions of the load classifications.
+#
 # The parameters are chosen in the dialog (they are shared / project
 # parameters in your template, so their names differ between offices).
 # Only writable parameters are offered as targets. Choices are remembered.
@@ -75,18 +84,21 @@ DEFAULT_RULES = [
 
 DEFAULT_SETTINGS = {
     "cable_on": "1",
-    "cable_panel_param": "Cable Type",
-    "cable_circuit_param": "Cable Type",
+    "cable_panel_param": "JAC_EL_LS_CableType",
+    "cable_circuit_param": "JAC_EL_LS_CableType",
     "cable_rules": json.dumps(DEFAULT_RULES),
     "cable_spares": "0",
     "cable_only_empty": "0",
     "factor_on": "1",
-    "demand_param": "Demand Factor",
-    "diversity_param": "Overall Diversity Factor",
-    "tdl_param": NOT_USED,
-    "tdl_source": "Maximum Demand Load",
+    # <Total Demand Factor> in the template is Revit's own read-only value
+    # (set through Demand Factor definitions), so it is not written here.
+    "demand_param": NOT_USED,
+    "diversity_param": "JAC_EL_DF",       # Overall Diversity Factor
+    "tdl_param": "MDIFL",                 # Total Diversified Load (kVA)
+    "tdl_source": "MDL",                  # Maximum Demand Load (kVA)
     "tdl_mode": "multiply",
     "factor_values": "{}",   # {template name: [demand, diversity]}
+    "settings_version": "2",  # older remembered settings are ignored
 }
 
 
@@ -107,6 +119,12 @@ def load_settings():
         config = script.get_config()
     except Exception:
         return settings, None
+    try:
+        version = config.get_option("settings_version", None)
+    except Exception:
+        version = None
+    if str(version) != DEFAULT_SETTINGS["settings_version"]:
+        return settings, config     # first run of this version: defaults
     for key in DEFAULT_SETTINGS:
         try:
             stored = config.get_option(key, None)
@@ -506,17 +524,17 @@ class UpdaterForm(forms.WPFWindow):
         self.factor_on.IsChecked = settings["factor_on"] == "1"
 
         self.fill_combo(self.cable_panel_param, names["panel_text"],
-                        settings["cable_panel_param"])
+                        self.pick(settings, "cable_panel_param", names["panel_text"]))
         self.fill_combo(self.cable_circuit_param, names["circuit_text"],
-                        settings["cable_circuit_param"])
+                        self.pick(settings, "cable_circuit_param", names["circuit_text"]))
         self.fill_combo(self.demand_param, names["panel_writable"],
-                        settings["demand_param"])
+                        self.pick(settings, "demand_param", names["panel_writable"]))
         self.fill_combo(self.diversity_param, names["panel_writable"],
-                        settings["diversity_param"])
+                        self.pick(settings, "diversity_param", names["panel_writable"]))
         self.fill_combo(self.tdl_param, names["panel_writable"],
-                        settings["tdl_param"])
+                        self.pick(settings, "tdl_param", names["panel_writable"]))
         self.fill_combo(self.tdl_source, names["panel_all"],
-                        settings["tdl_source"], allow_none=False)
+                        self.pick(settings, "tdl_source", names["panel_all"]), allow_none=False)
         for key, label in TDL_MODES:
             self.tdl_mode.Items.Add(label)
         self.tdl_mode.SelectedIndex = 1 if settings["tdl_mode"] == "divide" else 0
@@ -548,6 +566,17 @@ class UpdaterForm(forms.WPFWindow):
                 (template_name, demand_box, diversity_box))
 
         self.ok_button.Click += self.on_ok
+
+    @staticmethod
+    def pick(settings, key, names):
+        """Remembered choice if it exists in this model, else the default
+        (JAC_EL_... names), else the remembered text as typed."""
+        stored, default = settings[key], DEFAULT_SETTINGS[key]
+        if stored == NOT_USED or stored in names:
+            return stored
+        if default in names:
+            return default
+        return stored
 
     @staticmethod
     def fill_combo(combo, names, current, allow_none=True):
@@ -658,6 +687,7 @@ def result_to_settings(result, previous_raw):
         "tdl_source": result["tdl_source"] or "",
         "tdl_mode": result["tdl_mode"],
         "factor_values": json.dumps(raw),
+        "settings_version": DEFAULT_SETTINGS["settings_version"],
     }
 
 
@@ -888,6 +918,7 @@ def main():
     failed = []
     written = 0
     tdl_written = 0
+    tdl_formula = 0
     transaction = DB.Transaction(doc, "Panel Schedule Updater")
     transaction.Start()
     try:
@@ -914,7 +945,7 @@ def main():
                         failed.append((label, "TDL: parameter missing"))
                         continue
                     if target.IsReadOnly:
-                        failed.append((label, "TDL: target is read-only"))
+                        tdl_formula += 1   # family formula - updates itself
                         continue
                     mdl = read_number(source)
                     factor = read_number(factor_p)
@@ -942,6 +973,11 @@ def main():
     output.print_md("## Done")
     output.print_md("{} value(s) written, {} total diversified load(s) "
                     "updated.".format(written, tdl_written))
+    if tdl_formula:
+        output.print_md(
+            "'{}' is calculated by a formula in {} panel(s) - it was not "
+            "written and updates from the new diversity factor by itself."
+            .format(result["tdl_param"], tdl_formula))
     if failed:
         output.print_table([list(f) for f in failed],
                            columns=["Element", "Error"],
