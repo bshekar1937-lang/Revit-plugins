@@ -252,18 +252,98 @@ def pick_template(templates, title, panels=None):
 # =============================================================================
 # Actions (run inside an open transaction)
 # =============================================================================
-def switch_schedule(item, template, done, failed):
+# Text typed into a schedule (e.g. the TOTAL CONNECTED LOAD ... labels or
+# an OVERALL DIVERSITY FACTOR of 1 in the totals) belongs to that schedule,
+# not to its template, so Change Template / GenerateInstanceFromTemplate
+# wipes it. KEEP_SECTIONS are read before and written back after - only
+# into cells that are text cells and came out empty, so nothing the
+# template puts there is overwritten. The body (circuit rows) is left out.
+KEEP_SECTIONS = (("header", DB.SectionType.Header),
+                 ("totals", DB.SectionType.Summary),
+                 ("footer", DB.SectionType.Footer))
+
+
+def typed_texts(view):
+    """[(section type, row, column, text)] of the non-empty text cells."""
+    out = []
+    try:
+        data = view.GetTableData()
+    except Exception:
+        return out
+    for _, section_type in KEEP_SECTIONS:
+        try:
+            section = data.GetSectionData(section_type)
+        except Exception:
+            continue
+        if section is None:
+            continue
+        for r in range(section.NumberOfRows):
+            for c in range(section.NumberOfColumns):
+                try:
+                    if section.GetCellType(r, c) != DB.CellType.Text:
+                        continue
+                    text = section.GetCellText(r, c) or u""
+                except Exception:
+                    continue
+                if text.strip():
+                    out.append((section_type, r, c, text))
+    return out
+
+
+def put_back_texts(view, texts):
+    """Write typed_texts() back into empty text cells -> count written."""
+    if not texts:
+        return 0
+    data = view.GetTableData()
+    written = 0
+    for section_type, r, c, text in texts:
+        try:
+            section = data.GetSectionData(section_type)
+            if section is None or r >= section.NumberOfRows or \
+                    c >= section.NumberOfColumns:
+                continue
+            if section.GetCellType(r, c) != DB.CellType.Text:
+                continue
+            if (section.GetCellText(r, c) or u"").strip():
+                continue            # the template has its own text here
+            section.SetCellText(r, c, text)
+            written += 1
+        except Exception:
+            continue
+    return written
+
+
+def regenerate_from(item, template, keep_text):
+    """GenerateInstanceFromTemplate, keeping typed text -> note for the
+    report ('' or ', 5 typed texts kept')."""
+    texts = typed_texts(item.schedule) if keep_text else []
+    item.schedule.GenerateInstanceFromTemplate(template.template.Id)
+    if element_id_value(item.schedule.GetTemplate()) != \
+            element_id_value(template.template.Id):
+        raise Exception("Revit did not switch the template")
+    if not texts:
+        return u""
+    try:
+        doc.Regenerate()
+        kept = put_back_texts(item.schedule, texts)
+    except Exception as error:
+        return u" (typed text not put back: {})".format(error)
+    note = u", {} typed text{} kept".format(kept, u"" if kept == 1 else u"s")
+    if kept < len(texts):
+        note += u" ({} not - the template has text or a value there)" \
+            .format(len(texts) - kept)
+    return note
+
+
+def switch_schedule(item, template, done, failed, keep_text=True):
     sub = DB.SubTransaction(doc)
     sub.Start()
     try:
-        item.schedule.GenerateInstanceFromTemplate(template.template.Id)
-        if element_id_value(item.schedule.GetTemplate()) != \
-                element_id_value(template.template.Id):
-            raise Exception("Revit did not switch the template")
+        note = regenerate_from(item, template, keep_text)
         sub.Commit()
-        done.append(u"{}: {} -> {}".format(item.name,
-                                           item.template_name or u"-",
-                                           template.name))
+        done.append(u"{}: {} -> {}{}".format(item.name,
+                                             item.template_name or u"-",
+                                             template.name, note))
     except Exception as error:
         if sub.GetStatus() == DB.TransactionStatus.Started:
             sub.RollBack()
@@ -547,7 +627,7 @@ def run_auto():
 # 4. APPLY TEMPLATES IN ONE SHOT
 # =============================================================================
 APPLY_TITLE = "Apply Templates"
-APPLY_VERSION = u"2026-12-17 v2"
+APPLY_VERSION = u"2026-12-17 v3"
 LEAVE = u"(leave as is)"
 
 # words in a template name that say lighting / power
@@ -794,31 +874,36 @@ def count_actions(rows):
     return counts
 
 
-def reapply_schedule(item, template, done, failed):
+def reapply_schedule(item, template, done, failed, keep_text=True):
     """Rebuild a schedule from the template it already uses (picks up
-    template changes; manual edits inside the schedule are replaced)."""
+    template changes; other manual edits inside the schedule are
+    replaced, typed text in header / totals / footer is kept)."""
     sub = DB.SubTransaction(doc)
     sub.Start()
     try:
-        item.schedule.GenerateInstanceFromTemplate(template.template.Id)
+        note = regenerate_from(item, template, keep_text)
         sub.Commit()
-        done.append(u"{}: {} re-applied".format(item.name, template.name))
+        done.append(u"{}: {} re-applied{}".format(item.name, template.name,
+                                                 note))
     except Exception as error:
         if sub.GetStatus() == DB.TransactionStatus.Started:
             sub.RollBack()
         failed.append(u"{}: {}".format(item.name, error))
 
 
-def apply_rows(rows):
+def apply_rows(rows, keep_text=True):
     """Create / switch / re-apply in one transaction (one undo)."""
-    steps = {A_CREATE: create_schedule, A_SWITCH: switch_schedule,
-             A_REAPPLY: reapply_schedule}
 
     def work(done, failed):
         for row in rows:
-            step = steps.get(row.action)
-            if step is not None:
-                step(row.item, row.template, done, failed)
+            if row.action == A_CREATE:
+                create_schedule(row.item, row.template, done, failed)
+            elif row.action == A_SWITCH:
+                switch_schedule(row.item, row.template, done, failed,
+                                keep_text)
+            elif row.action == A_REAPPLY:
+                reapply_schedule(row.item, row.template, done, failed,
+                                 keep_text)
 
     return run_in_transaction("Apply panel schedule templates", work)
 
@@ -961,6 +1046,10 @@ APPLY_XAML = u"""
                         Content="Re-apply the template to schedules already on it"/>
               <TextBlock Style="{StaticResource Note}" Margin="20,0,0,4"
                          Text="Picks up changes made to the template. Switch and re-apply replace manual edits made inside those schedules (as Revit's Change Template does); view names and sheet placements stay."/>
+              <CheckBox x:Name="opt_keep_text"
+                        Content="Keep text typed in the schedules (totals labels, diversity factor ...)"/>
+              <TextBlock Style="{StaticResource Note}" Margin="20,0,0,4"
+                         Text="Text typed into the header, totals or footer of a schedule is put back after switch / re-apply, into cells the template leaves empty."/>
               <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
                 <RadioButton x:Name="scope_all" GroupName="scope"
                              Checked="option_changed" Content="All boards"/>
@@ -1057,6 +1146,7 @@ class ApplyTemplatesWindow(forms.WPFWindow):
         self.selected_ids = selected_ids
         self.rows = []
         self.result = None
+        self.keep_text = True
         self.boxes = []     # (ComboBox, group, [None, templates], CheckBox)
         saved = load_map()
         unticked = load_unticked()
@@ -1115,6 +1205,8 @@ class ApplyTemplatesWindow(forms.WPFWindow):
                                                            True))
         self.opt_reapply.IsChecked = bool(config.get_option("apply_reapply",
                                                             False))
+        self.opt_keep_text.IsChecked = bool(config.get_option(
+            "apply_keep_text", True))
         self.opt_changes_only.IsChecked = False
         if selected_ids:
             self.scope_sel.Content = u"Selected boards only ({})".format(
@@ -1234,6 +1326,9 @@ class ApplyTemplatesWindow(forms.WPFWindow):
         save_choices(self.choices(ignore_ticks=True),
                      self.opt_create.IsChecked, self.opt_switch.IsChecked,
                      self.opt_reapply.IsChecked, self.ticked())
+        config.apply_keep_text = bool(self.opt_keep_text.IsChecked)
+        script.save_config()
+        self.keep_text = bool(self.opt_keep_text.IsChecked)
         self.result = [r for r in self.rows if r.action in CHANGES]
         self.Close()
 
@@ -1287,7 +1382,7 @@ def run_one_shot():
     window.ShowDialog()
     if not window.result:
         return
-    apply_rows(window.result)
+    apply_rows(window.result, window.keep_text)
     report_left(window.rows)
 
 
