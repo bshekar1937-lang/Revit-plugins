@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17d"
+SCRIPT_VERSION = "v2026.12.17e"
 
 
 # =============================================================================
@@ -1283,6 +1283,60 @@ class RouteNetwork(object):
             count += 1
         return component, count
 
+    def join_open_ends(self, max_gap_mm):
+        """Before finalize: each open end of a cable tray run (or of a
+        fitting) joins the nearest other tray it touches or nearly touches -
+        at that tray's end OR anywhere along its side (a tray butted
+        against another without a tee). Gap = distance, counted as tray.
+        Only within the other tray's half width plus max_gap_mm."""
+        ends = {}
+        for index, segment in enumerate(self.segments):
+            if segment["kind"] != "tray" or segment.get("busbar") \
+                    or segment.get("conduit"):
+                continue
+            for _, node in segment["stations"][:2]:
+                ends.setdefault(node, []).append(index)
+        fitting_nodes = {}
+        for node, edges in self.graph.items():
+            fitting_nodes[node] = sum(1 for edge in edges
+                                      if edge["kind"] == "fitting")
+        gap_max = feet(max(max_gap_mm, 0.0))
+        made = 0
+        for node in list(ends.keys()) + [
+                node for node, count in fitting_nodes.items()
+                if count == 1 and node not in ends
+                and self.spaces.get(node) == TRAY_SPACE]:
+            own = ends.get(node, [])
+            if len(own) + fitting_nodes.get(node, 0) != 1:
+                continue            # joined already (or a fitting hub)
+            point = self.points[node]
+            best = None
+            for index in self.segments_near(point, feet(1500.0), "tray"):
+                if index in own:
+                    continue
+                other = self.segments[index]
+                if other.get("busbar") or other.get("conduit"):
+                    continue
+                t = parameter_on(other["a"], other["b"], point)
+                spot = lerp(other["a"], other["b"], t)
+                gap = distance3(point, spot)
+                if gap > other.get("half_width", 0.0) + gap_max:
+                    continue
+                if best is None or gap < best[0]:
+                    best = (gap, index, t)
+            if best is None:
+                continue
+            target = self.station(best[1], best[2])
+            if target == node:
+                continue
+            if any(edge["to"] == target for edge in self.graph.get(node, ())):
+                continue
+            self.add_edge(node, target, best[0], "gap", -1,
+                          [point, self.points[target]])
+            made += 1
+        self.end_joins = made
+        return made
+
     def open_end_direction(self, node):
         """Pointing out of an open end of a run (a node with one edge), or
         None where the node is not an open end."""
@@ -1533,6 +1587,7 @@ def _recorded(name, method):
 
 
 for _name in ("add_segment", "add_conduit", "link_conduits_to_trays",
+              "join_open_ends",
               "add_fitting", "join_detail_lines", "attach_equipment",
               "add_shaft", "link_busbar_to_trays",
               "weight_cable_after_busbar", "finalize", "bridge_gaps"):
@@ -3510,6 +3565,9 @@ def measure_connections(network, values, bands, connections, busbar=False,
             continue
         attached[key] = (node, how)
 
+    if not busbar:
+        # tray ends butted against the side of another tray, small gaps
+        network.join_open_ends(values["bridge_gap"])
     network.finalize()
     # A gap in a busbar (a piece or fitting left out) is joined end on only,
     # never sideways across to another busbar running alongside it.
