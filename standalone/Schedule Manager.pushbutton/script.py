@@ -74,6 +74,8 @@ for _assembly in ("System.Data", "PresentationFramework", "PresentationCore",
     except Exception:
         pass
 
+from System.Collections.Generic import List
+
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import (
     ElectricalEquipment, PanelScheduleTemplate, PanelScheduleView
@@ -321,11 +323,45 @@ def put_back_texts(view, texts):
     return written
 
 
+def stand_in_template(template):
+    """A template of the same kind (Branch / Switchboard / Data) as
+    `template` but not it -> (template, made_here). Used to bounce a
+    schedule off it: Revit ignores GenerateInstanceFromTemplate with the
+    template a schedule already uses, so a plain re-apply changed nothing.
+    If the project has no other template of that kind, a temporary copy is
+    made (deleted again by the caller)."""
+    key = template_type_key(template)
+    for other in DB.FilteredElementCollector(doc) \
+            .OfClass(PanelScheduleTemplate):
+        if other.Id != template.Id and template_type_key(other) == key:
+            return other, False
+    copied = DB.ElementTransformUtils.CopyElements(
+        doc, List[DB.ElementId]([template.Id]), doc, DB.Transform.Identity,
+        DB.CopyPasteOptions())
+    for element_id in copied:
+        other = doc.GetElement(element_id)
+        if isinstance(other, PanelScheduleTemplate):
+            return other, True
+    raise Exception("no other {} template to re-apply through - add one"
+                    .format(key))
+
+
 def regenerate_from(item, template, keep_text):
     """GenerateInstanceFromTemplate, keeping typed text -> note for the
     report ('' or ', 5 typed texts kept')."""
     texts = typed_texts(item.schedule) if keep_text else []
-    item.schedule.GenerateInstanceFromTemplate(template.template.Id)
+    if element_id_value(item.schedule.GetTemplate()) == \
+            element_id_value(template.template.Id):
+        # Re-apply: Revit skips a schedule that is already on this
+        # template, so go through another template first and come back.
+        other, temporary = stand_in_template(template.template)
+        item.schedule.GenerateInstanceFromTemplate(other.Id)
+        doc.Regenerate()
+        item.schedule.GenerateInstanceFromTemplate(template.template.Id)
+        if temporary:
+            doc.Delete(other.Id)
+    else:
+        item.schedule.GenerateInstanceFromTemplate(template.template.Id)
     if element_id_value(item.schedule.GetTemplate()) != \
             element_id_value(template.template.Id):
         raise Exception("Revit did not switch the template")
@@ -635,7 +671,7 @@ def run_auto():
 # 4. APPLY TEMPLATES IN ONE SHOT
 # =============================================================================
 APPLY_TITLE = "Apply Templates"
-APPLY_VERSION = u"2026-12-17 v3"
+APPLY_VERSION = u"2026-12-17 v4"
 LEAVE = u"(leave as is)"
 
 # words in a template name that say lighting / power
