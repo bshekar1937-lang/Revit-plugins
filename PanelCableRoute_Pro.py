@@ -97,7 +97,7 @@ output = script.get_output()
 
 TITLE = "Panel Cable Route Pro"
 # shown in the window titles, so a screenshot tells which version ran
-SCRIPT_VERSION = "v2026.12.17k"
+SCRIPT_VERSION = "v2026.12.17l"
 
 
 # =============================================================================
@@ -299,6 +299,7 @@ BRANCH_FREE_MM = 5000.0
 # other there, instead of staying on its layer to a fitting far away.
 TIER_GAP_MM = 1500.0
 TIER_PLAN_MM = 100.0        # plan slack beyond the two trays' half widths
+TIER_LAYER_MM = 500.0       # trays this much apart in height: two layers
 # Equipment whose Revit level disagrees with where it really is (more than
 # this outside its level's heights) is taken as on the level it is at.
 LEVEL_MISMATCH_MM = 300.0
@@ -977,17 +978,36 @@ class RouteNetwork(object):
         else:
             reach = nearest + feet(BRANCH_SLACK_MM)
             options = [option for option in options if option[1] <= reach]
+            if attach == "tray":
+                every = self._tray_options(point, band,
+                                           self.branch_from_vertical,
+                                           radii=(branch_max_mm,))
+                # Trays in layers at different heights: a branch from the
+                # nearest tray of each layer too (within the limit), so the
+                # cable can leave the layer it came along on instead of
+                # riding to where the layers join and coming back.
+                options.sort(key=lambda item: item[0])
+                options = options[:6]
+                heights = [option[4][2] for option in options]
+                for option in sorted(every, key=lambda item: item[1]):
+                    if option[1] > limit:
+                        break
+                    if all(abs(option[4][2] - height) > feet(TIER_LAYER_MM)
+                           for height in heights):
+                        options.append(option)
+                        heights.append(option[4][2])
         options.sort(key=lambda item: item[0])
-        for _, plan, tray_index, t, tray_point in options[:6]:
+        for _, plan, tray_index, t, tray_point in options[:6 + 4]:
             self._drop_to_tray(node, point, tray_index, t, tray_point, plan,
                                attach, band)
         return node, (joined or attach)
 
-    def _tray_options(self, point, band, allow_vertical, only=None):
+    def _tray_options(self, point, band, allow_vertical, only=None,
+                      radii=(5000.0, 20000.0, 60000.0, None)):
         """(branch + drop, plan branch, tray, t, tray point) for the trays
         nearest this point, widening the search until some turn up.
         only: a test the tray must pass (e.g. busbar only)."""
-        for radius_mm in (5000.0, 20000.0, 60000.0, None):
+        for radius_mm in radii:
             if radius_mm is None:
                 indices = [index for index, segment in enumerate(self.segments)
                            if segment["kind"] == "tray"]
@@ -1398,6 +1418,10 @@ class RouteNetwork(object):
         joins them, which can be at the far end of the building."""
         rise_max = feet(max(max_rise_mm, 0.0))
         slack = feet(TIER_PLAN_MM)
+        # two trays on the same level are joined where they cross at any
+        # height difference: the cable drops from one to the other there
+        level_bands = [tuple(level)
+                       for level in (getattr(self, "level_bands", None) or ())]
 
         def usable(segment):
             return (segment["kind"] == "tray" and not segment.get("busbar")
@@ -1431,8 +1455,10 @@ class RouteNetwork(object):
                            + other.get("half_width", 0.0) + slack):
                     continue
                 rise = abs(p[2] - q[2])
-                if rise > rise_max:
-                    continue
+                if rise > rise_max and not any(
+                        in_band(p[2], level) and in_band(q[2], level)
+                        for level in level_bands):
+                    continue        # far apart, and not on the same level
                 first = self.station(index, s)
                 second = self.station(other_index, t)
                 if first == second or any(
@@ -3861,6 +3887,8 @@ def measure_connections(network, values, bands, connections, busbar=False,
         # tray ends butted against the side of another tray, small gaps
         network.join_open_ends(values["bridge_gap"])
         # two layers of trays: drop from one to the other where they cross
+        network.set_attr("level_bands",
+                         [list(level) for level in bands.band.values()])
         network.link_crossings(TIER_GAP_MM)
     network.finalize()
     # A gap in a busbar (a piece or fitting left out) is joined end on only,
