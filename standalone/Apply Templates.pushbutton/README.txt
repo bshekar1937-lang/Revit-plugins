@@ -1,6 +1,6 @@
 APPLY TEMPLATES - panel schedule templates in one shot
 =======================================================
-Version 2026-12-17 v10 (stand-alone pyRevit button, IronPython or CPython)
+Version 2026-12-17 v11 (stand-alone pyRevit button, IronPython or CPython)
 
 INSTALL
   Copy the folder "Apply Templates.pushbutton" into a panel of your pyRevit
@@ -34,8 +34,10 @@ USE
   4. Keep text typed in the schedules (on by default): text typed into
      a schedule's header, totals or footer is put back after switch /
      re-apply, where the template leaves the cell empty.
-  5. Click "Apply (N changes)". One transaction - one Ctrl+Z undoes it
-     all. The output window lists what was done, anything Revit refused
+  5. Click "Apply (N changes)". The window stays open: a message shows
+     how many boards were done (and any Revit skipped), and the list is
+     read again so "Template now" shows the result. Each Apply is one
+     transaction - one Ctrl+Z undoes it. The output window lists what was done, anything Revit refused
      and, at the end, any board that is not on its template afterwards
      (with the reason, e.g. held by another user).
 

@@ -671,7 +671,7 @@ def run_auto():
 # 4. APPLY TEMPLATES IN ONE SHOT
 # =============================================================================
 APPLY_TITLE = "Apply Templates"
-APPLY_VERSION = u"2026-12-17 v10"
+APPLY_VERSION = u"2026-12-17 v11"
 NO_CHANGE = u"(no change)"
 REAPPLY_SAME = u"(re-apply the same template)"
 
@@ -824,6 +824,7 @@ def report_check(rows):
     else:
         output.print_md(u"### Check: every changed board is on its "
                         u"template")
+    return off
 
 
 APPLY_XAML = u"""
@@ -868,7 +869,7 @@ APPLY_XAML = u"""
     </DockPanel>
     <TextBlock DockPanel.Dock="Top" Foreground="#5B6B84" TextWrapping="Wrap"
                Margin="0,0,0,10"
-               Text="Pick 'Template after' for each board: (no change), (re-apply the same template) to pick up changes made to its template, or another template to switch to it. Nothing is changed until you click Apply - one Ctrl+Z undoes it all."/>
+               Text="Pick 'Template after' for each board: (no change), (re-apply the same template) to pick up changes made to its template, or another template to switch to it. Nothing is changed until you click Apply; the window stays open and the list shows the result. Each Apply is one Ctrl+Z."/>
     <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
       <TextBlock Text="Show boards with:" Style="{StaticResource Label}"/>
       <TextBox x:Name="filter_box" Width="140" VerticalAlignment="Center"
@@ -1166,11 +1167,64 @@ class ApplyTemplatesWindow(forms.WPFWindow):
         self.set_after(list(self.shown))
 
     def apply_click(self, sender, args):
+        """Apply in the open window (one transaction, one Ctrl+Z), then
+        reload the list so 'Template now' shows the result. The window
+        stays open."""
         self.keep_text = bool(self.opt_keep_text.IsChecked)
         config.apply_keep_text = self.keep_text
         script.save_config()
-        self.result = [r for r in self.rows if r.action in CHANGES]
-        self.Close()
+        todo = [r for r in self.rows if r.action in CHANGES]
+        if not todo:
+            return
+        try:
+            done, failed = apply_boards(todo, self.keep_text)
+            off = report_check(todo)
+        except Exception as error:
+            output.print_code(traceback.format_exc())
+            forms.alert(u"Nothing was changed - Revit stopped the apply:\n"
+                        u"{}".format(error), title=APPLY_TITLE)
+            return
+        self.reload()
+        lines = [u"{} board{} done.".format(len(done),
+                                           u"" if len(done) == 1 else u"s")]
+        if failed:
+            lines.append(u"{} skipped by Revit:".format(len(failed)))
+            lines.extend(u"  " + f for f in failed[:15])
+        if off:
+            lines.append(u"{} not on the wanted template afterwards:"
+                         .format(len(off)))
+            lines.extend(u"  " + f for f in off[:15])
+        lines.append(u"\nDetails in the output window. Ctrl+Z in Revit "
+                     u"undoes this apply.")
+        forms.alert(u"\n".join(lines), title=APPLY_TITLE)
+
+    def reload(self):
+        """Read the boards again after Apply; filters stay as they were."""
+        keep = (self.status_pick.SelectedIndex,
+                self.type_keys[max(self.type_pick.SelectedIndex, 0)],
+                self.template_names[max(self.template_pick.SelectedIndex,
+                                        0)])
+        templates, with_schedule, without_schedule = collect()
+        self.by_name = dict((t.name, t) for t in templates)
+        self.by_id = dict((element_id_value(t.template.Id), t)
+                          for t in templates)
+        self.rows = sorted(
+            (BoardRow(i) for i in with_schedule + without_schedule),
+            key=lambda r: (r.kind, r.item.name.lower()))
+        for row in self.rows:
+            plan_board(row, self.by_name, self.by_id)
+        self._ready = False
+        try:
+            self.fill_filters()
+            self.status_pick.SelectedIndex = keep[0]
+            if keep[1] in self.type_keys:
+                self.type_pick.SelectedIndex = self.type_keys.index(keep[1])
+            if keep[2] in self.template_names:
+                self.template_pick.SelectedIndex = \
+                    self.template_names.index(keep[2])
+        finally:
+            self._ready = True
+        self.fill_table()
 
     def close_click(self, sender, args):
         self.Close()
@@ -1195,11 +1249,7 @@ def run_one_shot():
                     title=APPLY_TITLE)
         return
     window = ApplyTemplatesWindow(templates, boards)
-    window.ShowDialog()
-    if not window.result:
-        return
-    apply_boards(window.result, window.keep_text)
-    report_check(window.result)
+    window.ShowDialog()     # Apply works inside the window
 
 
 # =============================================================================
