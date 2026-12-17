@@ -259,6 +259,10 @@ DEFAULT_CONDUIT_WORDS = u"LV"
 CONDUIT_TO_TRAY_MM = 1500.0     # a conduit end this close to a tray joins it
 CONDUIT_REACH_MM = 1500.0       # a conduit end this close (plan) feeds equipment
 CONDUIT_HEIGHT_MM = 5000.0      # ... and this close in height
+# Source and destination close in plan (within the branch limit): if the
+# route along the trays is a long way round (over twice the direct length
+# and this much longer), the cable goes straight up / down and across.
+DIRECT_EXTRA_MM = 10000.0
 
 # A level's band runs from a little below it up to the next level: trays and
 # detail lines in that band serve equipment on that level.
@@ -1633,6 +1637,46 @@ def _empty_measurement(point):
     return {"tray": 0.0, "riser": 0.0, "branch": 0.0, "drops": 0.0,
             "gap": 0.0, "detail": 0.0, "total": 0.0, "points": [point],
             "pieces": [], "estimated": False}
+
+
+def direct_measurement(source_point, destination_point):
+    """Straight up / down from the source to the destination's height, then
+    a straight (imaginary) line across to it."""
+    up = (source_point[0], source_point[1], destination_point[2])
+    vertical = abs(destination_point[2] - source_point[2])
+    plan = plan_distance(source_point, destination_point)
+    result = _empty_measurement(source_point)
+    result.update({
+        "riser": vertical, "branch": plan, "total": vertical + plan,
+        "points": [source_point, up, destination_point],
+        "pieces": [("riser", [source_point, up]),
+                   ("branch", [up, destination_point])],
+        "backup": False, "transfers": [], "busbar": 0.0, "tap": 0.0,
+        "busbar_run": 0.0, "cable_before": 0.0, "cable_after": 0.0,
+        "busbar_entry": None, "busbar_exit": None, "conduit": 0.0,
+        "legs": [("rise", vertical, source_point[2], destination_point[2]),
+                 ("branch", plan, 0.0, 0.0)],
+        "direct": True,
+    })
+    return result
+
+
+def take_direct(measurement, source_point, destination_point, limit_mm):
+    """The direct measurement instead, when source and destination are close
+    in plan (within the branch limit) and the route found is a long way
+    round: more than twice the direct length and over DIRECT_EXTRA_MM
+    longer. Else None."""
+    if source_point is None or destination_point is None:
+        return None
+    if plan_distance(source_point, destination_point) > feet(limit_mm):
+        return None
+    direct = direct_measurement(source_point, destination_point)
+    if measurement is not None and (
+            measurement["total"] <= 2.0 * direct["total"]
+            or measurement["total"] - direct["total"]
+            <= feet(DIRECT_EXTRA_MM)):
+        return None
+    return direct
 
 
 def measure_across_gap(network, source_reach, source_node, destination_node,
@@ -3204,6 +3248,9 @@ def make_route(source, destination, circuit, measurement, joins):
             metres(measurement["gap"] - jump)))
     if measurement["detail"] > EPSILON:
         notes.append("follows detail lines")
+    if measurement.get("direct"):
+        notes.append(u"close by: straight up / down and across (direct "
+                     u"line) - the tray route was a long way round")
     if measurement.get("conduit", 0.0) > EPSILON:
         notes.append(u"includes {:.2f} m in the LV conduit".format(
             metres(measurement["conduit"])))
@@ -3214,7 +3261,7 @@ def make_route(source, destination, circuit, measurement, joins):
     if dummy:
         notes.append(u"fed through dummy load {} (circuit to the dummy "
                      u"load at this board)".format(dummy))
-    if measurement["riser"] > EPSILON:
+    if measurement["riser"] > EPSILON and not measurement.get("direct"):
         notes.append("through shaft")
     return {
         "source": source,
@@ -3296,6 +3343,7 @@ def measure_connections(network, values, bands, connections, busbar=False,
                   for source, _, _ in connections)
 
     element_levels = {}
+    element_points = {}
 
     def element_band(element, point):
         level_id = get_element_level_id(element)
@@ -3315,6 +3363,7 @@ def measure_connections(network, values, bands, connections, busbar=False,
             continue
         level_id = element_band(element, point)
         element_levels[key] = level_id
+        element_points[key] = point
         band = bands.band.get(level_id)
         if band is None:
             band = (point[2] - feet(LEVEL_BELOW_MM),
@@ -3414,6 +3463,15 @@ def measure_connections(network, values, bands, connections, busbar=False,
                     measurement = measure_across_gap(
                         network, reach, source_node, destination_node,
                         values.get("add_drops", False))
+                if not busbar:
+                    # close together: never a long way round - straight
+                    # up / down to its height and across
+                    direct = take_direct(measurement,
+                                         element_points.get(source_key),
+                                         element_points.get(destination_key),
+                                         values["branch_max"])
+                    if direct is not None:
+                        measurement = direct
                 if measurement is None:
                     unreachable.append((
                         destination,
