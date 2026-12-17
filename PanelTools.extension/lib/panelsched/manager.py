@@ -663,7 +663,7 @@ def run_auto():
 # 4. APPLY TEMPLATES IN ONE SHOT
 # =============================================================================
 APPLY_TITLE = "Apply Templates"
-APPLY_VERSION = u"2026-12-17 v4"
+APPLY_VERSION = u"2026-12-17 v5"
 LEAVE = u"(leave as is)"
 
 # words in a template name that say lighting / power
@@ -1387,6 +1387,56 @@ def report_left(rows):
             prefix, action.lower(), u", ".join(names)))
 
 
+def owner_note(element_id):
+    """' - in use by NAME' when another user holds the element in a
+    work-shared model (Revit then refuses to change it), else ''."""
+    try:
+        if not doc.IsWorkshared:
+            return u""
+        status = DB.WorksharingUtils.GetCheckoutStatus(doc, element_id)
+        if status == DB.CheckoutStatus.OwnedByOtherUser:
+            info = DB.WorksharingUtils.GetWorksharingTooltipInfo(
+                doc, element_id)
+            return u" - in use by {} (ask them to synchronise and " \
+                   u"relinquish)".format(info.Owner or u"another user")
+    except Exception:
+        pass
+    return u""
+
+
+def report_check(rows):
+    """After Apply: every board of a ticked kind is checked again - is its
+    schedule now on the template chosen for its kind? Lists those that are
+    not, with the reason, so nothing is missed silently."""
+    names = dict((element_id_value(t.Id), element_name(t)) for t in
+                 DB.FilteredElementCollector(doc)
+                 .OfClass(PanelScheduleTemplate))
+    off = []
+    for row in rows:
+        if row.template is None or row.item.schedule is None:
+            continue
+        try:
+            now = element_id_value(row.item.schedule.GetTemplate())
+        except Exception:
+            continue
+        if now == element_id_value(row.template.template.Id):
+            continue
+        why = {A_NO_SWITCH: u"'Switch schedules that use another "
+                            u"template' was off"}.get(row.action,
+                                                      u"Revit refused it")
+        off.append(u"{} ({}): on {}, chosen {} - {}{}".format(
+            row.item.name, row.group.prefix, names.get(now, u"-"),
+            row.template.name, why, owner_note(row.item.schedule.Id)))
+    if off:
+        output.print_md(u"### Not on the chosen template after Apply ({})"
+                        .format(len(off)))
+        for line in off:
+            output.print_md(u"- " + line)
+    else:
+        output.print_md(u"### Check: every schedule of the ticked kinds is "
+                        u"on its chosen template")
+
+
 def run_one_shot():
     """Every board gets the template of its kind: create the missing
     schedules, switch the others (and re-apply) - one window, one undo."""
@@ -1420,6 +1470,7 @@ def run_one_shot():
         return
     apply_rows(window.result, window.keep_text)
     report_left(window.rows)
+    report_check(window.rows)
 
 
 # =============================================================================
