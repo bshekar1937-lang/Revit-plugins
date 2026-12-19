@@ -300,7 +300,8 @@
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="1.6*"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="1.5*"/>
                 </Grid.ColumnDefinitions>
                 <Border Grid.Column="0" Style="{StaticResource Tile}">
                     <StackPanel>
@@ -326,7 +327,18 @@
                         <TextBlock x:Name="fixed_tb" Text="0" FontSize="28" FontWeight="Bold" Foreground="#BE123C"/>
                     </StackPanel>
                 </Border>
-                <Border Grid.Column="4" Style="{StaticResource Tile}">
+                <Border Grid.Column="4" Style="{StaticResource Tile}" BorderBrush="#C084FC" BorderThickness="2"
+                        ToolTip="Families with a type whose instances have different load classifications">
+                    <StackPanel>
+                        <TextBlock Text="MIXED CLASSIFICATION" FontSize="11" FontWeight="SemiBold" Foreground="#7E22CE"/>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock x:Name="mixed_tb" Text="0" FontSize="28" FontWeight="Bold" Foreground="#7E22CE"/>
+                            <TextBlock x:Name="mixed_sub_tb" Text="families" FontSize="13" FontWeight="SemiBold" Foreground="#7E22CE"
+                                       VerticalAlignment="Bottom" Margin="8,0,0,7"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+                <Border Grid.Column="5" Style="{StaticResource Tile}">
                     <StackPanel>
                         <TextBlock x:Name="model_tb" Text="MODEL STATUS" FontSize="11" FontWeight="SemiBold" Foreground="#94A3B8"/>
                         <Border CornerRadius="6" Height="12" Margin="0,10,0,8" ClipToBounds="True" Background="#F1F5F9">
@@ -361,23 +373,26 @@
                     <Border Width="240" Height="36" CornerRadius="10" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="1">
                         <Grid>
                             <TextBlock Text="&#x1F50D;" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="{StaticResource InkMuted}"/>
-                            <TextBlock x:Name="search_hint" Text="Search family or parameter" Margin="38,0,0,0" VerticalAlignment="Center"
+                            <TextBlock x:Name="search_hint" Text="Search family, classification or comment" Margin="38,0,0,0" VerticalAlignment="Center"
                                        Foreground="{StaticResource InkMuted}" IsHitTestVisible="False"/>
                             <TextBox x:Name="search_tb" Style="{StaticResource InputBox}" Margin="28,0,0,0" TextChanged="search_changed"/>
                         </Grid>
                     </Border>
-                    <ComboBox x:Name="class_filter_cb" Style="{StaticResource FilterCombo}" Width="260" Margin="12,0,0,0"
+                    <ComboBox x:Name="class_filter_cb" Style="{StaticResource FilterCombo}" Width="220" Margin="12,0,0,0"
                               SelectionChanged="filter_changed"/>
-                    <ComboBox x:Name="status_filter_cb" Style="{StaticResource FilterCombo}" Width="210" Margin="10,0,0,0"
+                    <ComboBox x:Name="status_filter_cb" Style="{StaticResource FilterCombo}" Width="280" Margin="10,0,0,0"
                               SelectionChanged="filter_changed"/>
+                    <CheckBox x:Name="mixed_only_cb" Style="{StaticResource Switch}" Margin="16,0,0,0"
+                              VerticalAlignment="Center" Checked="filter_changed" Unchecked="filter_changed">
+                        <TextBlock Text="Only types with mixed classifications" FontWeight="SemiBold" Foreground="#7E22CE"/>
+                    </CheckBox>
                     <CheckBox x:Name="only_action_cb" Style="{StaticResource Switch}" Content="Only needing change" Margin="16,0,0,0"
                               VerticalAlignment="Center" Checked="filter_changed" Unchecked="filter_changed"/>
                 </StackPanel>
                 <StackPanel Grid.Column="2" Orientation="Horizontal">
-                    <ComboBox x:Name="bulk_class_cb" Style="{StaticResource FilterCombo}" Width="270"
+                    <ComboBox x:Name="bulk_class_cb" Style="{StaticResource FilterCombo}" Width="230"
                               ToolTip="Load classification to give the ticked families"/>
                     <Button Content="Set for ticked" Style="{StaticResource GhostButton}" Margin="8,0,8,0" Click="bulk_class_click"/>
-                    <Button Content="Select needing change" Style="{StaticResource GhostButton}" Margin="0,0,8,0" Click="select_action_click"/>
                     <Button Content="Clear" Style="{StaticResource GhostButton}" Click="clear_click"/>
                 </StackPanel>
             </Grid>
@@ -386,7 +401,7 @@
             <Grid Grid.Row="3" Margin="22,0,22,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="440"/>
+                    <ColumnDefinition Width="560"/>
                 </Grid.ColumnDefinitions>
 
                 <!-- table card -->
@@ -438,6 +453,8 @@
                                             <StackPanel Margin="0,7">
                                                 <TextBlock Text="{Binding family}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding family}"/>
                                                 <TextBlock Text="{Binding sub_text}" FontSize="11.5" Foreground="#64748B" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock Text="{Binding mixed_text}" Visibility="{Binding mixed_vis}" FontSize="11.5"
+                                                           FontWeight="SemiBold" Foreground="#7E22CE"/>
                                             </StackPanel>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
@@ -578,6 +595,11 @@
                                                     <Setter TargetName="d" Property="Fill" Value="#4F46E5"/>
                                                     <Setter TargetName="t" Property="Foreground" Value="#4338CA"/>
                                                 </DataTrigger>
+                                        <DataTrigger Binding="{Binding cb_state}" Value="mixed">
+                                            <Setter TargetName="b" Property="Background" Value="#F3E8FF"/>
+                                            <Setter TargetName="d" Property="Fill" Value="#9333EA"/>
+                                            <Setter TargetName="t" Property="Foreground" Value="#7E22CE"/>
+                                        </DataTrigger>
                                             </DataTemplate.Triggers>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
@@ -622,6 +644,45 @@
                             <StackPanel>
                                 <TextBlock x:Name="d_title" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
                                 <TextBlock x:Name="d_sub" FontSize="12" Foreground="#64748B" Margin="0,2,0,14" TextWrapping="Wrap"/>
+                                <StackPanel x:Name="mixed_panel" Visibility="Collapsed" Margin="0,0,0,16">
+                                    <TextBlock Text="Classifications per type" FontSize="12.5" FontWeight="Bold" Margin="0,0,0,8"/>
+                                    <StackPanel x:Name="types_panel"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,8,0,8">
+                                        <TextBlock Text="Elements that differ from the main classification" FontSize="12.5" FontWeight="Bold"/>
+                                        <TextBlock x:Name="odd_count_tb" FontSize="12.5" Foreground="#64748B" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                    <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="70"/>
+                                                <ColumnDefinition Width="48"/>
+                                                <ColumnDefinition Width="170"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="104"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="ID" Margin="6,6" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
+                                            <TextBlock Grid.Column="1" Text="LEVEL" Margin="6,6" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
+                                            <TextBlock Grid.Column="2" Text="CLASSIFICATION" Margin="6,6" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
+                                            <TextBlock Grid.Column="3" Text="COMMENTS" Margin="6,6" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
+                                            <TextBlock Grid.Column="4" Text="CIRCUIT" Margin="6,6" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569"/>
+                                        </Grid>
+                                    </Border>
+                                    <ScrollViewer MaxHeight="230" VerticalScrollBarVisibility="Auto">
+                                        <StackPanel x:Name="odd_list"/>
+                                    </ScrollViewer>
+                                    <Grid Margin="0,10,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Button Content="&#x1F5B1;  Select in Revit" Style="{StaticResource GhostButton}" Click="select_odd_click"/>
+                                        <Button Grid.Column="1" Content="&#x1F4CB;  Export list" Style="{StaticResource GhostButton}" Margin="8,0,0,0" Click="export_odd_click"/>
+                                        <Button Grid.Column="3" Content="Set all to main classification" Style="{StaticResource PrimaryButton}"
+                                                Padding="14,7" FontSize="12.5" Click="set_main_click"/>
+                                    </Grid>
+                                </StackPanel>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*"/>

@@ -78,7 +78,8 @@ def log(text):
     except Exception:
         pass
 
-KEEP = "(keep current)"                      # classification choice
+KEEP = "(keep per instance)"                 # classification choice
+BULK_KEEP = "(keep current)"                 # same, in the bulk dropdown
 # standard names: every load / classification parameter linked to a power
 # connector ends up with these names (new ones are created with them, old
 # type or instance parameters with other names are renamed).
@@ -821,8 +822,44 @@ def _conn_value(info, bip_name):
         return None
 
 
+def _param_text(el, bip_name):
+    p = bip(el, bip_name)
+    if p is None or not p.HasValue:
+        return ""
+    try:
+        return p.AsString() or p.AsValueString() or ""
+    except Exception:
+        return ""
+
+
+def level_name(inst):
+    try:
+        lid = inst.LevelId
+        if lid is not None and element_id_value(lid) > 0:
+            return doc.GetElement(lid).Name
+    except Exception:
+        pass
+    for name in ("INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM", "FAMILY_LEVEL_PARAM",
+                 "INSTANCE_REFERENCE_LEVEL_PARAM"):
+        p = bip(inst, name)
+        if p is not None and p.HasValue:
+            txt = p.AsValueString()
+            if txt:
+                return txt
+    return ""
+
+
+def circuit_text(inst):
+    panel = _param_text(inst, "RBS_ELEC_CIRCUIT_PANEL_PARAM")
+    number = _param_text(inst, "RBS_ELEC_CIRCUIT_NUMBER")
+    if panel and number:
+        return "%s / %s" % (panel, number)
+    return panel or number or "not circuited"
+
+
 def project_family_loads():
-    """{family id: {"by_class": {classification: kVA}, "count": n}}"""
+    """{family id: {"by_class": {classification: kVA}, "count": n,
+    "types": {type id: {"name": type name, "items": [instance dicts]}}}}"""
     names = {}
     result = {}
     for inst in FilteredElementCollector(doc).OfClass(FamilyInstance) \
@@ -832,6 +869,7 @@ def project_family_loads():
         if sym is None or mep is None or mep.ConnectorManager is None:
             continue
         entry = None
+        inst_classes = []
         for c in mep.ConnectorManager.Connectors:
             try:
                 if c.Domain != Domain.DomainElectrical:
@@ -857,7 +895,40 @@ def project_family_loads():
             cname = names[key]
             entry["by_class"][cname] = entry["by_class"].get(cname, 0.0) + \
                 kva(load)
+            if cname not in inst_classes:
+                inst_classes.append(cname)
+        if entry is not None:
+            grp = entry.setdefault("types", {}).setdefault(
+                element_id_value(sym.Id),
+                {"name": _param_text(sym, "SYMBOL_NAME_PARAM") or
+                 getattr(sym, "Name", "") or "?", "items": []})
+            grp["items"].append({
+                "id": element_id_value(inst.Id),
+                "level": level_name(inst),
+                "cls": " + ".join(sorted(inst_classes)),
+                "comment": _param_text(inst, "ALL_MODEL_INSTANCE_COMMENTS"),
+                "circuit": circuit_text(inst),
+            })
     return result
+
+
+def type_groups(types):
+    """Per-type classification breakdown, mixed types first."""
+    groups = []
+    for tid, g in types.items():
+        counts = {}
+        for it in g["items"]:
+            counts[it["cls"]] = counts.get(it["cls"], 0) + 1
+        ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        main = ordered[0][0] if ordered else ""
+        groups.append({
+            "id": tid, "name": g["name"], "items": g["items"],
+            "counts": ordered, "main": main,
+            "mixed": len(ordered) > 1,
+            "odd": [it for it in g["items"] if it["cls"] != main],
+        })
+    groups.sort(key=lambda g: (not g["mixed"], g["name"]))
+    return groups
 
 
 # ----------------------------------------------------------------------------
@@ -986,13 +1057,24 @@ class FamRow(Reactive):
         self.fam = fam
         self.connectors = connectors
         self.type_count = types
-        self.loads_by_class = dict(loads.get("by_class", {}))
-        self.classes = sorted(k for k, v in self.loads_by_class.items())
+        self.set_loads(loads)
         self._checked = False
         self._family = fam.Name
         self._instances = instances
         self._class_choice = KEEP
         self.refresh_texts()
+
+    def set_loads(self, loads):
+        """Project loads / per-type classification data for this family."""
+        self.loads_by_class = dict(loads.get("by_class", {}))
+        self.classes = sorted(k for k, v in self.loads_by_class.items())
+        self.groups = type_groups(loads.get("types", {}))
+        self.mixed_types = len([g for g in self.groups if g["mixed"]])
+        self.all_classes = sorted(set(c for g in self.groups
+                                      for c, n in g["counts"]))
+        self._search_extra = " ".join(
+            "%s %s %s" % (it["comment"], it["cls"], it["id"])
+            for g in self.groups for it in g["items"]).lower()
 
     def refresh_texts(self):
         c0 = self.connectors[0]
@@ -1006,10 +1088,15 @@ class FamRow(Reactive):
         self._lb_state, self._lb_text = load_before(c0)
         self._la_state, self._la_text = load_after(c0)
         self._cb_state, self._cb_text = class_before(c0, self.classes)
+        if self.mixed_types:
+            self._cb_state = "mixed"
+            self._cb_text = "Mixed · %d classifications" % len(
+                self.all_classes)
         self._plan = plan_text(self.connectors, self._class_choice)
 
     def notify_all(self):
-        for name in ("sub_text", "lb_text", "lb_state", "la_text",
+        for name in ("mixed_text", "mixed_vis", "sub_text", "lb_text",
+                     "lb_state", "la_text",
                      "la_state", "cb_text", "cb_state", "plan",
                      "class_choice", "can_set_class"):
             try:
@@ -1052,6 +1139,8 @@ class FamRow(Reactive):
             return states <= set(("instance", "done"))
         if status == "Formula / skipped":
             return bool(states & set(("formula", "na")))
+        if status == "Mixed classification in a type":
+            return self.mixed_types > 0
         return True
 
     def matches(self, text):
@@ -1060,7 +1149,7 @@ class FamRow(Reactive):
             return True
         hay = " ".join([self._family, self._lb_text, self._la_text,
                         self._cb_text] + self.classes).lower()
-        return text in hay
+        return text in hay or text in self._search_extra
 
     # -- bound properties ----------------------------------------------------
     @reactive
@@ -1080,6 +1169,18 @@ class FamRow(Reactive):
     @reactive
     def sub_text(self):
         return self._sub_text
+
+    @reactive
+    def mixed_text(self):
+        n = self.mixed_types
+        if not n:
+            return ""
+        return "%d type%s mixed" % (n, "" if n == 1 else "s")
+
+    @reactive
+    def mixed_vis(self):
+        return Visibility.Visible if self.mixed_types else \
+            Visibility.Collapsed
 
     @reactive
     def instances(self):
@@ -1188,7 +1289,10 @@ from System.Windows import GridLength, GridUnitType, Thickness, \
     HorizontalAlignment, VerticalAlignment, TextWrapping, FontWeights, \
     CornerRadius, TextTrimming
 from System.Windows.Controls import Grid, ColumnDefinition, TextBlock, \
-    Border, StackPanel, Orientation
+    Border, StackPanel, Orientation, WrapPanel
+from System.Windows.Shapes import Ellipse
+from System.Windows import FontStyles
+import io
 from System.Windows.Media import BrushConverter
 
 _BC = BrushConverter()
@@ -1199,7 +1303,10 @@ def brush(hex_color):
 
 
 STATUS_OPTIONS = ["All", "Needs change", "Fixed / not linked",
-                  "Type parameter", "Already instance", "Formula / skipped"]
+                  "Type parameter", "Already instance", "Formula / skipped",
+                  "Mixed classification in a type"]
+SEGMENT_COLORS = ["#4F46E5", "#0EA5E9", "#F59E0B", "#10B981", "#EC4899",
+                  "#8B5CF6", "#EF4444", "#14B8A6", "#64748B"]
 
 
 class SetupWindow(forms.WPFWindow):
@@ -1213,7 +1320,8 @@ class SetupWindow(forms.WPFWindow):
         self.subtitle_tb.Text = "%s  ·  connector Apparent Load & Load " \
                                 "Classification" % doc.Title
 
-        self.bulk_class_cb.ItemsSource = CLASS_OPTIONS
+        self.bulk_class_cb.ItemsSource = [BULK_KEEP] + \
+            [c for c in CLASS_OPTIONS if c != KEEP]
         self.bulk_class_cb.SelectedIndex = 0
         classes = sorted(set(c for r in rows for c in r.classes))
         self.class_filter_cb.ItemsSource = ["Load classification: All"] + \
@@ -1249,6 +1357,12 @@ class SetupWindow(forms.WPFWindow):
                                      if r.overall == "type"]))
         self.fixed_tb.Text = str(len([r for r in rows
                                       if r.overall == "fixed"]))
+        mixed = [r for r in rows if r.mixed_types]
+        self.mixed_tb.Text = str(len(mixed))
+        n_types = sum(r.mixed_types for r in mixed)
+        self.mixed_sub_tb.Text = "%s · %d type%s" % (
+            "family" if len(mixed) == 1 else "families", n_types,
+            "" if n_types == 1 else "s")
         weights = {"instance": 0, "type": 0, "fixed": 0}
         for r in rows:
             key = r.overall if r.overall in weights else "instance"
@@ -1270,6 +1384,7 @@ class SetupWindow(forms.WPFWindow):
         self.search_hint.Visibility = (Visibility.Collapsed if text
                                        else Visibility.Visible)
         only = bool(self.only_action_cb.IsChecked)
+        only_mixed = bool(self.mixed_only_cb.IsChecked)
         cls = self.class_filter_cb.SelectedIndex
         cls_name = self.class_filter_cb.SelectedItem if cls > 0 else None
         status = STATUS_OPTIONS[max(self.status_filter_cb.SelectedIndex, 0)]
@@ -1278,6 +1393,8 @@ class SetupWindow(forms.WPFWindow):
             if not r.matches(text):
                 continue
             if only and not r.needs_action:
+                continue
+            if only_mixed and not r.mixed_types:
                 continue
             if cls_name and cls_name not in r.classes:
                 continue
@@ -1327,6 +1444,7 @@ class SetupWindow(forms.WPFWindow):
         self.d_sub.Text = "%s  ·  %dP / %.0f V  ·  %s instances" % (
             c["sys_text"].replace("-", "–"), c["poles"], c["volts"],
             r.instances)
+        self.show_mixed(r)
 
         load_names = sorted(set(tg["assoc"] for tg in c["va_targets"]
                                 if tg["assoc"]))
@@ -1395,6 +1513,283 @@ class SetupWindow(forms.WPFWindow):
         else:
             self.d_note.Text = "Instance values after convert: current " \
                                "values kept (%s instances)." % r.instances
+
+    # -- mixed classifications ------------------------------------------------
+    def _text(self, text, size=12, color="#0F172A", bold=False,
+              italic=False, wrap=False):
+        t = TextBlock()
+        t.Text = text
+        t.FontSize = size
+        t.Foreground = brush(color)
+        if bold:
+            t.FontWeight = FontWeights.SemiBold
+        if italic:
+            t.FontStyle = FontStyles.Italic
+        t.VerticalAlignment = VerticalAlignment.Center
+        if wrap:
+            t.TextWrapping = TextWrapping.Wrap
+        else:
+            t.TextTrimming = TextTrimming.CharacterEllipsis
+        return t
+
+    def _pill(self, text, bg, dot, fg):
+        b = Border()
+        b.CornerRadius = CornerRadius(10)
+        b.Background = brush(bg)
+        b.Padding = Thickness(9, 2, 9, 2)
+        b.HorizontalAlignment = HorizontalAlignment.Right
+        sp = StackPanel()
+        sp.Orientation = Orientation.Horizontal
+        e = Ellipse()
+        e.Width = e.Height = 7
+        e.Fill = brush(dot)
+        e.Margin = Thickness(0, 0, 6, 0)
+        e.VerticalAlignment = VerticalAlignment.Center
+        sp.Children.Add(e)
+        sp.Children.Add(self._text(text, 11, fg, bold=True))
+        b.Child = sp
+        return b
+
+    def class_color(self, r, name):
+        try:
+            i = r.all_classes.index(name)
+        except ValueError:
+            i = len(SEGMENT_COLORS) - 1
+        return SEGMENT_COLORS[i % len(SEGMENT_COLORS)]
+
+    def type_card(self, r, g):
+        mixed = g["mixed"]
+        card = Border()
+        card.CornerRadius = CornerRadius(10)
+        card.BorderThickness = Thickness(1)
+        card.Background = brush("#FAF5FF" if mixed else "#F0FDF4")
+        card.BorderBrush = brush("#E9D5FF" if mixed else "#BBF7D0")
+        card.Padding = Thickness(12, 10, 12, 10)
+        card.Margin = Thickness(0, 0, 0, 8)
+        sp = StackPanel()
+        head = Grid()
+        head.ColumnDefinitions.Add(ColumnDefinition())
+        cd = ColumnDefinition()
+        cd.Width = GridLength.Auto
+        head.ColumnDefinitions.Add(cd)
+        head.Children.Add(self._text("%s  ·  %d instances" % (
+            g["name"], len(g["items"])), 12.5, bold=True))
+        pill = self._pill("Mixed", "#F3E8FF", "#9333EA", "#7E22CE") \
+            if mixed else self._pill("All same", "#DCFCE7", "#16A34A",
+                                     "#15803D")
+        Grid.SetColumn(pill, 1)
+        head.Children.Add(pill)
+        sp.Children.Add(head)
+        # stacked bar
+        bar_b = Border()
+        bar_b.CornerRadius = CornerRadius(5)
+        bar_b.Height = 10
+        bar_b.Margin = Thickness(0, 7, 0, 6)
+        bar_b.ClipToBounds = True
+        bar_b.Background = brush("#F1F5F9")
+        bar = Grid()
+        for i, (name, n) in enumerate(g["counts"]):
+            col = ColumnDefinition()
+            col.Width = GridLength(n, GridUnitType.Star)
+            bar.ColumnDefinitions.Add(col)
+            seg = Border()
+            seg.Background = brush(self.class_color(r, name))
+            Grid.SetColumn(seg, i)
+            bar.Children.Add(seg)
+        bar_b.Child = bar
+        sp.Children.Add(bar_b)
+        legend = WrapPanel()
+        for name, n in g["counts"]:
+            item = StackPanel()
+            item.Orientation = Orientation.Horizontal
+            item.Margin = Thickness(0, 0, 12, 2)
+            e = Ellipse()
+            e.Width = e.Height = 8
+            e.Fill = brush(self.class_color(r, name))
+            e.Margin = Thickness(0, 0, 5, 0)
+            e.VerticalAlignment = VerticalAlignment.Center
+            item.Children.Add(e)
+            item.Children.Add(self._text("%s %s" % (name or "(none)",
+                                                   "{:,}".format(n)),
+                                         11, "#475569"))
+            legend.Children.Add(item)
+        sp.Children.Add(legend)
+        card.Child = sp
+        return card
+
+    ODD_WIDTHS = (70, 48, 170, 0, 104)
+
+    def odd_row(self, it, type_name, odd=True):
+        g = Grid()
+        g.Background = brush("#FFF7ED" if odd else "#FFFFFF")
+        for w in self.ODD_WIDTHS:
+            col = ColumnDefinition()
+            col.Width = GridLength(1, GridUnitType.Star) if w == 0 else \
+                GridLength(w)
+            g.ColumnDefinitions.Add(col)
+        cells = [self._text(str(it["id"]), 11.5),
+                 self._text(it["level"] or "-", 11.5)]
+        mini = Border()
+        mini.CornerRadius = CornerRadius(7)
+        mini.BorderBrush = brush("#C7D2FE")
+        mini.BorderThickness = Thickness(1)
+        mini.Background = brush("#FFFFFF")
+        mini.Padding = Thickness(7, 1, 7, 1)
+        mini.Margin = Thickness(0, 0, 8, 0)
+        mini.HorizontalAlignment = HorizontalAlignment.Left
+        mini.Child = self._text(it["cls"] or "(none)", 11)
+        mini.ToolTip = "Type: " + type_name
+        cells.append(mini)
+        if it["comment"]:
+            cells.append(self._text(it["comment"], 11.5, "#334155",
+                                    italic=True))
+        else:
+            cells.append(self._text("(no comment)", 11.5, "#BE123C",
+                                    italic=True))
+        cells.append(self._text(it["circuit"], 11.5))
+        for i, cell in enumerate(cells):
+            cell.Margin = Thickness(6, 5, 6, 5)
+            Grid.SetColumn(cell, i)
+            g.Children.Add(cell)
+        line = Border()
+        line.BorderBrush = brush("#F1F5F9")
+        line.BorderThickness = Thickness(0, 0, 0, 1)
+        line.Child = g
+        return line
+
+    def odd_items(self, r):
+        return [(it, g["name"]) for g in r.groups if g["mixed"]
+                for it in g["odd"]]
+
+    def show_mixed(self, r):
+        if not r.mixed_types:
+            self.mixed_panel.Visibility = Visibility.Collapsed
+            return
+        self.mixed_panel.Visibility = Visibility.Visible
+        mixed = [g for g in r.groups if g["mixed"]]
+        first = mixed[0]
+        self.d_sub.Text = "{:,} instances · {} type{} · type \u201c{}\u201d " \
+            "has {} different classifications{}".format(
+                r._instances, r.type_count,
+                "" if r.type_count == 1 else "s", first["name"],
+                len(first["counts"]),
+                "" if len(mixed) == 1 else
+                " (+%d more mixed types)" % (len(mixed) - 1))
+        self.types_panel.Children.Clear()
+        for g in r.groups:
+            self.types_panel.Children.Add(self.type_card(r, g))
+        odd = self.odd_items(r)
+        total = sum(len(g["items"]) for g in mixed)
+        self.odd_count_tb.Text = "({:,} of {:,})".format(len(odd), total)
+        self.odd_list.Children.Clear()
+        limit = 400
+        for it, tname in odd[:limit]:
+            self.odd_list.Children.Add(self.odd_row(it, tname))
+        if len(odd) > limit:
+            self.odd_list.Children.Add(self._text(
+                "… {:,} more - use Export list to see all".format(
+                    len(odd) - limit), 11.5, "#64748B"))
+
+    def select_odd_click(self, sender, args):
+        r = self.current
+        if r is None or not r.mixed_types:
+            return
+        ids = List[ElementId]()
+        for it, tname in self.odd_items(r):
+            ids.Add(ElementId(it["id"]))
+        try:
+            __revit__.ActiveUIDocument.Selection.SetElementIds(ids)
+            self.summary_tb.Text = "{:,} elements selected in Revit - " \
+                "close this window to see them.".format(ids.Count)
+        except Exception as err:
+            self.summary_tb.Text = "Could not select: %s" % err
+
+    def export_odd_click(self, sender, args):
+        r = self.current
+        if r is None or not r.mixed_types:
+            return
+        path = forms.save_file(
+            file_ext="csv",
+            default_name="%s - mixed classifications" % r._family)
+        if not path:
+            return
+
+        def q(v):
+            v = u"%s" % (v if v is not None else "")
+            return u'"%s"' % v.replace(u'"', u'""')
+
+        lines = [u",".join(q(h) for h in (
+            "Family", "Type", "Element ID", "Level", "Classification",
+            "Main classification of type", "Differs", "Comments",
+            "Circuit"))]
+        for g in r.groups:
+            if not g["mixed"]:
+                continue
+            for it in g["items"]:
+                lines.append(u",".join(q(v) for v in (
+                    r._family, g["name"], it["id"], it["level"], it["cls"],
+                    g["main"], "yes" if it["cls"] != g["main"] else "",
+                    it["comment"], it["circuit"])))
+        with io.open(path, "w", encoding="utf-8-sig") as f:
+            f.write(u"\r\n".join(lines))
+        self.summary_tb.Text = "Exported %d rows to %s" % (len(lines) - 1,
+                                                          path)
+
+    def set_main_click(self, sender, args):
+        r = self.current
+        if r is None or not r.mixed_types:
+            return
+        lc_names = [c["lc_name"] for c in r.connectors
+                    if c["lc_state"] == "instance" and c["lc_name"]]
+        if not lc_names or len(r.connectors) > 1:
+            forms.alert("Load Classification of '%s' is not a single "
+                        "instance parameter linked to the connector yet.\n\n"
+                        "Convert the family first (tick it, Convert to "
+                        "instance & link), then try again." % r._family)
+            return
+        param = lc_names[0]
+        odd = self.odd_items(r)
+        mains = sorted(set(g["main"] for g in r.groups if g["mixed"]))
+        if not forms.alert(
+                "Set %d elements of '%s' to the main classification of "
+                "their type?\n\n%s" % (len(odd), r._family,
+                                        "\n".join("- " + m for m in mains)),
+                yes=True, no=True):
+            return
+        main_of = {}
+        for g in r.groups:
+            if g["mixed"]:
+                for it in g["odd"]:
+                    main_of[it["id"]] = g["main"]
+        ids = {}
+        done, skipped = 0, 0
+        t = Transaction(doc, "Set main load classification - %s" % r._family)
+        t.Start()
+        try:
+            for eid, main in main_of.items():
+                if main not in ids:
+                    ids[main] = classification_id(doc, main, create=False)
+                inst = doc.GetElement(ElementId(eid))
+                p = inst.LookupParameter(param) if inst else None
+                if ids[main] is None or p is None or p.IsReadOnly:
+                    skipped += 1
+                    continue
+                try:
+                    p.Set(ids[main])
+                    done += 1
+                except Exception:
+                    skipped += 1
+            t.Commit()
+        except Exception:
+            t.RollBack()
+            raise
+        log("### %s: %d elements set to the main classification of their "
+            "type%s" % (r._family, done, (", %d skipped" % skipped)
+                        if skipped else ""))
+        self.reload_loads([r])
+        self.summary_tb.Text = "%d elements set to the main classification" \
+            "%s." % (done, (", %d skipped (read-only / group / owned by "
+                            "another user)" % skipped) if skipped else "")
 
     def impact_row(self, label, base, delta, maxv, delta_color, bar_color):
         g = Grid()
@@ -1543,8 +1938,11 @@ class SetupWindow(forms.WPFWindow):
             self.summary_tb.Text = "Tick the families first, then use " \
                                    "Set for ticked."
             return
+        choice = str(choice)
+        if choice == BULK_KEEP:
+            choice = KEEP
         for r in targets:
-            r.class_choice = str(choice)
+            r.class_choice = choice
         self.update_footer()
         if self.current is not None:
             self.show_detail(self.current)
@@ -1600,17 +1998,20 @@ class SetupWindow(forms.WPFWindow):
             except Exception as err:
                 failed.append(r._family)
                 log("- %s: FAILED %s" % (r._family, err))
-        loads = project_family_loads()
-        for r in ready:
-            fresh = loads.get(element_id_value(r.fam.Id), {})
-            r.loads_by_class = dict(fresh.get("by_class", {}))
-            r.classes = sorted(r.loads_by_class.keys())
-            r.refresh_texts()
-            r.notify_all()
-        if self.current is not None:
-            self.show_detail(self.current)
+        self.reload_loads(ready)
         self.summary_tb.Text = "Load set on {:,} instances{}.".format(
             total_set, (" - FAILED: " + ", ".join(failed)) if failed else "")
+
+    def reload_loads(self, rows):
+        loads = project_family_loads()
+        for r in rows:
+            r.set_loads(loads.get(element_id_value(r.fam.Id), {}))
+            if not getattr(r, "converted", False):
+                r.refresh_texts()
+            r.notify_all()
+        self.refresh()
+        if self.current is not None:
+            self.show_detail(self.current)
 
     def select_action_click(self, sender, args):
         self.set_checked(lambda r: r.needs_action)
@@ -1682,6 +2083,7 @@ class SetupWindow(forms.WPFWindow):
                 r._cb_text = "Converted · " + (", ".join(r.classes)
                                                or "-")
                 r._plan = "; ".join(notes) or "Classification set"
+                r.converted = True
                 r.notify_all()
                 done += 1
             except Exception as err:
@@ -1691,7 +2093,10 @@ class SetupWindow(forms.WPFWindow):
                 log('- <b style="color:#BE123C">FAILED</b>: %s' % err)
                 log("```\n%s\n```" % traceback.format_exc())
         self.set_checked(lambda x: False)
-        self.refresh()
+        try:
+            self.reload_loads(picked)
+        except Exception:
+            self.refresh()
         self.summary_tb.Text = "%d converted%s. Details are in the pyRevit " \
                                "output window." % (
                                    done, (", FAILED: " + ", ".join(failed))
