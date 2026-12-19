@@ -704,14 +704,30 @@
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
+                    <Border Grid.Column="1" CornerRadius="10" Background="#EEF2FF" BorderBrush="#C7D2FE" BorderThickness="1"
+                            Padding="12,6" Margin="0,0,16,0" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#x26A1; Instance load" FontWeight="SemiBold" Foreground="#3730A3" VerticalAlignment="Center"/>
+                            <Border Width="90" Height="32" CornerRadius="8" Background="White" BorderBrush="#A5B4FC" BorderThickness="1" Margin="10,0,6,0">
+                                <TextBox x:Name="load_value_tb" Style="{StaticResource InputBox}" HorizontalContentAlignment="Right"
+                                         ToolTip="Total apparent load per instance in kVA (per-phase parameters share it equally)"/>
+                            </Border>
+                            <TextBlock Text="kVA" Foreground="#4338CA" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                            <CheckBox x:Name="only_sel_cb" Style="{StaticResource Switch}" Content="Only instances selected in Revit"
+                                      VerticalAlignment="Center" Margin="0,0,12,0"
+                                      ToolTip="Select the fixtures in Revit BEFORE opening the tool"/>
+                            <Button Content="Set load for ticked" Style="{StaticResource GhostButton}" Click="set_load_click"/>
+                        </StackPanel>
+                    </Border>
                     <StackPanel VerticalAlignment="Center">
                         <TextBlock x:Name="selection_tb" FontSize="14" FontWeight="SemiBold" Text="No family selected"/>
                         <TextBlock x:Name="summary_tb" Margin="0,3,0,0" FontSize="12" Foreground="{StaticResource InkSoft}" TextWrapping="Wrap"/>
                     </StackPanel>
-                    <Button x:Name="preview_btn" Grid.Column="1" Style="{StaticResource GhostButton}" Margin="0,0,12,0"
+                    <Button x:Name="preview_btn" Grid.Column="2" Style="{StaticResource GhostButton}" Margin="0,0,12,0"
                             Padding="18,10" Content="&#x1F441;  Preview changes" Click="preview_click" VerticalAlignment="Center"/>
-                    <Button x:Name="apply_btn" Grid.Column="2" Style="{StaticResource PrimaryButton}"
+                    <Button x:Name="apply_btn" Grid.Column="3" Style="{StaticResource PrimaryButton}"
                             Content="Convert to instance &amp; link" Click="apply_click" VerticalAlignment="Center"/>
                 </Grid>
             </Border>

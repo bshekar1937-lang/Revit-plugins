@@ -79,8 +79,11 @@ def log(text):
         pass
 
 KEEP = "(keep current)"                      # classification choice
-LOAD_PARAM = "JAC_EL_Apparent_Load"          # new instance parameters
-CLASS_PARAM = "JAC_EL_Load_Classification"
+# standard names: every load / classification parameter linked to a power
+# connector ends up with these names (new ones are created with them, old
+# type or instance parameters with other names are renamed).
+LOAD_PARAM = "Apparent Load (Instance)"
+CLASS_PARAM = "Load Classification (Instance)"
 
 POWER_CLASSES = (MEPSystemClassification.PowerBalanced,
                  MEPSystemClassification.PowerUnBalanced)
@@ -217,6 +220,67 @@ def find_target(fm, ce, bip_name, suffix):
     return None
 
 
+def power_connectors(fdoc):
+    out = []
+    for ce in FilteredElementCollector(fdoc).OfClass(ConnectorElement):
+        try:
+            if ce.SystemClassification in POWER_CLASSES:
+                out.append(ce)
+        except Exception:
+            pass
+    return out
+
+
+def standard_name_map(fm, power_ces):
+    """{current name: standard name} for the load / classification family
+    parameters linked to the power connectors that do not have the standard
+    name yet. Shared parameters cannot be renamed and are left out."""
+    wanted = {}
+    multi = len(power_ces) > 1
+    for i, ce in enumerate(power_ces):
+        tag = (" C%d" % (i + 1)) if multi else ""
+        by_param = {}
+        order = []
+        for suffix, bip_name, prm in load_targets(fm, ce):
+            a = fm.GetAssociatedFamilyParameter(prm)
+            if a is None or a.IsShared:
+                continue
+            name = a.Definition.Name
+            if name not in by_param:
+                order.append(name)
+            by_param.setdefault(name, []).append(suffix)
+        if len(order) == 1:
+            wanted.setdefault(order[0], LOAD_PARAM + tag)
+        else:
+            for name in order:
+                sfx = [x for x in by_param[name] if x]
+                wanted.setdefault(name, LOAD_PARAM + " " + "+".join(sfx) +
+                                  tag)
+        lc_p = bip(ce, "RBS_ELEC_LOAD_CLASSIFICATION")
+        a = fm.GetAssociatedFamilyParameter(lc_p) if lc_p else None
+        if a is not None and not a.IsShared:
+            wanted.setdefault(a.Definition.Name, CLASS_PARAM + tag)
+    return dict((k, v) for k, v in wanted.items() if k != v)
+
+
+def rename_to_standard(fm, power_ces):
+    """Rename linked parameters to the standard names. Returns
+    ({old: new}, notes)."""
+    done, notes = {}, []
+    for old, new in sorted(standard_name_map(fm, power_ces).items()):
+        fp = fm.get_Parameter(old)
+        if fp is None:
+            continue
+        if fm.get_Parameter(new) is not None:
+            notes.append("Rename: '%s' kept - a parameter '%s' already "
+                         "exists" % (old, new))
+            continue
+        fm.RenameParameter(fp, new)
+        done[old] = new
+        notes.append("Rename: '%s' ➜ '%s'" % (old, new))
+    return done, notes
+
+
 def analyse_family(fam):
     """List of connector dicts (power connectors only)."""
     fdoc = doc.EditFamily(fam)
@@ -235,6 +299,7 @@ def analyse_family(fam):
                     linked.add(a.Definition.Name)
         loose = [fp.Definition.Name
                  for fp in loose_instance_load_params(fm, linked)]
+        renames = standard_name_map(fm, power_connectors(fdoc))
         for ce in conns:
             try:
                 if ce.SystemClassification not in POWER_CLASSES:
@@ -300,6 +365,7 @@ def analyse_family(fam):
                 "lc_name": lc_a.Definition.Name if lc_a else None,
                 "lc_current": lc_current,
                 "loose": loose[0] if len(loose) == 1 else None,
+                "renames": renames,
                 "sys_text": ("Power - Balanced"
                              if ce.SystemClassification ==
                              MEPSystemClassification.PowerBalanced
@@ -529,8 +595,7 @@ def convert_family(fam, connectors, class_choice=KEEP):
                 values = set(round(tg["value"], 6) for tg in fixed)
                 if len(fixed) == 1 or len(values) == 1:
                     # one parameter drives the load (all phases the same)
-                    base = LOAD_PARAM if len(fixed) == 1 else \
-                        LOAD_PARAM + "_Per_Phase"
+                    base = LOAD_PARAM
                     fp = None
                     for tg in fixed:
                         prm = find_target(fm, ce, tg["bip"], tg["suffix"])
@@ -545,7 +610,7 @@ def convert_family(fam, connectors, class_choice=KEEP):
                     for tg in fixed:
                         prm = find_target(fm, ce, tg["bip"], tg["suffix"])
                         fp = new_instance_param(
-                            fm, LOAD_PARAM + "_" + tg["suffix"],
+                            fm, LOAD_PARAM + " " + tg["suffix"],
                             SpecTypeId.ApparentPower, prm)
                         notes.append("Load: new instance '%s' linked to "
                                      "Apparent Load %s"
@@ -583,6 +648,11 @@ def convert_family(fam, connectors, class_choice=KEEP):
             elif state == "na":
                 notes.append("Classification: cannot be linked on this "
                              "connector - left as it is")
+        step = "rename parameters to standard names"
+        renames, rnotes = rename_to_standard(fm, power_connectors(fdoc))
+        notes.extend(rnotes)
+        if class_param in renames:
+            class_param = renames[class_param]
         step = "commit family changes"
         commit_or_raise(t, collector, "family changes")
         step = "load family into project"
@@ -601,7 +671,7 @@ def convert_family(fam, connectors, class_choice=KEEP):
         fdoc.Close(False)
     except Exception:
         pass
-    return notes, class_param
+    return notes, class_param, renames
 
 
 def set_instance_classification(fam, param_name, class_name):
@@ -630,20 +700,75 @@ def set_instance_classification(fam, param_name, class_name):
     return n
 
 
+def kva_to_internal(value_kva):
+    return UnitUtils.ConvertToInternalUnits(value_kva * 1000.0,
+                                            UnitTypeId.VoltAmperes)
+
+
+def set_instance_loads(fam, connectors, value_kva, only_ids=None):
+    """Write the load (kVA, total per instance) into the instance load
+    parameters. Per-phase parameters share the load equally. Returns
+    (instances set, instances skipped)."""
+    plan = []          # (param name, share of the total)
+    for c in connectors:
+        if c["va_state"] != "instance":
+            continue
+        n_targets = len(c["va_targets"]) or 1
+        counts = {}
+        for tg in c["va_targets"]:
+            if tg["assoc"]:
+                counts[tg["assoc"]] = counts.get(tg["assoc"], 0) + 1
+        for name in counts:
+            # one parameter linked to k of n phases gets 1/n of the load
+            plan.append((name, 1.0 / n_targets))
+    if not plan:
+        raise Exception("load is not an instance parameter yet - convert "
+                        "the family first")
+    total = kva_to_internal(value_kva)
+    done, skipped = 0, 0
+    t = Transaction(doc, "Set instance load - %s" % fam.Name)
+    t.Start()
+    try:
+        for inst in family_instances(fam):
+            if only_ids is not None and \
+                    element_id_value(inst.Id) not in only_ids:
+                continue
+            ok = True
+            for name, share in plan:
+                p = inst.LookupParameter(name)
+                try:
+                    if p is None or p.IsReadOnly:
+                        raise Exception()
+                    p.Set(total * share)
+                except Exception:
+                    ok = False
+            if ok:
+                done += 1
+            else:
+                skipped += 1
+        t.Commit()
+    except Exception:
+        t.RollBack()
+        raise
+    return done, skipped
+
+
 def verify_family(fam):
-    """Re-read the family: list of connector values still not instance."""
+    """Re-read the family: (problems, fresh connector list)."""
     problems = []
-    for c in analyse_family(fam):
+    fresh = analyse_family(fam)
+    for c in fresh:
         for key, label in (("va", "Apparent Load"),
                            ("lc", "Load Classification")):
             if c[key + "_state"] not in ("instance", "formula", "na"):
                 problems.append("%s is still %s" % (label,
                                                     c[key + "_text"]))
-    return problems
+    return problems, fresh
 
 
-def copy_type_values(fam, recorded):
+def copy_type_values(fam, recorded, renames=None):
     """Give every instance the value its type had before the conversion."""
+    renames = renames or {}
     n = 0
     t = Transaction(doc, "Copy type load values to instances - %s"
                     % fam.Name)
@@ -653,7 +778,7 @@ def copy_type_values(fam, recorded):
         for inst in family_instances(fam):
             vals = recorded.get(element_id_value(inst.Symbol.Id), {})
             for name, value in vals.items():
-                p = inst.LookupParameter(name)
+                p = inst.LookupParameter(renames.get(name, name))
                 if p is None or p.IsReadOnly:
                     skipped += 1
                     continue
@@ -755,8 +880,13 @@ def planned_load_param(c):
     if len(fixed) <= 1:
         return LOAD_PARAM
     if len(set(round(tg["value"], 6) for tg in fixed)) == 1:
-        return LOAD_PARAM + "_Per_Phase"
-    return ", ".join(LOAD_PARAM + "_" + tg["suffix"] for tg in fixed)
+        return LOAD_PARAM
+    return ", ".join(LOAD_PARAM + " " + tg["suffix"] for tg in fixed)
+
+
+def std(c, name):
+    """Name a parameter will have after Convert."""
+    return c.get("renames", {}).get(name, name)
 
 
 def fixed_values_text(c):
@@ -790,14 +920,19 @@ def load_after(c):
     st = c["va_state"]
     names = ", ".join(sorted(set(tg["assoc"] for tg in c["va_targets"]
                                  if tg["assoc"])))
+    new_names = ", ".join(sorted(set(std(c, tg["assoc"])
+                                     for tg in c["va_targets"]
+                                     if tg["assoc"])))
     if st == "instance":
+        if new_names != names:
+            return "done", "Rename ➜ " + new_names
         return "instance", "no change"
     if st == "type":
-        return "instance", "Instance · " + names
+        return "instance", "Instance · " + new_names
     if st == "fixed":
         return "instance", "Inst · " + planned_load_param(c)
     if st == "loose":
-        return "instance", "Inst · %s (linked)" % c["loose"]
+        return "instance", "Inst · %s (linked)" % std(c, c["loose"])
     if st == "formula":
         return "formula", "skipped (formula)"
     return "na", "skipped (cannot link)"
@@ -832,6 +967,9 @@ def plan_text(connectors, class_choice=KEEP):
             parts.append("Class: make instance + copy values")
         elif st == "fixed":
             parts.append("Class: new %s + link" % CLASS_PARAM)
+    renames = connectors[0].get("renames", {}) if connectors else {}
+    for old, new in sorted(renames.items()):
+        parts.append("Rename '%s' -> '%s'" % (old, new))
     if class_choice != KEEP:
         parts.append("Classification of all instances -> " + class_choice)
     return "; ".join(parts) if parts else "Nothing to do"
@@ -883,7 +1021,12 @@ class FamRow(Reactive):
     @property
     def needs_family_edit(self):
         return any(c["va_state"] in ACTION_STATES or
-                   c["lc_state"] in ACTION_STATES for c in self.connectors)
+                   c["lc_state"] in ACTION_STATES or c.get("renames")
+                   for c in self.connectors)
+
+    @property
+    def load_is_instance(self):
+        return any(c["va_state"] == "instance" for c in self.connectors)
 
     @property
     def needs_action(self):
@@ -1216,15 +1359,15 @@ class SetupWindow(forms.WPFWindow):
 
         # AFTER
         if c["va_state"] in ("instance", "type"):
-            after_load = ", ".join(load_names)
+            after_load = ", ".join(std(c, n) for n in load_names)
         elif c["va_state"] == "fixed":
             after_load = planned_load_param(c)
         elif c["va_state"] == "loose":
-            after_load = c["loose"]
+            after_load = std(c, c["loose"])
         else:
             after_load = None
         if c["lc_state"] in ("instance", "type"):
-            after_class = c["lc_name"]
+            after_class = std(c, c["lc_name"])
         elif c["lc_state"] == "fixed":
             after_class = CLASS_PARAM
         else:
@@ -1406,6 +1549,69 @@ class SetupWindow(forms.WPFWindow):
         if self.current is not None:
             self.show_detail(self.current)
 
+    def set_load_click(self, sender, args):
+        text = (self.load_value_tb.Text or "").strip().replace(",", ".")
+        try:
+            value = float(text)
+            if value < 0:
+                raise ValueError()
+        except ValueError:
+            self.summary_tb.Text = "Type the load per instance in kVA " \
+                                   "(e.g. 0.18), then Set load."
+            return
+        picked = [r for r in self.rows if r.checked]
+        if not picked:
+            self.summary_tb.Text = "Tick the families first, then Set load."
+            return
+        only_ids = None
+        if self.only_sel_cb.IsChecked:
+            only_ids = SELECTED_IDS
+            if not only_ids:
+                self.summary_tb.Text = "Nothing was selected in Revit " \
+                    "before the tool opened - untick 'only selected'."
+                return
+        not_ready = [r._family for r in picked if not r.load_is_instance]
+        ready = [r for r in picked if r.load_is_instance]
+        if not ready:
+            self.summary_tb.Text = "Load is not an instance parameter yet " \
+                                   "in the ticked families - Convert first."
+            return
+        if not forms.alert(
+                "Set Apparent Load = %s kVA on %s instances of %d "
+                "%s?%s" % (
+                    value, "the selected" if only_ids else "ALL",
+                    len(ready), "family" if len(ready) == 1 else
+                    "families",
+                    ("\n\nSkipped (convert first): " +
+                     ", ".join(not_ready)) if not_ready else ""),
+                yes=True, no=True):
+            return
+        total_set, failed = 0, []
+        log("### Set instance load = %s kVA" % value)
+        for r in ready:
+            try:
+                n, skipped = set_instance_loads(r.fam, r.connectors, value,
+                                                only_ids)
+                total_set += n
+                log("- %s: %d instances set%s" % (
+                    r._family, n, (", %d skipped (read-only / group / "
+                                   "owned by another user)" % skipped)
+                    if skipped else ""))
+            except Exception as err:
+                failed.append(r._family)
+                log("- %s: FAILED %s" % (r._family, err))
+        loads = project_family_loads()
+        for r in ready:
+            fresh = loads.get(element_id_value(r.fam.Id), {})
+            r.loads_by_class = dict(fresh.get("by_class", {}))
+            r.classes = sorted(r.loads_by_class.keys())
+            r.refresh_texts()
+            r.notify_all()
+        if self.current is not None:
+            self.show_detail(self.current)
+        self.summary_tb.Text = "Load set on {:,} instances{}.".format(
+            total_set, (" - FAILED: " + ", ".join(failed)) if failed else "")
+
     def select_action_click(self, sender, args):
         self.set_checked(lambda r: r.needs_action)
 
@@ -1427,10 +1633,11 @@ class SetupWindow(forms.WPFWindow):
                 "become instance parameters; every instance gets its type's "
                 "value.\n- Values fixed on the connector get an instance "
                 "parameter linked to the connector.\n- Chosen load "
-                "classifications are set on every instance.\n\nEach family "
+                "classifications are set on every instance.\n- Linked parameters are renamed to the standard names '%s' / '%s'.\n\nEach family "
                 "is edited and reloaded." % (
                     len(picked), "family" if len(picked) == 1
-                    else "families"), yes=True, no=True):
+                    else "families", LOAD_PARAM, CLASS_PARAM),
+                yes=True, no=True):
             return
         self.set_step(4)
 
@@ -1440,16 +1647,17 @@ class SetupWindow(forms.WPFWindow):
             log("### %s" % r._family)
             try:
                 notes, class_param, copied = [], None, 0
+                fresh = None
                 if r.needs_family_edit:
                     recorded = record_type_values(r.fam, r.connectors)
-                    notes, class_param = convert_family(
+                    notes, class_param, renames = convert_family(
                         r.fam, r.connectors, r._class_choice)
                     for note in notes:
                         log("- " + note)
-                    copied = copy_type_values(r.fam, recorded)
+                    copied = copy_type_values(r.fam, recorded, renames)
                     log("- %d instance values copied from their types"
                         % copied)
-                    problems = verify_family(r.fam)
+                    problems, fresh = verify_family(r.fam)
                     if problems:
                         raise Exception("check after reload: " +
                                         "; ".join(problems))
@@ -1465,14 +1673,8 @@ class SetupWindow(forms.WPFWindow):
                     total = sum(r.loads_by_class.values())
                     r.loads_by_class = {r._class_choice: total}
                     r.classes = [r._class_choice]
-                r.connectors = [dict(c, va_state="instance"
-                                     if c["va_state"] in ACTION_STATES
-                                     else c["va_state"],
-                                     lc_state="instance"
-                                     if c["lc_state"] in ACTION_STATES
-                                     else c["lc_state"],
-                                     lc_name=class_param or c["lc_name"])
-                                for c in r.connectors]
+                if fresh:
+                    r.connectors = fresh
                 r._class_choice = KEEP
                 r.refresh_texts()
                 r._lb_state, r._cb_state = "done", "done"
@@ -1501,7 +1703,15 @@ class SetupWindow(forms.WPFWindow):
                             else "families", "\n".join(failed)))
 
 
+SELECTED_IDS = set()
+
+
 def main():
+    try:
+        for eid in __revit__.ActiveUIDocument.Selection.GetElementIds():
+            SELECTED_IDS.add(element_id_value(eid))
+    except Exception:
+        pass
     rows = collect_rows()
     if not rows:
         forms.alert("No placed family with an electrical power connector "
