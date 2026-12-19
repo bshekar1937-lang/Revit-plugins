@@ -51,6 +51,7 @@ clr.AddReference("WindowsBase")
 clr.AddReference("PresentationCore")
 clr.AddReference("PresentationFramework")
 import os
+import traceback
 
 from System.Collections.ObjectModel import ObservableCollection
 from System.Windows import Visibility, WindowState
@@ -59,12 +60,20 @@ from Autodesk.Revit.DB import (
     BuiltInParameter, ConnectorElement, Domain, ElementId, FamilyInstance,
     FamilySource, FilteredElementCollector, GroupTypeId,
     IFamilyLoadOptions, MEPSystemClassification, SpecTypeId, StorageType,
-    Transaction, UnitTypeId, UnitUtils,
+    Transaction, UnitTypeId, UnitUtils, WorksharingUtils,
 )
 from pyrevit import forms, script
 from pyrevit.forms import Reactive, reactive
 
 doc = __revit__.ActiveUIDocument.Document
+output = script.get_output()
+
+
+def log(text):
+    try:
+        output.print_md(text)
+    except Exception:
+        pass
 
 LOAD_PARAM = "JAC_EL_Apparent_Load"          # new instance parameters
 CLASS_PARAM = "JAC_EL_Load_Classification"
@@ -275,24 +284,66 @@ def new_instance_param(fm, base, spec, conn_param):
         value = conn_param.AsElementId()
     else:
         value = conn_param.AsDouble()
-    for ftype in fm.Types:
-        fm.CurrentType = ftype
-        fm.Set(fp, value)
+    # link first: the parameter then takes the connector's current value
     fm.AssociateElementParameterToFamilyParameter(conn_param, fp)
+    types = list(fm.Types)
+    for ftype in types:
+        fm.CurrentType = ftype
+        try:
+            fm.Set(fp, value)
+        except Exception:
+            pass
+    if not types and fm.CurrentType is not None:
+        try:
+            fm.Set(fp, value)
+        except Exception:
+            pass
     return fp
 
 
+def ownership_problem(fam):
+    """Text if another user owns the family in a workshared model."""
+    if not doc.IsWorkshared:
+        return None
+    try:
+        status = WorksharingUtils.GetCheckoutStatus(doc, fam.Id)
+        if str(status) == "OwnedByOtherUser":
+            info = WorksharingUtils.GetWorksharingTooltipInfo(doc, fam.Id)
+            return ("family is owned by %s - ask them to Synchronize / "
+                    "relinquish, then try again" % info.Owner)
+    except Exception:
+        pass
+    return None
+
+
+def ensure_type(fm, fam):
+    """Families without a named type have no current type: create one."""
+    if fm.CurrentType is None and fm.Types.Size == 0:
+        fm.NewType(fam.Name)
+
+
 def convert_family(fam, connectors):
-    """Edit + reload one family. Returns list of messages."""
+    """Edit + reload one family. Returns list of messages. Raises with the
+    step that failed."""
+    problem = ownership_problem(fam)
+    if problem:
+        raise Exception(problem)
+
     notes = []
+    step = "open family"
     fdoc = doc.EditFamily(fam)
+    t = None
     try:
         fm = fdoc.FamilyManager
         t = Transaction(fdoc, "Load parameters to instance")
         t.Start()
+        ensure_type(fm, fam)
         made_instance = set()
         for info in connectors:
             ce = fdoc.GetElement(ElementId(info["connector_id"]))
+            if ce is None:
+                raise Exception("connector %s not found in family"
+                                % info["connector_id"])
             for key, bip_name, base, spec in (
                     ("va", "RBS_ELEC_APPARENT_LOAD", LOAD_PARAM,
                      SpecTypeId.ApparentPower),
@@ -305,25 +356,57 @@ def convert_family(fam, connectors):
                     name = info[key + "_name"]
                     if name in made_instance:
                         continue
+                    step = "make '%s' instance" % name
                     fp = fm.get_Parameter(name)
-                    fm.MakeInstance(fp)
+                    if fp is None:
+                        raise Exception("parameter '%s' not found" % name)
+                    if not fp.IsInstance:
+                        fm.MakeInstance(fp)
                     made_instance.add(name)
                     notes.append("%s: '%s' made instance" % (label, name))
                 elif state == "loose" and key == "va":
+                    step = "link '%s' to connector" % info["loose"]
                     fp = fm.get_Parameter(info["loose"])
                     fm.AssociateElementParameterToFamilyParameter(
                         conn_param, fp)
                     notes.append("Load: linked existing '%s'"
                                  % info["loose"])
                 elif state in ("fixed", "loose"):
+                    step = "create + link %s parameter" % label
                     fp = new_instance_param(fm, base, spec, conn_param)
                     notes.append("%s: new instance '%s' linked"
                                  % (label, fp.Definition.Name))
+        step = "commit family changes"
         t.Commit()
-        fdoc.LoadFamily(doc, KeepProjectValues())
-    finally:
+        step = "load family into project"
+        loaded = fdoc.LoadFamily(doc, KeepProjectValues())
+        if loaded is None:
+            raise Exception("Revit did not load the family back")
+    except Exception as err:
+        if t is not None and t.HasStarted() and not t.HasEnded():
+            t.RollBack()
+        try:
+            fdoc.Close(False)
+        except Exception:
+            pass
+        raise Exception("%s failed: %s" % (step, err))
+    try:
         fdoc.Close(False)
+    except Exception:
+        pass
     return notes
+
+
+def verify_family(fam):
+    """Re-read the family: list of connector values still not instance."""
+    problems = []
+    for c in analyse_family(fam):
+        for key, label in (("va", "Apparent Load"),
+                           ("lc", "Load Classification")):
+            if c[key + "_state"] not in ("instance", "formula"):
+                problems.append("%s is still %s" % (label,
+                                                    c[key + "_text"]))
+    return problems
 
 
 def copy_type_values(fam, recorded):
@@ -333,15 +416,23 @@ def copy_type_values(fam, recorded):
                     % fam.Name)
     t.Start()
     try:
+        skipped = 0
         for inst in family_instances(fam):
             vals = recorded.get(element_id_value(inst.Symbol.Id), {})
             for name, value in vals.items():
                 p = inst.LookupParameter(name)
                 if p is None or p.IsReadOnly:
+                    skipped += 1
                     continue
-                p.Set(value)
-                n += 1
+                try:
+                    p.Set(value)
+                    n += 1
+                except Exception:
+                    skipped += 1
         t.Commit()
+        if skipped:
+            log("- %d instance values could not be set (read-only, in a "
+                "group, or owned by another user)" % skipped)
     except Exception:
         t.RollBack()
         raise
@@ -572,6 +663,10 @@ class SetupWindow(forms.WPFWindow):
         if not picked:
             self.status_tb.Text = "The selected families need no change."
             return
+        skipped = [r for r in self.rows if r.checked and not r.needs_action]
+        if skipped:
+            log("Skipped (already instance or formula): " +
+                ", ".join(r.family for r in skipped))
         if not forms.alert(
                 "Convert %d %s?\n\n- Type load / classification parameters "
                 "become instance parameters and every instance gets its "
@@ -585,10 +680,20 @@ class SetupWindow(forms.WPFWindow):
         done, failed = 0, []
         for r in picked:
             self.status_tb.Text = "Converting %s ..." % r.family
+            log("### %s" % r.family)
             try:
                 recorded = record_type_values(r.fam, r.connectors)
                 notes = convert_family(r.fam, r.connectors)
+                for note in notes:
+                    log("- " + note)
                 copied = copy_type_values(r.fam, recorded)
+                log("- %d instance values copied from their types" % copied)
+                problems = verify_family(r.fam)
+                if problems:
+                    raise Exception("check after reload: " +
+                                    "; ".join(problems))
+                log("- **verified**: connector Apparent Load and Load "
+                    "Classification are instance-driven")
                 r.load_state = "done"
                 r.class_state = "done"
                 r.load_text = "Instance (converted)"
@@ -602,12 +707,19 @@ class SetupWindow(forms.WPFWindow):
             except Exception as err:
                 r.plan = "FAILED: %s" % err
                 failed.append(r.family)
+                log('- <b style="color:#BE123C">FAILED</b>: %s' % err)
+                log("```\n%s\n```" % traceback.format_exc())
         self.set_checked(lambda x: False)
         self.refresh()
-        self.status_tb.Text = "%d converted%s. Run Load Class Check / " \
-                              "refresh the panel schedules." % (
-                                  done, (", failed: " + ", ".join(failed))
+        self.status_tb.Text = "%d converted and verified%s. Details are in " \
+                              "the pyRevit output window." % (
+                                  done, (", FAILED: " + ", ".join(failed))
                                   if failed else "")
+        if failed:
+            forms.alert("%d %s failed:\n\n%s\n\nSee the ACTION column "
+                        "and the pyRevit output window for the reason."
+                        % (len(failed), "family" if len(failed) == 1
+                           else "families", "\n".join(failed)))
 
 
 def main():
