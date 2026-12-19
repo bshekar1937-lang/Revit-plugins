@@ -46,7 +46,7 @@ from pyrevit import forms, script
 doc = __revit__.ActiveUIDocument.Document
 output = script.get_output()
 
-LOW_PF = 0.8                       # flag power factors below this
+LOW_PF = 1.0                       # flag power factors below this (target PF = 1)
 POWER_CLASSES = (MEPSystemClassification.PowerBalanced,
                  MEPSystemClassification.PowerUnBalanced)
 
@@ -329,7 +329,7 @@ def main():
     if not picked:
         return
     value = forms.ask_for_string(
-        default="0.9", prompt="New power factor for the %d selected "
+        default="1.0", prompt="New power factor for the %d selected "
         "families (0.1 - 1.0):" % len(picked), title="Power factor")
     try:
         new_pf = float(value)
