@@ -29,13 +29,22 @@ __doc__ = (
 #            JAC_IN_TOTAL_kW, JAC_IN_TOTAL_kVA
 #   (sum of its circuits; kVA is Revit's Total Connected).
 #
-# Before the first run
-#   Create these shared parameters (Manage > Project Parameters), Instance,
-#   discipline Common type "Number" (or Electrical "Power"):
+# Shared parameters are created automatically
+#   On every run the tool checks that these Instance parameters (type Number,
+#   group Electrical - Loads) are in the project and adds any that are
+#   missing:
 #     Electrical Circuits  : JAC_R_PH_kW, JAC_Y_PH_kW, JAC_B_PH_kW
 #     Electrical Equipment : JAC_IN_R_PH_kW, JAC_IN_Y_PH_kW, JAC_IN_B_PH_kW,
 #                            JAC_IN_TOTAL_kW, JAC_IN_TOTAL_kVA
-#   Then in the panel schedule template (Edit Template) point the R/Y/B-PH
+#   Definitions are taken from (or added to) group "JAC_PanelLoads" of the
+#   shared parameter file set in Revit. If none is set, the file
+#   %APPDATA%\JAC_SharedParameters.txt is created and used for this run
+#   only; Revit's own setting is restored afterwards.
+#   No family or fixture needs editing: the values live on the circuits and
+#   panels.
+#
+# Once per panel schedule template
+#   In the panel schedule template (Edit Template) point the R/Y/B-PH
 #   (kW) cells of the circuit table at JAC_R/Y/B_PH_kW, and the incoming row
 #   cells at the JAC_IN_... parameters.
 #
@@ -44,16 +53,20 @@ __doc__ = (
 # Revit versions: 2023 - 2027 (pyRevit, IronPython engine).
 # =============================================================================
 
+import os
+
 from Autodesk.Revit.DB import (
-    BuiltInCategory, BuiltInParameter, ElementId, FamilyInstance,
-    FilteredElementCollector, StorageType, Transaction, UnitTypeId,
-    UnitUtils,
+    BuiltInCategory, BuiltInParameter, Category, ElementId,
+    ExternalDefinitionCreationOptions, FamilyInstance,
+    FilteredElementCollector, SpecTypeId, StorageType, Transaction,
+    UnitTypeId, UnitUtils,
 )
 from Autodesk.Revit.DB.Electrical import (
     ElectricalSystem, ElectricalSystemType, PanelScheduleView,
 )
 from pyrevit import forms, script
 
+app = __revit__.Application
 doc = __revit__.ActiveUIDocument.Document
 uidoc = __revit__.ActiveUIDocument
 output = script.get_output()
@@ -64,6 +77,127 @@ PANEL_TOTAL_KW = "JAC_IN_TOTAL_kW"
 PANEL_TOTAL_KVA = "JAC_IN_TOTAL_kVA"
 
 PHASE_NAMES = ("R", "Y", "B")
+
+SHARED_GROUP = "JAC_PanelLoads"
+FALLBACK_SP_FILE = os.path.join(os.environ.get("APPDATA") or
+                                os.path.expanduser("~"),
+                                "JAC_SharedParameters.txt")
+
+
+# ----------------------------------------------------------------------------
+# shared parameters: create and bind automatically
+# ----------------------------------------------------------------------------
+def required_params():
+    """{parameter name: [BuiltInCategory, ...]}"""
+    req = {}
+    for name in CIRCUIT_PARAMS:
+        req[name] = [BuiltInCategory.OST_ElectricalCircuit]
+    for name in PANEL_PHASE_PARAMS + (PANEL_TOTAL_KW, PANEL_TOTAL_KVA):
+        req[name] = [BuiltInCategory.OST_ElectricalEquipment]
+    return req
+
+
+def project_bindings():
+    """{name: (definition, binding)} for parameters already in the project."""
+    found = {}
+    it = doc.ParameterBindings.ForwardIterator()
+    it.Reset()
+    while it.MoveNext():
+        found[it.Key.Name] = (it.Key, it.Current)
+    return found
+
+
+def open_shared_file():
+    """Open the shared parameter file; returns (file, original_path)."""
+    original = app.SharedParametersFilename or ""
+    path = original
+    if not path or not os.path.isfile(path):
+        path = FALLBACK_SP_FILE
+        if not os.path.isfile(path):
+            folder = os.path.dirname(path)
+            if folder and not os.path.isdir(folder):
+                os.makedirs(folder)
+            open(path, "w").close()
+        app.SharedParametersFilename = path
+    sp_file = app.OpenSharedParameterFile()
+    if sp_file is None:
+        raise Exception("Cannot open shared parameter file: %s" % path)
+    return sp_file, original
+
+
+def external_definition(sp_file, name):
+    for group in sp_file.Groups:
+        d = group.Definitions.get_Item(name)
+        if d is not None:
+            return d
+    group = sp_file.Groups.get_Item(SHARED_GROUP)
+    if group is None:
+        group = sp_file.Groups.Create(SHARED_GROUP)
+    opts = ExternalDefinitionCreationOptions(name, SpecTypeId.Number)
+    opts.Description = "Phase load in kW - written by Panel Phase Load kW"
+    return group.Definitions.Create(opts)
+
+
+def category_set(bics):
+    cats = app.Create.NewCategorySet()
+    for bic in bics:
+        cats.Insert(Category.GetCategory(doc, bic))
+    return cats
+
+
+def bind(definition, bics, existing_binding=None):
+    cats = category_set(bics)
+    if existing_binding is not None:
+        for c in existing_binding.Categories:
+            cats.Insert(c)
+    binding = app.Create.NewInstanceBinding(cats)
+    try:                                   # Revit 2024+
+        from Autodesk.Revit.DB import GroupTypeId
+        group = GroupTypeId.ElectricalLoads
+    except ImportError:                    # Revit 2023
+        from Autodesk.Revit.DB import BuiltInParameterGroup
+        group = BuiltInParameterGroup.PG_ELECTRICAL_LOADS
+    if existing_binding is not None:
+        return doc.ParameterBindings.ReInsert(definition, binding, group)
+    return doc.ParameterBindings.Insert(definition, binding, group)
+
+
+def ensure_shared_parameters():
+    """Add missing parameters / categories. Returns list of names added."""
+    req = required_params()
+    existing = project_bindings()
+    todo = []
+    for name, bics in sorted(req.items()):
+        if name not in existing:
+            todo.append((name, bics, None, None))
+            continue
+        definition, binding = existing[name]
+        have = set(element_id_value(c.Id) for c in binding.Categories)
+        if any(int(b) not in have for b in bics):
+            todo.append((name, bics, definition, binding))
+    if not todo:
+        return []
+
+    sp_file, original = None, None
+    added = []
+    t = Transaction(doc, "Add Panel Phase Load kW parameters")
+    t.Start()
+    try:
+        for name, bics, definition, binding in todo:
+            if definition is None:
+                if sp_file is None:
+                    sp_file, original = open_shared_file()
+                definition = external_definition(sp_file, name)
+            if bind(definition, bics, binding):
+                added.append(name)
+        t.Commit()
+    except Exception:
+        t.RollBack()
+        raise
+    finally:
+        if original is not None and original != app.SharedParametersFilename:
+            app.SharedParametersFilename = original
+    return added
 
 
 # ----------------------------------------------------------------------------
@@ -272,6 +406,8 @@ def main():
     if not panels:
         script.exit()
 
+    added = ensure_shared_parameters()
+
     missing = set()
     rows = []
     t = Transaction(doc, "Panel Phase Load kW")
@@ -314,6 +450,9 @@ def main():
         raise
 
     output.print_md("## Panel Phase Load kW")
+    if added:
+        output.print_md("**Shared parameters added to the project:** %s"
+                        % ", ".join(added))
     output.print_table(
         rows, columns=["Panel", "Circuit", "Load Name", "R kW", "Y kW",
                        "B kW", "R+Y+B", "True Load kW", "Split by"])
