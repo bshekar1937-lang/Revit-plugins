@@ -170,6 +170,49 @@ def loose_instance_load_params(fm, linked_names):
     return result
 
 
+PHASE_BIPS = ("RBS_ELEC_APPARENT_LOAD_PHASE1", "RBS_ELEC_APPARENT_LOAD_PHASE2",
+              "RBS_ELEC_APPARENT_LOAD_PHASE3")
+
+
+def can_link(fm, prm):
+    try:
+        return prm is not None and fm.CanElementParameterBeAssociated(prm)
+    except Exception:
+        return False
+
+
+def load_targets(fm, ce):
+    """Connector load parameters that CAN be linked to a family parameter.
+
+    Power - Balanced   : [("", Apparent Load)]
+    Power - Unbalanced : the total Apparent Load is calculated by Revit and
+                         cannot be linked -> [("Ph1", Apparent Load Phase 1),
+                         ...] for the connector's number of poles.
+    """
+    total = bip(ce, "RBS_ELEC_APPARENT_LOAD")
+    if can_link(fm, total):
+        return [("", "RBS_ELEC_APPARENT_LOAD", total)]
+    phases = []
+    for i, name in enumerate(PHASE_BIPS):
+        prm = bip(ce, name)
+        if prm is None:
+            prm = ce.LookupParameter("Apparent Load Phase %d" % (i + 1))
+        if can_link(fm, prm):
+            phases.append(("Ph%d" % (i + 1), name, prm))
+    poles_p = bip(ce, "RBS_ELEC_NUMBER_OF_POLES")
+    poles = poles_p.AsInteger() if poles_p is not None else 0
+    if poles and len(phases) > poles:
+        phases = phases[:poles]
+    return phases
+
+
+def find_target(fm, ce, bip_name, suffix):
+    for t in load_targets(fm, ce):
+        if t[1] == bip_name and t[0] == suffix:
+            return t[2]
+    return None
+
+
 def analyse_family(fam):
     """List of connector dicts (power connectors only)."""
     fdoc = doc.EditFamily(fam)
@@ -180,10 +223,10 @@ def analyse_family(fam):
                  .OfClass(ConnectorElement)]
         linked = set()
         for ce in conns:
-            for name in ("RBS_ELEC_APPARENT_LOAD",
-                         "RBS_ELEC_LOAD_CLASSIFICATION"):
-                p = bip(ce, name)
-                a = fm.GetAssociatedFamilyParameter(p) if p else None
+            prms = [t[2] for t in load_targets(fm, ce)]
+            prms.append(bip(ce, "RBS_ELEC_LOAD_CLASSIFICATION"))
+            for prm in prms:
+                a = fm.GetAssociatedFamilyParameter(prm) if prm else None
                 if a is not None:
                     linked.add(a.Definition.Name)
         loose = [fp.Definition.Name
@@ -194,21 +237,52 @@ def analyse_family(fam):
                     continue
             except Exception:
                 continue
-            va_p = bip(ce, "RBS_ELEC_APPARENT_LOAD")
+            targets = load_targets(fm, ce)
             lc_p = bip(ce, "RBS_ELEC_LOAD_CLASSIFICATION")
-            if va_p is None or lc_p is None:
-                continue
-            va_a = fm.GetAssociatedFamilyParameter(va_p)
-            lc_a = fm.GetAssociatedFamilyParameter(lc_p)
-            va_state, va_text = describe(va_a)
-            lc_state, lc_text = describe(lc_a)
-            if va_state == "fixed" and len(loose) == 1:
+
+            va_targets = []
+            for suffix, bip_name, prm in targets:
+                a = fm.GetAssociatedFamilyParameter(prm)
+                st, txt = describe(a)
+                va_targets.append({
+                    "suffix": suffix, "bip": bip_name, "state": st,
+                    "assoc": a.Definition.Name if a else None,
+                    "value": prm.AsDouble()})
+            if not va_targets:
+                va_state, va_text = "na", "Load cannot be linked"
+            else:
+                va_state = worst([t["state"] for t in va_targets])
+                names = sorted(set(t["assoc"] for t in va_targets
+                                   if t["assoc"]))
+                if va_state == "fixed":
+                    va_text = "Fixed on connector"
+                else:
+                    va_text = describe(None)[1] if not names else \
+                        "%s  %s" % ({"instance": "Instance", "type": "Type",
+                                     "formula": "Formula"}.get(va_state,
+                                                               va_state),
+                                    ", ".join(names))
+                if targets[0][0]:
+                    va_text += "  (per phase: %s)" % ", ".join(
+                        t[0] for t in targets)
+            single = len(va_targets) == 1
+            if va_state == "fixed" and len(loose) == 1 and single:
                 va_state = "loose"
                 va_text = "Fixed - unlinked instance '%s' found" % loose[0]
+
+            if can_link(fm, lc_p):
+                lc_a = fm.GetAssociatedFamilyParameter(lc_p)
+                lc_state, lc_text = describe(lc_a)
+            else:
+                lc_a = None
+                lc_state, lc_text = "na", "Cannot be linked"
+
             result.append({
                 "connector_id": element_id_value(ce.Id),
                 "va_state": va_state, "va_text": va_text,
-                "va_name": va_a.Definition.Name if va_a else None,
+                "va_targets": va_targets,
+                "va_names": sorted(set(t["assoc"] for t in va_targets
+                                       if t["state"] == "type")),
                 "lc_state": lc_state, "lc_text": lc_text,
                 "lc_name": lc_a.Definition.Name if lc_a else None,
                 "loose": loose[0] if len(loose) == 1 else None,
@@ -232,6 +306,8 @@ def plan_text(connectors):
                 parts.append("%s: link '%s'" % (label, c["loose"]))
             elif st == "fixed":
                 parts.append("%s: new instance param + link" % label)
+            elif st == "na":
+                parts.append("%s: cannot be linked (skipped)" % label)
     return "; ".join(parts) if parts else "Nothing to do"
 
 
@@ -243,8 +319,8 @@ def record_type_values(fam, connectors):
     parameters about to become instance parameters."""
     names = set()
     for c in connectors:
-        if c["va_state"] == "type":
-            names.add(c["va_name"])
+        for name in c.get("va_names", []):
+            names.add(name)
         if c["lc_state"] == "type":
             names.add(c["lc_name"])
     values = {}
@@ -273,10 +349,16 @@ def unique_name(fm, base):
     return "%s_%d" % (base, n)
 
 
-def new_instance_param(fm, base, spec, conn_param):
-    """Create an instance parameter, give it the connector's value for every
-    type and link it to the connector parameter."""
-    fp = fm.get_Parameter(base)
+def new_instance_param(fm, base, spec, conn_param, fp=None):
+    """Create an instance parameter (or reuse fp), give it the connector's
+    value for every type and link it to the connector parameter."""
+    if conn_param is None:
+        raise Exception("connector parameter for %s not found" % base)
+    if not can_link(fm, conn_param):
+        raise Exception("Revit does not allow linking '%s' on this "
+                        "connector" % conn_param.Definition.Name)
+    if fp is None:
+        fp = fm.get_Parameter(base)
     if fp is None or not fp.IsInstance or spec_of(fp) != spec:
         fp = fm.AddParameter(unique_name(fm, base), GroupTypeId.ElectricalLoads,
                              spec, True)
@@ -344,18 +426,63 @@ def convert_family(fam, connectors):
             if ce is None:
                 raise Exception("connector %s not found in family"
                                 % info["connector_id"])
-            for key, bip_name, base, spec in (
-                    ("va", "RBS_ELEC_APPARENT_LOAD", LOAD_PARAM,
-                     SpecTypeId.ApparentPower),
-                    ("lc", "RBS_ELEC_LOAD_CLASSIFICATION", CLASS_PARAM,
-                     load_class_spec())):
-                state = info[key + "_state"]
-                conn_param = bip(ce, bip_name)
-                label = "Load" if key == "va" else "Classification"
-                if state == "type":
-                    name = info[key + "_name"]
-                    if name in made_instance:
-                        continue
+            # ---------------- apparent load ----------------
+            for tgt in info["va_targets"]:
+                if tgt["state"] != "type":
+                    continue
+                name = tgt["assoc"]
+                if name in made_instance:
+                    continue
+                step = "make '%s' instance" % name
+                fp = fm.get_Parameter(name)
+                if fp is None:
+                    raise Exception("parameter '%s' not found" % name)
+                if not fp.IsInstance:
+                    fm.MakeInstance(fp)
+                made_instance.add(name)
+                notes.append("Load: '%s' made instance" % name)
+
+            fixed = [tg for tg in info["va_targets"] if tg["state"] == "fixed"]
+            if info["va_state"] == "loose" and len(info["va_targets"]) == 1:
+                tgt = info["va_targets"][0]
+                step = "link '%s' to connector" % info["loose"]
+                prm = find_target(fm, ce, tgt["bip"], tgt["suffix"])
+                fm.AssociateElementParameterToFamilyParameter(
+                    prm, fm.get_Parameter(info["loose"]))
+                notes.append("Load: linked existing '%s'" % info["loose"])
+            elif fixed:
+                step = "create + link Load parameter"
+                values = set(round(tg["value"], 6) for tg in fixed)
+                if len(fixed) == 1 or len(values) == 1:
+                    # one parameter drives the load (all phases the same)
+                    base = LOAD_PARAM if not fixed[0]["suffix"] else \
+                        LOAD_PARAM + "_Per_Phase"
+                    fp = None
+                    for tg in fixed:
+                        prm = find_target(fm, ce, tg["bip"], tg["suffix"])
+                        fp = new_instance_param(
+                            fm, base, SpecTypeId.ApparentPower, prm, fp)
+                    notes.append("Load: new instance '%s' linked to %s"
+                                 % (fp.Definition.Name,
+                                    ", ".join("Apparent Load " +
+                                              (tg["suffix"] or "")
+                                              for tg in fixed)))
+                else:
+                    for tg in fixed:
+                        prm = find_target(fm, ce, tg["bip"], tg["suffix"])
+                        fp = new_instance_param(
+                            fm, LOAD_PARAM + "_" + tg["suffix"],
+                            SpecTypeId.ApparentPower, prm)
+                        notes.append("Load: new instance '%s' linked to "
+                                     "Apparent Load %s"
+                                     % (fp.Definition.Name, tg["suffix"]))
+
+            # ---------------- load classification ----------------
+            state = info["lc_state"]
+            conn_param = bip(ce, "RBS_ELEC_LOAD_CLASSIFICATION")
+            if state == "type":
+                name = info["lc_name"]
+                if name not in made_instance:
                     step = "make '%s' instance" % name
                     fp = fm.get_Parameter(name)
                     if fp is None:
@@ -363,19 +490,17 @@ def convert_family(fam, connectors):
                     if not fp.IsInstance:
                         fm.MakeInstance(fp)
                     made_instance.add(name)
-                    notes.append("%s: '%s' made instance" % (label, name))
-                elif state == "loose" and key == "va":
-                    step = "link '%s' to connector" % info["loose"]
-                    fp = fm.get_Parameter(info["loose"])
-                    fm.AssociateElementParameterToFamilyParameter(
-                        conn_param, fp)
-                    notes.append("Load: linked existing '%s'"
-                                 % info["loose"])
-                elif state in ("fixed", "loose"):
-                    step = "create + link %s parameter" % label
-                    fp = new_instance_param(fm, base, spec, conn_param)
-                    notes.append("%s: new instance '%s' linked"
-                                 % (label, fp.Definition.Name))
+                    notes.append("Classification: '%s' made instance"
+                                 % name)
+            elif state == "fixed":
+                step = "create + link Classification parameter"
+                fp = new_instance_param(fm, CLASS_PARAM, load_class_spec(),
+                                        conn_param)
+                notes.append("Classification: new instance '%s' linked"
+                             % fp.Definition.Name)
+            elif state == "na":
+                notes.append("Classification: cannot be linked on this "
+                             "connector - left as it is")
         step = "commit family changes"
         t.Commit()
         step = "load family into project"
@@ -403,7 +528,7 @@ def verify_family(fam):
     for c in analyse_family(fam):
         for key, label in (("va", "Apparent Load"),
                            ("lc", "Load Classification")):
-            if c[key + "_state"] not in ("instance", "formula"):
+            if c[key + "_state"] not in ("instance", "formula", "na"):
                 problems.append("%s is still %s" % (label,
                                                     c[key + "_text"]))
     return problems
@@ -443,7 +568,7 @@ def copy_type_values(fam, recorded):
 # rows for the window
 # ----------------------------------------------------------------------------
 def worst(states):
-    for s in ("fixed", "loose", "type", "formula", "instance"):
+    for s in ("fixed", "loose", "type", "formula", "na", "instance"):
         if s in states:
             return s
     return "instance"
