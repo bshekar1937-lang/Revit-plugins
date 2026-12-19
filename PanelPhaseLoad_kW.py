@@ -19,9 +19,12 @@ __doc__ = (
 # What it does
 #   For every power circuit of a panel:
 #     1. Reads the circuit True Load (kW) and its per-phase apparent loads.
-#     2. Shares the True Load out over the phases in proportion to the
-#        per-phase apparent loads (a 2-pole load is split 50 / 50, a balanced
-#        3-pole load 1/3 each). R + Y + B = True Load exactly.
+#     2. Feeder to a sub-DB: takes the sub-DB's phase kW, worked out from
+#        the sub-DB's own circuits (recursively). Loads with a different
+#        power factor (e.g. sockets and HVAC) therefore stay on their own
+#        phase. Branch circuit: shares the True Load over the phases in
+#        proportion to the per-phase apparent loads (a balanced 3-pole load
+#        1/3 each). R + Y + B = True Load exactly.
 #     3. Writes the result into the circuit parameters
 #            JAC_R_PH_kW, JAC_Y_PH_kW, JAC_B_PH_kW
 #   For the panel it writes
@@ -336,12 +339,70 @@ def pole_phases(circuit, layout, max_slots):
 # ----------------------------------------------------------------------------
 # per-circuit calculation
 # ----------------------------------------------------------------------------
-def circuit_phase_kw(circuit, layout, max_slots):
-    """Return ([R, Y, B] kW, true_kw, source) with R + Y + B == true_kw."""
+def circuit_true_kw(circuit):
     true_internal = bip_double(circuit, "RBS_ELEC_TRUE_LOAD")
     if true_internal is None:
         true_internal = named_double(circuit, "True Load") or 0.0
-    true_kw = to_watts(true_internal) / 1000.0
+    return to_watts(true_internal) / 1000.0
+
+
+def fed_panels(circuit):
+    """Panels (sub-DBs) supplied by this circuit."""
+    panels = []
+    try:
+        elements = circuit.Elements
+    except Exception:
+        return panels
+    if elements is None:
+        return panels
+    for el in elements:
+        if is_panel(el):
+            panels.append(el)
+    return panels
+
+
+def panel_phase_totals(panel, cache, stack):
+    """[R, Y, B] kW of a panel = sum of its circuits (recursive, cached)."""
+    pid = element_id_value(panel.Id)
+    if pid in cache:
+        return cache[pid]
+    if pid in stack:                       # feed loop - do not recurse
+        return [0.0, 0.0, 0.0]
+    stack.add(pid)
+    layout, max_slots = panel_layout(panel)
+    totals = [0.0, 0.0, 0.0]
+    for c in assigned_circuits(panel):
+        ph = circuit_phase_kw(c, layout, max_slots, cache, stack)[0]
+        for i in range(3):
+            totals[i] += ph[i]
+    stack.discard(pid)
+    cache[pid] = totals
+    return totals
+
+
+def circuit_phase_kw(circuit, layout, max_slots, cache, stack):
+    """Return ([R, Y, B] kW, true_kw, source) with R + Y + B == true_kw.
+
+    Feeder to a sub-DB: the sub-DB's own phase kW (worked out from ITS
+    circuits), so loads with different power factors stay on the right
+    phase. Branch circuit: True Load shared in proportion to the circuit's
+    per-phase apparent loads (or equally over its poles).
+    """
+    true_kw = circuit_true_kw(circuit)
+
+    subs = fed_panels(circuit)
+    if subs:
+        ph = [0.0, 0.0, 0.0]
+        for sub in subs:
+            sub_ph = panel_phase_totals(sub, cache, stack)
+            for i in range(3):
+                ph[i] += sub_ph[i]
+        fed = sum(ph)
+        rest = true_kw - fed               # any non-panel load on the feeder
+        if fed > 0.0 and abs(rest) > 1e-6:
+            ph = [v + rest * v / fed for v in ph]
+        if fed > 0.0:
+            return ph, true_kw, "sub-DB " + ", ".join(p.Name for p in subs)
 
     # 1st choice: Revit's own per-phase apparent loads as weights
     weights = []
@@ -410,6 +471,7 @@ def main():
 
     missing = set()
     rows = []
+    cache, stack = {}, set()
     t = Transaction(doc, "Panel Phase Load kW")
     t.Start()
     try:
@@ -420,7 +482,8 @@ def main():
             circuits = sorted(assigned_circuits(panel),
                               key=lambda c: c.StartSlot)
             for c in circuits:
-                ph, true_kw, source = circuit_phase_kw(c, layout, max_slots)
+                ph, true_kw, source = circuit_phase_kw(
+                    c, layout, max_slots, cache, stack)
                 for i, name in enumerate(CIRCUIT_PARAMS):
                     set_kw(c, name, ph[i], UnitTypeId.Kilowatts, missing)
                     panel_ph[i] += ph[i]
