@@ -49,6 +49,11 @@ from Autodesk.Revit.DB import (
 import codecs
 import os
 
+import clr
+clr.AddReference("System")
+clr.AddReference("WindowsBase")
+clr.AddReference("PresentationCore")
+clr.AddReference("PresentationFramework")
 from System.Collections.ObjectModel import ObservableCollection
 from System.Windows import Visibility, WindowState
 from pyrevit import forms, script
