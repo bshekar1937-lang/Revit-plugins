@@ -53,6 +53,7 @@ clr.AddReference("PresentationFramework")
 import os
 import traceback
 
+from System.Collections.Generic import List
 from System.Collections.ObjectModel import ObservableCollection
 from System.Windows import Visibility, WindowState
 
@@ -60,8 +61,10 @@ from Autodesk.Revit.DB import (
     BuiltInParameter, ConnectorElement, Domain, ElementId, FamilyInstance,
     FamilySource, FilteredElementCollector, GroupTypeId,
     IFamilyLoadOptions, MEPSystemClassification, SpecTypeId, StorageType,
-    Transaction, UnitTypeId, UnitUtils, WorksharingUtils,
+    FailureProcessingResult, FailureSeverity, IFailuresPreprocessor,
+    Transaction, TransactionStatus, UnitTypeId, UnitUtils, WorksharingUtils,
 )
+from Autodesk.Revit.DB.Electrical import ElectricalLoadClassification
 from pyrevit import forms, script
 from pyrevit.forms import Reactive, reactive
 
@@ -75,6 +78,7 @@ def log(text):
     except Exception:
         pass
 
+KEEP = "(keep current)"                      # classification choice
 LOAD_PARAM = "JAC_EL_Apparent_Load"          # new instance parameters
 CLASS_PARAM = "JAC_EL_Load_Classification"
 
@@ -270,9 +274,18 @@ def analyse_family(fam):
                 va_state = "loose"
                 va_text = "Fixed - unlinked instance '%s' found" % loose[0]
 
+            lc_current = ""
+            try:
+                lc_el = fdoc.GetElement(lc_p.AsElementId())
+                lc_current = lc_el.Name if lc_el is not None else ""
+            except Exception:
+                pass
             if can_link(fm, lc_p):
                 lc_a = fm.GetAssociatedFamilyParameter(lc_p)
                 lc_state, lc_text = describe(lc_a)
+                if lc_state == "fixed":
+                    lc_text = "Fixed on connector  = %s" % (
+                        lc_current or "(empty)")
             else:
                 lc_a = None
                 lc_state, lc_text = "na", "Cannot be linked"
@@ -285,6 +298,7 @@ def analyse_family(fam):
                                        if t["state"] == "type")),
                 "lc_state": lc_state, "lc_text": lc_text,
                 "lc_name": lc_a.Definition.Name if lc_a else None,
+                "lc_current": lc_current,
                 "loose": loose[0] if len(loose) == 1 else None,
             })
     finally:
@@ -349,7 +363,59 @@ def unique_name(fm, base):
     return "%s_%d" % (base, n)
 
 
-def new_instance_param(fm, base, spec, conn_param, fp=None):
+class CollectErrors(IFailuresPreprocessor):
+    """Roll back silently on errors and keep their text (no Revit dialog)."""
+
+    def __init__(self):
+        self.messages = []
+
+    def PreprocessFailures(self, accessor):
+        has_error = False
+        for f in accessor.GetFailureMessages():
+            if f.GetSeverity() == FailureSeverity.Warning:
+                accessor.DeleteWarning(f)
+            else:
+                has_error = True
+                self.messages.append(f.GetDescriptionText())
+        if has_error:
+            return FailureProcessingResult.ProceedWithRollBack
+        return FailureProcessingResult.Continue
+
+
+def start_quiet(t):
+    collector = CollectErrors()
+    t.Start()
+    opts = t.GetFailureHandlingOptions()
+    opts.SetFailuresPreprocessor(collector)
+    opts.SetClearAfterRollback(True)
+    t.SetFailureHandlingOptions(opts)
+    return collector
+
+
+def commit_or_raise(t, collector, what):
+    status = t.Commit()
+    if status != TransactionStatus.Committed:
+        raise Exception("%s rolled back by Revit: %s" % (
+            what, "; ".join(collector.messages) or str(status)))
+
+
+def project_classifications():
+    return sorted(set(lc.Name for lc in FilteredElementCollector(doc)
+                      .OfClass(ElectricalLoadClassification)))
+
+
+def classification_id(document, name, create=True):
+    """Id of the load classification called name (created if missing)."""
+    for lc in FilteredElementCollector(document).OfClass(
+            ElectricalLoadClassification):
+        if lc.Name == name:
+            return lc.Id
+    if not create:
+        return None
+    return ElectricalLoadClassification.Create(document, name).Id
+
+
+def new_instance_param(fm, base, spec, conn_param, fp=None, value=None):
     """Create an instance parameter (or reuse fp), give it the connector's
     value for every type and link it to the connector parameter."""
     if conn_param is None:
@@ -362,24 +428,22 @@ def new_instance_param(fm, base, spec, conn_param, fp=None):
     if fp is None or not fp.IsInstance or spec_of(fp) != spec:
         fp = fm.AddParameter(unique_name(fm, base), GroupTypeId.ElectricalLoads,
                              spec, True)
-    if conn_param.StorageType == StorageType.ElementId:
-        value = conn_param.AsElementId()
-    else:
-        value = conn_param.AsDouble()
-    # link first: the parameter then takes the connector's current value
-    fm.AssociateElementParameterToFamilyParameter(conn_param, fp)
-    types = list(fm.Types)
-    for ftype in types:
+    if value is None:
+        if conn_param.StorageType == StorageType.ElementId:
+            value = conn_param.AsElementId()
+        else:
+            value = conn_param.AsDouble()
+    if isinstance(value, ElementId) and \
+            element_id_value(value) <= 0:
+        raise Exception("the connector has no load classification - choose "
+                        "one in the SET CLASSIFICATION column")
+    # give the parameter its value in every type FIRST, then link it: the
+    # connector takes the parameter's value when they are linked, and an
+    # empty load classification is not allowed
+    for ftype in list(fm.Types):
         fm.CurrentType = ftype
-        try:
-            fm.Set(fp, value)
-        except Exception:
-            pass
-    if not types and fm.CurrentType is not None:
-        try:
-            fm.Set(fp, value)
-        except Exception:
-            pass
+        fm.Set(fp, value)
+    fm.AssociateElementParameterToFamilyParameter(conn_param, fp)
     return fp
 
 
@@ -404,7 +468,7 @@ def ensure_type(fm, fam):
         fm.NewType(fam.Name)
 
 
-def convert_family(fam, connectors):
+def convert_family(fam, connectors, class_choice=KEEP):
     """Edit + reload one family. Returns list of messages. Raises with the
     step that failed."""
     problem = ownership_problem(fam)
@@ -418,8 +482,9 @@ def convert_family(fam, connectors):
     try:
         fm = fdoc.FamilyManager
         t = Transaction(fdoc, "Load parameters to instance")
-        t.Start()
+        collector = start_quiet(t)
         ensure_type(fm, fam)
+        class_param = None
         made_instance = set()
         for info in connectors:
             ce = fdoc.GetElement(ElementId(info["connector_id"]))
@@ -492,17 +557,25 @@ def convert_family(fam, connectors):
                     made_instance.add(name)
                     notes.append("Classification: '%s' made instance"
                                  % name)
+                class_param = name
             elif state == "fixed":
                 step = "create + link Classification parameter"
+                value = None
+                if class_choice != KEEP:
+                    value = classification_id(fdoc, class_choice)
                 fp = new_instance_param(fm, CLASS_PARAM, load_class_spec(),
-                                        conn_param)
-                notes.append("Classification: new instance '%s' linked"
-                             % fp.Definition.Name)
+                                        conn_param, value=value)
+                class_param = fp.Definition.Name
+                notes.append("Classification: new instance '%s' linked%s"
+                             % (class_param, "" if class_choice == KEEP
+                                else " (= %s)" % class_choice))
+            elif state == "instance":
+                class_param = info["lc_name"]
             elif state == "na":
                 notes.append("Classification: cannot be linked on this "
                              "connector - left as it is")
         step = "commit family changes"
-        t.Commit()
+        commit_or_raise(t, collector, "family changes")
         step = "load family into project"
         loaded = fdoc.LoadFamily(doc, KeepProjectValues())
         if loaded is None:
@@ -519,7 +592,33 @@ def convert_family(fam, connectors):
         fdoc.Close(False)
     except Exception:
         pass
-    return notes
+    return notes, class_param
+
+
+def set_instance_classification(fam, param_name, class_name):
+    """Set the chosen load classification on every instance."""
+    lc_id = classification_id(doc, class_name, create=False)
+    if lc_id is None:
+        raise Exception("load classification '%s' not in the project"
+                        % class_name)
+    n = 0
+    t = Transaction(doc, "Set load classification - %s" % fam.Name)
+    t.Start()
+    try:
+        for inst in family_instances(fam):
+            p = inst.LookupParameter(param_name)
+            if p is None or p.IsReadOnly:
+                continue
+            try:
+                p.Set(lc_id)
+                n += 1
+            except Exception:
+                pass
+        t.Commit()
+    except Exception:
+        t.RollBack()
+        raise
+    return n
 
 
 def verify_family(fam):
@@ -593,11 +692,42 @@ class FamRow(Reactive):
                                                  for c in connectors)))
         self._plan = plan_text(connectors)
         self._result = ""
+        self._class_choice = KEEP
+
+    @property
+    def needs_family_edit(self):
+        return any(c["va_state"] in ACTION_STATES or
+                   c["lc_state"] in ACTION_STATES for c in self.connectors)
+
+    @property
+    def can_set_class(self):
+        return any(c["lc_state"] in ("instance", "type", "fixed")
+                   for c in self.connectors)
 
     @property
     def needs_action(self):
-        return any(c["va_state"] in ACTION_STATES or
-                   c["lc_state"] in ACTION_STATES for c in self.connectors)
+        return self.needs_family_edit or (
+            self._class_choice != KEEP and self.can_set_class)
+
+    @reactive
+    def class_options(self):
+        return CLASS_OPTIONS
+
+    @reactive
+    def class_choice(self):
+        return self._class_choice
+
+    @class_choice.setter
+    def class_choice(self, value):
+        self._class_choice = value or KEEP
+        base = plan_text(self.connectors)
+        if self._class_choice != KEEP:
+            extra = "Classification of all instances -> %s" \
+                % self._class_choice
+            base = extra if base == "Nothing to do" else base + "; " + extra
+        self.plan = base
+        if FamRow.on_check is not None:
+            FamRow.on_check()
 
     @reactive
     def checked(self):
@@ -668,7 +798,15 @@ class FamRow(Reactive):
                 or text in self._class_text.lower())
 
 
+CLASS_OPTIONS = List[str]()
+
+
 def collect_rows():
+    CLASS_OPTIONS.Clear()
+    CLASS_OPTIONS.Add(KEEP)
+    for name in project_classifications():
+        CLASS_OPTIONS.Add(name)
+
     fams = {}
     for inst in FilteredElementCollector(doc).OfClass(FamilyInstance) \
             .WhereElementIsNotElementType():
@@ -713,6 +851,8 @@ class SetupWindow(forms.WPFWindow):
         FamRow.on_check = self.update_selection
         self.subtitle_tb.Text = "%s  -  connector Apparent Load and Load " \
                                 "Classification" % doc.Title
+        self.bulk_class_cb.ItemsSource = CLASS_OPTIONS
+        self.bulk_class_cb.SelectedIndex = 0
         self.refresh()
 
     def refresh(self):
@@ -777,6 +917,21 @@ class SetupWindow(forms.WPFWindow):
     def filter_changed(self, sender, args):
         self.apply_filter()
 
+    def bulk_class_click(self, sender, args):
+        choice = self.bulk_class_cb.SelectedItem
+        if choice is None:
+            return
+        targets = [r for r in self.rows if r.checked]
+        if not targets:
+            self.status_tb.Text = "Tick the families first, then set the " \
+                                  "classification for them."
+            return
+        for r in targets:
+            r.class_choice = str(choice)
+        self.status_tb.Text = "Load classification '%s' set for %d " \
+                              "families - click Convert to apply." % (
+                                  choice, len(targets))
+
     def select_action_click(self, sender, args):
         self.set_checked(lambda r: r.needs_action)
 
@@ -790,7 +945,8 @@ class SetupWindow(forms.WPFWindow):
             return
         skipped = [r for r in self.rows if r.checked and not r.needs_action]
         if skipped:
-            log("Skipped (already instance or formula): " +
+            log("Skipped (already instance / formula, no classification "
+                "chosen): " +
                 ", ".join(r.family for r in skipped))
         if not forms.alert(
                 "Convert %d %s?\n\n- Type load / classification parameters "
@@ -807,27 +963,46 @@ class SetupWindow(forms.WPFWindow):
             self.status_tb.Text = "Converting %s ..." % r.family
             log("### %s" % r.family)
             try:
-                recorded = record_type_values(r.fam, r.connectors)
-                notes = convert_family(r.fam, r.connectors)
-                for note in notes:
-                    log("- " + note)
-                copied = copy_type_values(r.fam, recorded)
-                log("- %d instance values copied from their types" % copied)
-                problems = verify_family(r.fam)
-                if problems:
-                    raise Exception("check after reload: " +
-                                    "; ".join(problems))
-                log("- **verified**: connector Apparent Load and Load "
-                    "Classification are instance-driven")
+                notes, class_param = [], None
+                copied = 0
+                if r.needs_family_edit:
+                    recorded = record_type_values(r.fam, r.connectors)
+                    notes, class_param = convert_family(
+                        r.fam, r.connectors, r.class_choice)
+                    for note in notes:
+                        log("- " + note)
+                    copied = copy_type_values(r.fam, recorded)
+                    log("- %d instance values copied from their types"
+                        % copied)
+                    problems = verify_family(r.fam)
+                    if problems:
+                        raise Exception("check after reload: " +
+                                        "; ".join(problems))
+                    log("- **verified**: connector Apparent Load and Load "
+                        "Classification are instance-driven")
+                else:
+                    class_param = next((c["lc_name"] for c in r.connectors
+                                        if c["lc_name"]), None)
+                if r.class_choice != KEEP and class_param:
+                    n = set_instance_classification(r.fam, class_param,
+                                                    r.class_choice)
+                    notes.append("%d instances set to %s"
+                                 % (n, r.class_choice))
+                    log("- %d instances: %s = %s" % (n, class_param,
+                                                    r.class_choice))
                 r.load_state = "done"
                 r.class_state = "done"
                 r.load_text = "Instance (converted)"
-                r.class_text = "Instance (converted)"
+                r.class_text = "Instance" + (
+                    "  = " + r.class_choice if r.class_choice != KEEP
+                    else " (converted)")
                 r.plan = "; ".join(notes) + (
                     "; %d instance values copied" % copied if copied else "")
                 r.connectors = [dict(c, va_state="instance",
-                                     lc_state="instance")
+                                     lc_state="instance",
+                                     lc_name=class_param or c["lc_name"])
                                 for c in r.connectors]
+                r._class_choice = KEEP
                 done += 1
             except Exception as err:
                 r.plan = "FAILED: %s" % err

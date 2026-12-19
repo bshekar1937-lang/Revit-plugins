@@ -1,7 +1,7 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Load Parameter Setup"
-        Width="1420" Height="800" MinWidth="1100" MinHeight="600"
+        Width="1560" Height="820" MinWidth="1200" MinHeight="600"
         WindowStartupLocation="CenterScreen"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         ResizeMode="CanResizeWithGrip"
@@ -301,7 +301,7 @@
             <!-- TOOLBAR -->
             <Grid Grid.Row="2" Margin="22,18,22,12">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="320"/>
+                    <ColumnDefinition Width="280"/>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
@@ -321,6 +321,14 @@
                               Checked="filter_changed" Unchecked="filter_changed"/>
                 </StackPanel>
                 <StackPanel Grid.Column="2" Orientation="Horizontal">
+                    <Border CornerRadius="9" Background="White" BorderBrush="#A5B4FC" BorderThickness="1"
+                            Padding="4,0" Margin="0,0,6,0">
+                        <ComboBox x:Name="bulk_class_cb" Width="240" BorderThickness="0" Background="White"
+                                  VerticalContentAlignment="Center" Padding="6,6"
+                                  ToolTip="Load classification to give the ticked families"/>
+                    </Border>
+                    <Button Content="Set for ticked" Style="{StaticResource GhostButton}" Margin="0,0,16,0"
+                            Click="bulk_class_click"/>
                     <Button Content="Select needing change" Style="{StaticResource GhostButton}" Margin="0,0,8,0"
                             Click="select_action_click"/>
                     <Button Content="Clear" Style="{StaticResource GhostButton}" Click="clear_click"/>
@@ -443,6 +451,16 @@
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
+                        <DataGridTemplateColumn Header="SET CLASSIFICATION" Width="1.5*" SortMemberPath="class_choice">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <ComboBox ItemsSource="{Binding class_options}"
+                                              SelectedItem="{Binding class_choice, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                              Margin="0,6" Padding="6,4" BorderBrush="#E2E8F0" Background="White"
+                                              ToolTip="Load classification for all instances of this family"/>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
                         <DataGridTemplateColumn Header="ACTION" Width="2*" SortMemberPath="plan">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
@@ -470,7 +488,7 @@
                                    Foreground="{StaticResource Ink}" Text="No family selected"/>
                         <TextBlock x:Name="status_tb" Margin="0,3,0,0" FontSize="12"
                                    Foreground="{StaticResource InkSoft}" TextWrapping="Wrap"
-                                   Text="Green = instance (OK). Amber = type parameter. Red = fixed on connector / not linked. Tick the families and convert."/>
+                                   Text="Green = instance (OK). Amber = type parameter. Red = fixed on connector / not linked. Pick a classification per family (or tick families and use Set for ticked), then convert."/>
                     </StackPanel>
                     <Button x:Name="apply_btn" Grid.Column="1" Style="{StaticResource PrimaryButton}"
                             Content="Convert to instance &amp; link" Click="apply_click" VerticalAlignment="Center"/>
