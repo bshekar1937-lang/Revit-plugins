@@ -20,6 +20,16 @@ __doc__ = (
 #      (type / instance parameter, its formula, or fixed on the connector).
 #      Instance-driven loads and power factors are read from the placed
 #      instances.
+#      LOAD LINK CHECK: finds load-like parameters (Load, VA, kVA, W, kW,
+#      Power, Wattage ... or any Power / Apparent Power parameter) that do
+#      NOT drive the connector's Apparent Load, directly or through a
+#      formula. Revit ignores those for circuits and panels, so their values
+#      are compared with the connector load:
+#        Linked                - connector Apparent Load is a parameter
+#        NOT linked - differs  - a load parameter holds another value
+#                                (type, or any placed instance)
+#        Not linked: <name>    - not linked, but the values agree today
+#        Fixed on connector    - typed on the connector, no load parameter
 #   3. Shows everything in a WPF window (ui.xaml, next to this script):
 #      summary tiles, search, "only off-target" filter, colour-coded power
 #      factor badges (red = below target, amber = above, green = on target),
@@ -43,11 +53,12 @@ __doc__ = (
 from Autodesk.Revit.DB import (
     BuiltInParameter, ConnectorElement, Domain, ElementId, FamilyInstance,
     FamilySource, FilteredElementCollector, IFamilyLoadOptions,
-    MEPSystemClassification, StorageType, Transaction, UnitTypeId,
-    UnitUtils,
+    MEPSystemClassification, SpecTypeId, StorageType, Transaction,
+    UnitTypeId, UnitUtils,
 )
 import codecs
 import os
+import re
 
 import clr
 clr.AddReference("System")
@@ -93,6 +104,88 @@ def has_power_connector(inst):
                 return True
         except Exception:
             pass
+    return False
+
+
+LOAD_NAME_RE = re.compile(
+    r"load|watt|power|(^|[^a-z])(va|kva|w|kw)([^a-z]|$)", re.IGNORECASE)
+NOT_LOAD_RE = re.compile(r"factor|pf|current|amp|voltage|volt|pole|"
+                         r"classification|phase|frequency", re.IGNORECASE)
+
+
+def param_spec(fp):
+    try:
+        return fp.Definition.GetDataType()
+    except Exception:
+        return None
+
+
+def is_power_spec(spec):
+    if spec is None:
+        return False
+    for name in ("ApparentPower", "ElectricalPower", "Wattage", "HvacPower",
+                 "CoolingLoad", "HeatingLoad"):
+        sid = getattr(SpecTypeId, name, None)
+        if sid is not None and spec == sid:
+            return True
+    return False
+
+
+def load_value(fp, raw):
+    """(value, unit label) of a load-like family parameter value."""
+    spec = param_spec(fp)
+    apparent = getattr(SpecTypeId, "ApparentPower", None)
+    if spec is not None and apparent is not None and spec == apparent:
+        return UnitUtils.ConvertFromInternalUnits(
+            raw, UnitTypeId.VoltAmperes), "VA"
+    if is_power_spec(spec):
+        return UnitUtils.ConvertFromInternalUnits(raw, UnitTypeId.Watts), "W"
+    return raw, ""
+
+
+def formula_params(fm, start):
+    """Names of the family parameters a parameter's formula depends on."""
+    names = dict((fp.Definition.Name, fp) for fp in fm.Parameters)
+    found, todo = set(), [start] if start is not None else []
+    while todo:
+        fp = todo.pop()
+        if fp.Definition.Name in found:
+            continue
+        found.add(fp.Definition.Name)
+        formula = fp.Formula or ""
+        for name, other in names.items():
+            if name and name in formula and name not in found:
+                todo.append(other)
+    return found
+
+
+def unlinked_load_params(fm, va_assoc, pf_assoc):
+    """Load-like parameters that do NOT drive the connector apparent load."""
+    linked = formula_params(fm, va_assoc) | formula_params(fm, pf_assoc)
+    result = []
+    for fp in fm.Parameters:
+        name = fp.Definition.Name
+        if name in linked or fp.StorageType != StorageType.Double:
+            continue
+        if NOT_LOAD_RE.search(name):
+            continue
+        if not (is_power_spec(param_spec(fp)) or LOAD_NAME_RE.search(name)):
+            continue
+        # skip parameters that only feed something else by formula
+        result.append(fp)
+    return result
+
+
+def values_agree(value, unit, va, pf):
+    """True if a load-like value is consistent with the connector load."""
+    if value is None:
+        return True
+    candidates = [va, va * (pf or 1.0)]
+    if unit == "":
+        candidates += [c / 1000.0 for c in candidates]
+    for c in candidates:
+        if abs(value - c) <= max(0.5, abs(c) * 0.01):
+            return True
     return False
 
 
@@ -174,7 +267,10 @@ def read_family(fam):
             poles_p = bip(ce, "RBS_ELEC_NUMBER_OF_POLES")
             volt_p = bip(ce, "RBS_ELEC_VOLTAGE")
 
+            loose = unlinked_load_params(fm, va_assoc, assoc)
+
             per_type = {}
+            loose_type_values = {}
             for ftype in fm.Types:
                 pf = (ftype.AsDouble(assoc) if assoc is not None
                       else pf_p.AsDouble())
@@ -184,6 +280,24 @@ def read_family(fam):
                     pf,
                     UnitUtils.ConvertFromInternalUnits(
                         va or 0.0, UnitTypeId.VoltAmperes))
+                vals = {}
+                for fp in loose:
+                    if fp.IsInstance:
+                        continue
+                    raw = ftype.AsDouble(fp)
+                    if raw is not None:
+                        vals[fp.Definition.Name] = load_value(fp, raw)
+                loose_type_values[ftype.Name] = vals
+
+            loose_info = []
+            for fp in loose:
+                spec_unit = load_value(fp, 0.0)[1]
+                loose_info.append({
+                    "name": fp.Definition.Name,
+                    "instance": fp.IsInstance,
+                    "unit": spec_unit,
+                    "formula": fp.Formula or "",
+                })
 
             driver = describe_link(assoc)
             load_driver = describe_link(va_assoc)
@@ -215,6 +329,9 @@ def read_family(fam):
                 "load_assoc_name": va_assoc.Definition.Name if va_assoc else None,
                 "load_assoc_instance": bool(va_assoc and va_assoc.IsInstance),
                 "links": "\n".join(links),
+                "load_linked": va_assoc is not None,
+                "loose": loose_info,
+                "loose_type_values": loose_type_values,
                 "load_class": lc_name,
                 "poles": poles_p.AsInteger() if poles_p else 0,
                 "voltage": UnitUtils.ConvertFromInternalUnits(
@@ -238,6 +355,33 @@ def instance_va_values(fam, param_name):
             vals.add(round(UnitUtils.ConvertFromInternalUnits(
                 p.AsDouble(), UnitTypeId.VoltAmperes), 1))
     return vals
+
+
+def instance_loose_values(fam, info):
+    """{param name: [(value, unit), ...]} read from the placed instances."""
+    result = {}
+    inst_params = [l for l in info["loose"] if l["instance"]]
+    if not inst_params:
+        return result
+    for inst in FilteredElementCollector(doc).OfClass(FamilyInstance) \
+            .WhereElementIsNotElementType():
+        if inst.Symbol is None or inst.Symbol.Family.Id != fam.Id:
+            continue
+        for l in inst_params:
+            p = inst.LookupParameter(l["name"])
+            if p is None or not p.HasValue or \
+                    p.StorageType != StorageType.Double:
+                continue
+            raw = p.AsDouble()
+            if l["unit"] == "VA":
+                v = UnitUtils.ConvertFromInternalUnits(
+                    raw, UnitTypeId.VoltAmperes)
+            elif l["unit"] == "W":
+                v = UnitUtils.ConvertFromInternalUnits(raw, UnitTypeId.Watts)
+            else:
+                v = raw
+            result.setdefault(l["name"], []).append(round(v, 3))
+    return result
 
 
 def instance_pf_values(fam, param_name):
@@ -335,6 +479,9 @@ class PFRow(Reactive):
         self._va_values = sorted(va_values)
         self._load_source = info["load_driver"]
         self._links = info["links"]
+        self._link_status = "fixed"
+        self._link_text = ""
+        self._link_detail = ""
         self._load_class = info["load_class"] or "-"
         self._poles_text = "%dP / %.0f V" % (info["poles"], info["voltage"])
         self._source = info["driver"]
@@ -411,6 +558,21 @@ class PFRow(Reactive):
     def load_source(self):
         return self._load_source
 
+    def set_link(self, result):
+        self._link_status, self._link_text, self._link_detail = result
+
+    @reactive
+    def link_status(self):
+        return self._link_status
+
+    @reactive
+    def link_text(self):
+        return self._link_text
+
+    @reactive
+    def link_detail(self):
+        return self._link_detail
+
     @reactive
     def links(self):
         return self._links
@@ -461,6 +623,7 @@ class PFRow(Reactive):
                 or text in self._type_name.lower()
                 or text in self._load_class.lower()
                 or text in self._load_source.lower()
+                or text in self._link_text.lower()
                 or text in self._source.lower())
 
 
@@ -497,8 +660,67 @@ def collect_rows():
                         vas = list(va_cache[name]) or [va]
                     else:
                         vas = [va]
-                    rows.append(PFRow(fam, info, tname, count, values, vas))
+                    row = PFRow(fam, info, tname, count, values, vas)
+                    key = info["connector_id"]
+                    if key not in va_cache:
+                        va_cache[key] = instance_loose_values(fam, info)
+                    row.set_link(link_check(info, tname, va,
+                                            values[0] if values else 1.0,
+                                            va_cache[key]))
+                    rows.append(row)
     return rows
+
+
+def link_check(info, tname, va, pf, inst_values):
+    """Return (status, short text, detail) for the connector load link.
+
+    status: linked | notlinked | same | fixed
+    """
+    if info["load_linked"]:
+        return ("linked", "Linked", "Connector Apparent Load is driven by "
+                "%s." % info["load_driver"])
+    if not info["loose"]:
+        return ("fixed", "Fixed on connector",
+                "Apparent Load is typed on the connector (%.0f VA). No other "
+                "load parameter in the family." % va)
+
+    lines = ["Connector Apparent Load (used by Revit): %.0f VA  @ PF %.2f"
+             % (va, pf or 0.0), ""]
+    differs = 0
+    type_vals = info["loose_type_values"].get(tname, {})
+    for l in info["loose"]:
+        unit = l["unit"] or "number"
+        kind = "Instance" if l["instance"] else "Type"
+        if l["instance"]:
+            vals = inst_values.get(l["name"], [])
+            bad = [v for v in vals if not values_agree(v, l["unit"], va, pf)]
+            differs += 1 if bad else 0
+            if vals:
+                shown = sorted(set(vals))
+                txt = ", ".join("%g" % v for v in shown[:6])
+                if len(shown) > 6:
+                    txt += " ..."
+            else:
+                txt = "no value"
+            lines.append("%s  %s (%s): %s   %s" % (
+                kind, l["name"], unit, txt,
+                "<-- %d of %d instances differ" % (len(bad), len(vals))
+                if bad else "OK"))
+        else:
+            v = type_vals.get(l["name"])
+            value = v[0] if v else None
+            ok = values_agree(value, l["unit"], va, pf)
+            differs += 0 if ok else 1
+            lines.append("%s  %s (%s): %s   %s" % (
+                kind, l["name"], unit,
+                "%g" % value if value is not None else "no value",
+                "OK" if ok else "<-- differs from connector"))
+    lines += ["", "These parameters are NOT linked to the connector: Revit "
+              "ignores them for circuit and panel loads."]
+    names = ", ".join(l["name"] for l in info["loose"])
+    if differs:
+        return ("notlinked", "NOT linked - differs", "\n".join(lines))
+    return ("same", "Not linked: " + names, "\n".join(lines))
 
 
 # ----------------------------------------------------------------------------
@@ -534,6 +756,8 @@ class AuditWindow(forms.WPFWindow):
                 off += 1
                 off_fams.add(r.fam_key)
         self.offtarget_tb.Text = str(len(off_fams))
+        self.notlinked_tb.Text = str(len(set(
+            r.fam_key for r in self.rows if r.link_status == "notlinked")))
         self.target_badge_tb.Text = "target %.2f" % self.target
         self.apply_filter()
         self.update_selection()
@@ -543,11 +767,14 @@ class AuditWindow(forms.WPFWindow):
         self.search_hint.Visibility = (Visibility.Collapsed if text
                                        else Visibility.Visible)
         only_off = bool(self.only_off_cb.IsChecked)
+        only_unlinked = bool(self.only_unlinked_cb.IsChecked)
         shown = ObservableCollection[object]()
         for r in self.rows:
             if not r.matches(text):
                 continue
             if only_off and r.status not in ("low", "high"):
+                continue
+            if only_unlinked and r.link_status not in ("notlinked", "same"):
                 continue
             shown.Add(r)
         self.rows_dg.ItemsSource = shown
@@ -635,12 +862,14 @@ class AuditWindow(forms.WPFWindow):
         with codecs.open(path, "w", "utf-8-sig") as f:
             f.write("Family,Type,Instances,Power Factor,Apparent Load (VA),"
                     "True Load (W),Load Classification,Poles / Voltage,"
-                    "Load set by,PF set by,All connector links,Status\n")
+                    "Load set by,Load link,Load link detail,PF set by,"
+                    "All connector links,Status\n")
             for r in self.rows:
                 cells = [r.family, r.type_name, str(r.instances), r.pf_text,
                          r.va_text.replace(",", ""),
                          r.w_text.replace(",", ""), r.load_class,
-                         r.poles_text, r.load_source, r.source,
+                         r.poles_text, r.load_source, r.link_text,
+                         r.link_detail.replace("\n", " | "), r.source,
                          r.links.replace("\n", " | "), r.status]
                 f.write(",".join('"%s"' % c.replace('"', "'")
                                  for c in cells) + "\n")
