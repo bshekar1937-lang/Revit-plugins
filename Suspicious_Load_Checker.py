@@ -27,11 +27,14 @@ __doc__ = (
 #   project units are, so a unit mix-up cannot happen here. "0.5k", "0.5 kW"
 #   and "0.5 kVA" are also accepted.
 #
-#   "Where is SPARE from?" opens a second, READ-ONLY window that lists every
+#   "Where is SPARE from?" opens a second window that lists every
 #   place a spare value can come from: panel schedule header / summary / footer
 #   cells, spare circuits with load, panel, type and project parameters, load
 #   classifications and their demand factors. "Fed through" shows the main
-#   panels in which each one adds up.
+#   panels in which each one adds up. With a panel name typed in, that panel is
+#   also searched by VALUE, so a source without the word "spare" is found. Loads on spare circuits and editable
+#   parameters can be corrected there with its own Fix button; formulas, fixed
+#   template text and demand factors are shown but never changed.
 #
 # MODIFIES THE MODEL only after you press Fix and confirm, in one transaction:
 # a single Undo restores everything. A TYPE parameter changes every instance of
@@ -407,13 +410,13 @@ def project_unit_note():
 
 
 # =============================================================================
-# WHERE DOES THE "SPARE" VALUE COME FROM?  (read only, changes nothing)
+# WHERE DOES THE "SPARE" VALUE COME FROM?
 # =============================================================================
 class Finding(object):
     """One place where a spare value is stored or calculated."""
 
     def __init__(self, source, name, value, advice, panel_text="(project)",
-                 path="(project)", element_id=None):
+                 path="(project)", element_id=None, fix=None):
         self.source = source
         self.name = name
         self.value = value or ""
@@ -421,6 +424,129 @@ class Finding(object):
         self.panel_text = panel_text
         self.path = path
         self.element_id = element_id
+        self.fix = fix              # SpareLoadFix / ParameterFix, or None
+
+
+class ParameterFix(object):
+    """Writes a typed value into one parameter of a DB, type or project."""
+
+    default = ""
+
+    def __init__(self, holder, parameter):
+        self.holder_id = holder.Id
+        self.parameter_id = parameter.Id
+        self.key = ("parameter", id_value(holder.Id), id_value(parameter.Id))
+        self.power = (parameter.StorageType == DB.StorageType.Double
+                      and is_power(parameter))
+        self.is_text = parameter.StorageType == DB.StorageType.String
+
+    def describe(self, text):
+        """The new value as it will be set; None when it is not valid."""
+        text = (text or "").strip()
+        if self.power:
+            va = parse_va(text)
+            return None if va is None else va_text(va)
+        if not self.is_text and first_number(text) is None:
+            return None
+        return text or None
+
+    def apply(self, text):
+        holder = doc.GetElement(self.holder_id)
+        parameter = next(p for p in holder.Parameters
+                         if p.Id == self.parameter_id)
+        text = text.strip()
+        if self.power:
+            target = parse_va(text)
+            accepted = parameter.Set(from_va(target))
+            if accepted and abs(to_va(parameter.AsDouble()) - target) > 0.01:
+                raise ValueError("the value did not stay as set")
+        elif self.is_text:
+            accepted = parameter.Set(text)
+        else:
+            accepted = parameter.SetValueString(text)
+        if not accepted:
+            raise ValueError("Revit refused the value")
+
+
+class SpareLoadFix(object):
+    """Sets the load typed on a spare in the panel schedule."""
+
+    default = "0"
+
+    def __init__(self, circuit, panel):
+        self.circuit_id = circuit.Id
+        self.panel_id = panel.Id
+        self.key = ("spare", id_value(circuit.Id))
+
+    def describe(self, text):
+        va = parse_va(text)
+        return None if va is None else va_text(va)
+
+    def cell(self):
+        """(schedule view, row, column) where this spare is shown."""
+        for view in DB.FilteredElementCollector(doc).OfClass(
+                PanelScheduleView):
+            if (view.IsPanelScheduleTemplate()
+                    or view.GetPanel() != self.panel_id):
+                continue
+            section = view.GetSectionData(DB.SectionType.Body)
+            for row in range(section.FirstRowNumber,
+                             section.LastRowNumber + 1):
+                for column in range(section.FirstColumnNumber,
+                                    section.LastColumnNumber + 1):
+                    try:
+                        if (view.GetCircuitIdByCell(row, column)
+                                == self.circuit_id
+                                and view.IsSpare(row, column)):
+                            return view, row, column
+                    except Exception:
+                        continue    # header row or empty slot
+        raise ValueError("this DB has no panel schedule - create one first")
+
+    def apply(self, text):
+        target = parse_va(text)
+        circuit = doc.GetElement(self.circuit_id)
+        view, row, column = self.cell()
+        names = DB.BuiltInParameter
+        phases = []
+        for built_in in (names.RBS_ELEC_APPARENT_LOAD_PHASEA,
+                         names.RBS_ELEC_APPARENT_LOAD_PHASEB,
+                         names.RBS_ELEC_APPARENT_LOAD_PHASEC):
+            parameter_id = DB.ElementId(built_in)
+            try:
+                value = view.GetSpareLoadValue(row, column, parameter_id)
+            except Exception:
+                continue            # phase not used by this spare
+            if value > 0:
+                phases.append((parameter_id, value))
+        if phases:
+            # Keep the present split between the phases.
+            total = sum(value for _, value in phases)
+            for parameter_id, value in phases:
+                view.SetSpareLoadValue(row, column, parameter_id,
+                                       from_va(target) * value / total)
+        else:
+            view.SetSpareLoadValue(
+                row, column, DB.ElementId(names.RBS_ELEC_APPARENT_LOAD),
+                from_va(target))
+        doc.Regenerate()
+        if abs(circuit_loads_va(circuit) - target) > 0.5:
+            raise ValueError("the spare still shows {}".format(
+                va_text(circuit_loads_va(circuit))))
+
+
+def parameter_fix(parameter, holder):
+    """ParameterFix, or None when the value is not typed by hand."""
+    if parameter.IsReadOnly or parameter.StorageType not in (
+            DB.StorageType.String, DB.StorageType.Double,
+            DB.StorageType.Integer):
+        return None
+    try:
+        if is_valid(parameter.GetAssociatedGlobalParameter()):
+            return None
+    except Exception:
+        pass
+    return ParameterFix(holder, parameter)
 
 
 def first_number(text):
@@ -443,12 +569,12 @@ def panel_name(panel):
     return name or DB.Element.Name.GetValue(panel) or "?"
 
 
-def supply_path(panel):
-    """'MDB > SMDB-1 > DB-5': every panel a load on this one adds up in."""
-    names, seen = [], set()
+def supply_chain(panel):
+    """[MDB, SMDB-1, DB-5]: every panel a load on this one adds up in."""
+    chain, seen = [], set()
     while panel is not None and id_value(panel.Id) not in seen:
         seen.add(id_value(panel.Id))
-        names.insert(0, panel_name(panel))
+        chain.insert(0, panel)
         model = getattr(panel, "MEPModel", None)
         supply = None
         if model is not None:
@@ -458,7 +584,11 @@ def supply_path(panel):
                     supply = source
                     break
         panel = supply
-    return " > ".join(names)
+    return chain
+
+
+def supply_path(panel):
+    return " > ".join(panel_name(p) for p in supply_chain(panel))
 
 
 def parameter_text(parameter):
@@ -510,56 +640,72 @@ def circuit_loads_va(circuit):
     return max(figures)
 
 
-def trace_circuits(keyword, paths):
+def same(number, target):
+    return (number is not None and target is not None
+            and abs(number - target) < 0.005)
+
+
+def trace_circuits(keyword, paths, wanted):
     found = []
     for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
         panel = circuit.BaseEquipment
         if panel is None:
             continue
         spare = circuit.CircuitType == CircuitType.Spare
-        if not spare and keyword not in (circuit.LoadName or "").lower():
+        name, path = paths(panel)
+        target = wanted(name)
+        named = keyword in (circuit.LoadName or "").lower()
+        if not spare and not named and target is None:
             continue
         va = circuit_loads_va(circuit)
         if spare and va <= 0:
             continue
-        name, path = paths(panel)
+        if not spare and not named and not same(first_number(va_text(va)),
+                                                target):
+            continue
         found.append(Finding(
-            "Spare circuit with load" if spare else "Circuit named spare",
+            "Spare circuit with load" if spare
+            else "Circuit named spare" if named else "Same value: circuit",
             "Circuit {} - {}".format(circuit.CircuitNumber,
                                      circuit.LoadName or "Spare"),
             va_text(va),
             "Load typed on the spare in the panel schedule: set it to 0"
             if spare else "Load of the elements connected to this circuit",
-            name, path, panel.Id))
+            name, path, panel.Id,
+            SpareLoadFix(circuit, panel) if spare else None))
     return found
 
 
-def trace_parameters(keyword, paths, panels):
+def trace_parameters(keyword, paths, panels, wanted):
     found = []
     for panel in panels:
         name, path = paths(panel)
+        target = wanted(name)
         for holder, label in panel_holders(panel)[:2]:
             for parameter in holder.Parameters:
                 title = parameter.Definition.Name
-                if keyword not in title.lower():
+                named = keyword in title.lower()
+                if not named and target is None:
                     continue
                 value = parameter_text(parameter)
-                if value:
+                if value and (named or same(first_number(value), target)):
                     found.append(Finding(
-                        "DB parameter", title, value,
+                        "DB parameter" if named
+                        else "Same value: DB parameter", title, value,
                         parameter_advice(parameter, label), name, path,
-                        panel.Id))
+                        panel.Id, parameter_fix(parameter, holder)))
     for parameter in doc.ProjectInformation.Parameters:
         title = parameter.Definition.Name
         if keyword in title.lower() and parameter_text(parameter):
             found.append(Finding(
                 "Project parameter", title, parameter_text(parameter),
-                parameter_advice(parameter, "Manage > Project Information")))
+                parameter_advice(parameter, "Manage > Project Information"),
+                fix=parameter_fix(parameter, doc.ProjectInformation)))
     return found
 
 
 def cell_source(view, template, section_type, section, row, column, panel):
-    """(name, advice) of what fills one panel schedule cell, or None."""
+    """(name, advice, fix) of what fills one schedule cell, or None."""
     cell_type = section.GetCellType(row, column)
     if cell_type == DB.CellType.CalculatedValue:
         name = ""
@@ -575,10 +721,10 @@ def cell_source(view, template, section_type, section, row, column, panel):
                 pass
         return ("Calculated value '{}'".format(name or "?"),
                 "Formula in the template - Manage > Panel Schedule Templates "
-                "> Edit a Template > click this cell > Calculated Value")
+                "> Edit a Template > click this cell > Calculated Value", None)
     if cell_type == DB.CellType.CombinedParameter:
         return ("Combined parameters",
-                "See this cell in the panel schedule template")
+                "See this cell in the panel schedule template", None)
     if cell_type in (DB.CellType.Parameter, DB.CellType.ParameterText):
         parameter_id = section.GetCellParamId(row, column)
         if is_valid(parameter_id):
@@ -587,16 +733,103 @@ def cell_source(view, template, section_type, section, row, column, panel):
                     if parameter.Id == parameter_id:
                         return ("Parameter '{}'".format(
                             parameter.Definition.Name),
-                            parameter_advice(parameter, label))
+                            parameter_advice(parameter, label),
+                            parameter_fix(parameter, holder))
             element = doc.GetElement(parameter_id)
             name = DB.Element.Name.GetValue(element) if element else "built-in"
             return ("Parameter '{}'".format(name),
-                    "Not on the DB itself - see this cell in the template")
+                    "Not on the DB itself - see this cell in the template",
+                    None)
     return None
 
 
-def trace_schedules(keyword, paths):
-    """Header, summary and footer cells in a row labelled 'spare'."""
+def section_cells(view, section_type, section, row):
+    """[(column, text)] of one row; a merged cell counts once."""
+    cells = []
+    for column in range(section.FirstColumnNumber,
+                        section.LastColumnNumber + 1):
+        try:
+            merged = section.GetMergedCell(row, column)
+            inside = (merged.Top <= row <= merged.Bottom
+                      and merged.Left <= column <= merged.Right)
+            if inside and (merged.Top, merged.Left) != (row, column):
+                continue
+        except Exception:
+            pass                    # not merged
+        if section_type == DB.SectionType.Body:
+            try:
+                if is_valid(view.GetCircuitIdByCell(row, column)):
+                    continue        # circuits are read from the model
+            except Exception:
+                pass
+        try:
+            text = view.GetCellText(section_type, row, column) or ""
+        except Exception:
+            text = ""
+        cells.append((column, text))
+    return cells
+
+
+def trace_one_schedule(view, keyword, target, name, path, panel):
+    found = []
+    template = doc.GetElement(view.GetTemplate())
+    template_name = (DB.Element.Name.GetValue(template)
+                     if template is not None else "?")
+    types = [DB.SectionType.Header, DB.SectionType.Summary,
+             DB.SectionType.Footer]
+    if target is not None:
+        types.append(DB.SectionType.Body)       # slow: asked-for panel only
+    for section_type in types:
+        section = view.GetSectionData(section_type)
+        if section is None or section.NumberOfRows < 1:
+            continue
+        rows = {}
+        for row in range(section.FirstRowNumber, section.LastRowNumber + 1):
+            rows[row] = section_cells(view, section_type, section, row)
+
+        # (row, column) -> (text, label, was the label the word looked for?)
+        chosen = {}
+        for row, cells in rows.items():
+            texts = [(c, t) for c, t in cells if t.strip()]
+            labels = [c for c, t in texts if keyword in t.lower()]
+            for label_column in labels:
+                label = dict(texts)[label_column]
+                right = [(row, c, t) for c, t in texts if c > label_column]
+                if not right:       # value under its heading
+                    right = [(row + 1, c, t)
+                             for c, t in rows.get(row + 1, [])
+                             if c == label_column and t.strip()]
+                if first_number(label) is not None:
+                    right.append((row, label_column, label))
+                for r, c, t in right:
+                    chosen[(r, c)] = (t, label, True)
+            for column, text in texts:
+                if (row, column) not in chosen and same(first_number(text),
+                                                        target):
+                    left = [t for c, t in texts if c < column]
+                    chosen[(row, column)] = (text, left[0] if left else "",
+                                             False)
+
+        for (row, column), (text, label, named) in sorted(chosen.items()):
+            source = cell_source(view, template, section_type, section, row,
+                                 column, panel)
+            if source is None:
+                if named and first_number(text) is None:
+                    continue        # another label
+                source = ("Fixed text", "Typed as plain text in the template",
+                          None)
+            found.append(Finding(
+                "{}Panel schedule {}".format(
+                    "" if named else "Same value: ",
+                    str(section_type).lower()),
+                "{}  [row '{}', template {}]".format(
+                    source[0], label.strip(), template_name),
+                text, source[1], name, path, panel.Id, source[2]))
+    return found
+
+
+def trace_schedules(keyword, paths, wanted, scanned):
+    """Panel schedule cells labelled with the word or holding the value."""
     found = []
     for view in DB.FilteredElementCollector(doc).OfClass(PanelScheduleView):
         if view.IsPanelScheduleTemplate():
@@ -604,42 +837,36 @@ def trace_schedules(keyword, paths):
         panel = doc.GetElement(view.GetPanel())
         if panel is None:
             continue
-        template = doc.GetElement(view.GetTemplate())
-        template_name = (DB.Element.Name.GetValue(template)
-                         if template is not None else "?")
         name, path = paths(panel)
-        for section_type in (DB.SectionType.Header, DB.SectionType.Summary,
-                             DB.SectionType.Footer):
-            section = view.GetSectionData(section_type)
-            if section is None or section.NumberOfRows < 1:
+        scanned["schedules"] += 1
+        try:
+            found.extend(trace_one_schedule(view, keyword, wanted(name), name,
+                                            path, panel))
+        except Exception as error:
+            scanned["errors"].append("{}: {}".format(name, error))
+    return found
+
+
+def trace_schedule_columns(keyword):
+    """Columns of ordinary schedules, e.g. an equipment schedule."""
+    found = []
+    for view in DB.FilteredElementCollector(doc).OfClass(DB.ViewSchedule):
+        if view.IsTemplate:
+            continue
+        definition = view.Definition
+        for index in range(definition.GetFieldCount()):
+            field = definition.GetField(index)
+            title = field.GetName() or ""
+            heading = field.ColumnHeading or ""
+            if keyword not in (title + " " + heading).lower():
                 continue
-            for row in range(section.FirstRowNumber,
-                             section.LastRowNumber + 1):
-                cells = []
-                for column in range(section.FirstColumnNumber,
-                                    section.LastColumnNumber + 1):
-                    merged = section.GetMergedCell(row, column)
-                    if merged.Top == row and merged.Left == column:
-                        cells.append((column, view.GetCellText(
-                            section_type, row, column) or ""))
-                labels = [c for c, text in cells if keyword in text.lower()]
-                if not labels:
-                    continue
-                for column, text in cells:
-                    if column < labels[0] or not text.strip():
-                        continue
-                    source = cell_source(view, template, section_type,
-                                         section, row, column, panel)
-                    if source is None:
-                        if column in labels and first_number(text) is None:
-                            continue    # just the label
-                        source = ("Fixed text",
-                                  "Typed as plain text in the template")
-                    found.append(Finding(
-                        "Panel schedule {}".format(section_type).lower()
-                        .capitalize(),
-                        "{}  [{}]".format(source[0], template_name), text,
-                        source[1], name, path, panel.Id))
+            formula = field.FieldType == DB.ScheduleFieldType.Formula
+            found.append(Finding(
+                "Schedule column", "'{}' in schedule '{}'".format(
+                    heading or title, DB.Element.Name.GetValue(view)), "",
+                "Formula: Schedule Properties > Fields > select '{}' > Edit"
+                .format(title) if formula
+                else "Shows the parameter '{}'".format(title)))
     return found
 
 
@@ -672,8 +899,18 @@ def trace_classifications(keyword, loads):
     return found
 
 
-def trace_spares(keyword, loads):
+def trace_spares(keyword, loads, panel_search="", target=None):
+    """(findings, scanned). Panels whose own name contains panel_search are
+    also searched for the target value, whatever it is called."""
     keyword = keyword.lower()
+    panel_search = panel_search.strip().lower()
+    scanned = {"schedules": 0, "panels": 0, "errors": []}
+
+    def wanted(name):
+        if panel_search and panel_search in name.lower():
+            return target
+        return None
+
     cache = {}
 
     def paths(panel):
@@ -688,15 +925,19 @@ def trace_spares(keyword, loads):
         ).WhereElementIsNotElementType()
         if isinstance(element, DB.FamilyInstance)
     ]
-    return (trace_schedules(keyword, paths) + trace_circuits(keyword, paths)
-            + trace_parameters(keyword, paths, panels)
-            + trace_classifications(keyword, loads))
+    scanned["panels"] = len(panels)
+    found = trace_schedules(keyword, paths, wanted, scanned)
+    found += trace_circuits(keyword, paths, wanted)
+    found += trace_parameters(keyword, paths, panels, wanted)
+    found += trace_classifications(keyword, loads)
+    found += trace_schedule_columns(keyword)
+    return found, scanned
 
 
 SPARE_XAML = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Where is SPARE coming from?" Width="1250" Height="620"
+        Title="Where is SPARE coming from?" Width="1360" Height="620"
         MinWidth="900" MinHeight="400" ResizeMode="CanResize"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
@@ -790,21 +1031,26 @@ SPARE_XAML = """
         <Button x:Name="btnTrace" Grid.Column="1" Content="Find" Margin="8,0,20,0"
                 VerticalAlignment="Bottom" Style="{StaticResource PrimaryButton}"/>
         <StackPanel Grid.Column="2">
-          <TextBlock Style="{StaticResource Label}" Text="Highlight value"/>
+          <TextBlock Style="{StaticResource Label}" Text="Value you see"/>
           <TextBox x:Name="tbValue"/>
         </StackPanel>
         <StackPanel Grid.Column="3" Margin="20,0,0,0">
           <TextBlock Style="{StaticResource Label}"
-                     Text="Panel (type the main panel to see everything that adds up in it)"/>
+                     Text="Main panel name, then press Find: also searches that panel by the VALUE"/>
           <TextBox x:Name="tbPanel"/>
         </StackPanel>
       </Grid>
       <DockPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+        <Button x:Name="btnFixSpare" DockPanel.Dock="Right" Content="Fix"
+                Style="{StaticResource DangerButton}"/>
         <Button x:Name="btnBack" DockPanel.Dock="Right" Content="Back" IsCancel="True"
-                Margin="8,0,0,0" Style="{StaticResource SecondaryButton}"/>
+                Height="36" Margin="8,0" Style="{StaticResource SecondaryButton}"/>
         <Button x:Name="btnGo" DockPanel.Dock="Right" Content="Select highlighted row in Revit"
-                Style="{StaticResource PrimaryButton}"/>
-        <TextBlock x:Name="tbFound" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                Height="36" Margin="8,0,0,0" Style="{StaticResource SecondaryButton}"/>
+        <Button x:Name="btnTickSpares" DockPanel.Dock="Right" Content="Tick all with new value"
+                Height="36" Margin="12,0,0,0" Style="{StaticResource SecondaryButton}"/>
+        <TextBlock x:Name="tbFound" VerticalAlignment="Center" FontWeight="SemiBold"
+                   TextWrapping="Wrap"/>
       </DockPanel>
       <DataGrid x:Name="dgFound" AutoGenerateColumns="False" IsReadOnly="True"
                 CanUserAddRows="False" CanUserDeleteRows="False"
@@ -828,11 +1074,28 @@ SPARE_XAML = """
           </Style>
         </DataGrid.Resources>
         <DataGrid.Columns>
+          <DataGridTemplateColumn Header="Fix" Width="40" SortMemberPath="Pick">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center"
+                          IsEnabled="{Binding CanFix}"
+                          IsChecked="{Binding Pick, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
           <DataGridTextColumn Header="Panel" Binding="{Binding Panel}" Width="110"/>
           <DataGridTextColumn Header="Fed through" Binding="{Binding Path}" Width="*" ElementStyle="{StaticResource WrapCell}"/>
           <DataGridTextColumn Header="Found in" Binding="{Binding Source}" Width="170" ElementStyle="{StaticResource WrapCell}"/>
           <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="1.3*" ElementStyle="{StaticResource WrapCell}"/>
-          <DataGridTextColumn Header="Value" Binding="{Binding Value}" Width="110"/>
+          <DataGridTextColumn Header="Value now" Binding="{Binding Value}" Width="100"/>
+          <DataGridTemplateColumn Header="NEW (loads in VA)" Width="120">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <TextBox Height="24" IsEnabled="{Binding CanFix}"
+                         Text="{Binding New, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
           <DataGridTextColumn Header="Where to change it" Binding="{Binding Advice}" Width="1.8*" ElementStyle="{StaticResource WrapCell}"/>
         </DataGrid.Columns>
       </DataGrid>
@@ -848,11 +1111,14 @@ class SpareForm(forms.WPFWindow):
         self.loads = loads
         self.findings = []
         self.to_select = None
+        self.changes = None         # [(Finding, text)] once confirmed
+        self.busy = False
         self.table = DataTable()
         for name, column_type in (
                 ("Index", Int32), ("Match", Boolean), ("Show", Boolean),
                 ("Panel", String), ("Path", String), ("Source", String),
-                ("Name", String), ("Value", String), ("Advice", String)):
+                ("Name", String), ("Value", String), ("Advice", String),
+                ("Pick", Boolean), ("CanFix", Boolean), ("New", String)):
             self.table.Columns.Add(name, clr.GetClrType(column_type))
         view = self.table.DefaultView
         view.RowFilter = "Show = true"
@@ -860,6 +1126,9 @@ class SpareForm(forms.WPFWindow):
         self.dgFound.ItemsSource = view
         self.tbKeyword.Text = "spare"
         self.tbValue.Text = "100"
+        self.table.ColumnChanged += self.on_cell_changed
+        self.btnTickSpares.Click += self.on_tick
+        self.btnFixSpare.Click += self.on_fix
         self.btnTrace.Click += self.on_trace
         self.tbValue.TextChanged += self.on_filter
         self.tbPanel.TextChanged += self.on_filter
@@ -870,7 +1139,12 @@ class SpareForm(forms.WPFWindow):
     def trace(self):
         keyword = (self.tbKeyword.Text or "").strip()
         self.table.Rows.Clear()
-        self.findings = trace_spares(keyword, self.loads) if keyword else []
+        self.findings = []
+        self.scanned = {"schedules": 0, "panels": 0, "errors": []}
+        if keyword:
+            self.findings, self.scanned = trace_spares(
+                keyword, self.loads, self.tbPanel.Text or "",
+                first_number(self.tbValue.Text))
         for index, item in enumerate(self.findings):
             row = self.table.NewRow()
             row["Index"] = index
@@ -882,13 +1156,16 @@ class SpareForm(forms.WPFWindow):
             row["Name"] = item.name
             row["Value"] = item.value
             row["Advice"] = item.advice
+            row["Pick"] = False
+            row["CanFix"] = item.fix is not None
+            row["New"] = item.fix.default if item.fix else ""
             self.table.Rows.Add(row)
         self.refresh()
 
     def refresh(self):
         target = first_number(self.tbValue.Text)
         search = (self.tbPanel.Text or "").strip().lower()
-        shown = matched = 0
+        self.busy = True
         for row in list(self.table.Rows):
             item = self.findings[row["Index"]]
             number = first_number(item.value)
@@ -899,10 +1176,77 @@ class SpareForm(forms.WPFWindow):
             row["Match"] = match
             row["Show"] = show
             row.EndEdit()
-            shown += show
-            matched += match and show
-        self.tbFound.Text = "{} source(s) found, {} with this value".format(
-            shown, matched)
+        self.busy = False
+        self.update_summary()
+
+    def update_summary(self):
+        rows = list(self.table.Rows)
+        shown = [r for r in rows if r["Show"]]
+        picked = [r for r in rows if r["Pick"]]
+        hidden = len([r for r in picked if not r["Show"]])
+        text = "{} source(s), {} with this value, {} ticked".format(
+            len(shown), len([r for r in shown if r["Match"]]), len(picked))
+        if hidden:
+            text += " ({} HIDDEN by the filter)".format(hidden)
+        text += ".  Scanned {} panel schedules, {} panels".format(
+            self.scanned["schedules"], self.scanned["panels"])
+        if self.scanned["errors"]:
+            text += ".  NOT READ: " + "; ".join(self.scanned["errors"][:3])
+        if not any(r["Match"] for r in shown):
+            text += (".  Value not found: type the main panel name and the "
+                     "exact value from the schedule, then press Find")
+        self.tbFound.Text = text
+        self.btnFixSpare.Content = "Fix {} value(s)".format(len(picked))
+        self.btnFixSpare.IsEnabled = bool(picked)
+
+    def on_cell_changed(self, sender, args):
+        if not self.busy and args.Column.ColumnName == "Pick":
+            self.update_summary()
+
+    def on_tick(self, sender, args):
+        self.busy = True
+        for row in list(self.table.Rows):
+            fix = self.findings[row["Index"]].fix
+            if row["Show"] and fix and fix.describe(row["New"]) is not None:
+                row["Pick"] = True
+                row.EndEdit()
+        self.busy = False
+        self.update_summary()
+
+    def on_fix(self, sender, args):
+        changes, lines, wrong, values = [], [], [], {}
+        for row in list(self.table.Rows):
+            item = self.findings[row["Index"]]
+            if not row["Pick"] or item.fix is None:
+                continue
+            title = "{} - {}".format(item.panel_text, item.name)
+            new = item.fix.describe(row["New"])
+            if new is None:
+                wrong.append(title)
+                continue
+            if item.fix.key in values:
+                # The schedule cell and the parameter it reads are two rows.
+                if values[item.fix.key] != new:
+                    wrong.append(title + " (two different new values)")
+                continue
+            values[item.fix.key] = new
+            changes.append((item, row["New"]))
+            lines.append("{}: {} -> {}\n     {}".format(
+                title, item.value, new, item.advice))
+        if wrong:
+            forms.alert("Type a valid new value (loads in VA: 500 or 0.5k) "
+                        "for:\n\n" + "\n".join(wrong[:15]), title=TITLE)
+            return
+        if not changes:
+            return
+        if len(lines) > 12:
+            lines = lines[:12] + ["... and {} more".format(len(changes) - 12)]
+        if forms.alert(
+                "Change {} value(s)?\n\n{}\n\nOne Undo restores all.".format(
+                    len(changes), "\n".join(lines)),
+                title=TITLE, yes=True, no=True):
+            self.changes = changes
+            self.Close()
 
     def on_trace(self, sender, args):
         self.trace()
@@ -1183,6 +1527,7 @@ class LoadCheckForm(forms.WPFWindow):
             pass
         self.loads = loads
         self.changes = None         # [(LoadRow, new VA)] once confirmed
+        self.spare_changes = None   # [(Finding, text)] from the spare window
         self.to_select = None
         self.busy = True
         self.tbUnits.Text = project_unit_note()
@@ -1399,6 +1744,9 @@ class LoadCheckForm(forms.WPFWindow):
         if spare_form.to_select:
             self.to_select = spare_form.to_select
             self.Close()
+        elif spare_form.changes:
+            self.spare_changes = spare_form.changes
+            self.Close()
 
     def on_fix(self, sender, args):
         changes, wrong = [], []
@@ -1526,6 +1874,61 @@ def fix_loads(changes):
         "output window.".format(len(done), len(failures)), title=TITLE)
 
 
+def fix_spares(changes):
+    panels = {}
+    for item, _ in changes:
+        if item.element_id is None:
+            continue
+        for panel in supply_chain(doc.GetElement(item.element_id)):
+            if id_value(panel.Id) not in panels:
+                panels[id_value(panel.Id)] = (
+                    panel.Id, supply_path(panel), panel_total_va(panel.Id))
+
+    done, failures = [], []
+    transaction = DB.Transaction(doc, "Correct spare loads")
+    transaction.Start()
+    try:
+        for item, text in changes:
+            step = DB.SubTransaction(doc)
+            step.Start()
+            try:
+                item.fix.apply(text)
+                step.Commit()
+                done.append((item, text))
+            except Exception as error:
+                step.RollBack()
+                failures.append("{} - {}: {}".format(
+                    item.panel_text, item.name, error))
+        status = transaction.Commit()
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+    if status != DB.TransactionStatus.Committed:
+        forms.alert("Revit cancelled the change. Nothing was changed.",
+                    title=TITLE, exitscript=True)
+
+    if done:
+        output.print_table(
+            [[item.path, item.source, item.name, item.value,
+              item.fix.describe(text)] for item, text in done],
+            title="Spare values corrected",
+            columns=["Panel", "Found in", "Name", "Before", "After"])
+    if done and panels:
+        output.print_table(
+            [[path, va_text(before), va_text(panel_total_va(panel_id)),
+              output.linkify(panel_id)]
+             for panel_id, path, before in sorted(
+                 panels.values(), key=lambda p: p[1])],
+            title="Total connected load of the DBs and the panels above them",
+            columns=["Panel", "Before", "After", "Select"])
+    for failure in failures:
+        print("FAILED, left unchanged - " + failure)
+    forms.alert(
+        "{} spare value(s) corrected, {} failed.\n\nCheck the totals in the "
+        "output window.".format(len(done), len(failures)), title=TITLE)
+
+
 def main():
     loads = read_loads()
     if not loads:
@@ -1545,6 +1948,8 @@ def main():
         uidoc.Selection.SetElementIds(List[DB.ElementId](form.to_select))
     elif form.changes:
         fix_loads(form.changes)
+    elif form.spare_changes:
+        fix_spares(form.spare_changes)
 
 
 main()
