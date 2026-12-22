@@ -2,8 +2,8 @@
 __title__ = "Kitchen Loads\nRemove Isolator"
 __doc__ = (
     "Remove the leading 'ISOLATOR - ' from the Load Name of kitchen circuits. "
-    "Pick the panels, review old and new names, and untick any circuit that "
-    "feeds a real electrical isolator. Nothing else is changed."
+    "Kitchen circuits are found by the workset of the equipment they feed. "
+    "You review old and new names before anything is changed."
 )
 
 # MODIFIES THE MODEL - writes only the Load Name of the circuits you tick, in
@@ -13,14 +13,15 @@ __doc__ = (
 import re
 
 from Autodesk.Revit import DB
-from Autodesk.Revit.DB.Electrical import ElectricalSystem, PanelScheduleView
+from Autodesk.Revit.DB.Electrical import ElectricalSystem
 from pyrevit import forms, revit, script
 
 TITLE = "Kitchen Loads - Remove Isolator"
 
-# A panel whose name contains this text is treated as a kitchen panel, so it
-# and its circuits start ticked. Other panels can still be ticked by hand.
-KITCHEN_PANEL_TEXT = "KIT"
+# Circuits count as kitchen circuits when the equipment they feed is on a
+# workset whose name contains this text. If the model does not have exactly
+# one such workset, you are asked to pick.
+KITCHEN_WORKSET_TEXT = "KITCHEN"
 
 NO_PANEL = "<no panel>"
 
@@ -39,23 +40,50 @@ def clean_name(name):
     return PREFIX.sub(r"\1\2", name).strip()
 
 
-def is_kitchen(panel_name):
-    return KITCHEN_PANEL_TEXT.upper() in panel_name.upper()
+def pick_kitchen_worksets():
+    """Integer ids of the kitchen worksets, or None if cancelled."""
+    worksets = sorted(
+        DB.FilteredWorksetCollector(doc).OfKind(DB.WorksetKind.UserWorkset),
+        key=lambda w: w.Name.upper()
+    )
+    matches = [w for w in worksets
+               if KITCHEN_WORKSET_TEXT in w.Name.upper()]
+    if len(matches) != 1:
+        matches = forms.SelectFromList.show(
+            worksets,
+            name_attr="Name",
+            title="Which workset holds the kitchen loads?",
+            button_name="Next",
+            multiselect=True
+        )
+    if not matches:
+        return None
+    return set(w.Id.IntegerValue for w in matches)
+
+
+def kitchen_share(circuit, workset_ids):
+    """(loads on a kitchen workset, all loads) for one circuit."""
+    # WorksetId.IntegerValue still exists in 2026+; only ElementId lost it.
+    on_workset = [e.WorksetId.IntegerValue in workset_ids
+                  for e in circuit.Elements]
+    return sum(on_workset), len(on_workset)
 
 
 class CircuitChange(object):
-    def __init__(self, circuit, parameter, old_name):
+    def __init__(self, circuit, parameter, old_name, all_kitchen):
         self.circuit = circuit
         self.parameter = parameter
         self.old_name = old_name
+        self.all_kitchen = all_kitchen
         self.new_name = clean_name(old_name)
         self.panel = circuit.PanelName or NO_PANEL
         self.number = circuit.CircuitNumber or "-"
 
     @property
     def label(self):
-        return u"{} | {} | {}  ->  {}".format(
-            self.panel, self.number, self.old_name, self.new_name
+        return u"{} | {} | {}  ->  {}{}".format(
+            self.panel, self.number, self.old_name, self.new_name,
+            "" if self.all_kitchen else "   (MIXED: also feeds other worksets)"
         )
 
 
@@ -64,7 +92,7 @@ def natural_key(text):
             for part in re.split(r"(\d+)", text)]
 
 
-def find_changes():
+def find_changes(workset_ids):
     changes = []
     for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
         parameter = circuit.get_Parameter(
@@ -73,30 +101,15 @@ def find_changes():
         if parameter is None:
             continue
         name = parameter.AsString() or ""
-        if clean_name(name) != name.strip():
-            changes.append(CircuitChange(circuit, parameter, name))
+        if clean_name(name) == name.strip():
+            continue
+        kitchen, total = kitchen_share(circuit, workset_ids)
+        if kitchen:
+            changes.append(
+                CircuitChange(circuit, parameter, name, kitchen == total)
+            )
     changes.sort(key=lambda c: (natural_key(c.panel), natural_key(c.number)))
     return changes
-
-
-def active_schedule_panel():
-    """Name of the panel whose schedule is open in front, if any."""
-    view = doc.ActiveView
-    if isinstance(view, PanelScheduleView):
-        panel = doc.GetElement(view.GetPanel())
-        if panel is not None:
-            parameter = panel.get_Parameter(
-                DB.BuiltInParameter.RBS_ELEC_PANEL_NAME
-            )
-            if parameter is not None:
-                return parameter.AsString()
-    return None
-
-
-class PanelItem(forms.TemplateListItem):
-    @property
-    def name(self):
-        return self.item
 
 
 class CircuitItem(forms.TemplateListItem):
@@ -109,47 +122,38 @@ def blocked_reason(change):
     """Why this circuit cannot be edited now, or None."""
     if change.parameter.IsReadOnly:
         return "Load Name is read-only"
-    if doc.IsWorkshared:
-        element_id = change.circuit.Id
-        status = DB.WorksharingUtils.GetCheckoutStatus(doc, element_id)
-        if status == DB.CheckoutStatus.OwnedByOtherUser:
-            info = DB.WorksharingUtils.GetWorksharingTooltipInfo(
-                doc, element_id
-            )
-            return u"owned by {}".format(info.Owner or "another user")
-        updates = DB.WorksharingUtils.GetModelUpdatesStatus(doc, element_id)
-        if updates in (DB.ModelUpdatesStatus.UpdatedInCentral,
-                       DB.ModelUpdatesStatus.DeletedInCentral):
-            return "changed in central - Synchronize / Reload Latest first"
+    element_id = change.circuit.Id
+    status = DB.WorksharingUtils.GetCheckoutStatus(doc, element_id)
+    if status == DB.CheckoutStatus.OwnedByOtherUser:
+        info = DB.WorksharingUtils.GetWorksharingTooltipInfo(
+            doc, element_id
+        )
+        return u"owned by {}".format(info.Owner or "another user")
+    updates = DB.WorksharingUtils.GetModelUpdatesStatus(doc, element_id)
+    if updates in (DB.ModelUpdatesStatus.UpdatedInCentral,
+                   DB.ModelUpdatesStatus.DeletedInCentral):
+        return "changed in central - Synchronize / Reload Latest first"
     return None
 
 
 def main():
-    changes = find_changes()
-    if not changes:
-        forms.alert("No circuit Load Name starts with 'ISOLATOR - '.",
-                    title=TITLE)
+    if not doc.IsWorkshared:
+        forms.alert("This model has no worksets, so kitchen loads cannot be "
+                    "identified.", title=TITLE)
+        return
+    workset_ids = pick_kitchen_worksets()
+    if not workset_ids:
         return
 
-    panels = []
-    for change in changes:
-        if change.panel not in panels:
-            panels.append(change.panel)
-    active = active_schedule_panel()
-    picked_panels = forms.SelectFromList.show(
-        [PanelItem(p, checked=(is_kitchen(p) or p == active))
-         for p in panels],
-        title="1 of 2 - Panels that feed kitchen loads",
-        button_name="Next",
-        multiselect=True
-    )
-    if not picked_panels:
+    changes = find_changes(workset_ids)
+    if not changes:
+        forms.alert("No kitchen circuit has a Load Name starting with "
+                    "'ISOLATOR - '.", title=TITLE)
         return
 
     picked = forms.SelectFromList.show(
-        [CircuitItem(c, checked=is_kitchen(c.panel))
-         for c in changes if c.panel in picked_panels],
-        title="2 of 2 - Tick kitchen loads, untick real isolators",
+        [CircuitItem(c, checked=c.all_kitchen) for c in changes],
+        title="Kitchen circuits to rename",
         button_name="Remove 'ISOLATOR - '",
         multiselect=True,
         width=1000
