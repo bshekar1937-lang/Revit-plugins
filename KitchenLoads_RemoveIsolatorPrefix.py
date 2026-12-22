@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-__title__ = "Kitchen Loads\nRemove Isolator"
+__title__ = "Kitchen Sockets\nRemove Isolator"
 __doc__ = (
-    "Remove the leading 'ISOLATOR - ' from the Load Name of kitchen circuits. "
-    "Kitchen circuits are found by the workset of the equipment they feed. "
-    "You review old and new names before anything is changed."
+    "Remove the leading 'ISOLATOR - ' from the Load Name of kitchen SOCKET "
+    "circuits. Circuits that feed isolators keep it. Kitchen loads are found "
+    "by workset, sockets by family / type name. You review old and new names "
+    "before anything is changed."
 )
 
 # MODIFIES THE MODEL - writes only the Load Name of the circuits you tick, in
@@ -16,12 +17,23 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import ElectricalSystem
 from pyrevit import forms, revit, script
 
-TITLE = "Kitchen Loads - Remove Isolator"
+TITLE = "Kitchen Sockets - Remove Isolator"
 
 # Circuits count as kitchen circuits when the equipment they feed is on a
 # workset whose name contains this text. If the model does not have exactly
 # one such workset, you are asked to pick.
 KITCHEN_WORKSET_TEXT = "KITCHEN"
+
+# Whole words looked for in the "Family: Type" name of each connected element.
+# Add the words your own families use. An element that matches neither list,
+# or both, is shown as "not recognised" and starts unticked.
+SOCKET_WORDS = ["SOCKET", "SOCKETS", "RECEPTACLE", "RECEPTACLES", "OUTLET",
+                "OUTLETS", "SSO"]
+ISOLATOR_WORDS = ["ISOLATOR", "ISOLATORS", "DISCONNECT"]
+
+SOCKET = "socket"
+ISOLATOR = "isolator"
+UNKNOWN = "not recognised"
 
 NO_PANEL = "<no panel>"
 
@@ -61,30 +73,57 @@ def pick_kitchen_worksets():
     return set(w.Id.IntegerValue for w in matches)
 
 
-def kitchen_share(circuit, workset_ids):
-    """(loads on a kitchen workset, all loads) for one circuit."""
-    # WorksetId.IntegerValue still exists in 2026+; only ElementId lost it.
-    on_workset = [e.WorksetId.IntegerValue in workset_ids
-                  for e in circuit.Elements]
-    return sum(on_workset), len(on_workset)
+def device_name(element):
+    """"Family: Type" of a connected element."""
+    parameter = element.get_Parameter(
+        DB.BuiltInParameter.ELEM_FAMILY_AND_TYPE_PARAM
+    )
+    name = parameter.AsValueString() if parameter is not None else None
+    return name or element.Name or ""
+
+
+def device_kind(name):
+    # Split on anything but letters, so "Socket_13A" and "ISOLATOR-20A" match.
+    words = set(re.split(r"[^A-Z]+", name.upper()))
+    is_socket = bool(words.intersection(SOCKET_WORDS))
+    is_isolator = bool(words.intersection(ISOLATOR_WORDS))
+    if is_socket == is_isolator:
+        return UNKNOWN
+    return SOCKET if is_socket else ISOLATOR
+
+
+def check_note(kinds, on_kitchen):
+    """Why a circuit needs a manual decision; "" for a clear socket circuit.
+    None means leave it out: not kitchen, or it feeds isolators only."""
+    if not any(on_kitchen) or all(kind == ISOLATOR for kind in kinds):
+        return None
+    if not all(on_kitchen):
+        return "CHECK: also feeds other worksets"
+    if ISOLATOR in kinds:
+        return "CHECK: also feeds an isolator"
+    if UNKNOWN in kinds:
+        return "CHECK: device not recognised"
+    return ""
 
 
 class CircuitChange(object):
-    def __init__(self, circuit, parameter, old_name, all_kitchen):
+    def __init__(self, circuit, parameter, old_name, devices, note):
         self.circuit = circuit
         self.parameter = parameter
         self.old_name = old_name
-        self.all_kitchen = all_kitchen
+        self.devices = devices
+        self.note = note
         self.new_name = clean_name(old_name)
         self.panel = circuit.PanelName or NO_PANEL
         self.number = circuit.CircuitNumber or "-"
 
     @property
     def label(self):
-        return u"{} | {} | {}  ->  {}{}".format(
+        text = u"{} | {} | {}  ->  {}   [{}]".format(
             self.panel, self.number, self.old_name, self.new_name,
-            "" if self.all_kitchen else "   (MIXED: also feeds other worksets)"
+            u", ".join(self.devices)
         )
+        return u"{}   {}".format(text, self.note) if self.note else text
 
 
 def natural_key(text):
@@ -103,11 +142,17 @@ def find_changes(workset_ids):
         name = parameter.AsString() or ""
         if clean_name(name) == name.strip():
             continue
-        kitchen, total = kitchen_share(circuit, workset_ids)
-        if kitchen:
-            changes.append(
-                CircuitChange(circuit, parameter, name, kitchen == total)
-            )
+        elements = list(circuit.Elements)
+        names = [device_name(e) for e in elements]
+        # WorksetId.IntegerValue still exists in 2026+; only ElementId lost it.
+        note = check_note(
+            [device_kind(n) for n in names],
+            [e.WorksetId.IntegerValue in workset_ids for e in elements]
+        )
+        if note is not None:
+            changes.append(CircuitChange(
+                circuit, parameter, name, sorted(set(names)), note
+            ))
     changes.sort(key=lambda c: (natural_key(c.panel), natural_key(c.number)))
     return changes
 
@@ -147,16 +192,16 @@ def main():
 
     changes = find_changes(workset_ids)
     if not changes:
-        forms.alert("No kitchen circuit has a Load Name starting with "
+        forms.alert("No kitchen socket circuit has a Load Name starting with "
                     "'ISOLATOR - '.", title=TITLE)
         return
 
     picked = forms.SelectFromList.show(
-        [CircuitItem(c, checked=c.all_kitchen) for c in changes],
-        title="Kitchen circuits to rename",
+        [CircuitItem(c, checked=not c.note) for c in changes],
+        title="Kitchen socket circuits to rename (isolators are kept)",
         button_name="Remove 'ISOLATOR - '",
         multiselect=True,
-        width=1000
+        width=1200
     )
     if not picked:
         return
@@ -171,7 +216,7 @@ def main():
 
     renamed = []
     if ready:
-        transaction = DB.Transaction(doc, "Remove ISOLATOR from kitchen loads")
+        transaction = DB.Transaction(doc, "Remove ISOLATOR from kitchen sockets")
         transaction.Start()
         try:
             for change in ready:
