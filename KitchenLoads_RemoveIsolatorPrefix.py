@@ -1,14 +1,19 @@
 # -*- coding: utf-8 -*-
-__title__ = "Kitchen Sockets\nRemove Isolator"
+__title__ = "Kitchen\nCircuits"
 __doc__ = (
-    "Remove the leading 'ISOLATOR - ' from the Load Name of kitchen SOCKET "
-    "circuits. Circuits that feed isolators keep it. Kitchen loads are found "
-    "by workset, sockets by family / type name. You review old and new names "
+    "1) Sockets: remove the leading 'ISOLATOR - ' from the Load Name of "
+    "kitchen socket circuits; isolator circuits keep it. "
+    "2) Isolators: copy each isolator's Comments to the Comments of its "
+    "circuit, for use in panel schedules. You review old and new values "
     "before anything is changed."
 )
 
-# MODIFIES THE MODEL - writes only the Load Name of the circuits you tick, in
-# one transaction (a single Ctrl+Z restores them). Families are not touched.
+# MODIFIES THE MODEL - writes only the Load Name (sockets) or the Comments
+# (isolators) of the circuits you tick, in one transaction (a single Ctrl+Z
+# restores them). Families are not touched.
+#
+# The circuit's own "Load Classification Abbreviation" is not written: Revit
+# stores it on the load classification, shared by every circuit using it.
 # pyRevit, IronPython engine.
 
 import re
@@ -17,7 +22,10 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import ElectricalSystem
 from pyrevit import forms, revit, script
 
-TITLE = "Kitchen Sockets - Remove Isolator"
+TITLE = "Kitchen Circuits"
+
+MODE_SOCKETS = "Sockets: remove 'ISOLATOR - ' from Load Name"
+MODE_ISOLATORS = "Isolators: copy Comments to circuit Comments"
 
 # Circuits count as kitchen circuits when the equipment they feed is on a
 # workset whose name contains this text. If the model does not have exactly
@@ -107,20 +115,20 @@ def check_note(kinds, on_kitchen):
 
 
 class CircuitChange(object):
-    def __init__(self, circuit, parameter, old_name, devices, note):
+    def __init__(self, circuit, parameter, old, new, devices, note):
         self.circuit = circuit
         self.parameter = parameter
-        self.old_name = old_name
+        self.old = old
+        self.new = new
         self.devices = devices
         self.note = note
-        self.new_name = clean_name(old_name)
         self.panel = circuit.PanelName or NO_PANEL
         self.number = circuit.CircuitNumber or "-"
 
     @property
     def label(self):
         text = u"{} | {} | {}  ->  {}   [{}]".format(
-            self.panel, self.number, self.old_name, self.new_name,
+            self.panel, self.number, self.old or "<empty>", self.new,
             u", ".join(self.devices)
         )
         return u"{}   {}".format(text, self.note) if self.note else text
@@ -131,7 +139,11 @@ def natural_key(text):
             for part in re.split(r"(\d+)", text)]
 
 
-def find_changes(workset_ids):
+def sort_key(change):
+    return natural_key(change.panel), natural_key(change.number)
+
+
+def find_socket_changes(workset_ids):
     changes = []
     for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
         parameter = circuit.get_Parameter(
@@ -151,10 +163,69 @@ def find_changes(workset_ids):
         )
         if note is not None:
             changes.append(CircuitChange(
-                circuit, parameter, name, sorted(set(names)), note
+                circuit, parameter, name, clean_name(name),
+                sorted(set(names)), note
             ))
-    changes.sort(key=lambda c: (natural_key(c.panel), natural_key(c.number)))
-    return changes
+    return sorted(changes, key=sort_key)
+
+
+def comments_parameter(element):
+    return element.get_Parameter(
+        DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS
+    )
+
+
+def comments_text(element):
+    parameter = comments_parameter(element)
+    text = parameter.AsString() if parameter is not None else None
+    return (text or "").strip()
+
+
+def isolator_note(kinds, on_kitchen, comments, old):
+    """Why an isolator circuit starts unticked; "" for a clear one."""
+    if not all(on_kitchen):
+        return "NOT KITCHEN workset"
+    if any(kind != ISOLATOR for kind in kinds):
+        return "CHECK: also feeds other devices"
+    if len(comments) > 1:
+        return "CHECK: isolators have different Comments"
+    if old:
+        return "CHECK: replaces existing Comments"
+    return ""
+
+
+def find_isolator_changes(workset_ids):
+    """(changes, problems) for circuits that feed at least one isolator."""
+    changes, problems = [], []
+    for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
+        elements = list(circuit.Elements)
+        names = [device_name(e) for e in elements]
+        kinds = [device_kind(n) for n in names]
+        if ISOLATOR not in kinds:
+            continue
+        comments = sorted(set(
+            comments_text(e) for e, kind in zip(elements, kinds)
+            if kind == ISOLATOR and comments_text(e)
+        ))
+        old = comments_text(circuit)
+        new = u", ".join(comments)
+        parameter = comments_parameter(circuit)
+        on_kitchen = [e.WorksetId.IntegerValue in workset_ids
+                      for e in elements]
+        change = CircuitChange(
+            circuit, parameter, old, new, sorted(set(names)),
+            isolator_note(kinds, on_kitchen, comments, old)
+        )
+        if not comments:
+            # Only kitchen gaps are reported, to keep the list useful.
+            if any(on_kitchen):
+                problems.append((change, "isolator Comments are empty"))
+        elif parameter is None:
+            problems.append((change, "circuit has no Comments parameter"))
+        elif old != new:
+            changes.append(change)
+    return (sorted(changes, key=sort_key),
+            sorted(problems, key=lambda item: sort_key(item[0])))
 
 
 class CircuitItem(forms.TemplateListItem):
@@ -166,7 +237,7 @@ class CircuitItem(forms.TemplateListItem):
 def blocked_reason(change):
     """Why this circuit cannot be edited now, or None."""
     if change.parameter.IsReadOnly:
-        return "Load Name is read-only"
+        return "the value is read-only"
     element_id = change.circuit.Id
     status = DB.WorksharingUtils.GetCheckoutStatus(doc, element_id)
     if status == DB.CheckoutStatus.OwnedByOtherUser:
@@ -181,31 +252,9 @@ def blocked_reason(change):
     return None
 
 
-def main():
-    if not doc.IsWorkshared:
-        forms.alert("This model has no worksets, so kitchen loads cannot be "
-                    "identified.", title=TITLE)
-        return
-    workset_ids = pick_kitchen_worksets()
-    if not workset_ids:
-        return
-
-    changes = find_changes(workset_ids)
-    if not changes:
-        forms.alert("No kitchen socket circuit has a Load Name starting with "
-                    "'ISOLATOR - '.", title=TITLE)
-        return
-
-    picked = forms.SelectFromList.show(
-        [CircuitItem(c, checked=not c.note) for c in changes],
-        title="Kitchen socket circuits to rename (isolators are kept)",
-        button_name="Remove 'ISOLATOR - '",
-        multiselect=True,
-        width=1200
-    )
-    if not picked:
-        return
-
+def apply_changes(picked, transaction_name):
+    """Write the ticked changes. Returns (done, skipped), or None if Revit
+    cancelled the transaction."""
     ready, skipped = [], []
     for change in picked:
         reason = blocked_reason(change)
@@ -214,35 +263,89 @@ def main():
         else:
             ready.append(change)
 
-    renamed = []
+    done = []
     if ready:
-        transaction = DB.Transaction(doc, "Remove ISOLATOR from kitchen sockets")
+        transaction = DB.Transaction(doc, transaction_name)
         transaction.Start()
         try:
             for change in ready:
-                if change.parameter.Set(change.new_name):
-                    renamed.append(change)
+                if change.parameter.Set(change.new):
+                    done.append(change)
                 else:
-                    skipped.append((change, "Revit refused the new name"))
+                    skipped.append((change, "Revit refused the new value"))
             status = transaction.Commit()
         except Exception:
             if transaction.GetStatus() == DB.TransactionStatus.Started:
                 transaction.RollBack()
             raise
         if status != DB.TransactionStatus.Committed:
-            forms.alert("Revit cancelled the change. No names were changed.",
-                        title=TITLE)
-            return
+            return None
+    return done, skipped
 
-    if skipped:
-        output = script.get_output()
-        output.print_table(
-            [[c.panel, c.number, c.old_name, reason]
-             for c, reason in skipped],
+
+def print_problems(problems):
+    if problems:
+        script.get_output().print_table(
+            [[c.panel, c.number, c.circuit.LoadName or "", reason]
+             for c, reason in problems],
             columns=["Panel", "Circuit", "Load Name", "Not changed because"]
         )
+
+
+def main():
+    if not doc.IsWorkshared:
+        forms.alert("This model has no worksets, so kitchen loads cannot be "
+                    "identified.", title=TITLE)
+        return
+    mode = forms.CommandSwitchWindow.show(
+        [MODE_SOCKETS, MODE_ISOLATORS], message="What do you want to do?"
+    )
+    if not mode:
+        return
+    workset_ids = pick_kitchen_worksets()
+    if not workset_ids:
+        return
+
+    problems = []
+    if mode == MODE_SOCKETS:
+        changes = find_socket_changes(workset_ids)
+        nothing = ("No kitchen socket circuit has a Load Name starting with "
+                   "'ISOLATOR - '.")
+        title = "Kitchen socket circuits to rename (isolators are kept)"
+        button = "Remove 'ISOLATOR - '"
+        transaction_name = "Remove ISOLATOR from kitchen sockets"
+    else:
+        changes, problems = find_isolator_changes(workset_ids)
+        nothing = "No isolator Comments need copying to a circuit."
+        title = "Isolator circuits - circuit Comments: old -> new"
+        button = "Copy Comments to circuits"
+        transaction_name = "Copy isolator Comments to circuits"
+
+    if not changes:
+        print_problems(problems)
+        forms.alert(nothing, title=TITLE)
+        return
+
+    picked = forms.SelectFromList.show(
+        [CircuitItem(c, checked=not c.note) for c in changes],
+        title=title,
+        button_name=button,
+        multiselect=True,
+        width=1200
+    )
+    if not picked:
+        return
+
+    result = apply_changes(picked, transaction_name)
+    if result is None:
+        forms.alert("Revit cancelled the change. Nothing was changed.",
+                    title=TITLE)
+        return
+    done, skipped = result
+    problems = problems + skipped
+    print_problems(problems)
     forms.alert(
-        "Renamed: {}\nNot changed: {}".format(len(renamed), len(skipped)),
+        "Changed: {}\nNot changed: {}".format(len(done), len(problems)),
         title=TITLE
     )
 
