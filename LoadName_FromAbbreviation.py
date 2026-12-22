@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 __title__ = "Update\nLoad Names"
 __doc__ = (
-    "Update circuit Load Names on one or more panels. Isolators (any "
-    "workset): Load Name = the isolator's Comments. Everything else on the "
-    "kitchen workset: Load Name = Load Classification Abbreviation. You "
-    "review current and new names before anything is changed."
+    "Update circuit Load Names on one or more panels. Isolators: Load Name = "
+    "Comments. Sockets and everything else: Load Name = Load Classification "
+    "Abbreviation. You review current and new names before anything is "
+    "changed."
 )
 
 # MODIFIES THE MODEL - writes only the Load Name of the ticked circuits.
@@ -27,25 +27,25 @@ from pyrevit import forms, revit
 
 TITLE = "Update Load Names"
 
-# Non-isolator circuits are updated only when their devices are on a workset
-# whose name contains this text. If the model does not have exactly one such
-# workset, you are asked to pick.
+# Used only when "Kitchen workset only" is ticked in the window: the kitchen
+# workset is the one whose name contains this text. If the model does not have
+# exactly one such workset, you are asked to pick.
 KITCHEN_WORKSET_TEXT = "KITCHEN"
 
 ISOLATOR_PREFIX = "ISOLATOR - "
 NO_PANEL = "<no panel>"
 
-# Whole words looked for in the "Family: Type" name of connected devices.
+# Text looked for anywhere in the "Family: Type" name of connected devices.
 # Add the words your own families use.
-SOCKET_WORDS = ["SOCKET", "SOCKETS", "RECEPTACLE", "RECEPTACLES", "OUTLET",
-                "OUTLETS", "SSO"]
-ISOLATOR_WORDS = ["ISOLATOR", "ISOLATORS", "DISCONNECT"]
+SOCKET_WORDS = ["SOCKET", "RECEPTACLE", "OUTLET", "SSO"]
+ISOLATOR_WORDS = ["ISOLATOR", "DISCONNECT"]
 
 SOCKET = "Socket"
 ISOLATOR = "Isolator"
 OTHER = "Other"
 
 FROM_COMMENTS = "Comments"
+FROM_CIRCUIT_COMMENTS = "Circuit Comments"
 FROM_ABBREVIATION = "Abbreviation"
 
 doc = revit.doc
@@ -69,11 +69,19 @@ def device_name(element):
 
 
 def device_kind(name):
-    # Split on non-letters, so "Single_Socket" and "ISOLATOR-20A" match.
-    words = set(re.split(r"[^A-Z]+", name.upper()))
-    if words.intersection(ISOLATOR_WORDS):
+    name = name.upper()
+    if any(word in name for word in ISOLATOR_WORDS):
         return ISOLATOR
-    return SOCKET if words.intersection(SOCKET_WORDS) else OTHER
+    return SOCKET if any(word in name for word in SOCKET_WORDS) else OTHER
+
+
+def abbreviation_text(circuit):
+    # Read as a parameter: circuits that are not power circuits have none.
+    parameter = circuit.get_Parameter(
+        DB.BuiltInParameter.CIRCUIT_LOAD_CLASSIFICATION_ABBREVIATION_PARAM
+    )
+    text = parameter.AsString() if parameter is not None else None
+    return (text or "").strip()
 
 
 def comments_text(element):
@@ -89,9 +97,9 @@ def named_isolator(text):
 
 
 def pick_kitchen_worksets():
-    """Integer ids of the kitchen worksets, or None if cancelled."""
+    """Integer ids of the kitchen worksets, or None if there are none."""
     if not doc.IsWorkshared:
-        return set()
+        return None
     worksets = sorted(
         DB.FilteredWorksetCollector(doc).OfKind(DB.WorksetKind.UserWorkset),
         key=lambda w: w.Name.upper()
@@ -116,32 +124,47 @@ class CircuitRow(object):
     can_change: may be ticked.  auto: clear case, ticked from the start.
     check: may be ticked, but only after a look (shown yellow)."""
 
-    def __init__(self, circuit, parameter, kitchen_ids):
+    def __init__(self, circuit, parameter):
         elements = list(circuit.Elements)
         names = [device_name(e) for e in elements]
-        kinds = [device_kind(name) for name in names]
+        current = parameter.AsString() or ""
+        # A device that is not a known socket is also an isolator when its
+        # Comments or the circuit's Load Name say so; this catches isolator
+        # families whose own name does not contain the word.
+        kinds = []
+        for element, name in zip(elements, names):
+            kind = device_kind(name)
+            if kind == OTHER and (named_isolator(comments_text(element))
+                                  or named_isolator(current)):
+                kind = ISOLATOR
+            kinds.append(kind)
         self.circuit = circuit
         self.parameter = parameter
         self.panel = circuit.PanelName or NO_PANEL
         self.number = circuit.CircuitNumber or "-"
         self.device = u", ".join(sorted(set(names)))
-        self.current = parameter.AsString() or ""
+        self.current = current
         self.is_isolator = ISOLATOR in kinds
         self.source = FROM_COMMENTS if self.is_isolator else FROM_ABBREVIATION
-        self.abbreviation = (
-            circuit.LoadClassificationAbbreviations or "").strip()
+        self.abbreviation = abbreviation_text(circuit)
         self.comments = sorted(set(
             comments_text(e) for e, kind in zip(elements, kinds)
             if kind == ISOLATOR and comments_text(e)
         ))
+        if self.is_isolator and not self.comments:
+            text = comments_text(circuit)
+            if text:
+                self.comments = [text]
+                self.source = FROM_CIRCUIT_COMMENTS
         self.only_isolators = all(kind == ISOLATOR for kind in kinds)
-        self.only_sockets = all(kind == SOCKET for kind in kinds)
         # WorksetId.IntegerValue still exists in 2026+; only ElementId lost it.
-        self.on_kitchen = [e.WorksetId.IntegerValue in kitchen_ids
-                           for e in elements]
+        self.workset_ids = [e.WorksetId.IntegerValue for e in elements]
 
-    def set_new_name(self, add_prefix):
-        """Work out the new name, and whether it may be / should be ticked."""
+    def set_new_name(self, add_prefix, kitchen_ids):
+        """Work out the new name, and whether it may be / should be ticked.
+        kitchen_ids limits non-isolators to those worksets; None = no limit."""
+        on_kitchen = [kitchen_ids is None or workset_id in kitchen_ids
+                      for workset_id in self.workset_ids]
         if self.is_isolator:
             self.new = u", ".join(
                 ISOLATOR_PREFIX + text
@@ -152,7 +175,7 @@ class CircuitRow(object):
             self.new = self.abbreviation
 
         self.can_change = self.auto = False
-        if not self.is_isolator and not any(self.on_kitchen):
+        if not self.is_isolator and not any(on_kitchen):
             self.new = ""
             self.status = "Not kitchen - skipped"
         elif not self.new:
@@ -164,25 +187,20 @@ class CircuitRow(object):
             self.status = "Read-only"
         else:
             self.can_change = True
-            self.status = self.doubt() or "Ready"
+            self.status = self.doubt(on_kitchen) or "Ready"
             self.auto = self.status == "Ready"
         self.check = self.can_change and not self.auto
         self.ticked = self.auto
 
-    def doubt(self):
+    def doubt(self, on_kitchen):
         """Why the circuit needs a look before it is ticked, or None."""
         if self.is_isolator:
             if not self.only_isolators:
                 return "Check: feeds others too"
             if len(self.comments) > 1:
                 return "Check: mixed Comments"
-        else:
-            if not all(self.on_kitchen):
-                return "Check: other worksets"
-            # Perhaps an isolator whose family name was not recognised; the
-            # abbreviation would then wipe out its equipment name.
-            if named_isolator(self.current) and not self.only_sockets:
-                return "Check: isolator?"
+        elif not all(on_kitchen):
+            return "Check: other worksets"
         return None
 
 
@@ -195,14 +213,14 @@ class PanelRow(object):
         self.label = name
 
 
-def read_rows(kitchen_ids):
+def read_rows():
     rows = []
     for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
         parameter = circuit.get_Parameter(
             DB.BuiltInParameter.RBS_ELEC_CIRCUIT_NAME
         )
         if parameter is not None:
-            rows.append(CircuitRow(circuit, parameter, kitchen_ids))
+            rows.append(CircuitRow(circuit, parameter))
     rows.sort(key=lambda row: (natural_key(row.panel),
                                natural_key(row.number)))
     return rows
@@ -382,7 +400,7 @@ FORM_XAML = """
       <TextBlock Text="Update Load Names" FontSize="20"
                  FontWeight="SemiBold" Foreground="#0F172A"/>
       <TextBlock Foreground="#64748B" Margin="0,4,0,0" TextWrapping="Wrap"
-                 Text="Isolators: Comments are copied to Load Name. Other loads on the kitchen workset: Load Classification Abbreviation is copied to Load Name. Yellow rows need a check before you tick them."/>
+                 Text="Isolators: Comments are copied to Load Name. Sockets and all other loads: Load Classification Abbreviation is copied to Load Name. Yellow rows need a check before you tick them."/>
     </StackPanel>
 
     <Border Grid.Row="1" Grid.RowSpan="2" Background="White"
@@ -430,8 +448,8 @@ FORM_XAML = """
                  VerticalAlignment="Center"/>
       <Button x:Name="btnNone" DockPanel.Dock="Right" Content="Untick all"
               Style="{StaticResource Button}"/>
-      <Button x:Name="btnKitchen" DockPanel.Dock="Right"
-              Content="Kitchen loads only" Style="{StaticResource Button}"/>
+      <Button x:Name="btnOthers" DockPanel.Dock="Right"
+              Content="Sockets / others only" Style="{StaticResource Button}"/>
       <Button x:Name="btnIsolators" DockPanel.Dock="Right"
               Content="Isolators only" Style="{StaticResource Button}"/>
       <Button x:Name="btnReady" DockPanel.Dock="Right"
@@ -475,7 +493,7 @@ FORM_XAML = """
           <DataGridTextColumn Header="New Load Name" Width="*"
                               Binding="{Binding new, Mode=OneWay}"
                               ElementStyle="{StaticResource NewText}"/>
-          <DataGridTextColumn Header="Copied from" Width="100"
+          <DataGridTextColumn Header="Copied from" Width="120"
                               Binding="{Binding source, Mode=OneWay}"
                               ElementStyle="{StaticResource CellText}"/>
           <DataGridTextColumn Header="Status" Width="165"
@@ -494,6 +512,10 @@ FORM_XAML = """
                 VerticalAlignment="Center" Margin="12,0,8,0"
                 Content="Start isolator names with 'ISOLATOR - '"
                 ToolTip="Added only when the Comments do not already start with ISOLATOR"/>
+      <CheckBox x:Name="cbKitchen" DockPanel.Dock="Right" IsChecked="False"
+                VerticalAlignment="Center" Margin="12,0,4,0"
+                Content="Kitchen workset only"
+                ToolTip="Skip sockets and other loads that are not on the kitchen workset. Isolators are always included."/>
       <TextBlock x:Name="txtSummary" VerticalAlignment="Center"
                  Foreground="#475569" TextWrapping="Wrap"/>
     </DockPanel>
@@ -508,6 +530,7 @@ class LoadNameForm(forms.WPFWindow):
         self.rows = rows
         self.shown = []
         self.message = ""
+        self.kitchen_ids = None
         self.set_new_names()
 
         self.panels = []
@@ -525,8 +548,9 @@ class LoadNameForm(forms.WPFWindow):
         self.tbSearch.TextChanged += self.on_filter
         self.btnReady.Click += self.on_tick_ready
         self.btnIsolators.Click += self.on_tick_isolators
-        self.btnKitchen.Click += self.on_tick_kitchen
-        self.cbPrefix.Click += self.on_prefix
+        self.btnOthers.Click += self.on_tick_others
+        self.cbPrefix.Click += self.on_options
+        self.cbKitchen.Click += self.on_kitchen
         self.btnNone.Click += self.on_untick_all
         self.btnApply.Click += self.on_apply
         # Clicks on the check boxes inside the table bubble up to the grid.
@@ -537,7 +561,8 @@ class LoadNameForm(forms.WPFWindow):
 
     def set_new_names(self):
         for row in self.rows:
-            row.set_new_name(bool(self.cbPrefix.IsChecked))
+            row.set_new_name(bool(self.cbPrefix.IsChecked),
+                             self.kitchen_ids)
 
     def listed_panels(self):
         words = (self.tbPanels.Text or "").upper().split()
@@ -619,7 +644,15 @@ class LoadNameForm(forms.WPFWindow):
         self.message = ""
         self.show_summary()
 
-    def on_prefix(self, sender, args):
+    def on_kitchen(self, sender, args):
+        self.kitchen_ids = None
+        if self.cbKitchen.IsChecked:
+            self.kitchen_ids = pick_kitchen_worksets()
+            if self.kitchen_ids is None:
+                self.cbKitchen.IsChecked = False
+        self.on_options(sender, args)
+
+    def on_options(self, sender, args):
         self.set_new_names()
         self.show_panels()
         self.on_filter(sender, args)
@@ -630,7 +663,7 @@ class LoadNameForm(forms.WPFWindow):
     def on_tick_isolators(self, sender, args):
         self.tick(lambda row: row.is_isolator)
 
-    def on_tick_kitchen(self, sender, args):
+    def on_tick_others(self, sender, args):
         self.tick(lambda row: not row.is_isolator)
 
     def on_untick_all(self, sender, args):
@@ -655,10 +688,7 @@ class LoadNameForm(forms.WPFWindow):
 
 
 def main():
-    kitchen_ids = pick_kitchen_worksets()
-    if kitchen_ids is None:
-        return
-    rows = read_rows(kitchen_ids)
+    rows = read_rows()
     if not rows:
         forms.alert("This model has no electrical circuits.", title=TITLE)
         return
