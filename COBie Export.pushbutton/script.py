@@ -1,0 +1,1577 @@
+# -*- coding: utf-8 -*-
+__title__ = "COBie\nExport"
+__doc__ = (
+    "Exports the model to a COBie 2.4 spreadsheet (.xlsx): Contact, "
+    "Facility, Floor, Space, Zone, Type, Component, System, Attribute and "
+    "Coordinate sheets, with the standard colour-coded headers. Checks the "
+    "data first and lists every problem, with the elements to fix."
+)
+
+# =============================================================================
+# COBIE EXPORT
+# -----------------------------------------------------------------------------
+# READ ONLY - the model is never changed. The tool reads:
+#
+#   Contact    <- the details typed in the window, plus every e-mail found
+#                 in Type.Manufacturer / warranty guarantors
+#   Facility   <- Project Information
+#   Floor      <- Levels (building storeys, and any level that has a space)
+#   Space      <- Rooms or MEP Spaces placed in the chosen phase
+#   Zone       <- rooms grouped by one room parameter (e.g. Department)
+#   Type       <- family types of the exported components
+#   Component  <- family instances of the ticked categories
+#   System     <- MEP systems (and optionally electrical circuits)
+#   Attribute  <- the parameters listed in the window
+#   Coordinate <- space and component insertion points
+#
+# Any COBie.<Sheet>.<Field> parameter (the Autodesk COBie Extension shared
+# parameters, e.g. COBie.Type.Manufacturer) overrides the default Revit
+# source of that field.  Empty required cells are written as "n/a".
+#
+# Files: script.py + ui.xaml in the same .pushbutton folder.
+# Revit versions: 2023 - 2027 (pyRevit, IronPython or CPython engine).
+# =============================================================================
+
+import clr
+clr.AddReference("System")
+clr.AddReference("System.Data")
+clr.AddReference("WindowsBase")
+clr.AddReference("PresentationCore")
+clr.AddReference("PresentationFramework")
+try:
+    clr.AddReference("System.IO.Compression")
+except Exception:
+    pass
+
+import os
+import re
+import datetime
+import traceback
+
+from System.Collections.Generic import List
+from System.Collections.ObjectModel import ObservableCollection
+from System.Data import DataTable
+from System.IO import FileStream, FileMode, StreamWriter
+from System.IO.Compression import ZipArchive, ZipArchiveMode
+from System.Text import UTF8Encoding
+from System.Windows import WindowState
+
+from Autodesk.Revit.DB import (
+    BuiltInCategory, BuiltInParameter, ElementId, ElementOnPhaseStatus,
+    FamilyInstance, FilteredElementCollector, Level, LocationCurve,
+    LocationPoint, SpecTypeId, StorageType, UnitTypeId, UnitUtils, XYZ,
+)
+from Autodesk.Revit.DB.Electrical import ElectricalSystem
+from Autodesk.Revit.DB import MEPSystem
+
+from pyrevit import forms, script
+from pyrevit.forms import Reactive, reactive
+
+uidoc = __revit__.ActiveUIDocument
+doc = uidoc.Document
+app = __revit__.Application
+
+try:
+    text_type = unicode          # IronPython 2.7
+except NameError:
+    text_type = str              # CPython 3
+
+NA = u"n/a"
+EXT_SYSTEM = u"Autodesk Revit %s" % app.VersionNumber
+
+
+# =============================================================================
+# COBie 2.4 sheet layout
+# -----------------------------------------------------------------------------
+# column:code   R = required (yellow)   F = reference / pick list (orange)
+#               X = external (purple)   S = if specified (green)
+#               O = secondary (grey)
+# =============================================================================
+SHEET_SPEC = [
+    ("Instruction", "Item:O Value:O"),
+    ("Contact", "Email:R CreatedBy:F CreatedOn:R Category:F Company:R Phone:R "
+                "ExtSystem:X ExtObject:X ExtIdentifier:X Department:S "
+                "OrganizationCode:S GivenName:S FamilyName:S Street:S "
+                "PostalBox:S Town:S StateRegion:S PostalCode:S Country:S"),
+    ("Facility", "Name:R CreatedBy:F CreatedOn:R Category:F ProjectName:F "
+                 "SiteName:F LinearUnits:F AreaUnits:F VolumeUnits:F "
+                 "CurrencyUnit:F AreaMeasurement:R ExternalSystem:X "
+                 "ExternalProjectObject:X ExternalProjectIdentifier:X "
+                 "ExternalSiteObject:X ExternalSiteIdentifier:X "
+                 "ExternalFacilityObject:X ExternalFacilityIdentifier:X "
+                 "Description:S ProjectDescription:S SiteDescription:S "
+                 "Phase:S"),
+    ("Floor", "Name:R CreatedBy:F CreatedOn:R Category:F ExtSystem:X "
+              "ExtObject:X ExtIdentifier:X Description:S Elevation:S "
+              "Height:S"),
+    ("Space", "Name:R CreatedBy:F CreatedOn:R Category:F FloorName:F "
+              "Description:R ExtSystem:X ExtObject:X ExtIdentifier:X "
+              "RoomTag:S UsableHeight:S GrossArea:S NetArea:S"),
+    ("Zone", "Name:R CreatedBy:F CreatedOn:R Category:F SpaceNames:F "
+             "ExtSystem:X ExtObject:X ExtIdentifier:X Description:S"),
+    ("Type", "Name:R CreatedBy:F CreatedOn:R Category:F Description:R "
+             "AssetType:F Manufacturer:F ModelNumber:R "
+             "WarrantyGuarantorParts:F WarrantyDurationParts:R "
+             "WarrantyGuarantorLabor:F WarrantyDurationLabor:R "
+             "WarrantyDurationUnit:F ExtSystem:X ExtObject:X "
+             "ExtIdentifier:X ReplacementCost:S ExpectedLife:R "
+             "DurationUnit:F WarrantyDescription:S NominalLength:R "
+             "NominalWidth:R NominalHeight:R ModelReference:S Shape:S "
+             "Size:S Color:S Finish:S Grade:S Material:S Constituents:S "
+             "Features:S AccessibilityPerformance:S CodePerformance:S "
+             "SustainabilityPerformance:S"),
+    ("Component", "Name:R CreatedBy:F CreatedOn:R TypeName:F Space:F "
+                  "Description:R ExtSystem:X ExtObject:X ExtIdentifier:X "
+                  "SerialNumber:S InstallationDate:S WarrantyStartDate:S "
+                  "TagNumber:S BarCode:S AssetIdentifier:S"),
+    ("System", "Name:R CreatedBy:F CreatedOn:R Category:F ComponentNames:F "
+               "ExtSystem:X ExtObject:X ExtIdentifier:X Description:S"),
+    ("Assembly", "Name:R CreatedBy:F CreatedOn:R SheetName:F ParentName:F "
+                 "ChildNames:F AssemblyType:F ExtSystem:X ExtObject:X "
+                 "ExtIdentifier:X Description:S"),
+    ("Connection", "Name:R CreatedBy:F CreatedOn:R ConnectionType:F "
+                   "SheetName:F RowName1:F RowName2:F RealizingElement:F "
+                   "PortName1:R PortName2:R ExtSystem:X ExtObject:X "
+                   "ExtIdentifier:X Description:S"),
+    ("Spare", "Name:R CreatedBy:F CreatedOn:R Category:F TypeName:F "
+              "Suppliers:F ExtSystem:X ExtObject:X ExtIdentifier:X "
+              "Description:R SetNumber:R PartNumber:R"),
+    ("Resource", "Name:R CreatedBy:F CreatedOn:R Category:F ExtSystem:X "
+                 "ExtObject:X ExtIdentifier:X Description:R"),
+    ("Job", "Name:R CreatedBy:F CreatedOn:R Category:F Status:F TypeName:F "
+            "Description:R Duration:R DurationUnit:F Start:R "
+            "TaskStartUnit:F Frequency:R FrequencyUnit:F ExtSystem:X "
+            "ExtObject:X ExtIdentifier:X TaskNumber:R Priors:F "
+            "ResourceNames:F"),
+    ("Impact", "Name:R CreatedBy:F CreatedOn:R ImpactType:F ImpactStage:F "
+               "SheetName:F RowName:F Value:R ImpactUnit:F LeadInTime:S "
+               "Duration:S LeadOutTime:S ExtSystem:X ExtObject:X "
+               "ExtIdentifier:X Description:S"),
+    ("Document", "Name:R CreatedBy:F CreatedOn:R Category:F ApprovalBy:F "
+                 "Stage:F SheetName:F RowName:F Directory:R File:R "
+                 "ExtSystem:X ExtObject:X ExtIdentifier:X Description:S "
+                 "Reference:S"),
+    ("Attribute", "Name:R CreatedBy:F CreatedOn:R Category:F SheetName:F "
+                  "RowName:F Value:R Unit:S ExtSystem:X ExtObject:X "
+                  "ExtIdentifier:X Description:S AllowedValues:S"),
+    ("Coordinate", "Name:R CreatedBy:F CreatedOn:R Category:F SheetName:F "
+                   "RowName:F CoordinateXAxis:R CoordinateYAxis:R "
+                   "CoordinateZAxis:R ExtSystem:X ExtObject:X "
+                   "ExtIdentifier:X ClockwiseRotation:S "
+                   "ElevationalRotation:S YawRotation:S"),
+    ("Issue", "Name:R CreatedBy:F CreatedOn:R Type:F Risk:F Chance:F "
+              "Impact:F SheetName1:F RowName1:F SheetName2:F RowName2:F "
+              "Description:R Owner:F Mitigation:R ExtSystem:X ExtObject:X "
+              "ExtIdentifier:X"),
+]
+SHEETS = [s for s, _ in SHEET_SPEC]
+COLUMNS = {}
+CODES = {}
+for _sheet, _spec in SHEET_SPEC:
+    COLUMNS[_sheet] = [c.split(":")[0] for c in _spec.split()]
+    CODES[_sheet] = dict(c.split(":") for c in _spec.split())
+
+# categories ticked by "Maintainable" (missing ones are skipped per version)
+DEFAULT_CATEGORIES = [
+    "OST_MechanicalEquipment", "OST_ElectricalEquipment",
+    "OST_ElectricalFixtures", "OST_LightingFixtures", "OST_LightingDevices",
+    "OST_PlumbingFixtures", "OST_PlumbingEquipment", "OST_DuctTerminal",
+    "OST_DuctAccessory", "OST_PipeAccessory", "OST_Sprinklers",
+    "OST_FireAlarmDevices", "OST_FireProtection", "OST_CommunicationDevices",
+    "OST_DataDevices", "OST_TelephoneDevices", "OST_NurseCallDevices",
+    "OST_SecurityDevices", "OST_MechanicalControlDevices",
+    "OST_SpecialityEquipment", "OST_MedicalEquipment", "OST_Doors",
+]
+
+IFC_CLASS = {
+    "OST_MechanicalEquipment": "IfcUnitaryEquipment",
+    "OST_ElectricalEquipment": "IfcElectricDistributionBoard",
+    "OST_ElectricalFixtures": "IfcOutlet",
+    "OST_LightingFixtures": "IfcLightFixture",
+    "OST_LightingDevices": "IfcSwitchingDevice",
+    "OST_PlumbingFixtures": "IfcSanitaryTerminal",
+    "OST_PlumbingEquipment": "IfcFlowTerminal",
+    "OST_DuctTerminal": "IfcAirTerminal",
+    "OST_DuctAccessory": "IfcDamper",
+    "OST_PipeAccessory": "IfcValve",
+    "OST_Sprinklers": "IfcFireSuppressionTerminal",
+    "OST_FireAlarmDevices": "IfcAlarm",
+    "OST_FireProtection": "IfcFireSuppressionTerminal",
+    "OST_CommunicationDevices": "IfcCommunicationsAppliance",
+    "OST_DataDevices": "IfcCommunicationsAppliance",
+    "OST_TelephoneDevices": "IfcCommunicationsAppliance",
+    "OST_NurseCallDevices": "IfcCommunicationsAppliance",
+    "OST_SecurityDevices": "IfcAlarm",
+    "OST_MechanicalControlDevices": "IfcUnitaryControlElement",
+    "OST_MedicalEquipment": "IfcMedicalDevice",
+    "OST_Doors": "IfcDoor",
+    "OST_Windows": "IfcWindow",
+    "OST_Furniture": "IfcFurniture",
+    "OST_FurnitureSystems": "IfcFurniture",
+    "OST_Casework": "IfcFurniture",
+}
+MOVEABLE = ("OST_Furniture", "OST_FurnitureSystems")
+
+NAMING_OPTIONS = ["Mark (else Type + number)", "Type + number",
+                  "Type + element id"]
+SPACE_OPTIONS = ["Rooms", "MEP Spaces"]
+
+
+# =============================================================================
+# helpers
+# =============================================================================
+def to_text(v):
+    if v is None:
+        return u""
+    if isinstance(v, text_type):
+        return v
+    try:
+        return text_type(v)
+    except Exception:
+        return text_type(str(v))
+
+
+def eid_int(eid):
+    try:
+        return eid.Value
+    except AttributeError:
+        return eid.IntegerValue
+
+
+def bic_id(name):
+    b = getattr(BuiltInCategory, name, None)
+    if b is None:
+        return None
+    try:
+        return eid_int(ElementId(b))
+    except Exception:
+        return None
+
+
+BIC_BY_ID = {}
+for _n in set(DEFAULT_CATEGORIES) | set(IFC_CLASS):
+    _i = bic_id(_n)
+    if _i is not None:
+        BIC_BY_ID[_i] = _n
+
+
+def param_text(p):
+    if p is None:
+        return u""
+    try:
+        if not p.HasValue:
+            return u""
+        st = p.StorageType
+        if st == StorageType.String:
+            return to_text(p.AsString()).strip()
+        if st == StorageType.ElementId:
+            vs = p.AsValueString()
+            if vs:
+                return to_text(vs).strip()
+            eid = p.AsElementId()
+            if eid is None or eid == ElementId.InvalidElementId:
+                return u""
+            el = doc.GetElement(eid)
+            return to_text(el.Name) if el is not None else u""
+        vs = p.AsValueString()
+        if vs:
+            return to_text(vs).strip()
+        if st == StorageType.Integer:
+            return to_text(p.AsInteger())
+        if st == StorageType.Double:
+            return to_text(round(p.AsDouble(), 4))
+    except Exception:
+        pass
+    return u""
+
+
+def named(elements, name):
+    """First non-empty value of a parameter called `name`."""
+    for el in elements:
+        if el is None:
+            continue
+        try:
+            t = param_text(el.LookupParameter(name))
+        except Exception:
+            t = u""
+        if t:
+            return t
+    return u""
+
+
+def builtin(el, bip_name):
+    b = getattr(BuiltInParameter, bip_name, None)
+    if el is None or b is None:
+        return u""
+    try:
+        return param_text(el.get_Parameter(b))
+    except Exception:
+        return u""
+
+
+def builtin_double(el, bip_name):
+    b = getattr(BuiltInParameter, bip_name, None)
+    if el is None or b is None:
+        return None
+    try:
+        p = el.get_Parameter(b)
+        if p is not None and p.HasValue and p.StorageType == StorageType.Double:
+            return p.AsDouble()
+    except Exception:
+        pass
+    return None
+
+
+def first(*values):
+    for v in values:
+        if v:
+            return v
+    return u""
+
+
+def ifc_guid(el, type_guid=False):
+    g = builtin(el, "IFC_TYPE_GUID" if type_guid else "IFC_GUID")
+    return g or to_text(el.UniqueId)
+
+
+def element_name(el):
+    try:
+        return to_text(el.Name)
+    except Exception:
+        return builtin(el, "SYMBOL_NAME_PARAM") or \
+            builtin(el, "ALL_MODEL_TYPE_NAME")
+
+
+def iso_date(text):
+    t = to_text(text).strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", t):
+        return t + u"T00:00:00"
+    return t
+
+
+def location_point(el):
+    loc = el.Location
+    try:
+        if isinstance(loc, LocationPoint):
+            return loc.Point
+        if isinstance(loc, LocationCurve):
+            return loc.Curve.Evaluate(0.5, True)
+    except Exception:
+        pass
+    try:
+        bb = el.get_BoundingBox(None)
+        if bb is not None:
+            return (bb.Min + bb.Max) * 0.5
+    except Exception:
+        pass
+    return None
+
+
+class Units(object):
+
+    def __init__(self):
+        try:
+            uid = doc.GetUnits().GetFormatOptions(SpecTypeId.Length) \
+                .GetUnitTypeId().TypeId.lower()
+        except Exception:
+            uid = ""
+        self.imperial = "feet" in uid or "inch" in uid
+        if self.imperial:
+            self.linear, self.area, self.volume = \
+                u"feet", u"square feet", u"cubic feet"
+        else:
+            self.linear, self.area, self.volume = \
+                u"millimeters", u"square meters", u"cubic meters"
+
+    def length(self, v):
+        if v is None:
+            return None
+        if self.imperial:
+            return round(v, 3)
+        return round(UnitUtils.ConvertFromInternalUnits(
+            v, UnitTypeId.Millimeters), 1)
+
+    def sqr(self, v):
+        if v is None:
+            return None
+        if self.imperial:
+            return round(v, 3)
+        return round(UnitUtils.ConvertFromInternalUnits(
+            v, UnitTypeId.SquareMeters), 3)
+
+
+# =============================================================================
+# settings
+# =============================================================================
+class Settings(object):
+    email = u""
+    company = u""
+    phone = u""
+    given = u""
+    family = u""
+    role = u"Contractor"
+    facility_cat = u""
+    site = u""
+    currency = u"USD"
+    phase_name = u""
+    space_src = 0
+    naming = 0
+    zone_param = u"Department"
+    zone_cat = u"Occupancy Zone"
+    attr_params = u""
+    elec_systems = False
+    coords = True
+    open_after = True
+    categories = None            # set of category id ints
+
+
+TEXT_SETTINGS = ("email", "company", "phone", "given", "family", "role",
+                 "facility_cat", "site", "currency", "zone_param",
+                 "zone_cat", "attr_params", "phase_name")
+
+
+def load_settings():
+    cfg = script.get_config()
+    s = Settings()
+    for k in TEXT_SETTINGS:
+        v = cfg.get_option(k, None)
+        if v is not None:
+            setattr(s, k, to_text(v))
+    for k in ("space_src", "naming"):
+        try:
+            setattr(s, k, int(cfg.get_option(k, getattr(s, k))))
+        except Exception:
+            pass
+    for k in ("elec_systems", "coords", "open_after"):
+        v = cfg.get_option(k, None)
+        if v is not None:
+            setattr(s, k, to_text(v).lower() in ("true", "1"))
+    names = cfg.get_option("category_names", None)
+    s.category_names = None if names is None else \
+        set(n for n in to_text(names).split("|") if n)
+    if not s.site:
+        try:
+            s.site = to_text(doc.ProjectInformation.BuildingName)
+        except Exception:
+            pass
+    return s
+
+
+def save_settings(s, category_names):
+    cfg = script.get_config()
+    for k in TEXT_SETTINGS:
+        cfg.set_option(k, getattr(s, k))
+    for k in ("space_src", "naming"):
+        cfg.set_option(k, str(getattr(s, k)))
+    for k in ("elec_systems", "coords", "open_after"):
+        cfg.set_option(k, str(bool(getattr(s, k))))
+    cfg.set_option("category_names", u"|".join(sorted(category_names)))
+    script.save_config()
+
+
+# =============================================================================
+# model -> COBie rows
+# =============================================================================
+class Issue(object):
+
+    def __init__(self, severity, sheet, field, message, ids=None, rows=0):
+        self.severity = severity
+        self.sheet = sheet
+        self.field = field
+        self.message = message
+        self.ids = list(ids or [])
+        self.rows = rows or len(self.ids)
+
+
+class CobieBuilder(object):
+
+    def __init__(self, s):
+        self.s = s
+        self.units = Units()
+        self.now = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        self.by = s.email.strip() or NA
+        self.rows = dict((sh, []) for sh in SHEETS)
+        self.issues = []
+        phases = list(doc.Phases)
+        self.phase = phases[-1] if phases else None
+        for p in phases:
+            if p.Name == s.phase_name:
+                self.phase = p
+        self.space_by_id = {}       # space element id -> space name
+        self.level_ids = set()
+        self.comp_by_id = {}        # instance id -> component name
+        self.floor_by_level = {}
+
+    # -- common columns ------------------------------------------------------
+    def base(self, name, ext_object=NA, ext_id=NA):
+        return {"Name": name, "CreatedBy": self.by, "CreatedOn": self.now,
+                "ExtSystem": EXT_SYSTEM, "ExtObject": ext_object,
+                "ExtIdentifier": ext_id}
+
+    def issue(self, *args, **kw):
+        self.issues.append(Issue(*args, **kw))
+
+    # -- run -----------------------------------------------------------------
+    def build(self):
+        self.build_spaces()
+        self.build_floors()
+        self.resolve_space_floors()
+        self.build_zones()
+        self.build_components()
+        self.build_systems()
+        self.build_facility()
+        self.build_contacts()
+        self.build_attributes()
+        self.build_coordinates()
+        self.build_instruction()
+        self.validate()
+        return self
+
+    # -- Space ---------------------------------------------------------------
+    def build_spaces(self):
+        use_mep = self.s.space_src == 1
+        bic = BuiltInCategory.OST_MEPSpaces if use_mep \
+            else BuiltInCategory.OST_Rooms
+        skipped = []
+        rows = []
+        for r in FilteredElementCollector(doc).OfCategory(bic) \
+                .WhereElementIsNotElementType():
+            try:
+                area = r.Area
+            except Exception:
+                area = 0
+            if r.Location is None or not area or area <= 0:
+                skipped.append(r.Id)
+                continue
+            if self.phase is not None:
+                ph = r.get_Parameter(BuiltInParameter.ROOM_PHASE)
+                if ph is not None and ph.AsElementId() != self.phase.Id:
+                    continue
+            number = builtin(r, "ROOM_NUMBER")
+            rname = builtin(r, "ROOM_NAME")
+            name = first(named([r], "COBie.Space.Name"), number,
+                         rname, to_text(eid_int(r.Id)))
+            row = self.base(name, "IfcSpace", ifc_guid(r))
+            row.update({
+                "Category": first(named([r], "COBie.Space.Category"),
+                                  builtin(r, "ROOM_OCCUPANCY"),
+                                  builtin(r, "ROOM_DEPARTMENT")),
+                "Description": first(named([r], "COBie.Space.Description"),
+                                     rname),
+                "RoomTag": first(named([r], "COBie.Space.RoomTag"), rname),
+                "UsableHeight": first(
+                    named([r], "COBie.Space.UsableHeight"),
+                    self.units.length(builtin_double(r, "ROOM_HEIGHT"))),
+                "GrossArea": first(named([r], "COBie.Space.GrossArea"),
+                                   self.units.sqr(area)),
+                "NetArea": first(named([r], "COBie.Space.NetArea"),
+                                 self.units.sqr(area)),
+                "_id": r.Id, "_el": r, "_level": r.LevelId,
+            })
+            rows.append(row)
+            self.space_by_id[eid_int(r.Id)] = name
+            self.level_ids.add(eid_int(r.LevelId))
+        rows.sort(key=lambda x: x["Name"])
+        self.rows["Space"] = rows
+        if skipped:
+            self.issue("Info", "Space", "-",
+                       "%d unplaced or not enclosed %s skipped."
+                       % (len(skipped), "spaces" if use_mep else "rooms"),
+                       skipped)
+
+    # -- Floor ---------------------------------------------------------------
+    def build_floors(self):
+        levels = sorted(FilteredElementCollector(doc).OfClass(Level),
+                        key=lambda l: l.ProjectElevation)
+        kept = []
+        for l in levels:
+            story = l.get_Parameter(BuiltInParameter.LEVEL_IS_BUILDING_STORY)
+            is_story = story is not None and story.AsInteger() == 1
+            if is_story or eid_int(l.Id) in self.level_ids:
+                kept.append(l)
+        rows = []
+        for i, l in enumerate(kept):
+            lname = to_text(l.Name)
+            low = lname.lower()
+            cat = u"Roof" if "roof" in low else \
+                (u"Site" if "site" in low else u"Floor")
+            height = None
+            if i + 1 < len(kept):
+                height = self.units.length(
+                    kept[i + 1].ProjectElevation - l.ProjectElevation)
+            name = first(named([l], "COBie.Floor.Name"), lname)
+            row = self.base(name, "IfcBuildingStorey", ifc_guid(l))
+            row.update({
+                "Category": first(named([l], "COBie.Floor.Category"), cat),
+                "Description": first(named([l], "COBie.Floor.Description"),
+                                     lname),
+                "Elevation": self.units.length(l.ProjectElevation),
+                "Height": first(named([l], "COBie.Floor.Height"), height),
+                "_id": l.Id,
+            })
+            rows.append(row)
+            self.floor_by_level[eid_int(l.Id)] = name
+        self.rows["Floor"] = rows
+
+    def resolve_space_floors(self):
+        for row in self.rows["Space"]:
+            row["FloorName"] = first(
+                named([row["_el"]], "COBie.Space.FloorName"),
+                self.floor_by_level.get(eid_int(row["_level"]), u""))
+
+    # -- Zone ----------------------------------------------------------------
+    def build_zones(self):
+        pname = self.s.zone_param.strip()
+        if not pname:
+            return
+        zones = {}
+        ids = {}
+        for row in self.rows["Space"]:
+            value = named([row["_el"]], pname)
+            for z in re.split(r"[,;]", value):
+                z = z.strip()
+                if z:
+                    zones.setdefault(z, []).append(row["Name"])
+                    ids.setdefault(z, []).append(row["_id"])
+        for z in sorted(zones):
+            row = self.base(z, "IfcZone", NA)
+            row.update({"Category": self.s.zone_cat.strip(),
+                        "SpaceNames": u",".join(zones[z]),
+                        "Description": z, "_ids": ids[z]})
+            self.rows["Zone"].append(row)
+        if self.rows["Space"] and not zones:
+            self.issue("Info", "Zone", "SpaceNames",
+                       "No room has a value in parameter '%s', so the Zone "
+                       "sheet is empty." % pname)
+
+    # -- spaces of one instance ---------------------------------------------
+    def spaces_of(self, inst):
+        use_mep = self.s.space_src == 1
+        found = []
+
+        def add(el):
+            if el is not None:
+                n = self.space_by_id.get(eid_int(el.Id))
+                if n and n not in found:
+                    found.append(n)
+
+        ph = self.phase
+        if ph is not None:
+            for getter in ("get_FromRoom", "get_ToRoom"):
+                if use_mep:
+                    break
+                try:
+                    add(getattr(inst, getter)(ph))
+                except Exception:
+                    pass
+            if not found:
+                try:
+                    add(inst.get_Space(ph) if use_mep else inst.get_Room(ph))
+                except Exception:
+                    pass
+        if not found:
+            pt = location_point(inst)
+            if pt is not None:
+                for dz in (0.0, -0.5, -1.5, -3.0, 0.5):
+                    p = XYZ(pt.X, pt.Y, pt.Z + dz)
+                    try:
+                        if use_mep:
+                            el = doc.GetSpaceAtPoint(p, ph) if ph \
+                                else doc.GetSpaceAtPoint(p)
+                        else:
+                            el = doc.GetRoomAtPoint(p, ph) if ph \
+                                else doc.GetRoomAtPoint(p)
+                    except Exception:
+                        el = None
+                    add(el)
+                    if found:
+                        break
+        return found
+
+    # -- Type + Component ----------------------------------------------------
+    def build_components(self):
+        cats = self.s.categories or set()
+        records = []
+        for inst in FilteredElementCollector(doc).OfClass(FamilyInstance) \
+                .WhereElementIsNotElementType():
+            cat = inst.Category
+            if cat is None or eid_int(cat.Id) not in cats:
+                continue
+            if inst.SuperComponent is not None:
+                continue
+            if self.phase is not None:
+                try:
+                    st = inst.GetPhaseStatus(self.phase.Id)
+                    if st not in (ElementOnPhaseStatus.New,
+                                  ElementOnPhaseStatus.Existing,
+                                  ElementOnPhaseStatus.Temporary):
+                        continue
+                except Exception:
+                    pass
+            sym = inst.Symbol
+            if sym is None:
+                continue
+            records.append((inst, sym, cat))
+
+        # ---- types
+        types = {}
+        for inst, sym, cat in records:
+            key = eid_int(sym.Id)
+            if key in types:
+                continue
+            types[key] = self.type_row(sym, cat)
+        type_rows = sorted(types.values(), key=lambda r: r["Name"])
+        self.rows["Type"] = type_rows
+
+        # ---- components (sorted for stable numbering)
+        def sort_key(rec):
+            inst = rec[0]
+            lvl = doc.GetElement(inst.LevelId) if inst.LevelId else None
+            elev = lvl.ProjectElevation if isinstance(lvl, Level) else 0.0
+            return (types[eid_int(rec[1].Id)]["Name"], elev,
+                    eid_int(inst.Id))
+
+        records.sort(key=sort_key)
+        used = set()
+        counters = {}
+        dup_marks = []
+        no_space = []
+        rows = []
+        for inst, sym, cat in records:
+            t = types[eid_int(sym.Id)]
+            tname = t["Name"]
+            counters[tname] = counters.get(tname, 0) + 1
+            iid = eid_int(inst.Id)
+            mark = builtin(inst, "ALL_MODEL_MARK")
+            name = named([inst], "COBie.Component.Name")
+            if not name:
+                if self.s.naming == 0 and mark:
+                    name = mark
+                elif self.s.naming == 2:
+                    name = u"%s-%s" % (tname, iid)
+                else:
+                    name = u"%s-%03d" % (tname, counters[tname])
+            if name in used:
+                dup_marks.append(inst.Id)
+                name = u"%s (%s)" % (name, iid)
+            used.add(name)
+            self.comp_by_id[iid] = name
+
+            spaces = first(named([inst], "COBie.Component.Space"),
+                           u",".join(self.spaces_of(inst)))
+            if not spaces:
+                no_space.append(inst.Id)
+
+            def c(field, *fallback):
+                return first(named([inst], "COBie.Component." + field),
+                             *fallback)
+
+            row = self.base(name, t["_ifc"], ifc_guid(inst))
+            row.update({
+                "TypeName": tname,
+                "Space": spaces,
+                "Description": c("Description",
+                                 builtin(inst, "ALL_MODEL_INSTANCE_COMMENTS"),
+                                 t["Description"]),
+                "SerialNumber": c("SerialNumber"),
+                "InstallationDate": iso_date(c("InstallationDate")),
+                "WarrantyStartDate": iso_date(c("WarrantyStartDate")),
+                "TagNumber": c("TagNumber", mark),
+                "BarCode": c("BarCode"),
+                "AssetIdentifier": c("AssetIdentifier"),
+                "_id": inst.Id, "_el": inst, "_sym": sym,
+            })
+            rows.append(row)
+        self.rows["Component"] = rows
+        if dup_marks:
+            self.issue("Warning", "Component", "Name",
+                       "Duplicate component names (usually the same Mark). "
+                       "The element id was added to keep them unique - give "
+                       "each element its own Mark or COBie.Component.Name.",
+                       dup_marks)
+        if no_space:
+            self.issue("Warning", "Component", "Space",
+                       "Not inside any exported room/space - 'n/a' will be "
+                       "written. Check room bounding and room upper limits, "
+                       "or fill COBie.Component.Space.", no_space)
+        if not rows:
+            self.issue("Error", "Component", "-",
+                       "No components found. Tick at least one category "
+                       "that has placed families.")
+
+    def type_row(self, sym, cat):
+        fam = sym.Family
+        bic = BIC_BY_ID.get(eid_int(cat.Id), "")
+        ifc = first(named([sym], "IfcExportAs"), IFC_CLASS.get(bic),
+                    u"IfcBuildingElementProxy")
+        if ifc.endswith("Type"):
+            ifc = ifc[:-4]
+        sname = element_name(sym)
+        omni = builtin(sym, "OMNICLASS_CODE")
+        omni_d = builtin(sym, "OMNICLASS_DESCRIPTION")
+        category = (u"%s: %s" % (omni, omni_d)) if omni and omni_d else omni
+
+        def t(field, *fallback):
+            return first(named([sym], "COBie.Type." + field), *fallback)
+
+        row = self.base(t("Name", u"%s: %s" % (to_text(fam.Name), sname)),
+                        ifc + u"Type", ifc_guid(sym, True))
+        row.update({
+            "Category": t("Category", category,
+                          builtin(sym, "UNIFORMAT_CODE")),
+            "Description": t("Description",
+                             builtin(sym, "ALL_MODEL_DESCRIPTION"),
+                             builtin(sym, "ALL_MODEL_TYPE_COMMENTS"),
+                             to_text(fam.Name)),
+            "AssetType": t("AssetType",
+                           u"Moveable" if bic in MOVEABLE else u"Fixed"),
+            "Manufacturer": t("Manufacturer",
+                              builtin(sym, "ALL_MODEL_MANUFACTURER")),
+            "ModelNumber": t("ModelNumber", builtin(sym, "ALL_MODEL_MODEL")),
+            "WarrantyDurationUnit": t("WarrantyDurationUnit", u"Year"),
+            "ReplacementCost": t("ReplacementCost",
+                                 builtin(sym, "ALL_MODEL_COST")),
+            "DurationUnit": t("DurationUnit", u"Year"),
+            "_id": sym.Id, "_el": sym, "_ifc": ifc,
+        })
+        for col in COLUMNS["Type"]:
+            if col not in row:
+                row[col] = t(col)
+        return row
+
+    # -- System --------------------------------------------------------------
+    def build_systems(self):
+        rows = []
+        used = set()
+        for sysm in FilteredElementCollector(doc).OfClass(MEPSystem):
+            is_elec = isinstance(sysm, ElectricalSystem)
+            if is_elec and not self.s.elec_systems:
+                continue
+            names = []
+            members = []
+            try:
+                members = list(sysm.Elements)
+            except Exception:
+                pass
+            try:
+                if sysm.BaseEquipment is not None:
+                    members.append(sysm.BaseEquipment)
+            except Exception:
+                pass
+            for el in members:
+                n = self.comp_by_id.get(eid_int(el.Id))
+                if n and n not in names:
+                    names.append(n)
+            if not names:
+                continue
+            if is_elec:
+                default = u"%s-%s" % (to_text(sysm.PanelName),
+                                      to_text(sysm.CircuitNumber))
+                cat = u"Electrical Circuit"
+            else:
+                default = to_text(sysm.Name)
+                stype = doc.GetElement(sysm.GetTypeId())
+                cat = element_name(stype) if stype is not None else u""
+            name = first(named([sysm], "COBie.System.Name"), default)
+            if name in used:
+                name = u"%s (%s)" % (name, eid_int(sysm.Id))
+            used.add(name)
+            row = self.base(name, u"IfcDistributionSystem" if not is_elec
+                            else u"IfcElectricalCircuit", ifc_guid(sysm))
+            row.update({
+                "Category": first(named([sysm], "COBie.System.Category"),
+                                  cat),
+                "ComponentNames": u",".join(names),
+                "Description": first(
+                    named([sysm], "COBie.System.Description"), name),
+                "_id": sysm.Id,
+            })
+            rows.append(row)
+        rows.sort(key=lambda r: r["Name"])
+        self.rows["System"] = rows
+
+    # -- Facility ------------------------------------------------------------
+    def build_facility(self):
+        pi = doc.ProjectInformation
+        pname = first(to_text(pi.Name), to_text(doc.Title))
+
+        def f(field, *fallback):
+            return first(named([pi], "COBie.Facility." + field), *fallback)
+
+        row = {
+            "Name": f("Name", to_text(pi.BuildingName), pname),
+            "CreatedBy": self.by, "CreatedOn": self.now,
+            "Category": f("Category", self.s.facility_cat.strip()),
+            "ProjectName": f("ProjectName", pname),
+            "SiteName": f("SiteName", self.s.site.strip()),
+            "LinearUnits": self.units.linear,
+            "AreaUnits": self.units.area,
+            "VolumeUnits": self.units.volume,
+            "CurrencyUnit": f("CurrencyUnit", self.s.currency.strip()),
+            "AreaMeasurement": f("AreaMeasurement", u"Revit room area"),
+            "ExternalSystem": EXT_SYSTEM,
+            "ExternalProjectObject": u"IfcProject",
+            "ExternalProjectIdentifier": to_text(pi.UniqueId),
+            "ExternalSiteObject": u"IfcSite",
+            "ExternalSiteIdentifier": NA,
+            "ExternalFacilityObject": u"IfcBuilding",
+            "ExternalFacilityIdentifier": first(builtin(pi, "IFC_BUILDING_GUID"),
+                                                 to_text(pi.UniqueId)),
+            "Description": f("Description", to_text(pi.BuildingName), pname),
+            "ProjectDescription": f("ProjectDescription",
+                                    to_text(pi.Number), pname),
+            "SiteDescription": f("SiteDescription", to_text(pi.Address)),
+            "Phase": to_text(self.phase.Name) if self.phase else u"",
+            "_id": pi.Id,
+        }
+        self.rows["Facility"] = [row]
+
+    # -- Contact -------------------------------------------------------------
+    def build_contacts(self):
+        s = self.s
+        rows = []
+        known = set()
+        if s.email.strip():
+            row = self.base(None, u"IfcPersonAndOrganization", NA)
+            del row["Name"]
+            row.update({"Email": s.email.strip(), "Category": s.role.strip(),
+                        "Company": s.company.strip(),
+                        "Phone": s.phone.strip(),
+                        "GivenName": s.given.strip(),
+                        "FamilyName": s.family.strip()})
+            rows.append(row)
+            known.add(s.email.strip().lower())
+        else:
+            self.issue("Error", "Contact", "Email",
+                       "Enter your e-mail. COBie uses it as CreatedBy on "
+                       "every row, and it must exist on the Contact sheet.")
+        not_email = {}
+        for t in self.rows["Type"]:
+            for field, role in (("Manufacturer", u"Manufacturer"),
+                                ("WarrantyGuarantorParts", u"Supplier"),
+                                ("WarrantyGuarantorLabor", u"Supplier")):
+                v = to_text(t.get(field)).strip()
+                if not v or v.lower() == NA:
+                    continue
+                if "@" not in v:
+                    not_email.setdefault(field, []).append(t["_id"])
+                    continue
+                if v.lower() in known:
+                    continue
+                known.add(v.lower())
+                row = self.base(None, u"IfcOrganization", NA)
+                del row["Name"]
+                row.update({"Email": v, "Category": role,
+                            "Company": v.split("@")[-1]})
+                rows.append(row)
+        for field, ids in sorted(not_email.items()):
+            self.issue("Warning", "Type", field,
+                       "Must be the e-mail of a Contact, not a company "
+                       "name. Put the e-mail in COBie.Type.%s." % field, ids)
+        self.rows["Contact"] = rows
+
+    # -- Attribute -----------------------------------------------------------
+    def build_attributes(self):
+        names = [n.strip() for n in self.s.attr_params.split(",")
+                 if n.strip()]
+        if not names:
+            return
+        rows = []
+        for sheet in ("Type", "Component"):
+            for r in self.rows[sheet]:
+                for pname in names:
+                    v = named([r["_el"]], pname)
+                    if not v:
+                        continue
+                    row = self.base(pname, u"IfcPropertySingleValue", NA)
+                    row.update({"Category": u"As Built", "SheetName": sheet,
+                                "RowName": r["Name"], "Value": v,
+                                "Unit": NA, "Description": pname,
+                                "AllowedValues": NA})
+                    rows.append(row)
+        self.rows["Attribute"] = rows
+
+    # -- Coordinate ----------------------------------------------------------
+    def build_coordinates(self):
+        if not self.s.coords:
+            return
+        rows = []
+        for sheet in ("Space", "Component"):
+            for r in self.rows[sheet]:
+                el = r["_el"]
+                pt = location_point(el)
+                if pt is None:
+                    continue
+                rot = 0.0
+                try:
+                    if isinstance(el.Location, LocationPoint):
+                        rot = round(-el.Location.Rotation * 57.29577951, 2)
+                except Exception:
+                    pass
+                row = self.base(r["Name"], u"IfcCartesianPoint", NA)
+                row.update({"Category": u"point", "SheetName": sheet,
+                            "RowName": r["Name"],
+                            "CoordinateXAxis": self.units.length(pt.X),
+                            "CoordinateYAxis": self.units.length(pt.Y),
+                            "CoordinateZAxis": self.units.length(pt.Z),
+                            "ClockwiseRotation": rot,
+                            "ElevationalRotation": 0, "YawRotation": 0})
+                rows.append(row)
+        self.rows["Coordinate"] = rows
+
+    # -- Instruction ---------------------------------------------------------
+    def build_instruction(self):
+        items = [
+            (u"Standard", u"COBie 2.4 (NBIMS-US V3 / BS 1192-4)"),
+            (u"Model", to_text(doc.Title)),
+            (u"Phase", to_text(self.phase.Name) if self.phase else NA),
+            (u"Created by", self.by),
+            (u"Created on", self.now),
+            (u"Exported with", u"pyRevit COBie Export, " + EXT_SYSTEM),
+            (u"Units", u"%s / %s" % (self.units.linear, self.units.area)),
+            (u"Yellow header", u"Required"),
+            (u"Orange header", u"Reference to another sheet or pick list"),
+            (u"Purple header", u"External - filled by the software"),
+            (u"Green header", u"If specified by the client"),
+        ]
+        self.rows["Instruction"] = [{"Item": a, "Value": b}
+                                    for a, b in items]
+
+    # -- checks --------------------------------------------------------------
+    def validate(self):
+        # unique names
+        for sheet in ("Space", "Type", "Component", "System", "Floor",
+                      "Zone"):
+            seen = {}
+            for r in self.rows[sheet]:
+                seen.setdefault(r["Name"], []).append(r.get("_id"))
+            dups = dict((k, v) for k, v in seen.items() if len(v) > 1)
+            if dups:
+                ids = [i for v in dups.values() for i in v if i is not None]
+                self.issue("Error", sheet, "Name",
+                           "Names must be unique. Duplicated: %s"
+                           % u", ".join(sorted(dups)[:8]) +
+                           (u" ..." if len(dups) > 8 else u""),
+                           ids, rows=sum(len(v) for v in dups.values()))
+        # Space -> Floor
+        floors = set(r["Name"] for r in self.rows["Floor"])
+        bad = [r["_id"] for r in self.rows["Space"]
+               if r.get("FloorName") not in floors]
+        if bad:
+            self.issue("Error", "Space", "FloorName",
+                       "The space's level is not on the Floor sheet. Tick "
+                       "'Building Story' on that level or fix "
+                       "COBie.Space.FloorName.", bad)
+        # Component -> Space names that came from COBie.Component.Space
+        spaces = set(r["Name"] for r in self.rows["Space"])
+        bad = []
+        for r in self.rows["Component"]:
+            for n in to_text(r["Space"]).split(","):
+                if n.strip() and n.strip() not in spaces:
+                    bad.append(r["_id"])
+                    break
+        if bad:
+            self.issue("Error", "Component", "Space",
+                       "Names a space that is not on the Space sheet.", bad)
+        # required / pick-list cells left empty
+        extra = {"Space": ["Category"],
+                 "Type": ["Category", "Manufacturer"]}
+        for sheet in ("Facility", "Floor", "Space", "Type", "Component",
+                      "Zone"):
+            for col in COLUMNS[sheet]:
+                if CODES[sheet][col] != "R" and \
+                        col not in extra.get(sheet, []):
+                    continue
+                empty = [r for r in self.rows[sheet]
+                         if to_text(r.get(col)).strip() == u""]
+                if not empty:
+                    continue
+                param = u"COBie.%s.%s" % (sheet, col)
+                self.issue("Warning", sheet, col,
+                           "Empty - 'n/a' will be written. Fill parameter "
+                           "%s." % param,
+                           [r.get("_id") for r in empty
+                            if r.get("_id") is not None],
+                           rows=len(empty))
+        if not self.rows["Space"]:
+            self.issue("Warning", "Space", "-",
+                       "No placed rooms/spaces in the chosen phase.")
+        order = {"Error": 0, "Warning": 1, "Info": 2}
+        self.issues.sort(key=lambda i: (order.get(i.severity, 3),
+                                        SHEETS.index(i.sheet)
+                                        if i.sheet in SHEETS else 99))
+
+    def count(self, severity):
+        return len([i for i in self.issues if i.severity == severity])
+
+
+def cell_value(sheet, col, row):
+    """The value written to the sheet (blank R/F/X cells -> n/a)."""
+    v = row.get(col)
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v
+    v = to_text(v).strip()
+    if not v and CODES[sheet].get(col) in ("R", "F", "X"):
+        return NA
+    return v
+
+
+# =============================================================================
+# .xlsx writer (no Excel or extra library needed)
+# =============================================================================
+_BAD_XML = re.compile(u"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+HEADER_STYLE = {"R": 1, "F": 2, "X": 3, "S": 4, "O": 5}
+
+
+def xml_esc(s):
+    s = _BAD_XML.sub(u"", to_text(s))
+    return s.replace(u"&", u"&amp;").replace(u"<", u"&lt;") \
+        .replace(u">", u"&gt;").replace(u'"', u"&quot;")
+
+
+def col_letter(i):
+    s = u""
+    i += 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+STYLES_XML = (
+    u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    u'<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+    u'<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+    u'<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+    u'<fills count="7"><fill><patternFill patternType="none"/></fill>'
+    u'<fill><patternFill patternType="gray125"/></fill>'
+    u'<fill><patternFill patternType="solid"><fgColor rgb="FFFFFF99"/></patternFill></fill>'
+    u'<fill><patternFill patternType="solid"><fgColor rgb="FFFFCC99"/></patternFill></fill>'
+    u'<fill><patternFill patternType="solid"><fgColor rgb="FFCC99FF"/></patternFill></fill>'
+    u'<fill><patternFill patternType="solid"><fgColor rgb="FFCCFFCC"/></patternFill></fill>'
+    u'<fill><patternFill patternType="solid"><fgColor rgb="FFD9D9D9"/></patternFill></fill>'
+    u'</fills>'
+    u'<borders count="2"><border/><border><left style="thin"/><right style="thin"/>'
+    u'<top style="thin"/><bottom style="thin"/><diagonal/></border></borders>'
+    u'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+    u'<cellXfs count="6"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+    u'<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>'
+    u'<xf numFmtId="0" fontId="1" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>'
+    u'<xf numFmtId="0" fontId="1" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>'
+    u'<xf numFmtId="0" fontId="1" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>'
+    u'<xf numFmtId="0" fontId="1" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>'
+    u'</cellXfs>'
+    u'<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+    u'</styleSheet>')
+
+
+def sheet_xml(sheet, rows):
+    cols = COLUMNS[sheet]
+    widths = [len(c) + 4 for c in cols]
+    out = []
+    head = [u'<row r="1">']
+    for ci, col in enumerate(cols):
+        head.append(u'<c r="%s1" s="%d" t="inlineStr"><is><t>%s</t></is></c>'
+                    % (col_letter(ci), HEADER_STYLE[CODES[sheet][col]],
+                       xml_esc(col)))
+    head.append(u"</row>")
+    out.append(u"".join(head))
+    for ri, row in enumerate(rows):
+        rn = ri + 2
+        parts = [u'<row r="%d">' % rn]
+        for ci, col in enumerate(cols):
+            v = cell_value(sheet, col, row)
+            ref = u"%s%d" % (col_letter(ci), rn)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                parts.append(u'<c r="%s"><v>%s</v></c>' % (ref, repr(v)
+                             if isinstance(v, float) else v))
+                w = len(to_text(v))
+            else:
+                if v == u"":
+                    continue
+                parts.append(u'<c r="%s" t="inlineStr"><is><t xml:space='
+                             u'"preserve">%s</t></is></c>' % (ref, xml_esc(v)))
+                w = len(v)
+            if w + 2 > widths[ci]:
+                widths[ci] = min(w + 2, 60)
+        parts.append(u"</row>")
+        out.append(u"".join(parts))
+    col_xml = u"".join(u'<col min="%d" max="%d" width="%d" customWidth="1"/>'
+                       % (i + 1, i + 1, w) for i, w in enumerate(widths))
+    return (u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            u'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            u'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            u'<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" '
+            u'topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+            u'</sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/>'
+            u'<cols>%s</cols><sheetData>%s</sheetData></worksheet>'
+            % (col_xml, u"".join(out)))
+
+
+def write_xlsx(path, rows_by_sheet):
+    n = len(SHEETS)
+    content_types = (
+        u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        u'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        u'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        u'<Default Extension="xml" ContentType="application/xml"/>'
+        u'<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        u'<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        + u"".join(u'<Override PartName="/xl/worksheets/sheet%d.xml" ContentType='
+                   u'"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                   % (i + 1) for i in range(n))
+        + u'</Types>')
+    root_rels = (
+        u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        u'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        u'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        u'</Relationships>')
+    workbook = (
+        u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        u'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        u'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        u'<sheets>' + u"".join(u'<sheet name="%s" sheetId="%d" r:id="rId%d"/>'
+                               % (s, i + 1, i + 1)
+                               for i, s in enumerate(SHEETS))
+        + u'</sheets></workbook>')
+    wb_rels = (
+        u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        u'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        + u"".join(u'<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/'
+                   u'officeDocument/2006/relationships/worksheet" Target="worksheets/sheet%d.xml"/>'
+                   % (i + 1, i + 1) for i in range(n))
+        + u'<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/'
+          u'officeDocument/2006/relationships/styles" Target="styles.xml"/>' % (n + 1)
+        + u'</Relationships>')
+
+    parts = [("[Content_Types].xml", content_types), ("_rels/.rels", root_rels),
+             ("xl/workbook.xml", workbook),
+             ("xl/_rels/workbook.xml.rels", wb_rels),
+             ("xl/styles.xml", STYLES_XML)]
+    for i, s in enumerate(SHEETS):
+        parts.append(("xl/worksheets/sheet%d.xml" % (i + 1),
+                      sheet_xml(s, rows_by_sheet.get(s, []))))
+
+    fs = FileStream(path, FileMode.Create)
+    try:
+        zipf = ZipArchive(fs, ZipArchiveMode.Create)
+        try:
+            for name, text in parts:
+                sw = StreamWriter(zipf.CreateEntry(name).Open(),
+                                  UTF8Encoding(False))
+                try:
+                    sw.Write(text)
+                finally:
+                    sw.Dispose()
+        finally:
+            zipf.Dispose()
+    finally:
+        fs.Dispose()
+
+
+# =============================================================================
+# window
+# =============================================================================
+class CatItem(Reactive):
+
+    def __init__(self, cid, name, count, checked):
+        self.cid = cid
+        self.name = name
+        self.count = count
+        self.count_text = u"(%d)" % count
+        self._checked = checked
+
+    @reactive
+    def checked(self):
+        return self._checked
+
+    @checked.setter
+    def checked(self, value):
+        self._checked = value
+
+
+def scan_categories():
+    counts = {}
+    names = {}
+    for inst in FilteredElementCollector(doc).OfClass(FamilyInstance) \
+            .WhereElementIsNotElementType():
+        cat = inst.Category
+        if cat is None or inst.SuperComponent is not None:
+            continue
+        cid = eid_int(cat.Id)
+        counts[cid] = counts.get(cid, 0) + 1
+        names[cid] = to_text(cat.Name)
+    return sorted(((cid, names[cid], counts[cid]) for cid in counts),
+                  key=lambda x: x[1].lower())
+
+
+DEFAULT_IDS = set(i for i in (bic_id(n) for n in DEFAULT_CATEGORIES)
+                  if i is not None)
+
+
+class CobieWindow(forms.WPFWindow):
+
+    def __init__(self):
+        forms.WPFWindow.__init__(
+            self, os.path.join(os.path.dirname(__file__), "ui.xaml"))
+        self.result = None
+        self.issue_list = []
+        s = load_settings()
+        self.subtitle_tb.Text = u"%s  \u00b7  COBie 2.4 spreadsheet" \
+            % doc.Title
+
+        for k in ("email", "company", "phone", "given", "family", "role",
+                  "facility_cat", "site", "currency", "zone_param",
+                  "zone_cat", "attr_params"):
+            getattr(self, k + "_tb").Text = getattr(s, k)
+        phases = [to_text(p.Name) for p in doc.Phases]
+        self.phase_cb.ItemsSource = phases
+        self.phase_cb.SelectedIndex = phases.index(s.phase_name) \
+            if s.phase_name in phases else len(phases) - 1
+        self.space_src_cb.ItemsSource = SPACE_OPTIONS
+        self.space_src_cb.SelectedIndex = s.space_src \
+            if 0 <= s.space_src < len(SPACE_OPTIONS) else 0
+        self.naming_cb.ItemsSource = NAMING_OPTIONS
+        self.naming_cb.SelectedIndex = s.naming \
+            if 0 <= s.naming < len(NAMING_OPTIONS) else 0
+        self.elec_sys_cb.IsChecked = s.elec_systems
+        self.coords_cb.IsChecked = s.coords
+        self.open_after_cb.IsChecked = s.open_after
+
+        self.cats = []
+        for cid, name, count in scan_categories():
+            checked = (name in s.category_names) \
+                if s.category_names is not None else cid in DEFAULT_IDS
+            self.cats.append(CatItem(cid, name, count, checked))
+        self.show_categories()
+
+        self.sheet_cb.ItemsSource = SHEETS
+        self.sheet_cb.SelectedIndex = SHEETS.index("Component")
+
+        folder = os.path.dirname(doc.PathName) if doc.PathName else \
+            os.path.expanduser("~")
+        stamp = datetime.date.today().strftime("%Y-%m-%d")
+        title = re.sub(r'[\\/:*?"<>|]', u"_", to_text(doc.Title))
+        self.path_tb.Text = os.path.join(
+            folder, u"%s_COBie_%s.xlsx" % (title, stamp))
+
+        self.run_check()
+
+    # -- settings from the controls -----------------------------------------
+    def read_settings(self):
+        s = Settings()
+        for k in ("email", "company", "phone", "given", "family", "role",
+                  "facility_cat", "site", "currency", "zone_param",
+                  "zone_cat", "attr_params"):
+            setattr(s, k, to_text(getattr(self, k + "_tb").Text))
+        s.phase_name = to_text(self.phase_cb.SelectedItem or u"")
+        s.space_src = max(self.space_src_cb.SelectedIndex, 0)
+        s.naming = max(self.naming_cb.SelectedIndex, 0)
+        s.elec_systems = bool(self.elec_sys_cb.IsChecked)
+        s.coords = bool(self.coords_cb.IsChecked)
+        s.open_after = bool(self.open_after_cb.IsChecked)
+        s.categories = set(c.cid for c in self.cats if c.checked)
+        try:
+            save_settings(s, [c.name for c in self.cats if c.checked])
+        except Exception:
+            pass
+        return s
+
+    # -- categories ----------------------------------------------------------
+    def show_categories(self):
+        text = to_text(self.cat_search_tb.Text).strip().lower()
+        coll = ObservableCollection[object]()
+        for c in self.cats:
+            if not text or text in c.name.lower():
+                coll.Add(c)
+        self.cat_list.ItemsSource = coll
+        self.update_cat_count()
+
+    def update_cat_count(self):
+        n = len([c for c in self.cats if c.checked])
+        e = sum(c.count for c in self.cats if c.checked)
+        self.cat_count_tb.Text = u"%d ticked \u00b7 %d elements" % (n, e)
+
+    def set_cats(self, rule):
+        for c in self.cats:
+            c.checked = rule(c)
+        self.show_categories()
+
+    def cat_default_click(self, sender, args):
+        self.set_cats(lambda c: c.cid in DEFAULT_IDS)
+
+    def cat_all_click(self, sender, args):
+        self.set_cats(lambda c: True)
+
+    def cat_none_click(self, sender, args):
+        self.set_cats(lambda c: False)
+
+    def cat_search_changed(self, sender, args):
+        self.show_categories()
+
+    # -- check ---------------------------------------------------------------
+    def run_check(self):
+        self.status_tb.Text = u"Reading the model..."
+        try:
+            self.result = CobieBuilder(self.read_settings()).build()
+        except Exception:
+            self.result = None
+            self.status_tb.Text = u"Check failed - see the pyRevit output."
+            script.get_output().print_md("```\n%s\n```"
+                                         % traceback.format_exc())
+            return
+        r = self.result
+        self.update_cat_count()
+        self.floors_tb.Text = str(len(r.rows["Floor"]))
+        self.spaces_tb.Text = str(len(r.rows["Space"]))
+        self.types_tb.Text = str(len(r.rows["Type"]))
+        self.comps_tb.Text = str(len(r.rows["Component"]))
+        self.systems_tb.Text = u"%d / %d" % (len(r.rows["System"]),
+                                             len(r.rows["Zone"]))
+        self.errors_tb.Text = str(r.count("Error"))
+        self.warnings_tb.Text = str(r.count("Warning"))
+        self.show_issues()
+        self.show_sheet()
+        if r.count("Error"):
+            self.status_tb.Text = (u"%d error(s) - see the Issues tab. The "
+                                   u"file can still be exported, but it "
+                                   u"will fail COBie validation."
+                                   % r.count("Error"))
+        else:
+            self.status_tb.Text = u"Ready to export. %d warning(s)." \
+                % r.count("Warning")
+
+    def check_click(self, sender, args):
+        self.run_check()
+
+    def show_sheet(self):
+        if self.result is None:
+            return
+        sheet = to_text(self.sheet_cb.SelectedItem or u"Component")
+        dt = DataTable(sheet)
+        cols = COLUMNS[sheet]
+        for c in cols:
+            dt.Columns.Add(c)
+        rows = self.result.rows.get(sheet, [])
+        for row in rows:
+            dr = dt.NewRow()
+            for c in cols:
+                dr[c] = to_text(cell_value(sheet, c, row))
+            dt.Rows.Add(dr)
+        self.preview_grid.ItemsSource = dt.DefaultView
+        self.sheet_info_tb.Text = u"%d row(s)" % len(rows)
+
+    def sheet_changed(self, sender, args):
+        self.show_sheet()
+
+    def show_issues(self):
+        dt = DataTable("Issues")
+        for c in ("Severity", "Sheet", "Field", "Rows", "Message", "Key"):
+            dt.Columns.Add(c)
+        self.issue_list = list(self.result.issues)
+        for i, iss in enumerate(self.issue_list):
+            dr = dt.NewRow()
+            dr["Severity"] = iss.severity
+            dr["Sheet"] = iss.sheet
+            dr["Field"] = iss.field
+            dr["Rows"] = str(iss.rows) if iss.rows else u""
+            dr["Message"] = iss.message
+            dr["Key"] = str(i)
+            dt.Rows.Add(dr)
+        self.issues_grid.ItemsSource = dt.DefaultView
+        n = len(self.issue_list)
+        self.issues_tab.Header = u"Issues (%d)" % n if n else u"Issues"
+
+    def issue_select_click(self, sender, args):
+        item = self.issues_grid.SelectedItem
+        if item is None:
+            self.status_tb.Text = u"Pick an issue row first."
+            return
+        try:
+            iss = self.issue_list[int(to_text(item["Key"]))]
+        except Exception:
+            return
+        ids = List[ElementId]()
+        for i in iss.ids:
+            if i is not None:
+                ids.Add(i)
+        if ids.Count == 0:
+            self.status_tb.Text = u"This issue has no elements to select."
+            return
+        try:
+            uidoc.Selection.SetElementIds(ids)
+            uidoc.ShowElements(ids)
+        except Exception:
+            pass
+        self.status_tb.Text = (u"%d element(s) selected in Revit. Close or "
+                               u"minimize this window to see them."
+                               % ids.Count)
+
+    # -- export --------------------------------------------------------------
+    def browse_click(self, sender, args):
+        cur = to_text(self.path_tb.Text)
+        path = forms.save_file(file_ext="xlsx",
+                               init_dir=os.path.dirname(cur) or "",
+                               default_name=os.path.basename(cur) or
+                               "COBie.xlsx")
+        if path:
+            self.path_tb.Text = path
+
+    def export_click(self, sender, args):
+        path = to_text(self.path_tb.Text).strip()
+        if not path:
+            self.browse_click(None, None)
+            path = to_text(self.path_tb.Text).strip()
+            if not path:
+                return
+        if not path.lower().endswith(".xlsx"):
+            path += u".xlsx"
+            self.path_tb.Text = path
+        self.run_check()
+        r = self.result
+        if r is None:
+            return
+        if r.count("Error"):
+            if not forms.alert(u"%d error(s) found (see the Issues tab).\n\n"
+                               u"Export anyway?" % r.count("Error"),
+                               yes=True, no=True):
+                return
+        try:
+            folder = os.path.dirname(path)
+            if folder and not os.path.isdir(folder):
+                os.makedirs(folder)
+            write_xlsx(path, r.rows)
+        except Exception as ex:
+            msg = to_text(ex)
+            if "being used" in msg or "access" in msg.lower():
+                msg = u"The file is open in Excel or read-only. Close it " \
+                      u"and try again.\n\n" + msg
+            forms.alert(u"Export failed.\n\n" + msg)
+            return
+        self.status_tb.Text = u"Saved %s  (%d components, %d types, %d " \
+            u"spaces)." % (path, len(r.rows["Component"]),
+                           len(r.rows["Type"]), len(r.rows["Space"]))
+        if self.open_after_cb.IsChecked:
+            try:
+                os.startfile(path)
+            except Exception:
+                pass
+
+    # -- chrome --------------------------------------------------------------
+    def header_drag(self, sender, args):
+        try:
+            self.DragMove()
+        except Exception:
+            pass
+
+    def minimize_click(self, sender, args):
+        self.WindowState = WindowState.Minimized
+
+    def close_click(self, sender, args):
+        self.Close()
+
+
+try:
+    CobieWindow().ShowDialog()
+except Exception:
+    forms.alert(u"COBie Export failed:\n\n" + traceback.format_exc())
