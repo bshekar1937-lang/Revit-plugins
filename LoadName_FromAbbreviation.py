@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-__title__ = "Abbreviation\nto Load Name"
+__title__ = "Update\nLoad Names"
 __doc__ = (
-    "Copy each circuit's Load Classification Abbreviation to its Load Name. "
-    "Tick one or more panels, review current and new names, and update the ticked "
-    "circuits. Circuits that feed isolators start unticked."
+    "Update circuit Load Names on one or more panels. Isolators (any "
+    "workset): Load Name = the isolator's Comments. Everything else on the "
+    "kitchen workset: Load Name = Load Classification Abbreviation. You "
+    "review current and new names before anything is changed."
 )
 
 # MODIFIES THE MODEL - writes only the Load Name of the ticked circuits.
@@ -24,7 +25,14 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Electrical import ElectricalSystem, PanelScheduleView
 from pyrevit import forms, revit
 
-TITLE = "Abbreviation to Load Name"
+TITLE = "Update Load Names"
+
+# Non-isolator circuits are updated only when their devices are on a workset
+# whose name contains this text. If the model does not have exactly one such
+# workset, you are asked to pick.
+KITCHEN_WORKSET_TEXT = "KITCHEN"
+
+ISOLATOR_PREFIX = "ISOLATOR - "
 NO_PANEL = "<no panel>"
 
 # Whole words looked for in the "Family: Type" name of connected devices.
@@ -36,6 +44,9 @@ ISOLATOR_WORDS = ["ISOLATOR", "ISOLATORS", "DISCONNECT"]
 SOCKET = "Socket"
 ISOLATOR = "Isolator"
 OTHER = "Other"
+
+FROM_COMMENTS = "Comments"
+FROM_ABBREVIATION = "Abbreviation"
 
 doc = revit.doc
 
@@ -57,42 +68,122 @@ def device_name(element):
     return name or element.Name or ""
 
 
-def circuit_kind(names):
-    """Isolator if any device is one, Socket if all are, otherwise Other."""
-    kinds = []
-    for name in names:
-        # Split on non-letters, so "Single_Socket" and "ISOLATOR-20A" match.
-        words = set(re.split(r"[^A-Z]+", name.upper()))
-        if words.intersection(ISOLATOR_WORDS):
-            return ISOLATOR
-        kinds.append(bool(words.intersection(SOCKET_WORDS)))
-    return SOCKET if kinds and all(kinds) else OTHER
+def device_kind(name):
+    # Split on non-letters, so "Single_Socket" and "ISOLATOR-20A" match.
+    words = set(re.split(r"[^A-Z]+", name.upper()))
+    if words.intersection(ISOLATOR_WORDS):
+        return ISOLATOR
+    return SOCKET if words.intersection(SOCKET_WORDS) else OTHER
+
+
+def comments_text(element):
+    parameter = element.get_Parameter(
+        DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS
+    )
+    text = parameter.AsString() if parameter is not None else None
+    return (text or "").strip()
+
+
+def named_isolator(text):
+    return re.match(r"\s*ISOLATORS?\b", text, re.IGNORECASE) is not None
+
+
+def pick_kitchen_worksets():
+    """Integer ids of the kitchen worksets, or None if cancelled."""
+    if not doc.IsWorkshared:
+        return set()
+    worksets = sorted(
+        DB.FilteredWorksetCollector(doc).OfKind(DB.WorksetKind.UserWorkset),
+        key=lambda w: w.Name.upper()
+    )
+    matches = [w for w in worksets
+               if KITCHEN_WORKSET_TEXT in w.Name.upper()]
+    if len(matches) != 1:
+        matches = forms.SelectFromList.show(
+            worksets,
+            name_attr="Name",
+            title="Which workset holds the kitchen loads?",
+            button_name="Next",
+            multiselect=True
+        )
+    if not matches:
+        return None
+    return set(w.Id.IntegerValue for w in matches)
 
 
 class CircuitRow(object):
-    """One line of the table. The window binds to these attributes."""
+    """One line of the table. The window binds to these attributes.
+    can_change: may be ticked.  auto: clear case, ticked from the start.
+    check: may be ticked, but only after a look (shown yellow)."""
 
-    def __init__(self, circuit, parameter):
-        names = sorted(set(device_name(e) for e in circuit.Elements))
+    def __init__(self, circuit, parameter, kitchen_ids):
+        elements = list(circuit.Elements)
+        names = [device_name(e) for e in elements]
+        kinds = [device_kind(name) for name in names]
         self.circuit = circuit
         self.parameter = parameter
         self.panel = circuit.PanelName or NO_PANEL
         self.number = circuit.CircuitNumber or "-"
-        self.device = u", ".join(names)
-        self.kind = circuit_kind(names)
+        self.device = u", ".join(sorted(set(names)))
         self.current = parameter.AsString() or ""
-        self.new = (circuit.LoadClassificationAbbreviations or "").strip()
-        if not self.new:
-            self.can_change, self.status = False, "No abbreviation"
+        self.is_isolator = ISOLATOR in kinds
+        self.source = FROM_COMMENTS if self.is_isolator else FROM_ABBREVIATION
+        self.abbreviation = (
+            circuit.LoadClassificationAbbreviations or "").strip()
+        self.comments = sorted(set(
+            comments_text(e) for e, kind in zip(elements, kinds)
+            if kind == ISOLATOR and comments_text(e)
+        ))
+        self.only_isolators = all(kind == ISOLATOR for kind in kinds)
+        self.only_sockets = all(kind == SOCKET for kind in kinds)
+        # WorksetId.IntegerValue still exists in 2026+; only ElementId lost it.
+        self.on_kitchen = [e.WorksetId.IntegerValue in kitchen_ids
+                           for e in elements]
+
+    def set_new_name(self, add_prefix):
+        """Work out the new name, and whether it may be / should be ticked."""
+        if self.is_isolator:
+            self.new = u", ".join(
+                ISOLATOR_PREFIX + text
+                if add_prefix and not named_isolator(text) else text
+                for text in self.comments
+            )
+        else:
+            self.new = self.abbreviation
+
+        self.can_change = self.auto = False
+        if not self.is_isolator and not any(self.on_kitchen):
+            self.new = ""
+            self.status = "Not kitchen - skipped"
+        elif not self.new:
+            self.status = ("Comments are empty" if self.is_isolator
+                           else "No abbreviation")
         elif self.new == self.current:
-            self.can_change, self.status = False, "Already matches"
-        elif parameter.IsReadOnly:
-            self.can_change, self.status = False, "Read-only"
+            self.status = "Already matches"
+        elif self.parameter.IsReadOnly:
+            self.status = "Read-only"
         else:
             self.can_change = True
-            self.status = {SOCKET: "Ready", ISOLATOR: "Isolator - keep name",
-                           OTHER: "Check device"}[self.kind]
-        self.ticked = self.can_change and self.kind == SOCKET
+            self.status = self.doubt() or "Ready"
+            self.auto = self.status == "Ready"
+        self.check = self.can_change and not self.auto
+        self.ticked = self.auto
+
+    def doubt(self):
+        """Why the circuit needs a look before it is ticked, or None."""
+        if self.is_isolator:
+            if not self.only_isolators:
+                return "Check: feeds others too"
+            if len(self.comments) > 1:
+                return "Check: mixed Comments"
+        else:
+            if not all(self.on_kitchen):
+                return "Check: other worksets"
+            # Perhaps an isolator whose family name was not recognised; the
+            # abbreviation would then wipe out its equipment name.
+            if named_isolator(self.current) and not self.only_sockets:
+                return "Check: isolator?"
+        return None
 
 
 class PanelRow(object):
@@ -104,14 +195,14 @@ class PanelRow(object):
         self.label = name
 
 
-def read_rows():
+def read_rows(kitchen_ids):
     rows = []
     for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
         parameter = circuit.get_Parameter(
             DB.BuiltInParameter.RBS_ELEC_CIRCUIT_NAME
         )
         if parameter is not None:
-            rows.append(CircuitRow(circuit, parameter))
+            rows.append(CircuitRow(circuit, parameter, kitchen_ids))
     rows.sort(key=lambda row: (natural_key(row.panel),
                                natural_key(row.number)))
     return rows
@@ -159,7 +250,7 @@ def update_load_names(rows):
         return 0
 
     done = []
-    transaction = DB.Transaction(doc, "Copy abbreviation to Load Name")
+    transaction = DB.Transaction(doc, "Update Load Names")
     transaction.Start()
     try:
         for row in ready:
@@ -177,7 +268,7 @@ def update_load_names(rows):
     for row in done:
         row.current = row.new
         row.status = "Updated"
-        row.can_change = row.ticked = False
+        row.can_change = row.auto = row.check = row.ticked = False
     return len(done)
 
 
@@ -187,7 +278,7 @@ def update_load_names(rows):
 FORM_XAML = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Abbreviation to Load Name" Width="1240" Height="720"
+        Title="Update Load Names" Width="1320" Height="720"
         MinWidth="980" MinHeight="460"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
@@ -261,7 +352,7 @@ FORM_XAML = """
     </Style>
     <Style TargetType="DataGridRow">
       <Style.Triggers>
-        <DataTrigger Binding="{Binding kind}" Value="Isolator">
+        <DataTrigger Binding="{Binding check}" Value="True">
           <Setter Property="Background" Value="#FFFBEB"/>
         </DataTrigger>
         <DataTrigger Binding="{Binding can_change}" Value="False">
@@ -288,10 +379,10 @@ FORM_XAML = """
     </Grid.RowDefinitions>
 
     <StackPanel Grid.Row="0" Grid.ColumnSpan="2" Margin="0,0,0,14">
-      <TextBlock Text="Copy abbreviation to Load Name" FontSize="20"
+      <TextBlock Text="Update Load Names" FontSize="20"
                  FontWeight="SemiBold" Foreground="#0F172A"/>
       <TextBlock Foreground="#64748B" Margin="0,4,0,0" TextWrapping="Wrap"
-                 Text="Load Classification Abbreviation is copied to the Load Name of the ticked circuits. Isolators start unticked so they keep their names. Templates are not changed."/>
+                 Text="Isolators: Comments are copied to Load Name. Other loads on the kitchen workset: Load Classification Abbreviation is copied to Load Name. Yellow rows need a check before you tick them."/>
     </StackPanel>
 
     <Border Grid.Row="1" Grid.RowSpan="2" Background="White"
@@ -307,7 +398,7 @@ FORM_XAML = """
                  ToolTip="Filter the panels, for example EDB or KIT"/>
         <TextBlock DockPanel.Dock="Top" Foreground="#64748B" FontSize="11"
                    Margin="0,4,0,8" TextWrapping="Wrap"
-                   Text="Type to filter, e.g. EDB or KIT. The number is how many sockets are ready."/>
+                   Text="Type to filter, e.g. EDB or KIT. The number is how many circuits are ready."/>
         <Grid DockPanel.Dock="Bottom" Margin="0,10,0,0">
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
@@ -339,10 +430,12 @@ FORM_XAML = """
                  VerticalAlignment="Center"/>
       <Button x:Name="btnNone" DockPanel.Dock="Right" Content="Untick all"
               Style="{StaticResource Button}"/>
-      <Button x:Name="btnAll" DockPanel.Dock="Right" Content="Tick all"
-              Style="{StaticResource Button}"/>
-      <Button x:Name="btnSockets" DockPanel.Dock="Right"
-              Content="Tick sockets only" Style="{StaticResource Button}"/>
+      <Button x:Name="btnKitchen" DockPanel.Dock="Right"
+              Content="Kitchen loads only" Style="{StaticResource Button}"/>
+      <Button x:Name="btnIsolators" DockPanel.Dock="Right"
+              Content="Isolators only" Style="{StaticResource Button}"/>
+      <Button x:Name="btnReady" DockPanel.Dock="Right"
+              Content="Tick all ready" Style="{StaticResource Button}"/>
       <TextBox x:Name="tbSearch" Height="32" Padding="6,0"
                BorderBrush="#CBD5E1" VerticalContentAlignment="Center"
                ToolTip="Circuit number, device, current or new name"/>
@@ -367,7 +460,7 @@ FORM_XAML = """
               </DataTemplate>
             </DataGridTemplateColumn.CellTemplate>
           </DataGridTemplateColumn>
-          <DataGridTextColumn Header="Panel" Width="150"
+          <DataGridTextColumn Header="Panel" Width="140"
                               Binding="{Binding panel, Mode=OneWay}"
                               ElementStyle="{StaticResource CellText}"/>
           <DataGridTextColumn Header="Circuit" Width="70"
@@ -382,7 +475,10 @@ FORM_XAML = """
           <DataGridTextColumn Header="New Load Name" Width="*"
                               Binding="{Binding new, Mode=OneWay}"
                               ElementStyle="{StaticResource NewText}"/>
-          <DataGridTextColumn Header="Status" Width="150"
+          <DataGridTextColumn Header="Copied from" Width="100"
+                              Binding="{Binding source, Mode=OneWay}"
+                              ElementStyle="{StaticResource CellText}"/>
+          <DataGridTextColumn Header="Status" Width="165"
                               Binding="{Binding status, Mode=OneWay}"
                               ElementStyle="{StaticResource CellText}"/>
         </DataGrid.Columns>
@@ -394,6 +490,10 @@ FORM_XAML = """
               IsCancel="True" Style="{StaticResource Button}"/>
       <Button x:Name="btnApply" DockPanel.Dock="Right" Content="Update"
               Style="{StaticResource Primary}"/>
+      <CheckBox x:Name="cbPrefix" DockPanel.Dock="Right" IsChecked="True"
+                VerticalAlignment="Center" Margin="12,0,8,0"
+                Content="Start isolator names with 'ISOLATOR - '"
+                ToolTip="Added only when the Comments do not already start with ISOLATOR"/>
       <TextBlock x:Name="txtSummary" VerticalAlignment="Center"
                  Foreground="#475569" TextWrapping="Wrap"/>
     </DockPanel>
@@ -408,6 +508,7 @@ class LoadNameForm(forms.WPFWindow):
         self.rows = rows
         self.shown = []
         self.message = ""
+        self.set_new_names()
 
         self.panels = []
         for row in rows:        # rows are already sorted by panel
@@ -422,8 +523,10 @@ class LoadNameForm(forms.WPFWindow):
         self.lbPanels.AddHandler(ButtonBase.ClickEvent,
                                  RoutedEventHandler(self.on_filter))
         self.tbSearch.TextChanged += self.on_filter
-        self.btnSockets.Click += self.on_tick_sockets
-        self.btnAll.Click += self.on_tick_all
+        self.btnReady.Click += self.on_tick_ready
+        self.btnIsolators.Click += self.on_tick_isolators
+        self.btnKitchen.Click += self.on_tick_kitchen
+        self.cbPrefix.Click += self.on_prefix
         self.btnNone.Click += self.on_untick_all
         self.btnApply.Click += self.on_apply
         # Clicks on the check boxes inside the table bubble up to the grid.
@@ -431,6 +534,10 @@ class LoadNameForm(forms.WPFWindow):
                              RoutedEventHandler(self.on_row_click))
         self.show_panels()
         self.show_rows()
+
+    def set_new_names(self):
+        for row in self.rows:
+            row.set_new_name(bool(self.cbPrefix.IsChecked))
 
     def listed_panels(self):
         words = (self.tbPanels.Text or "").upper().split()
@@ -440,7 +547,7 @@ class LoadNameForm(forms.WPFWindow):
     def show_panels(self):
         ready = {}
         for row in self.rows:
-            if row.can_change and row.kind == SOCKET:
+            if row.auto:
                 ready[row.panel] = ready.get(row.panel, 0) + 1
         for panel in self.panels:
             panel.label = u"{}  ({})".format(
@@ -486,7 +593,7 @@ class LoadNameForm(forms.WPFWindow):
     def tick(self, rule):
         self.message = ""
         for row in self.shown:
-            row.ticked = bool(row.can_change and rule(row))
+            row.ticked = bool(row.auto and rule(row))
         self.show_rows()
 
     def on_filter(self, sender, args):
@@ -512,24 +619,25 @@ class LoadNameForm(forms.WPFWindow):
         self.message = ""
         self.show_summary()
 
-    def on_tick_sockets(self, sender, args):
-        self.tick(lambda row: row.kind == SOCKET)
+    def on_prefix(self, sender, args):
+        self.set_new_names()
+        self.show_panels()
+        self.on_filter(sender, args)
 
-    def on_tick_all(self, sender, args):
+    def on_tick_ready(self, sender, args):
         self.tick(lambda row: True)
+
+    def on_tick_isolators(self, sender, args):
+        self.tick(lambda row: row.is_isolator)
+
+    def on_tick_kitchen(self, sender, args):
+        self.tick(lambda row: not row.is_isolator)
 
     def on_untick_all(self, sender, args):
         self.tick(lambda row: False)
 
     def on_apply(self, sender, args):
         rows = self.ticked_rows()
-        isolators = [row for row in rows if row.kind == ISOLATOR]
-        if isolators and not forms.alert(
-                "{} ticked circuit(s) feed an isolator. Their current names "
-                "will be replaced by the abbreviation.\n\nContinue?".format(
-                    len(isolators)),
-                title=TITLE, yes=True, no=True):
-            return
         try:
             done = update_load_names(rows)
         except Exception as error:
@@ -547,7 +655,10 @@ class LoadNameForm(forms.WPFWindow):
 
 
 def main():
-    rows = read_rows()
+    kitchen_ids = pick_kitchen_worksets()
+    if kitchen_ids is None:
+        return
+    rows = read_rows(kitchen_ids)
     if not rows:
         forms.alert("This model has no electrical circuits.", title=TITLE)
         return
