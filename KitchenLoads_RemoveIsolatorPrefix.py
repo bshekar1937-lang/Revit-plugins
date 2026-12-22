@@ -7,12 +7,13 @@ __doc__ = (
     "circuit, for use in panel schedules. "
     "3) Schedule: make the open panel schedule show each circuit's Load Name "
     "where it now shows Load Classification Abbreviation. "
+    "4) Load Name: for the panel of the open schedule, copy Load "
+    "Classification Abbreviation to Load Name; isolators start unticked. "
     "You review old and new values "
     "before anything is changed."
 )
 
-# MODIFIES THE MODEL - writes only the Load Name (sockets) or the Comments
-# (isolators) of the circuits you tick, in one transaction (a single Ctrl+Z
+# MODIFIES THE MODEL - writes only the Load Name or the Comments of the circuits you tick, in one transaction (a single Ctrl+Z
 # restores them). Families are not touched. The schedule option changes one
 # column of the open schedule's template and reapplies that template.
 #
@@ -30,6 +31,7 @@ TITLE = "Kitchen Circuits"
 
 MODE_SOCKETS = "Sockets: remove 'ISOLATOR - ' from Load Name"
 MODE_ISOLATORS = "Isolators: copy Comments to circuit Comments"
+MODE_ABBREVIATION = "Load Name: copy from Load Classification Abbreviation"
 MODE_SCHEDULE = "Schedule: show Load Name instead of abbreviation"
 
 # Circuits count as kitchen circuits when the equipment they feed is on a
@@ -239,6 +241,43 @@ class CircuitItem(forms.TemplateListItem):
         return self.item.label
 
 
+def abbreviation_note(kinds):
+    """Why a circuit starts unticked; "" for a circuit feeding sockets only."""
+    if ISOLATOR in kinds:
+        return "ISOLATOR: tick only to lose its name"
+    if not kinds or UNKNOWN in kinds:
+        return "CHECK: device not recognised"
+    return ""
+
+
+def find_abbreviation_changes(panel_id):
+    """(changes, problems) for Load Classification Abbreviation -> Load Name
+    on the circuits of one panel."""
+    changes, problems = [], []
+    for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
+        panel = circuit.BaseEquipment
+        if panel is None or panel.Id != panel_id:
+            continue
+        parameter = circuit.get_Parameter(
+            DB.BuiltInParameter.RBS_ELEC_CIRCUIT_NAME
+        )
+        if parameter is None:
+            continue
+        old = parameter.AsString() or ""
+        new = (circuit.LoadClassificationAbbreviations or "").strip()
+        names = [device_name(e) for e in circuit.Elements]
+        change = CircuitChange(
+            circuit, parameter, old, new, sorted(set(names)),
+            abbreviation_note([device_kind(n) for n in names])
+        )
+        if not new:
+            problems.append((change, "abbreviation is empty"))
+        elif new != old:
+            changes.append(change)
+    return (sorted(changes, key=sort_key),
+            sorted(problems, key=lambda item: sort_key(item[0])))
+
+
 def blocked_reason(change):
     """Why this circuit cannot be edited now, or None."""
     if change.parameter.IsReadOnly:
@@ -428,7 +467,7 @@ def show_load_name_in_schedule():
 
 def main():
     mode = forms.CommandSwitchWindow.show(
-        [MODE_SOCKETS, MODE_ISOLATORS, MODE_SCHEDULE],
+        [MODE_SOCKETS, MODE_ISOLATORS, MODE_ABBREVIATION, MODE_SCHEDULE],
         message="What do you want to do?"
     )
     if not mode:
@@ -436,28 +475,40 @@ def main():
     if mode == MODE_SCHEDULE:
         show_load_name_in_schedule()
         return
-    if not doc.IsWorkshared:
-        forms.alert("This model has no worksets, so kitchen loads cannot be "
-                    "identified.", title=TITLE)
-        return
-    workset_ids = pick_kitchen_worksets()
-    if not workset_ids:
-        return
 
     problems = []
-    if mode == MODE_SOCKETS:
-        changes = find_socket_changes(workset_ids)
-        nothing = ("No kitchen socket circuit has a Load Name starting with "
-                   "'ISOLATOR - '.")
-        title = "Kitchen socket circuits to rename (isolators are kept)"
-        button = "Remove 'ISOLATOR - '"
-        transaction_name = "Remove ISOLATOR from kitchen sockets"
+    if mode == MODE_ABBREVIATION:
+        view = doc.ActiveView
+        if not isinstance(view, PanelScheduleView):
+            forms.alert("Open the panel schedule first, click inside it, then "
+                        "run this again.", title=TITLE)
+            return
+        changes, problems = find_abbreviation_changes(view.GetPanel())
+        nothing = "No Load Name on this panel needs changing."
+        title = "Load Name: old -> new (isolators start unticked)"
+        button = "Copy abbreviation to Load Name"
+        transaction_name = "Copy abbreviation to Load Name"
     else:
-        changes, problems = find_isolator_changes(workset_ids)
-        nothing = "No isolator Comments need copying to a circuit."
-        title = "Isolator circuits - circuit Comments: old -> new"
-        button = "Copy Comments to circuits"
-        transaction_name = "Copy isolator Comments to circuits"
+        if not doc.IsWorkshared:
+            forms.alert("This model has no worksets, so kitchen loads cannot "
+                        "be identified.", title=TITLE)
+            return
+        workset_ids = pick_kitchen_worksets()
+        if not workset_ids:
+            return
+        if mode == MODE_SOCKETS:
+            changes = find_socket_changes(workset_ids)
+            nothing = ("No kitchen socket circuit has a Load Name starting "
+                       "with 'ISOLATOR - '.")
+            title = "Kitchen socket circuits to rename (isolators are kept)"
+            button = "Remove 'ISOLATOR - '"
+            transaction_name = "Remove ISOLATOR from kitchen sockets"
+        else:
+            changes, problems = find_isolator_changes(workset_ids)
+            nothing = "No isolator Comments need copying to a circuit."
+            title = "Isolator circuits - circuit Comments: old -> new"
+            button = "Copy Comments to circuits"
+            transaction_name = "Copy isolator Comments to circuits"
 
     if not changes:
         print_problems(problems)
