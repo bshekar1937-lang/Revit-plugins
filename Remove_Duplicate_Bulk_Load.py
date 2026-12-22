@@ -3,7 +3,9 @@ __title__ = "Remove Duplicate\nBulk Load"
 __doc__ = (
     "Pick DBs level by level and keep only the dummy load (e.g. "
     "'JAC_EL_Lighting') on each one. Every other load on the picked DBs, such "
-    "as the old 'Total guest room load', is removed so it is not counted twice."
+    "as the old 'Total guest room load', is removed so it is not counted twice. "
+    "A DB without the dummy load is connected to the dummy node in its own "
+    "room. Only DBs in rooms with a 'Short Name' value can be changed."
 )
 
 # =============================================================================
@@ -13,13 +15,21 @@ __doc__ = (
 #     - DUMMY LOAD: text that identifies the load to KEEP. It is searched (any
 #       case, part of the name is enough) in the circuit Load Name and in the
 #       family / type names of the connected elements.
+#     - ROOM PARAMETER: only DBs standing in a room where this parameter
+#       (normally 'Short Name') has a value can be changed. Every other DB in
+#       the project is locked. Rooms are read from this model (Rooms, then
+#       Spaces) and from loaded Revit links.
 #     - LEVELS: tick the levels whose DBs you want to see.
-#     - DB LIST: one row per DB, with the loads that would be deleted. Filter
-#       by text and status, then tick the DBs to clean.
-#   A DB can only be ticked when exactly ONE circuit matches the dummy load,
-#   that circuit has a load above zero, and there is something to delete.
+#     - DB LIST: one row per DB, with what will be connected and deleted.
+#       Filter by text and status, then tick the DBs to clean.
+#   DB already has the dummy load : every other load on it is deleted.
+#   DB has no dummy load          : the one free dummy node in the SAME ROOM is
+#                                   connected to it, the other loads deleted.
+#   Each DB is done completely or not at all: if the node cannot be connected
+#   (voltage, distribution system...) or gives no load, its old loads stay.
 #   Never deleted: a circuit feeding a panel that has circuits of its own, a
 #   circuit checked out by someone else, and spares / spaces without load.
+#   Never moved: a dummy node that is already connected to another DB.
 #   Nothing changes in the model until you press Clean and confirm.
 #   DB totals are reported before and after.
 #
@@ -38,6 +48,7 @@ clr.AddReference("PresentationFramework")
 clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 clr.AddReference("System.Data")
+from System.Collections.Generic import List
 from System import Boolean, DBNull, Double, Int32, String
 from System.Data import DataTable
 from System.Windows import SystemParameters, Thickness
@@ -48,7 +59,11 @@ output = script.get_output()
 
 TITLE = "Remove Duplicate Bulk Load"
 DEFAULT_DUMMY = "JAC_EL_Lighting"
+DEFAULT_ROOM_PARAMETER = "Short Name"
 MIN_LOAD_VA = 0.5
+PANELBOARD_PART_TYPE = 14       # DB.PartType.PanelBoard
+FRONT_STEPS = (0.5, 1.5)        # feet in front of / behind a wall-mounted DB
+CHECK_HEIGHT = 3.0              # feet above the level, for ceiling nodes
 
 STATUS_CLEAN = "OK - only the dummy load"
 
@@ -87,7 +102,7 @@ def panel_total_va(panel):
     return to_va(parameter.AsDouble())
 
 
-def level_of(panel):
+def host_level(panel):
     level = doc.GetElement(panel.LevelId)
     if level is None:
         parameter = panel.get_Parameter(
@@ -95,6 +110,11 @@ def level_of(panel):
         )
         if parameter is not None:
             level = doc.GetElement(parameter.AsElementId())
+    return level
+
+
+def level_of(panel):
+    level = host_level(panel)
     if level is None:
         return "-", 0.0
     return level.Name, level.Elevation
@@ -107,14 +127,23 @@ def connected_elements(circuit):
         return []
 
 
+def family_names(element):
+    if not isinstance(element, DB.FamilyInstance):
+        return []
+    return [element.Symbol.FamilyName or "",
+            DB.Element.Name.GetValue(element.Symbol) or ""]
+
+
 def circuit_names(circuit):
     """Load name, then the family / type names of connected elements."""
     names = [circuit.LoadName or ""]
     for element in connected_elements(circuit):
-        if isinstance(element, DB.FamilyInstance):
-            names.append(element.Symbol.FamilyName or "")
-            names.append(DB.Element.Name.GetValue(element.Symbol) or "")
+        names.extend(family_names(element))
     return names
+
+
+def matches(names, text):
+    return text in "\n".join(names).lower()
 
 
 def feeds_live_panel(circuit):
@@ -154,37 +183,208 @@ def first_name(circuit):
     return next((name for name in circuit_names(circuit) if name), "-")
 
 
-class PanelItem(object):
-    """One DB: the dummy load it keeps and the circuits to delete."""
+# =============================================================================
+# ROOMS
+# =============================================================================
+def plain(name):
+    """'Short Name', 'ShortName' and 'SHORT_NAME' are the same parameter."""
+    return "".join(c for c in (name or "").lower() if c.isalnum())
 
-    def __init__(self, panel, circuits, dummy_text):
+
+class RoomInfo(object):
+    def __init__(self, key, room, parameter_name):
+        self.key = key
+        number = room.Number or ""
+        self.label = "{} {}".format(
+            number, DB.Element.Name.GetValue(room) or "").strip()
+        self.has_parameter = False
+        self.short_name = ""
+        for parameter in room.Parameters:
+            if plain(parameter.Definition.Name) != plain(parameter_name):
+                continue
+            self.has_parameter = True
+            value = parameter.AsString() or parameter.AsValueString() or ""
+            if value.strip():
+                self.short_name = value.strip()
+                break
+
+
+class RoomFinder(object):
+    """Finds the room round an element, in this model and in loaded links."""
+
+    def __init__(self, parameter_name):
+        self.parameter_name = parameter_name
+        self.cache = {}
+        # (key, point -> source coordinates, lookup method, phases)
+        self.sources = []
+        self.add_source("room", None, doc, DB.BuiltInCategory.OST_Rooms,
+                        doc.GetRoomAtPoint)
+        self.add_source("space", None, doc, DB.BuiltInCategory.OST_MEPSpaces,
+                        doc.GetSpaceAtPoint)
+        for link in DB.FilteredElementCollector(doc).OfClass(
+                DB.RevitLinkInstance):
+            link_doc = link.GetLinkDocument()
+            if link_doc is not None:
+                # One link can be placed many times (typical floors), so the
+                # link INSTANCE is part of the room key.
+                self.add_source(
+                    "link{}".format(id_value(link.Id)),
+                    link.GetTotalTransform().Inverse, link_doc,
+                    DB.BuiltInCategory.OST_Rooms, link_doc.GetRoomAtPoint)
+
+    def add_source(self, key, transform, source_doc, category, lookup):
+        found = DB.FilteredElementCollector(source_doc).OfCategory(
+            category).WhereElementIsNotElementType().FirstElement()
+        if found is not None:
+            phases = list(source_doc.Phases)
+            phases.reverse()        # newest phase first
+            self.sources.append((key, transform, lookup, phases))
+
+    @staticmethod
+    def test_points(element):
+        """Points to try, best first. A DB sits on or in the wall, so the
+        points in front of it are tried before those behind it."""
+        points = []
+        if getattr(element, "HasSpatialElementCalculationPoint", False):
+            points.append(element.GetSpatialElementCalculationPoint())
+        location = getattr(element.Location, "Point", None)
+        if location is not None:
+            points.append(location)
+            facing = getattr(element, "FacingOrientation", None)
+            if facing is not None and abs(facing.Z) < 0.5:
+                for side in (1.0, -1.0):
+                    for step in FRONT_STEPS:
+                        points.append(location + facing * (side * step))
+        level = host_level(element)
+        result = []
+        for point in points:
+            result.append(point)
+            if level is not None:
+                result.append(DB.XYZ(point.X, point.Y,
+                                     level.ProjectElevation + CHECK_HEIGHT))
+        return result
+
+    def locate(self, element):
+        """The room (at most one per source) that contains the element."""
+        points = self.test_points(element)
+        hits = []
+        for key, transform, lookup, phases in self.sources:
+            room = None
+            for point in points:
+                if transform is not None:
+                    point = transform.OfPoint(point)
+                for phase in phases:
+                    room = lookup(point, phase)
+                    if room is not None:
+                        break
+                if room is not None:
+                    break
+            if room is not None:
+                room_key = "{}:{}".format(key, id_value(room.Id))
+                if room_key not in self.cache:
+                    self.cache[room_key] = RoomInfo(room_key, room,
+                                                    self.parameter_name)
+                hits.append(self.cache[room_key])
+        return hits
+
+    def best_room(self, element):
+        hits = self.locate(element)
+        for info in hits:
+            if info.short_name:
+                return info
+        return hits[0] if hits else None
+
+
+# =============================================================================
+# DUMMY NODES AND PANELS
+# =============================================================================
+class DummyNode(object):
+    """A dummy-load family instance and how it is connected now."""
+
+    def __init__(self, element, finder):
+        self.id = element.Id
+        self.name = next((n for n in family_names(element) if n), "-")
+        self.room_keys = [info.key for info in finder.locate(element)]
+        self.circuit_id = None      # existing circuit that has no DB yet
+        self.problem = ""
+        systems = [
+            system for system in (element.MEPModel.GetElectricalSystems()
+                                  or [])
+            if system.SystemType == ElectricalSystemType.PowerCircuit
+        ]
+        for system in systems:
+            if system.BaseEquipment is not None:
+                self.problem = "is already on {}".format(
+                    system.PanelName or "another DB")
+            elif len(systems) > 1 or len(connected_elements(system)) > 1:
+                self.problem = "shares its circuit with other elements"
+            else:
+                self.circuit_id = system.Id
+        if not self.problem and owned_by_other(element.Id):
+            self.problem = "is checked out by another user"
+
+
+def find_nodes(dummy_text, finder):
+    nodes = []
+    for element in DB.FilteredElementCollector(doc).OfClass(
+            DB.FamilyInstance):
+        if (matches(family_names(element), dummy_text)
+                and getattr(element, "MEPModel", None) is not None):
+            nodes.append(DummyNode(element, finder))
+    return nodes
+
+
+def distribution_system_set(panel):
+    parameter = panel.get_Parameter(
+        DB.BuiltInParameter.RBS_FAMILY_CONTENT_DISTRIBUTION_SYSTEM)
+    return (parameter is not None
+            and parameter.AsElementId() != DB.ElementId.InvalidElementId)
+
+
+def is_panelboard(element):
+    parameter = element.Symbol.Family.get_Parameter(
+        DB.BuiltInParameter.FAMILY_CONTENT_PART_TYPE)
+    return (parameter is not None
+            and parameter.AsInteger() == PANELBOARD_PART_TYPE)
+
+
+class PanelItem(object):
+    """One DB: the dummy load it keeps or gets, and the circuits to delete."""
+
+    def __init__(self, panel, circuits, dummy_text, finder, nodes):
         self.panel_id = panel.Id
         self.name = DB.Element.Name.GetValue(panel) or ""
-        for circuit in circuits:
-            if circuit.PanelName:
-                self.name = circuit.PanelName
-                break
+        parameter = panel.get_Parameter(
+            DB.BuiltInParameter.RBS_ELEC_PANEL_NAME)
+        if parameter is not None and parameter.AsString():
+            self.name = parameter.AsString()
         self.level, self.elevation = level_of(panel)
         self.total_va = panel_total_va(panel)
+        room = finder.best_room(panel)
+        self.room = room.label if room else ""
+        self.short_name = room.short_name if room else ""
+        self.node = None            # dummy node to connect to this DB
 
-        dummies, extras, kept = [], [], []
+        dummies, extras, notes = [], [], []
         for circuit in circuits:
-            if dummy_text in "\n".join(circuit_names(circuit)).lower():
+            if matches(circuit_names(circuit), dummy_text):
                 dummies.append(circuit)
             elif (circuit.CircuitType != CircuitType.Circuit
                     and (circuit_load_va(circuit) or 0.0) < MIN_LOAD_VA):
                 continue            # empty spare or space
             elif feeds_live_panel(circuit):
-                kept.append("{} kept: feeds another panel".format(
+                notes.append("{} kept: feeds another panel".format(
                     first_name(circuit)))
             elif owned_by_other(circuit.Id):
-                kept.append("{} kept: checked out by another user".format(
+                notes.append("{} kept: checked out by another user".format(
                     first_name(circuit)))
             else:
                 extras.append(circuit)
 
         self.dummy_name = ", ".join(first_name(c) for c in dummies)
-        self.dummy_va = sum(circuit_load_va(c) or 0.0 for c in dummies)
+        self.dummy_va = None
+        if dummies:
+            self.dummy_va = sum(circuit_load_va(c) or 0.0 for c in dummies)
         self.extra_ids = [c.Id for c in extras]
         self.extra_va = sum(circuit_load_va(c) or 0.0 for c in extras)
         self.extra_names = ", ".join(
@@ -192,23 +392,57 @@ class PanelItem(object):
         )
 
         self.ready = False
-        if not dummies:
-            self.status = "No dummy load on this DB"
+        if room is None:
+            self.status = "No room found at this DB"
+        elif not room.has_parameter:
+            self.status = "Room has no '{}' parameter".format(
+                finder.parameter_name)
+        elif not room.short_name:
+            self.status = "Room '{}' is empty - not a guest room".format(
+                finder.parameter_name)
         elif len(dummies) > 1:
             self.status = "{} circuits match the dummy load".format(
                 len(dummies))
+        elif not dummies:
+            self.plan_connection(panel, room, nodes, notes)
         elif not extras:
-            self.status = "; ".join(kept) or STATUS_CLEAN
+            self.status = "; ".join(notes) or STATUS_CLEAN
         elif self.dummy_va < MIN_LOAD_VA:
             self.status = "Dummy load is ZERO"
         else:
             self.ready = True
             self.status = "; ".join(
-                ["{} load(s) to delete".format(len(extras))] + kept)
+                ["{} load(s) to delete".format(len(extras))] + notes)
+
+    def plan_connection(self, panel, room, nodes, notes):
+        """No dummy load on this DB: use the free node in the same room."""
+        in_room = [n for n in nodes if room.key in n.room_keys]
+        free = [n for n in in_room if not n.problem]
+        if not in_room:
+            self.status = "No dummy load, and no dummy node in this room"
+        elif not free:
+            self.status = "Dummy node in this room " + in_room[0].problem
+        elif len(free) > 1:
+            self.status = "{} free dummy nodes in this room".format(len(free))
+        elif not distribution_system_set(panel):
+            self.status = "DB has no distribution system set"
+        else:
+            self.node = free[0]
+            self.dummy_name = "CONNECT: " + self.node.name
+            self.ready = True
+            self.status = "; ".join(
+                ["Connect node, {} load(s) to delete".format(
+                    len(self.extra_ids))] + notes)
+
+    def block(self, status):
+        self.ready = False
+        self.node = None
+        self.dummy_name = ""
+        self.status = status
 
 
-def find_panels(dummy_text):
-    """Every DB that has power circuits, sorted by level then name."""
+def find_panels(dummy_text, parameter_name):
+    """Every DB with power circuits, plus DBs that have none yet."""
     panels = {}
     for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
         if circuit.SystemType != ElectricalSystemType.PowerCircuit:
@@ -217,8 +451,30 @@ def find_panels(dummy_text):
         if panel is not None:
             panels.setdefault(id_value(panel.Id), (panel, []))[1].append(
                 circuit)
-    items = [PanelItem(panel, circuits, dummy_text)
+    for element in DB.FilteredElementCollector(doc).OfCategory(
+            DB.BuiltInCategory.OST_ElectricalEquipment
+    ).WhereElementIsNotElementType():
+        if (id_value(element.Id) not in panels
+                and isinstance(element, DB.FamilyInstance)
+                and not matches(family_names(element), dummy_text)
+                and is_panelboard(element)):
+            panels[id_value(element.Id)] = (element, [])
+
+    finder = RoomFinder(parameter_name)
+    nodes = find_nodes(dummy_text, finder)
+    items = [PanelItem(panel, circuits, dummy_text, finder, nodes)
              for panel, circuits in panels.values()]
+
+    # Two DBs in one room cannot both have the same node: let the user decide.
+    users = {}
+    for item in items:
+        if item.node is not None:
+            users.setdefault(id_value(item.node.id), []).append(item)
+    for sharing in users.values():
+        if len(sharing) > 1:
+            for item in sharing:
+                item.block("{} DBs in this room need the same node".format(
+                    len(sharing)))
     return sorted(items, key=lambda p: (p.elevation, p.level, p.name))
 
 
@@ -228,7 +484,7 @@ def find_panels(dummy_text):
 FORM_XAML = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Remove Duplicate Bulk Load" Width="1200" Height="720"
+        Title="Remove Duplicate Bulk Load" Width="1360" Height="740"
         MinWidth="900" MinHeight="480" ResizeMode="CanResize"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
@@ -316,6 +572,8 @@ FORM_XAML = """
     <Border Grid.Row="0" Style="{StaticResource Card}" Margin="0,0,0,12">
       <Grid>
         <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="2*"/>
+          <ColumnDefinition Width="12"/>
           <ColumnDefinition Width="*"/>
           <ColumnDefinition Width="12"/>
           <ColumnDefinition Width="Auto"/>
@@ -325,7 +583,13 @@ FORM_XAML = """
                      Text="Dummy load / node to KEEP (every other load on the ticked DBs is deleted)"/>
           <TextBox x:Name="tbDummy"/>
         </StackPanel>
-        <Button x:Name="btnFind" Grid.Column="2" Content="Find DBs"
+        <StackPanel Grid.Column="2">
+          <TextBlock Style="{StaticResource Label}"
+                     Text="Room parameter that must have a value"/>
+          <TextBox x:Name="tbRoomParam"
+                   ToolTip="DBs in rooms where this parameter is empty are never changed"/>
+        </StackPanel>
+        <Button x:Name="btnFind" Grid.Column="4" Content="Find DBs"
                 Style="{StaticResource PrimaryButton}" VerticalAlignment="Bottom"/>
       </Grid>
     </Border>
@@ -369,7 +633,7 @@ FORM_XAML = """
             </Grid.ColumnDefinitions>
             <TextBlock Style="{StaticResource CardTitle}" Text="Search DB" Margin="0,0,10,0"/>
             <TextBox x:Name="tbSearch" Grid.Column="1"
-                     ToolTip="Part of the DB name or of a load name"/>
+                     ToolTip="Part of the DB, room, short name or load name"/>
             <ComboBox x:Name="cbStatus" Grid.Column="2" Width="150" Height="30"
                       Margin="8,0" VerticalContentAlignment="Center" SelectedIndex="0">
               <ComboBoxItem Content="To clean"/>
@@ -423,9 +687,11 @@ FORM_XAML = """
                 </DataGridTemplateColumn.CellTemplate>
               </DataGridTemplateColumn>
               <DataGridTextColumn Header="Level" Binding="{Binding Level}" SortMemberPath="LevelIndex" Width="100"/>
-              <DataGridTextColumn Header="DB" Binding="{Binding Panel}" Width="140"/>
-              <DataGridTextColumn Header="Keep (dummy load)" Binding="{Binding Dummy}" Width="*"/>
-              <DataGridTextColumn Header="Keep kVA" Binding="{Binding DummyKva, StringFormat=N2}" Width="70" ElementStyle="{StaticResource NumberCell}"/>
+              <DataGridTextColumn Header="DB" Binding="{Binding Panel}" Width="120"/>
+              <DataGridTextColumn Header="Room" Binding="{Binding Room}" Width="*"/>
+              <DataGridTextColumn Header="Short name" Binding="{Binding ShortName}" Width="80"/>
+              <DataGridTextColumn Header="Dummy load" Binding="{Binding Dummy}" Width="*"/>
+              <DataGridTextColumn Header="Dummy kVA" Binding="{Binding DummyKva, StringFormat=N2}" Width="78" ElementStyle="{StaticResource NumberCell}"/>
               <DataGridTemplateColumn Header="Loads to DELETE" Width="1.6*" SortMemberPath="Extra">
                 <DataGridTemplateColumn.CellTemplate>
                   <DataTemplate>
@@ -462,7 +728,8 @@ FORM_XAML = """
 TABLE_COLUMNS = (
     ("Index", Int32), ("Pick", Boolean), ("Ready", Boolean),
     ("Show", Boolean), ("LevelIndex", Int32), ("Level", String),
-    ("Panel", String), ("Dummy", String), ("DummyKva", Double),
+    ("Panel", String), ("Room", String), ("ShortName", String),
+    ("Dummy", String), ("DummyKva", Double),
     ("Extra", String), ("ExtraKva", Double), ("TotalKva", Double),
     ("Status", String)
 )
@@ -473,7 +740,7 @@ def kva_cell(va):
 
 
 class BulkLoadForm(forms.WPFWindow):
-    def __init__(self, dummy_text):
+    def __init__(self, dummy_text, parameter_name):
         forms.WPFWindow.__init__(self, FORM_XAML, literal_string=True)
         try:
             self.MaxHeight = SystemParameters.WorkArea.Height
@@ -492,10 +759,12 @@ class BulkLoadForm(forms.WPFWindow):
         self.dgRows.ItemsSource = self.table.DefaultView
 
         self.tbDummy.Text = dummy_text
+        self.tbRoomParam.Text = parameter_name
 
         self.table.ColumnChanged += self.on_cell_changed
         self.btnFind.Click += self.on_find
         self.tbDummy.TextChanged += self.on_name_changed
+        self.tbRoomParam.TextChanged += self.on_name_changed
         self.btnLevelsAll.Click += self.on_levels_all
         self.btnLevelsNone.Click += self.on_levels_none
         self.tbSearch.TextChanged += self.on_filter_changed
@@ -516,8 +785,9 @@ class BulkLoadForm(forms.WPFWindow):
         self.table.Rows.Clear()
         self.spLevels.Children.Clear()
         self.level_boxes = []
-        if dummy_text:
-            self.found = find_panels(dummy_text)
+        parameter_name = self.tbRoomParam.Text.strip()
+        if dummy_text and parameter_name:
+            self.found = find_panels(dummy_text, parameter_name)
 
         levels = []
         for item in self.found:
@@ -551,6 +821,8 @@ class BulkLoadForm(forms.WPFWindow):
             row["LevelIndex"] = levels.index((item.elevation, item.level))
             row["Level"] = item.level
             row["Panel"] = item.name
+            row["Room"] = item.room
+            row["ShortName"] = item.short_name
             row["Dummy"] = item.dummy_name
             row["DummyKva"] = kva_cell(item.dummy_va)
             row["Extra"] = item.extra_names
@@ -572,7 +844,8 @@ class BulkLoadForm(forms.WPFWindow):
         status = self.cbStatus.SelectedIndex
         for row in self.rows():
             text = " ".join(
-                [row["Panel"], row["Dummy"], row["Extra"]]
+                [row["Panel"], row["Room"], row["ShortName"],
+                 row["Dummy"], row["Extra"]]
             ).lower()
             row["Show"] = bool(
                 self.level_boxes[row["LevelIndex"]].IsChecked
@@ -599,11 +872,19 @@ class BulkLoadForm(forms.WPFWindow):
         shown = len([r for r in rows if r["Show"]])
         hidden = len([r for r in picked if not r["Show"]])
         if not rows:
-            text = "No DB with power circuits was found."
+            text = "No DB was found."
+        elif not any(item.short_name for item in self.found):
+            text = ("No DB stands in a room where '{}' has a value, so every "
+                    "DB is locked. Check the parameter name and that the "
+                    "architectural link is loaded.".format(
+                        self.tbRoomParam.Text))
         else:
-            total = sum(self.found[r["Index"]].extra_va for r in picked)
-            text = "{} of {} DBs shown   |   {} ticked, {} kVA to delete".format(
-                shown, len(rows), len(picked), kva_text(total)
+            items = [self.found[r["Index"]] for r in picked]
+            text = ("{} of {} DBs shown   |   {} ticked: {} node(s) to "
+                    "connect, {} kVA to delete").format(
+                shown, len(rows), len(picked),
+                len([p for p in items if p.node is not None]),
+                kva_text(sum(p.extra_va for p in items))
             )
             if hidden:
                 text += "   |   {} ticked DB(s) HIDDEN by the filter".format(
@@ -660,17 +941,20 @@ class BulkLoadForm(forms.WPFWindow):
                   if r["Pick"] and r["Ready"]]
         if not picked:
             return
-        names = ["{} - {}: {}".format(p.level, p.name, p.extra_names)
+        names = ["{} - {}: {}delete {}".format(
+                     p.level, p.name, "connect node, " if p.node else "",
+                     p.extra_names or "nothing")
                  for p in picked]
         if len(names) > 15:
             names = names[:15] + ["... and {} more".format(len(picked) - 15)]
         families = bool(self.cbFamilies.IsChecked)
         if forms.alert(
-                "Delete {} circuit(s){} on {} DB(s) and keep only the dummy "
-                "load?\n\n{}\n\nOne Undo restores them.".format(
+                "On {} DB(s): connect {} dummy node(s) and delete {} "
+                "circuit(s){}?\n\n{}\n\nOne Undo restores them.".format(
+                    len(picked), len([p for p in picked if p.node]),
                     sum(len(p.extra_ids) for p in picked),
-                    " AND their connected families" if families else "",
-                    len(picked), "\n".join(names)),
+                    " WITH their connected families" if families else "",
+                    "\n".join(names)),
                 title=TITLE, yes=True, no=True):
             self.chosen = picked
             self.delete_families = families
@@ -683,6 +967,26 @@ class BulkLoadForm(forms.WPFWindow):
 # =============================================================================
 # MODEL CHANGE
 # =============================================================================
+def connect_node(item):
+    """Circuit the dummy node to the DB. Raises when it does not work, so the
+    caller rolls this DB back and its old loads stay."""
+    panel = doc.GetElement(item.panel_id)
+    if item.node.circuit_id is not None:
+        circuit = doc.GetElement(item.node.circuit_id)
+    else:
+        circuit = ElectricalSystem.Create(
+            doc, List[DB.ElementId]([item.node.id]),
+            ElectricalSystemType.PowerCircuit)
+    if circuit is None:
+        raise ValueError("the dummy node has no free power connector")
+    circuit.SelectPanel(panel)
+    doc.Regenerate()
+    if circuit.BaseEquipment is None or circuit.BaseEquipment.Id != panel.Id:
+        raise ValueError("Revit did not connect the dummy node to the DB")
+    if (circuit_load_va(circuit) or 0.0) < MIN_LOAD_VA:
+        raise ValueError("the dummy node has ZERO load")
+
+
 def clean_panels(chosen, delete_families):
     """Clean each DB fully or not at all; returns (cleaned, failures)."""
     cleaned, failures = [], []
@@ -703,6 +1007,8 @@ def clean_panels(chosen, delete_families):
                     for family_id in family_ids:
                         if doc.GetElement(family_id) is not None:
                             doc.Delete(family_id)
+                if item.node is not None:
+                    connect_node(item)
                 step.Commit()
                 cleaned.append(item)
             except Exception as error:
@@ -723,15 +1029,16 @@ def clean_panels(chosen, delete_families):
 def report(cleaned, failures):
     if cleaned:
         output.print_table(
-            [[p.level, p.name, len(p.extra_ids), kva_text(p.total_va),
+            [[p.level, p.name, p.short_name, "Yes" if p.node else "",
+              len(p.extra_ids), kva_text(p.total_va),
               kva_text(panel_total_va(doc.GetElement(p.panel_id))),
               output.linkify(p.panel_id)] for p in cleaned],
             title="DB total connected load",
-            columns=["Level", "DB", "Deleted", "Before kVA", "After kVA",
-                     "Select"]
+            columns=["Level", "DB", "Short name", "Node connected",
+                     "Deleted", "Before kVA", "After kVA", "Select"]
         )
     for failure in failures:
-        print("FAILED - " + failure)
+        print("FAILED, left unchanged - " + failure)
     forms.alert(
         "{} DB(s) cleaned, {} failed.\n\nCompare the DB totals in the "
         "output window.".format(len(cleaned), len(failures)),
@@ -741,11 +1048,15 @@ def report(cleaned, failures):
 
 def main():
     config = script.get_config()
-    form = BulkLoadForm(config.get_option("dummy_text", DEFAULT_DUMMY))
+    form = BulkLoadForm(
+        config.get_option("dummy_text", DEFAULT_DUMMY),
+        config.get_option("room_parameter", DEFAULT_ROOM_PARAMETER)
+    )
     form.show_dialog()
     if not form.chosen:
         return
     config.dummy_text = form.tbDummy.Text.strip()
+    config.room_parameter = form.tbRoomParam.Text.strip()
     script.save_config()
     report(*clean_panels(form.chosen, form.delete_families))
 
