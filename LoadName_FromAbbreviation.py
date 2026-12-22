@@ -2,7 +2,7 @@
 __title__ = "Abbreviation\nto Load Name"
 __doc__ = (
     "Copy each circuit's Load Classification Abbreviation to its Load Name. "
-    "Choose a panel, review current and new names, and update the ticked "
+    "Tick one or more panels, review current and new names, and update the ticked "
     "circuits. Circuits that feed isolators start unticked."
 )
 
@@ -95,6 +95,15 @@ class CircuitRow(object):
         self.ticked = self.can_change and self.kind == SOCKET
 
 
+class PanelRow(object):
+    """One line of the panel list. The window binds to these attributes."""
+
+    def __init__(self, name, ticked):
+        self.name = name
+        self.ticked = ticked
+        self.label = name
+
+
 def read_rows():
     rows = []
     for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
@@ -178,8 +187,8 @@ def update_load_names(rows):
 FORM_XAML = """
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Abbreviation to Load Name" Width="1060" Height="680"
-        MinWidth="820" MinHeight="460"
+        Title="Abbreviation to Load Name" Width="1240" Height="720"
+        MinWidth="980" MinHeight="460"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
         Foreground="#1E293B" UseLayoutRounding="True">
@@ -267,6 +276,10 @@ FORM_XAML = """
   </Window.Resources>
 
   <Grid Margin="20">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="250"/>
+      <ColumnDefinition Width="*"/>
+    </Grid.ColumnDefinitions>
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
@@ -274,19 +287,55 @@ FORM_XAML = """
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
 
-    <StackPanel Grid.Row="0" Margin="0,0,0,14">
+    <StackPanel Grid.Row="0" Grid.ColumnSpan="2" Margin="0,0,0,14">
       <TextBlock Text="Copy abbreviation to Load Name" FontSize="20"
                  FontWeight="SemiBold" Foreground="#0F172A"/>
       <TextBlock Foreground="#64748B" Margin="0,4,0,0" TextWrapping="Wrap"
                  Text="Load Classification Abbreviation is copied to the Load Name of the ticked circuits. Isolators start unticked so they keep their names. Templates are not changed."/>
     </StackPanel>
 
-    <DockPanel Grid.Row="1" Margin="0,0,0,12" LastChildFill="True">
-      <TextBlock Text="Panel" FontWeight="SemiBold" Margin="0,0,8,0"
-                 VerticalAlignment="Center"/>
-      <ComboBox x:Name="cbPanel" Width="230" Height="32"
-                VerticalContentAlignment="Center"/>
-      <TextBlock Text="Search" FontWeight="SemiBold" Margin="18,0,8,0"
+    <Border Grid.Row="1" Grid.RowSpan="2" Background="White"
+            BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8"
+            Padding="12" Margin="0,0,16,0">
+      <DockPanel LastChildFill="True">
+        <TextBlock x:Name="txtPanels" DockPanel.Dock="Top" FontSize="14"
+                   FontWeight="SemiBold" Foreground="#0F172A"
+                   Margin="0,0,0,8"/>
+        <TextBox x:Name="tbPanels" DockPanel.Dock="Top" Height="32"
+                 Padding="6,0" BorderBrush="#CBD5E1"
+                 VerticalContentAlignment="Center"
+                 ToolTip="Filter the panels, for example EDB or KIT"/>
+        <TextBlock DockPanel.Dock="Top" Foreground="#64748B" FontSize="11"
+                   Margin="0,4,0,8" TextWrapping="Wrap"
+                   Text="Type to filter, e.g. EDB or KIT. The number is how many sockets are ready."/>
+        <Grid DockPanel.Dock="Bottom" Margin="0,10,0,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <Button x:Name="btnPanelsAll" Content="Tick listed" Margin="0"
+                  Style="{StaticResource Button}"/>
+          <Button x:Name="btnPanelsNone" Grid.Column="1" Content="Clear all"
+                  Style="{StaticResource Button}"/>
+        </Grid>
+        <ListBox x:Name="lbPanels" BorderThickness="0"
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+          <ListBox.ItemTemplate>
+            <DataTemplate>
+              <CheckBox Margin="0,3" VerticalContentAlignment="Center"
+                        IsChecked="{Binding ticked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                <TextBlock Text="{Binding label, Mode=OneWay}"
+                           ToolTip="{Binding name, Mode=OneWay}"/>
+              </CheckBox>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+      </DockPanel>
+    </Border>
+
+    <DockPanel Grid.Row="1" Grid.Column="1" Margin="0,0,0,12"
+               LastChildFill="True">
+      <TextBlock Text="Search circuits" FontWeight="SemiBold" Margin="0,0,8,0"
                  VerticalAlignment="Center"/>
       <Button x:Name="btnNone" DockPanel.Dock="Right" Content="Untick all"
               Style="{StaticResource Button}"/>
@@ -299,7 +348,7 @@ FORM_XAML = """
                ToolTip="Circuit number, device, current or new name"/>
     </DockPanel>
 
-    <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0"
+    <Border Grid.Row="2" Grid.Column="1" Background="White" BorderBrush="#E2E8F0"
             BorderThickness="1" CornerRadius="8" Padding="1">
       <DataGrid x:Name="grid" AutoGenerateColumns="False" IsReadOnly="True"
                 CanUserAddRows="False" CanUserSortColumns="False"
@@ -340,7 +389,7 @@ FORM_XAML = """
       </DataGrid>
     </Border>
 
-    <DockPanel Grid.Row="3" Margin="0,14,0,0">
+    <DockPanel Grid.Row="3" Grid.ColumnSpan="2" Margin="0,14,0,0">
       <Button x:Name="btnClose" DockPanel.Dock="Right" Content="Close"
               IsCancel="True" Style="{StaticResource Button}"/>
       <Button x:Name="btnApply" DockPanel.Dock="Right" Content="Update"
@@ -361,16 +410,17 @@ class LoadNameForm(forms.WPFWindow):
         self.message = ""
 
         self.panels = []
-        for row in rows:
-            if row.panel not in self.panels:
-                self.panels.append(row.panel)
-        for panel in self.panels:
-            self.cbPanel.Items.Add(panel)
-        self.cbPanel.SelectedIndex = (
-            self.panels.index(start_panel) if start_panel in self.panels else 0
-        )
+        for row in rows:        # rows are already sorted by panel
+            if not self.panels or self.panels[-1].name != row.panel:
+                self.panels.append(
+                    PanelRow(row.panel, row.panel == start_panel)
+                )
 
-        self.cbPanel.SelectionChanged += self.on_filter
+        self.tbPanels.TextChanged += self.on_panel_filter
+        self.btnPanelsAll.Click += self.on_panels_all
+        self.btnPanelsNone.Click += self.on_panels_none
+        self.lbPanels.AddHandler(ButtonBase.ClickEvent,
+                                 RoutedEventHandler(self.on_filter))
         self.tbSearch.TextChanged += self.on_filter
         self.btnSockets.Click += self.on_tick_sockets
         self.btnAll.Click += self.on_tick_all
@@ -379,16 +429,37 @@ class LoadNameForm(forms.WPFWindow):
         # Clicks on the check boxes inside the table bubble up to the grid.
         self.grid.AddHandler(ButtonBase.ClickEvent,
                              RoutedEventHandler(self.on_row_click))
+        self.show_panels()
         self.show_rows()
 
+    def listed_panels(self):
+        words = (self.tbPanels.Text or "").upper().split()
+        return [panel for panel in self.panels
+                if all(word in panel.name.upper() for word in words)]
+
+    def show_panels(self):
+        ready = {}
+        for row in self.rows:
+            if row.can_change and row.kind == SOCKET:
+                ready[row.panel] = ready.get(row.panel, 0) + 1
+        for panel in self.panels:
+            panel.label = u"{}  ({})".format(
+                panel.name, ready.get(panel.name, 0)
+            )
+        self.lbPanels.ItemsSource = None
+        self.lbPanels.ItemsSource = self.listed_panels()
+
     def show_rows(self):
-        panel = self.panels[self.cbPanel.SelectedIndex]
+        chosen = set(panel.name for panel in self.panels if panel.ticked)
+        self.txtPanels.Text = "Panels - {} of {} ticked".format(
+            len(chosen), len(self.panels)
+        )
         words = (self.tbSearch.Text or "").upper().split()
         self.shown = []
         for row in self.rows:
             text = u" ".join([row.number, row.device, row.current,
                               row.new, row.status]).upper()
-            if row.panel == panel and all(word in text for word in words):
+            if row.panel in chosen and all(word in text for word in words):
                 self.shown.append(row)
         self.grid.ItemsSource = None        # makes the table re-read the rows
         self.grid.ItemsSource = self.shown
@@ -399,12 +470,17 @@ class LoadNameForm(forms.WPFWindow):
         return [row for row in self.shown if row.ticked and row.can_change]
 
     def show_summary(self):
-        count = len(self.ticked_rows())
-        self.btnApply.Content = "Update {} Load Name{}".format(
-            count, "" if count == 1 else "s"
+        ticked = self.ticked_rows()
+        count = len(ticked)
+        panel_count = len(set(row.panel for row in ticked))
+        self.btnApply.Content = "Update {} Load Name{} in {} panel{}".format(
+            count, "" if count == 1 else "s",
+            panel_count, "" if panel_count == 1 else "s"
         )
         self.btnApply.IsEnabled = count > 0
         text = "{} circuits listed, {} ticked.".format(len(self.shown), count)
+        if not any(panel.ticked for panel in self.panels):
+            text = "Tick one or more panels on the left."
         self.txtSummary.Text = (self.message + "  " + text).strip()
 
     def tick(self, rule):
@@ -416,6 +492,21 @@ class LoadNameForm(forms.WPFWindow):
     def on_filter(self, sender, args):
         self.message = ""
         self.show_rows()
+
+    def on_panel_filter(self, sender, args):
+        self.show_panels()
+
+    def on_panels_all(self, sender, args):
+        for panel in self.listed_panels():
+            panel.ticked = True
+        self.show_panels()
+        self.on_filter(sender, args)
+
+    def on_panels_none(self, sender, args):
+        for panel in self.panels:
+            panel.ticked = False
+        self.show_panels()
+        self.on_filter(sender, args)
 
     def on_row_click(self, sender, args):
         self.message = ""
@@ -451,6 +542,7 @@ class LoadNameForm(forms.WPFWindow):
             self.message = "{} updated, {} not updated.".format(
                 done, len(rows) - done
             )
+        self.show_panels()
         self.show_rows()
 
 
