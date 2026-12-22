@@ -3,7 +3,8 @@ __title__ = "Suspicious\nLoad Checker"
 __doc__ = (
     "Find electrical loads that look wrong, by load classification - above "
     "all W typed as kW (500 W entered as 500 kW) - and correct them. Shows "
-    "the exact family parameter behind each load."
+    "the exact family parameter behind each load. Also traces where a "
+    "'spare' value on a panel comes from."
 )
 
 # =============================================================================
@@ -26,6 +27,12 @@ __doc__ = (
 #   project units are, so a unit mix-up cannot happen here. "0.5k", "0.5 kW"
 #   and "0.5 kVA" are also accepted.
 #
+#   "Where is SPARE from?" opens a second, READ-ONLY window that lists every
+#   place a spare value can come from: panel schedule header / summary / footer
+#   cells, spare circuits with load, panel, type and project parameters, load
+#   classifications and their demand factors. "Fed through" shows the main
+#   panels in which each one adds up.
+#
 # MODIFIES THE MODEL only after you press Fix and confirm, in one transaction:
 # a single Undo restores everything. A TYPE parameter changes every instance of
 # that type, in all rooms and on all levels.
@@ -33,7 +40,10 @@ __doc__ = (
 # =============================================================================
 
 from Autodesk.Revit import DB
-from Autodesk.Revit.DB.Electrical import ElectricalSystemType
+from Autodesk.Revit.DB.Electrical import (
+    CircuitType, ElectricalLoadClassification, ElectricalSystem,
+    ElectricalSystemType, PanelScheduleView
+)
 from pyrevit import forms, revit, script
 
 import clr
@@ -397,6 +407,526 @@ def project_unit_note():
 
 
 # =============================================================================
+# WHERE DOES THE "SPARE" VALUE COME FROM?  (read only, changes nothing)
+# =============================================================================
+class Finding(object):
+    """One place where a spare value is stored or calculated."""
+
+    def __init__(self, source, name, value, advice, panel_text="(project)",
+                 path="(project)", element_id=None):
+        self.source = source
+        self.name = name
+        self.value = value or ""
+        self.advice = advice
+        self.panel_text = panel_text
+        self.path = path
+        self.element_id = element_id
+
+
+def first_number(text):
+    """First number in a text such as '100.00 kVA' or '1,200 VA'."""
+    number = ""
+    for character in (text or "").replace(",", ""):
+        if character.isdigit() or (character == "." and "." not in number):
+            number += character
+        elif number:
+            break
+    try:
+        return float(number)
+    except ValueError:
+        return None
+
+
+def panel_name(panel):
+    parameter = panel.get_Parameter(DB.BuiltInParameter.RBS_ELEC_PANEL_NAME)
+    name = parameter.AsString() if parameter is not None else ""
+    return name or DB.Element.Name.GetValue(panel) or "?"
+
+
+def supply_path(panel):
+    """'MDB > SMDB-1 > DB-5': every panel a load on this one adds up in."""
+    names, seen = [], set()
+    while panel is not None and id_value(panel.Id) not in seen:
+        seen.add(id_value(panel.Id))
+        names.insert(0, panel_name(panel))
+        model = getattr(panel, "MEPModel", None)
+        supply = None
+        if model is not None:
+            for system in model.GetElectricalSystems() or []:
+                source = system.BaseEquipment
+                if source is not None and source.Id != panel.Id:
+                    supply = source
+                    break
+        panel = supply
+    return " > ".join(names)
+
+
+def parameter_text(parameter):
+    if parameter.StorageType == DB.StorageType.String:
+        return parameter.AsString() or ""
+    return parameter.AsValueString() or ""
+
+
+def parameter_advice(parameter, holder):
+    """Where to change this parameter."""
+    global_id = None
+    try:
+        global_id = parameter.GetAssociatedGlobalParameter()
+    except Exception:
+        pass
+    if is_valid(global_id):
+        found = doc.GetElement(global_id)
+        return "Driven by global parameter '{}' (Manage > Global Parameters)" \
+            .format(DB.Element.Name.GetValue(found) if found else "?")
+    if parameter.IsReadOnly:
+        return ("Read-only: calculated by Revit or by a family formula ({})"
+                .format(holder))
+    return "Typed by hand in {}".format(holder)
+
+
+def panel_holders(panel):
+    return ((panel, "the DB's Properties"),
+            (panel.Symbol, "Edit Type of the DB (affects all DBs of this "
+                           "type)"),
+            (doc.ProjectInformation, "Manage > Project Information"))
+
+
+def circuit_loads_va(circuit):
+    """Largest load figure held by a circuit; spares may only fill one."""
+    names = DB.BuiltInParameter
+    figures = []
+    try:
+        figures.append(to_va(circuit.ApparentLoad))
+    except Exception:
+        pass
+    phases = 0.0
+    for built_in in (names.RBS_ELEC_APPARENT_LOAD_PHASEA,
+                     names.RBS_ELEC_APPARENT_LOAD_PHASEB,
+                     names.RBS_ELEC_APPARENT_LOAD_PHASEC):
+        parameter = circuit.get_Parameter(built_in)
+        if parameter is not None and parameter.HasValue:
+            phases += to_va(parameter.AsDouble())
+    figures.append(phases)
+    return max(figures)
+
+
+def trace_circuits(keyword, paths):
+    found = []
+    for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
+        panel = circuit.BaseEquipment
+        if panel is None:
+            continue
+        spare = circuit.CircuitType == CircuitType.Spare
+        if not spare and keyword not in (circuit.LoadName or "").lower():
+            continue
+        va = circuit_loads_va(circuit)
+        if spare and va <= 0:
+            continue
+        name, path = paths(panel)
+        found.append(Finding(
+            "Spare circuit with load" if spare else "Circuit named spare",
+            "Circuit {} - {}".format(circuit.CircuitNumber,
+                                     circuit.LoadName or "Spare"),
+            va_text(va),
+            "Load typed on the spare in the panel schedule: set it to 0"
+            if spare else "Load of the elements connected to this circuit",
+            name, path, panel.Id))
+    return found
+
+
+def trace_parameters(keyword, paths, panels):
+    found = []
+    for panel in panels:
+        name, path = paths(panel)
+        for holder, label in panel_holders(panel)[:2]:
+            for parameter in holder.Parameters:
+                title = parameter.Definition.Name
+                if keyword not in title.lower():
+                    continue
+                value = parameter_text(parameter)
+                if value:
+                    found.append(Finding(
+                        "DB parameter", title, value,
+                        parameter_advice(parameter, label), name, path,
+                        panel.Id))
+    for parameter in doc.ProjectInformation.Parameters:
+        title = parameter.Definition.Name
+        if keyword in title.lower() and parameter_text(parameter):
+            found.append(Finding(
+                "Project parameter", title, parameter_text(parameter),
+                parameter_advice(parameter, "Manage > Project Information")))
+    return found
+
+
+def cell_source(view, template, section_type, section, row, column, panel):
+    """(name, advice) of what fills one panel schedule cell, or None."""
+    cell_type = section.GetCellType(row, column)
+    if cell_type == DB.CellType.CalculatedValue:
+        name = ""
+        try:
+            name = section.GetCellCalculatedValue(row, column).GetName()
+        except Exception:
+            pass
+        if not name and template is not None:
+            try:
+                name = template.GetCalculatedValueName(section_type, row,
+                                                       column)
+            except Exception:
+                pass
+        return ("Calculated value '{}'".format(name or "?"),
+                "Formula in the template - Manage > Panel Schedule Templates "
+                "> Edit a Template > click this cell > Calculated Value")
+    if cell_type == DB.CellType.CombinedParameter:
+        return ("Combined parameters",
+                "See this cell in the panel schedule template")
+    if cell_type in (DB.CellType.Parameter, DB.CellType.ParameterText):
+        parameter_id = section.GetCellParamId(row, column)
+        if is_valid(parameter_id):
+            for holder, label in panel_holders(panel):
+                for parameter in holder.Parameters:
+                    if parameter.Id == parameter_id:
+                        return ("Parameter '{}'".format(
+                            parameter.Definition.Name),
+                            parameter_advice(parameter, label))
+            element = doc.GetElement(parameter_id)
+            name = DB.Element.Name.GetValue(element) if element else "built-in"
+            return ("Parameter '{}'".format(name),
+                    "Not on the DB itself - see this cell in the template")
+    return None
+
+
+def trace_schedules(keyword, paths):
+    """Header, summary and footer cells in a row labelled 'spare'."""
+    found = []
+    for view in DB.FilteredElementCollector(doc).OfClass(PanelScheduleView):
+        if view.IsPanelScheduleTemplate():
+            continue
+        panel = doc.GetElement(view.GetPanel())
+        if panel is None:
+            continue
+        template = doc.GetElement(view.GetTemplate())
+        template_name = (DB.Element.Name.GetValue(template)
+                         if template is not None else "?")
+        name, path = paths(panel)
+        for section_type in (DB.SectionType.Header, DB.SectionType.Summary,
+                             DB.SectionType.Footer):
+            section = view.GetSectionData(section_type)
+            if section is None or section.NumberOfRows < 1:
+                continue
+            for row in range(section.FirstRowNumber,
+                             section.LastRowNumber + 1):
+                cells = []
+                for column in range(section.FirstColumnNumber,
+                                    section.LastColumnNumber + 1):
+                    merged = section.GetMergedCell(row, column)
+                    if merged.Top == row and merged.Left == column:
+                        cells.append((column, view.GetCellText(
+                            section_type, row, column) or ""))
+                labels = [c for c, text in cells if keyword in text.lower()]
+                if not labels:
+                    continue
+                for column, text in cells:
+                    if column < labels[0] or not text.strip():
+                        continue
+                    source = cell_source(view, template, section_type,
+                                         section, row, column, panel)
+                    if source is None:
+                        if column in labels and first_number(text) is None:
+                            continue    # just the label
+                        source = ("Fixed text",
+                                  "Typed as plain text in the template")
+                    found.append(Finding(
+                        "Panel schedule {}".format(section_type).lower()
+                        .capitalize(),
+                        "{}  [{}]".format(source[0], template_name), text,
+                        source[1], name, path, panel.Id))
+    return found
+
+
+def trace_classifications(keyword, loads):
+    found = []
+    for item in DB.FilteredElementCollector(doc).OfClass(
+            ElectricalLoadClassification):
+        name = DB.Element.Name.GetValue(item) or ""
+        if not (item.Spare or keyword in name.lower()):
+            continue
+        factor = doc.GetElement(item.DemandFactorId)
+        values = []
+        if factor is not None:
+            values = ["{:g}%".format(round(v.Factor * 100.0, 3))
+                      for v in factor.GetValues()]
+        found.append(Finding(
+            "Load classification used for spares" if item.Spare
+            else "Load classification", name, ", ".join(values),
+            "Demand factor '{}' (Manage > MEP Settings > Demand Factors). "
+            "This is a percentage, not a load".format(
+                DB.Element.Name.GetValue(factor) if factor else "-")))
+    for load in loads:
+        if keyword in load.classification.lower() and load.va > 0:
+            found.append(Finding(
+                "Element classified as spare",
+                "{} x {}".format(len(load.element_ids), load.family),
+                va_text(load.va), "Parameter '{}' ({})".format(
+                    load.parameter_name, load.scope),
+                load.panel_text, load.panel_text, load.element_ids[0]))
+    return found
+
+
+def trace_spares(keyword, loads):
+    keyword = keyword.lower()
+    cache = {}
+
+    def paths(panel):
+        key = id_value(panel.Id)
+        if key not in cache:
+            cache[key] = (panel_name(panel), supply_path(panel))
+        return cache[key]
+
+    panels = [
+        element for element in DB.FilteredElementCollector(doc).OfCategory(
+            DB.BuiltInCategory.OST_ElectricalEquipment
+        ).WhereElementIsNotElementType()
+        if isinstance(element, DB.FamilyInstance)
+    ]
+    return (trace_schedules(keyword, paths) + trace_circuits(keyword, paths)
+            + trace_parameters(keyword, paths, panels)
+            + trace_classifications(keyword, loads))
+
+
+SPARE_XAML = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Where is SPARE coming from?" Width="1250" Height="620"
+        MinWidth="900" MinHeight="400" ResizeMode="CanResize"
+        WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
+        Background="#F1F4F9" FontFamily="Segoe UI" FontSize="12"
+        Foreground="#1E293B" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="14"/>
+    </Style>
+    <Style x:Key="CardTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Label" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,0,0,5"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Padding" Value="6,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+    </Style>
+    <Style x:Key="SecondaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="#1E293B"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Padding" Value="12,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="1" CornerRadius="6"
+                    Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Opacity" Value="0.8"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Opacity" Value="0.4"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="PrimaryButton" TargetType="Button"
+           BasedOn="{StaticResource SecondaryButton}">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="#2563EB"/>
+      <Setter Property="BorderBrush" Value="#2563EB"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style x:Key="DangerButton" TargetType="Button"
+           BasedOn="{StaticResource PrimaryButton}">
+      <Setter Property="Background" Value="#DC2626"/>
+      <Setter Property="BorderBrush" Value="#DC2626"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="20,0"/>
+    </Style>
+    <Style x:Key="NumberCell" TargetType="TextBlock">
+      <Setter Property="HorizontalAlignment" Value="Right"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+    </Style>
+  </Window.Resources>
+  <Border Style="{StaticResource Card}" Margin="16">
+    <DockPanel>
+      <Grid DockPanel.Dock="Top" Margin="0,0,0,10">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="150"/>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="110"/>
+          <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+        <StackPanel Grid.Column="0">
+          <TextBlock Style="{StaticResource Label}" Text="Word to look for"/>
+          <TextBox x:Name="tbKeyword"/>
+        </StackPanel>
+        <Button x:Name="btnTrace" Grid.Column="1" Content="Find" Margin="8,0,20,0"
+                VerticalAlignment="Bottom" Style="{StaticResource PrimaryButton}"/>
+        <StackPanel Grid.Column="2">
+          <TextBlock Style="{StaticResource Label}" Text="Highlight value"/>
+          <TextBox x:Name="tbValue"/>
+        </StackPanel>
+        <StackPanel Grid.Column="3" Margin="20,0,0,0">
+          <TextBlock Style="{StaticResource Label}"
+                     Text="Panel (type the main panel to see everything that adds up in it)"/>
+          <TextBox x:Name="tbPanel"/>
+        </StackPanel>
+      </Grid>
+      <DockPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+        <Button x:Name="btnBack" DockPanel.Dock="Right" Content="Back" IsCancel="True"
+                Margin="8,0,0,0" Style="{StaticResource SecondaryButton}"/>
+        <Button x:Name="btnGo" DockPanel.Dock="Right" Content="Select highlighted row in Revit"
+                Style="{StaticResource PrimaryButton}"/>
+        <TextBlock x:Name="tbFound" VerticalAlignment="Center" FontWeight="SemiBold"/>
+      </DockPanel>
+      <DataGrid x:Name="dgFound" AutoGenerateColumns="False" IsReadOnly="True"
+                CanUserAddRows="False" CanUserDeleteRows="False"
+                HeadersVisibility="Column" GridLinesVisibility="Horizontal"
+                HorizontalGridLinesBrush="#E2E8F0" BorderBrush="#E2E8F0"
+                Background="White" RowBackground="White" MinRowHeight="28"
+                SelectionMode="Single">
+        <DataGrid.RowStyle>
+          <Style TargetType="DataGridRow">
+            <Style.Triggers>
+              <DataTrigger Binding="{Binding Match}" Value="True">
+                <Setter Property="Background" Value="#FEF3C7"/>
+              </DataTrigger>
+            </Style.Triggers>
+          </Style>
+        </DataGrid.RowStyle>
+        <DataGrid.Resources>
+          <Style x:Key="WrapCell" TargetType="TextBlock">
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Margin" Value="2,4"/>
+          </Style>
+        </DataGrid.Resources>
+        <DataGrid.Columns>
+          <DataGridTextColumn Header="Panel" Binding="{Binding Panel}" Width="110"/>
+          <DataGridTextColumn Header="Fed through" Binding="{Binding Path}" Width="*" ElementStyle="{StaticResource WrapCell}"/>
+          <DataGridTextColumn Header="Found in" Binding="{Binding Source}" Width="170" ElementStyle="{StaticResource WrapCell}"/>
+          <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="1.3*" ElementStyle="{StaticResource WrapCell}"/>
+          <DataGridTextColumn Header="Value" Binding="{Binding Value}" Width="110"/>
+          <DataGridTextColumn Header="Where to change it" Binding="{Binding Advice}" Width="1.8*" ElementStyle="{StaticResource WrapCell}"/>
+        </DataGrid.Columns>
+      </DataGrid>
+    </DockPanel>
+  </Border>
+</Window>
+"""
+
+
+class SpareForm(forms.WPFWindow):
+    def __init__(self, loads):
+        forms.WPFWindow.__init__(self, SPARE_XAML, literal_string=True)
+        self.loads = loads
+        self.findings = []
+        self.to_select = None
+        self.table = DataTable()
+        for name, column_type in (
+                ("Index", Int32), ("Match", Boolean), ("Show", Boolean),
+                ("Panel", String), ("Path", String), ("Source", String),
+                ("Name", String), ("Value", String), ("Advice", String)):
+            self.table.Columns.Add(name, clr.GetClrType(column_type))
+        view = self.table.DefaultView
+        view.RowFilter = "Show = true"
+        view.Sort = "Match DESC, Index ASC"
+        self.dgFound.ItemsSource = view
+        self.tbKeyword.Text = "spare"
+        self.tbValue.Text = "100"
+        self.btnTrace.Click += self.on_trace
+        self.tbValue.TextChanged += self.on_filter
+        self.tbPanel.TextChanged += self.on_filter
+        self.btnGo.Click += self.on_go
+        self.btnBack.Click += self.on_back
+        self.trace()
+
+    def trace(self):
+        keyword = (self.tbKeyword.Text or "").strip()
+        self.table.Rows.Clear()
+        self.findings = trace_spares(keyword, self.loads) if keyword else []
+        for index, item in enumerate(self.findings):
+            row = self.table.NewRow()
+            row["Index"] = index
+            row["Match"] = False
+            row["Show"] = True
+            row["Panel"] = item.panel_text
+            row["Path"] = item.path
+            row["Source"] = item.source
+            row["Name"] = item.name
+            row["Value"] = item.value
+            row["Advice"] = item.advice
+            self.table.Rows.Add(row)
+        self.refresh()
+
+    def refresh(self):
+        target = first_number(self.tbValue.Text)
+        search = (self.tbPanel.Text or "").strip().lower()
+        shown = matched = 0
+        for row in list(self.table.Rows):
+            item = self.findings[row["Index"]]
+            number = first_number(item.value)
+            match = (target is not None and number is not None
+                     and abs(number - target) < 0.005)
+            # Project-wide settings act on every panel: always shown.
+            show = (search in item.path.lower() or item.path == "(project)")
+            row["Match"] = match
+            row["Show"] = show
+            row.EndEdit()
+            shown += show
+            matched += match and show
+        self.tbFound.Text = "{} source(s) found, {} with this value".format(
+            shown, matched)
+
+    def on_trace(self, sender, args):
+        self.trace()
+
+    def on_filter(self, sender, args):
+        self.refresh()
+
+    def on_go(self, sender, args):
+        view = self.dgFound.SelectedItem
+        element_id = None
+        if view is not None:
+            element_id = self.findings[view["Index"]].element_id
+        if element_id is None:
+            forms.alert("Click a row that belongs to a panel first.",
+                        title=TITLE)
+            return
+        self.to_select = [element_id]
+        self.Close()
+
+    def on_back(self, sender, args):
+        self.Close()
+
+
+# =============================================================================
 # DIALOG (WPF)
 # =============================================================================
 FORM_XAML = """
@@ -624,6 +1154,9 @@ FORM_XAML = """
       <Button x:Name="btnSelect" DockPanel.Dock="Right" Height="36"
               Content="Select highlighted rows in Revit" Margin="12,0,0,0"
               Style="{StaticResource SecondaryButton}"/>
+      <Button x:Name="btnSpare" DockPanel.Dock="Right" Height="36"
+              Content="Where is SPARE from?" Margin="12,0,-4,0"
+              Style="{StaticResource PrimaryButton}"/>
       <TextBlock x:Name="tbSummary" VerticalAlignment="Center"
                  FontWeight="SemiBold" TextWrapping="Wrap"/>
     </DockPanel>
@@ -706,6 +1239,7 @@ class LoadCheckForm(forms.WPFWindow):
         self.btnTick.Click += self.on_tick
         self.btnUntick.Click += self.on_untick
         self.btnSelect.Click += self.on_select
+        self.btnSpare.Click += self.on_spare
         self.btnFix.Click += self.on_fix
         self.btnCancel.Click += self.on_cancel
         self.busy = False
@@ -858,6 +1392,13 @@ class LoadCheckForm(forms.WPFWindow):
             return
         self.to_select = [i for load in chosen for i in load.element_ids]
         self.Close()
+
+    def on_spare(self, sender, args):
+        spare_form = SpareForm(self.loads)
+        spare_form.show_dialog()
+        if spare_form.to_select:
+            self.to_select = spare_form.to_select
+            self.Close()
 
     def on_fix(self, sender, args):
         changes, wrong = [], []
