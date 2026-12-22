@@ -4,13 +4,17 @@ __doc__ = (
     "1) Sockets: remove the leading 'ISOLATOR - ' from the Load Name of "
     "kitchen socket circuits; isolator circuits keep it. "
     "2) Isolators: copy each isolator's Comments to the Comments of its "
-    "circuit, for use in panel schedules. You review old and new values "
+    "circuit, for use in panel schedules. "
+    "3) Schedule: make the open panel schedule show each circuit's Load Name "
+    "where it now shows Load Classification Abbreviation. "
+    "You review old and new values "
     "before anything is changed."
 )
 
 # MODIFIES THE MODEL - writes only the Load Name (sockets) or the Comments
 # (isolators) of the circuits you tick, in one transaction (a single Ctrl+Z
-# restores them). Families are not touched.
+# restores them). Families are not touched. The schedule option changes one
+# column of the open schedule's template and reapplies that template.
 #
 # The circuit's own "Load Classification Abbreviation" is not written: Revit
 # stores it on the load classification, shared by every circuit using it.
@@ -19,13 +23,14 @@ __doc__ = (
 import re
 
 from Autodesk.Revit import DB
-from Autodesk.Revit.DB.Electrical import ElectricalSystem
+from Autodesk.Revit.DB.Electrical import ElectricalSystem, PanelScheduleView
 from pyrevit import forms, revit, script
 
 TITLE = "Kitchen Circuits"
 
 MODE_SOCKETS = "Sockets: remove 'ISOLATOR - ' from Load Name"
 MODE_ISOLATORS = "Isolators: copy Comments to circuit Comments"
+MODE_SCHEDULE = "Schedule: show Load Name instead of abbreviation"
 
 # Circuits count as kitchen circuits when the equipment they feed is on a
 # workset whose name contains this text. If the model does not have exactly
@@ -238,7 +243,13 @@ def blocked_reason(change):
     """Why this circuit cannot be edited now, or None."""
     if change.parameter.IsReadOnly:
         return "the value is read-only"
-    element_id = change.circuit.Id
+    return ownership_problem(change.circuit.Id)
+
+
+def ownership_problem(element_id):
+    """Worksharing reason why an element cannot be edited now, or None."""
+    if not doc.IsWorkshared:
+        return None
     status = DB.WorksharingUtils.GetCheckoutStatus(doc, element_id)
     if status == DB.CheckoutStatus.OwnedByOtherUser:
         info = DB.WorksharingUtils.GetWorksharingTooltipInfo(
@@ -292,15 +303,142 @@ def print_problems(problems):
         )
 
 
+def cells_showing(section, parameter_id):
+    """(row, column) of every cell of a table section bound to a parameter."""
+    return [
+        (row, column)
+        for row in range(section.FirstRowNumber, section.LastRowNumber + 1)
+        for column in range(section.FirstColumnNumber,
+                            section.LastColumnNumber + 1)
+        if section.GetCellParamId(row, column) == parameter_id
+    ]
+
+
+def show_load_name_in_schedule():
+    """Rebind the abbreviation column of the open schedule's template to
+    Load Name. No circuit or load classification is changed."""
+    view = doc.ActiveView
+    if not isinstance(view, PanelScheduleView):
+        forms.alert("Open the panel schedule first, click inside it, then "
+                    "run this again.", title=TITLE)
+        return
+    abbreviation_id = DB.ElementId(
+        DB.BuiltInParameter.CIRCUIT_LOAD_CLASSIFICATION_ABBREVIATION_PARAM
+    )
+    load_name_id = DB.ElementId(DB.BuiltInParameter.RBS_ELEC_CIRCUIT_NAME)
+    body = DB.SectionType.Body
+
+    template_id = view.GetTemplate()
+    template = doc.GetElement(template_id)
+    if template is None:
+        forms.alert("This schedule has no template to change.", title=TITLE)
+        return
+    same_template = [
+        v for v in DB.FilteredElementCollector(doc).OfClass(PanelScheduleView)
+        if not v.IsPanelScheduleTemplate() and v.GetTemplate() == template_id
+    ]
+
+    # Preview: what every circuit of this panel shows now and will show.
+    panel_id = view.GetPanel()
+    rows = []
+    for circuit in DB.FilteredElementCollector(doc).OfClass(ElectricalSystem):
+        panel = circuit.BaseEquipment
+        if panel is not None and panel.Id == panel_id:
+            rows.append([circuit.CircuitNumber or "-",
+                         circuit.LoadClassificationAbbreviations or "",
+                         circuit.LoadName or ""])
+    rows.sort(key=lambda row: natural_key(row[0]))
+    if rows:
+        script.get_output().print_table(
+            rows, title=view.Name,
+            columns=["Circuit", "Shows now", "Will show (Load Name)"]
+        )
+
+    only_this = "Only this schedule"
+    every_one = "All {} schedules using this template".format(
+        len(same_template)
+    )
+    choice = forms.alert(
+        u"The template '{}' will show Load Name instead of Load "
+        u"Classification Abbreviation. Check the preview table first.\n\n"
+        u"The template is then reapplied, so text typed by hand into a "
+        u"schedule may be reset.\n\nReapply it to:".format(template.Name),
+        title=TITLE,
+        options=([only_this, every_one] if len(same_template) > 1
+                 else [only_this]) + ["Cancel"]
+    )
+    if choice not in (only_this, every_one):
+        return
+    views = same_template if choice == every_one else [view]
+
+    for element in [template] + views:
+        problem = ownership_problem(element.Id)
+        if problem:
+            forms.alert(u"Nothing was changed. '{}': {}".format(
+                element.Name, problem), title=TITLE)
+            return
+
+    failure = None
+    transaction = DB.Transaction(doc, "Show Load Name in panel schedule")
+    transaction.Start()
+    try:
+        # The template's section data can only be read in a transaction.
+        section = template.GetSectionData(body)
+        cells = cells_showing(section, abbreviation_id)
+        columns = set(column for _, column in cells)
+        if len(columns) != 1:
+            failure = ("{} columns of the template show Load Classification "
+                       "Abbreviation; expected exactly 1.".format(len(columns)))
+        else:
+            for row, column in cells:
+                # Setting one cell can update the rest of its column.
+                if section.GetCellParamId(row, column) == abbreviation_id:
+                    section.SetCellParamIdAndCategoryId(
+                        row, column, load_name_id,
+                        section.GetCellCategoryId(row, column)
+                    )
+            for schedule in views:
+                schedule.GenerateInstanceFromTemplate(template_id)
+            doc.Regenerate()
+            for schedule in views:
+                table = schedule.GetSectionData(body)
+                if (cells_showing(table, abbreviation_id)
+                        or not cells_showing(table, load_name_id)):
+                    failure = u"Revit did not keep the change in '{}'.".format(
+                        schedule.Name)
+                    break
+        if failure:
+            transaction.RollBack()
+        elif transaction.Commit() != DB.TransactionStatus.Committed:
+            failure = "Revit cancelled the change."
+    except Exception:
+        if transaction.GetStatus() == DB.TransactionStatus.Started:
+            transaction.RollBack()
+        raise
+
+    if failure:
+        forms.alert(
+            failure + "\n\nNothing was changed. Edit the template by hand: "
+            "Manage > Panel Schedule Templates > Edit a Template, and set "
+            "the column to Load Name.", title=TITLE
+        )
+    else:
+        forms.alert("Schedules updated: {}".format(len(views)), title=TITLE)
+
+
 def main():
+    mode = forms.CommandSwitchWindow.show(
+        [MODE_SOCKETS, MODE_ISOLATORS, MODE_SCHEDULE],
+        message="What do you want to do?"
+    )
+    if not mode:
+        return
+    if mode == MODE_SCHEDULE:
+        show_load_name_in_schedule()
+        return
     if not doc.IsWorkshared:
         forms.alert("This model has no worksets, so kitchen loads cannot be "
                     "identified.", title=TITLE)
-        return
-    mode = forms.CommandSwitchWindow.show(
-        [MODE_SOCKETS, MODE_ISOLATORS], message="What do you want to do?"
-    )
-    if not mode:
         return
     workset_ids = pick_kitchen_worksets()
     if not workset_ids:
