@@ -448,6 +448,23 @@
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
+                                <TextBlock Text="Project info sheet" Style="{StaticResource SectionTitle}"/>
+                                <TextBlock Text="SHEET NAME" Style="{StaticResource Lbl}"/>
+                                <Border Style="{StaticResource FieldBox}"><TextBox x:Name="pi_sheet_tb" Style="{StaticResource InputBox}"/></Border>
+                                <TextBlock Text="PROJECT INFORMATION PARAMETERS - one per line, in sheet order" Style="{StaticResource Lbl}"/>
+                                <Border CornerRadius="9" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="1" Margin="0,0,8,6">
+                                    <TextBox x:Name="pi_params_tb" Style="{StaticResource InputBox}" Height="170"
+                                             AcceptsReturn="True" TextWrapping="NoWrap" VerticalContentAlignment="Top"
+                                             VerticalScrollBarVisibility="Auto"
+                                             ToolTip="Each line becomes one row: parameter name in column A, its value from Manage &gt; Project Information in column B. Empty list = no sheet."/>
+                                </Border>
+                                <TextBlock Text="Column A = name, column B = value from Manage &gt; Project Information. Empty list = sheet not exported."
+                                           TextWrapping="Wrap" FontSize="11.5" Foreground="{StaticResource InkMuted}" Margin="2,0,8,0"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
                                 <TextBlock Text="Spaces, zones and names" Style="{StaticResource SectionTitle}"/>
                                 <TextBlock Text="SPACE SHEET FROM" Style="{StaticResource Lbl}"/>
                                 <ComboBox x:Name="space_src_cb" Style="{StaticResource FieldCombo}"/>

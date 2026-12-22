@@ -23,6 +23,8 @@ __doc__ = (
 #   System     <- MEP systems (and optionally electrical circuits)
 #   Attribute  <- the parameters listed in the window
 #   Coordinate <- space and component insertion points
+#   SB4-Project Info <- the Project Information parameters listed in the
+#                 window (name in column A, value in column B, no header)
 #
 # Any COBie.<Sheet>.<Field> parameter (the Autodesk COBie Extension shared
 # parameters, e.g. COBie.Type.Manufacturer) overrides the default Revit
@@ -211,6 +213,34 @@ IFC_CLASS = {
     "OST_Casework": "IfcFurniture",
 }
 MOVEABLE = ("OST_Furniture", "OST_FurnitureSystems")
+
+# project information sheet (client sheet, name | value, no header row)
+PI_SHEET_DEFAULT = u"SB4-Project Info"
+PI_PARAMS_DEFAULT = u"\n".join([
+    u"RUA_Portfolio Code", u"RUA_Program Code", u"RUA_Stage Code",
+    u"Project Status"])
+RAW_SHEETS = set()
+PI_BUILTIN = {
+    "project name": "PROJECT_NAME", "project number": "PROJECT_NUMBER",
+    "project status": "PROJECT_STATUS", "client name": "CLIENT_NAME",
+    "project address": "PROJECT_ADDRESS",
+    "building name": "PROJECT_BUILDING_NAME", "author": "PROJECT_AUTHOR",
+    "organization name": "PROJECT_ORGANIZATION_NAME",
+    "organization description": "PROJECT_ORGANIZATION_DESCRIPTION",
+    "project issue date": "PROJECT_ISSUE_DATE",
+}
+
+
+def register_raw_sheet(name):
+    COLUMNS[name] = ["Parameter", "Value"]
+    CODES[name] = {"Parameter": "O", "Value": "O"}
+    RAW_SHEETS.add(name)
+
+
+def split_names(text):
+    return [n.strip() for n in re.split(r"[\r\n|]+", to_text(text))
+            if n.strip()]
+
 
 NAMING_OPTIONS = ["Mark (else Type + number)", "Type + number",
                   "Type + element id"]
@@ -419,6 +449,8 @@ class Settings(object):
     zone_param = u"Department"
     zone_cat = u"Occupancy Zone"
     attr_params = u""
+    pi_sheet = PI_SHEET_DEFAULT
+    pi_params = PI_PARAMS_DEFAULT
     elec_systems = False
     coords = True
     open_after = True
@@ -427,7 +459,8 @@ class Settings(object):
 
 TEXT_SETTINGS = ("email", "company", "phone", "given", "family", "role",
                  "facility_cat", "site", "currency", "zone_param",
-                 "zone_cat", "attr_params", "phase_name")
+                 "zone_cat", "attr_params", "phase_name", "pi_sheet",
+                 "pi_params")
 
 
 def load_settings():
@@ -436,7 +469,10 @@ def load_settings():
     for k in TEXT_SETTINGS:
         v = cfg.get_option(k, None)
         if v is not None:
-            setattr(s, k, to_text(v))
+            v = to_text(v)
+            if k == "pi_params":
+                v = u"\n".join(split_names(v))
+            setattr(s, k, v)
     for k in ("space_src", "naming"):
         try:
             setattr(s, k, int(cfg.get_option(k, getattr(s, k))))
@@ -460,7 +496,10 @@ def load_settings():
 def save_settings(s, category_names):
     cfg = script.get_config()
     for k in TEXT_SETTINGS:
-        cfg.set_option(k, getattr(s, k))
+        v = getattr(s, k)
+        if k == "pi_params":                 # one line in the config file
+            v = u"|".join(split_names(v)) or u"|"
+        cfg.set_option(k, v)
     for k in ("space_src", "naming"):
         cfg.set_option(k, str(getattr(s, k)))
     for k in ("elec_systems", "coords", "open_after"):
@@ -501,6 +540,7 @@ class CobieBuilder(object):
         self.level_ids = set()
         self.comp_by_id = {}        # instance id -> component name
         self.floor_by_level = {}
+        self.sheets = list(SHEETS)
 
     # -- common columns ------------------------------------------------------
     def base(self, name, ext_object=NA, ext_id=NA):
@@ -524,6 +564,7 @@ class CobieBuilder(object):
         self.build_attributes()
         self.build_coordinates()
         self.build_instruction()
+        self.build_project_info()
         self.validate()
         return self
 
@@ -1037,6 +1078,45 @@ class CobieBuilder(object):
         self.rows["Instruction"] = [{"Item": a, "Value": b}
                                     for a, b in items]
 
+    # -- client project information sheet ----------------------------------
+    def build_project_info(self):
+        names = split_names(self.s.pi_params)
+        sheet = to_text(self.s.pi_sheet).strip()
+        if not names or not sheet:
+            return
+        sheet = re.sub(r"[\\/:*?\[\]]", u"-", sheet)[:31]
+        if sheet in SHEETS:
+            sheet = (sheet + u" (PI)")[:31]
+        register_raw_sheet(sheet)
+        pi = doc.ProjectInformation
+        rows = []
+        missing = []
+        empty = []
+        for n in names:
+            p = pi.LookupParameter(n)
+            if p is None and n.lower() in PI_BUILTIN:
+                b = getattr(BuiltInParameter, PI_BUILTIN[n.lower()], None)
+                p = pi.get_Parameter(b) if b is not None else None
+            value = param_text(p)
+            if p is None:
+                missing.append(n)
+            elif not value:
+                empty.append(n)
+            rows.append({"Parameter": n, "Value": value or NA,
+                         "_id": pi.Id})
+        self.rows[sheet] = rows
+        self.sheets.append(sheet)
+        if missing:
+            self.issue("Warning", sheet, u", ".join(missing),
+                       "Not a Project Information parameter - check the "
+                       "spelling, or add the shared parameter to Project "
+                       "Information. 'n/a' will be written.", [pi.Id],
+                       rows=len(missing))
+        if empty:
+            self.issue("Warning", sheet, u", ".join(empty),
+                       "Empty in Manage > Project Information - 'n/a' will "
+                       "be written.", [pi.Id], rows=len(empty))
+
     # -- checks --------------------------------------------------------------
     def validate(self):
         # unique names
@@ -1167,6 +1247,7 @@ STYLES_XML = (
 
 def sheet_xml(sheet, rows):
     cols = COLUMNS[sheet]
+    raw = sheet in RAW_SHEETS
     widths = [len(c) + 4 for c in cols]
     out = []
     head = [u'<row r="1">']
@@ -1175,9 +1256,10 @@ def sheet_xml(sheet, rows):
                     % (col_letter(ci), HEADER_STYLE[CODES[sheet][col]],
                        xml_esc(col)))
     head.append(u"</row>")
-    out.append(u"".join(head))
+    if not raw:
+        out.append(u"".join(head))
     for ri, row in enumerate(rows):
-        rn = ri + 2
+        rn = ri + (1 if raw else 2)
         parts = [u'<row r="%d">' % rn]
         for ci, col in enumerate(cols):
             v = cell_value(sheet, col, row)
@@ -1201,15 +1283,17 @@ def sheet_xml(sheet, rows):
     return (u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             u'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
             u'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-            u'<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" '
-            u'topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+            u'<sheetViews><sheetView workbookViewId="0">%s'
             u'</sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/>'
             u'<cols>%s</cols><sheetData>%s</sheetData></worksheet>'
-            % (col_xml, u"".join(out)))
+            % (u"" if raw else u'<pane ySplit="1" topLeftCell="A2" '
+               u'activePane="bottomLeft" state="frozen"/>',
+               col_xml, u"".join(out)))
 
 
-def write_xlsx(path, rows_by_sheet):
-    n = len(SHEETS)
+def write_xlsx(path, rows_by_sheet, sheets=None):
+    sheets = list(sheets or SHEETS)
+    n = len(sheets)
     content_types = (
         u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         u'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -1232,7 +1316,7 @@ def write_xlsx(path, rows_by_sheet):
         u'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
         u'<sheets>' + u"".join(u'<sheet name="%s" sheetId="%d" r:id="rId%d"/>'
                                % (s, i + 1, i + 1)
-                               for i, s in enumerate(SHEETS))
+                               for i, s in enumerate(sheets))
         + u'</sheets></workbook>')
     wb_rels = (
         u'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -1248,7 +1332,7 @@ def write_xlsx(path, rows_by_sheet):
              ("xl/workbook.xml", workbook),
              ("xl/_rels/workbook.xml.rels", wb_rels),
              ("xl/styles.xml", STYLES_XML)]
-    for i, s in enumerate(SHEETS):
+    for i, s in enumerate(sheets):
         parts.append(("xl/worksheets/sheet%d.xml" % (i + 1),
                       sheet_xml(s, rows_by_sheet.get(s, []))))
 
@@ -1322,7 +1406,7 @@ class CobieWindow(forms.WPFWindow):
 
         for k in ("email", "company", "phone", "given", "family", "role",
                   "facility_cat", "site", "currency", "zone_param",
-                  "zone_cat", "attr_params"):
+                  "zone_cat", "attr_params", "pi_sheet", "pi_params"):
             getattr(self, k + "_tb").Text = getattr(s, k)
         phases = [to_text(p.Name) for p in doc.Phases]
         self.phase_cb.ItemsSource = phases
@@ -1362,7 +1446,7 @@ class CobieWindow(forms.WPFWindow):
         s = Settings()
         for k in ("email", "company", "phone", "given", "family", "role",
                   "facility_cat", "site", "currency", "zone_param",
-                  "zone_cat", "attr_params"):
+                  "zone_cat", "attr_params", "pi_sheet", "pi_params"):
             setattr(s, k, to_text(getattr(self, k + "_tb").Text))
         s.phase_name = to_text(self.phase_cb.SelectedItem or u"")
         s.space_src = max(self.space_src_cb.SelectedIndex, 0)
@@ -1431,6 +1515,12 @@ class CobieWindow(forms.WPFWindow):
         self.errors_tb.Text = str(r.count("Error"))
         self.warnings_tb.Text = str(r.count("Warning"))
         self.show_issues()
+        current = to_text(self.sheet_cb.SelectedItem or u"Component")
+        self._filling = True
+        self.sheet_cb.ItemsSource = list(r.sheets)
+        self.sheet_cb.SelectedItem = current if current in r.sheets \
+            else u"Component"
+        self._filling = False
         self.show_sheet()
         if r.count("Error"):
             self.status_tb.Text = (u"%d error(s) - see the Issues tab. The "
@@ -1448,6 +1538,8 @@ class CobieWindow(forms.WPFWindow):
         if self.result is None:
             return
         sheet = to_text(self.sheet_cb.SelectedItem or u"Component")
+        if sheet not in COLUMNS:
+            return
         dt = DataTable(sheet)
         cols = COLUMNS[sheet]
         for c in cols:
@@ -1462,7 +1554,8 @@ class CobieWindow(forms.WPFWindow):
         self.sheet_info_tb.Text = u"%d row(s)" % len(rows)
 
     def sheet_changed(self, sender, args):
-        self.show_sheet()
+        if not getattr(self, "_filling", False):
+            self.show_sheet()
 
     def show_issues(self):
         dt = DataTable("Issues")
@@ -1540,7 +1633,7 @@ class CobieWindow(forms.WPFWindow):
             folder = os.path.dirname(path)
             if folder and not os.path.isdir(folder):
                 os.makedirs(folder)
-            write_xlsx(path, r.rows)
+            write_xlsx(path, r.rows, r.sheets)
         except Exception as ex:
             msg = to_text(ex)
             if "being used" in msg or "access" in msg.lower():
