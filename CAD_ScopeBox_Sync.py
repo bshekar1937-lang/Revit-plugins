@@ -2,31 +2,32 @@
 __title__ = "CAD Scope Box Sync"
 __doc__ = (
     "Repairs a schematic after its linked CAD file was moved, re-arranged or "
-    "re-scaled. Finds and reloads the CAD file, scales the CAD back to the "
-    "size of the scope boxes, lines it up, moves every scope box onto its "
-    "sheet frame and checks the view scales against the sheet sizes. "
+    "re-scaled. Finds and reloads the CAD file, moves every scope box onto "
+    "its sheet frame in the CAD, scales the CAD back to the size of the "
+    "scope boxes and checks the view scales against the sheet sizes. "
     "Everything is previewed before the model is changed."
 )
 
 # =============================================================================
 # CAD SCOPE BOX SYNC
 # -----------------------------------------------------------------------------
-# HOW TO USE - run from the plan view that shows the CAD and the scope boxes
+# HOW TO USE - run from a schematic plan view. From a dependent (sheet) view
+# the tool switches to its parent view, where the whole CAD can be seen.
 #   1. Choose the CAD link. If its file was moved, browse to the new file, or
 #      choose a folder and let the tool find every CAD link by file name.
-#   2. Click the scope box of ONE sheet, then two opposite corners of the
-#      frame of that SAME sheet in the CAD. This one sample gives the scale
-#      and the position; all other sheets are worked out from it.
+#   2. Choose the scope box of ONE sheet by name. The view zooms to the CAD:
+#      click two opposite corners of the frame of that SAME sheet. This one
+#      sample gives the scale and position of all the other sheets.
 #   3. Confirm the scale factor, check the preview, press Apply.
 #
 # HOW IT WORKS
-#   - Revit's API can move a scope box but CANNOT RESIZE one. So the CAD is
-#     scaled back up to the scope boxes; views, crops and sheets then keep
-#     their size.
-#   - The CAD is moved so the sample frame lands on the sample scope box. If
-#     the other team only moved/scaled the whole drawing, that alone repairs
-#     every sheet, and anything drawn in Revit on top still lines up.
-#   - Sheets that were also re-arranged get their own scope box moved:
+#   - You choose what moves: the scope boxes go to the CAD (the CAD stays), or
+#     the CAD goes back to the scope boxes (use this when notes or tags were
+#     drawn in Revit on top of the CAD, because those do not move).
+#   - Revit's API can move a scope box but CANNOT RESIZE one. If the CAD was
+#     drawn smaller, the CAD is scaled back up to the scope boxes; views,
+#     crops and sheets then keep their size. The sample frame stays in place.
+#   - Each scope box is matched to its frame:
 #       "same place"    frame found where the old layout expects it
 #       "sheet order"   matched left to right, top to bottom - CHECK THESE
 #       "clicked"       you clicked the frame
@@ -230,7 +231,7 @@ from Autodesk.Revit.Exceptions import (
     ModificationOutsideTransactionException, OperationCanceledException
 )
 from Autodesk.Revit.UI.Selection import (
-    ISelectionFilter, ObjectSnapTypes, ObjectType
+    ObjectSnapTypes
 )
 from pyrevit import forms, revit, script
 
@@ -240,17 +241,6 @@ uidoc = revit.uidoc
 
 class SyncError(Exception):
     """A problem the user can fix: shown as a message, never a traceback."""
-
-
-class ScopeBoxFilter(ISelectionFilter):
-    def __init__(self, allowed_ids):
-        self.allowed_ids = allowed_ids
-
-    def AllowElement(self, element):
-        return id_value(element.Id) in self.allowed_ids
-
-    def AllowReference(self, reference, position):
-        return False
 
 
 def id_value(element_id):
@@ -424,10 +414,8 @@ def cad_segments(cad, view):
 
 def scope_box_rect(box, view):
     """Plan rectangle of a scope box; None when it is rotated."""
-    options = DB.Options()
-    options.View = view
     lines = []
-    for item in box.get_Geometry(options) or ():
+    for item in box.get_Geometry(DB.Options()) or ():
         if isinstance(item, DB.Line):
             first, second = item.GetEndPoint(0), item.GetEndPoint(1)
             lines.append((first.X, first.Y, second.X, second.Y))
@@ -445,6 +433,63 @@ def scope_box_rect(box, view):
     if high_x - low_x < 1e-6 or high_y - low_y < 1e-6:
         return None
     return rect_from_corners((low_x, low_y), (high_x, high_y))
+
+
+def schematic_view():
+    """The active plan view, or its parent when it is a dependent view.
+    Dependent views are cropped to one sheet, so the CAD may be outside."""
+    view = doc.ActiveView
+    if not isinstance(view, DB.ViewPlan):
+        raise SyncError("Open a schematic plan view, then run the tool "
+                        "again.")
+    parent = doc.GetElement(view.GetPrimaryViewId())
+    if parent is not None:
+        uidoc.ActiveView = parent
+        view = parent
+    if view.CropBoxActive:
+        raise SyncError(
+            "The view '{}' is cropped, so the CAD may be hidden.\n\nSet its "
+            "Scope Box to None, untick 'Crop View' and run the tool "
+            "again.".format(name_of(view)))
+    return view
+
+
+def view_scope_box_ids(view):
+    """Scope boxes used by a view and its dependent (sheet) views."""
+    ids = set()
+    for view_id in [view.Id] + list(view.GetDependentViewIds()):
+        parameter = doc.GetElement(view_id).get_Parameter(
+            DB.BuiltInParameter.VIEWER_VOLUME_OF_INTEREST_CROP)
+        if parameter is not None:
+            ids.add(id_value(parameter.AsElementId()))
+    return ids
+
+
+def zoom_to(view, extents):
+    for ui_view in uidoc.GetOpenUIViews():
+        if id_value(ui_view.ViewId) == id_value(view.Id):
+            ui_view.ZoomAndCenterRectangle(
+                DB.XYZ(extents[0], extents[1], 0.0),
+                DB.XYZ(extents[2], extents[3], 0.0))
+
+
+def check_not_owned_by_others(elements):
+    """Stop early when a colleague holds something that must change."""
+    if not doc.IsWorkshared:
+        return
+    blocked = []
+    for element in elements:
+        if (DB.WorksharingUtils.GetCheckoutStatus(doc, element.Id)
+                == DB.CheckoutStatus.OwnedByOtherUser):
+            owner = DB.WorksharingUtils.GetWorksharingTooltipInfo(
+                doc, element.Id).Owner
+            blocked.append("{} (id {}) - {}".format(
+                name_of(element), id_value(element.Id), owner))
+    if blocked:
+        raise SyncError(
+            "Nothing was changed. These elements are being edited by "
+            "someone else. Ask them to synchronise and relinquish:\n\n"
+            + "\n".join(blocked[:15]))
 
 
 def pick_frame(sheet_name):
@@ -658,10 +703,7 @@ def match_leftovers(boxes, expected, frames, place, sample):
 
 
 def main():
-    view = doc.ActiveView
-    if not isinstance(view, DB.ViewPlan):
-        raise SyncError("Open the plan view that shows the CAD file and the "
-                        "scope boxes, then run the tool again.")
+    view = schematic_view()
     cad = choose_cad(view)
     cad_id = cad.Id
     if cad.IsLinked:
@@ -673,7 +715,7 @@ def main():
 
     # Scope boxes
     boxes, rects, skipped = [], [], []
-    for box in DB.FilteredElementCollector(doc, view.Id).OfCategory(
+    for box in DB.FilteredElementCollector(doc).OfCategory(
             DB.BuiltInCategory.OST_VolumeOfInterest
             ).WhereElementIsNotElementType():
         rect = scope_box_rect(box, view)
@@ -683,10 +725,12 @@ def main():
             boxes.append(box)
             rects.append(rect)
     if not boxes:
-        raise SyncError("No usable scope boxes are visible in this view.")
+        raise SyncError("No usable scope boxes were found in this model.")
     names = dict((name_of(box), i) for i, box in enumerate(boxes))
+    used = view_scope_box_ids(view)
     chosen = forms.SelectFromList.show(
-        [forms.TemplateListItem(name, checked=True)
+        [forms.TemplateListItem(
+            name, checked=id_value(boxes[names[name]].Id) in used)
          for name in sorted(names)],
         title="Scope boxes that belong to this CAD file",
         button_name="Continue", multiselect=True)
@@ -697,23 +741,35 @@ def main():
     rects = [rects[i] for i in indices]
     ids = [id_value(box.Id) for box in boxes]
 
+    # What moves
+    boxes_to_cad = "Move the SCOPE BOXES to the CAD (CAD stays)"
+    cad_to_boxes = "Move the CAD back to the scope boxes"
+    move_choice = forms.alert(
+        "What should move?\n\nNotes and tags drawn in Revit on top of the "
+        "CAD do not move with the scope boxes. If there are many, move the "
+        "CAD back instead.", title=TITLE,
+        options=[boxes_to_cad, cad_to_boxes])
+    if not move_choice:
+        script.exit()
+
     # One sample sheet
-    forms.alert(
-        "Choose ONE sheet as the sample:\n\n"
-        "1. Click its scope box.\n"
-        "2. Click two opposite corners of the frame of the SAME sheet in "
-        "the CAD.\n\n"
-        "Use the CAD border that the scope box was drawn around. You can "
-        "zoom and pan between clicks.", title=TITLE)
-    picked = uidoc.Selection.PickObject(
-        ObjectType.Element, ScopeBoxFilter(set(ids)),
-        "Click the scope box of the sample sheet")
-    sample = ids.index(id_value(picked.ElementId))
+    box_names = [name_of(box) for box in boxes]
+    sample_name = forms.SelectFromList.show(
+        sorted(box_names), title="Choose ONE sheet as the sample",
+        button_name="Use this scope box")
+    if not sample_name:
+        script.exit()
+    sample = box_names.index(sample_name)
     sample_box = rects[sample]
-    source = pick_frame(name_of(boxes[sample]))
+    segments = cad_segments(cad, view)
+    zoom_to(view, segments_extents(segments))
+    forms.alert(
+        "The view now shows the whole CAD.\n\nFind the drawing that belongs "
+        "to '{}' and click two opposite corners of its sheet frame. You can "
+        "zoom and pan between clicks.".format(sample_name), title=TITLE)
+    source = pick_frame(sample_name)
 
     # Every frame in the CAD, for each size of scope box
-    segments = cad_segments(cad, view)
     ratio_x = source[2] / sample_box[2]
     ratio_y = source[3] / sample_box[3]
     sizes = []
@@ -735,14 +791,22 @@ def main():
 
     factor = ask_scale(sample_box, source)
 
+    # Final place of the sample sheet; every other sheet follows from it.
+    if move_choice == boxes_to_cad:
+        anchor = source[:2] + sample_box[2:]
+    else:
+        anchor = sample_box
+    shift_x = anchor[0] - sample_box[0]
+    shift_y = anchor[1] - sample_box[1]
+
     def place(rect):
-        return transform_rect(rect, source, sample_box, factor)
+        return transform_rect(rect, source, anchor, factor)
 
     frames = [place(frame) for frame in raw_frames]
-    expected = [(r[0], r[1], r[2] * ratio_x * factor,
+    expected = [(r[0] + shift_x, r[1] + shift_y, r[2] * ratio_x * factor,
                  r[3] * ratio_y * factor) for r in rects]
     targets = match_leftovers(boxes, expected, frames, place, sample)
-    targets[sample] = (sample_box, "sample")
+    targets[sample] = (anchor, "sample")
 
     # Preview
     placed = scope_box_viewports(set(ids))
@@ -792,11 +856,20 @@ def main():
     if not choice:
         script.exit()
 
+    change_cad = move_choice == cad_to_boxes or factor != 1.0
+    to_change = [boxes[b] for b in targets] + [item[0] for item in placed]
+    if change_cad:
+        to_change += [cad, doc.GetElement(cad.GetTypeId())]
+    if choice == apply_all:
+        to_change += [item[0] for item in scale_changes]
+    check_not_owned_by_others(to_change)
+
     # Apply. Any error rolls back the whole transaction.
     transaction = DB.Transaction(doc, TITLE)
     transaction.Start()
     try:
-        align_cad(cad, view, source, sample_box, factor)
+        if change_cad:
+            align_cad(cad, view, source, anchor, factor)
         centres = [(viewport, viewport.GetBoxCenter())
                    for viewport, _, _ in placed]
         for b, (target, _) in targets.items():
