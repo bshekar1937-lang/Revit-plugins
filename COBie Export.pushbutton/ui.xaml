@@ -404,9 +404,10 @@
                                 <CheckBox x:Name="xlsx_cb" Style="{StaticResource Switch}" Content="COBie spreadsheet (.xlsx)"/>
                                 <CheckBox x:Name="ifc_cb" Style="{StaticResource Switch}" Content="IFC (.ifc)"/>
                                 <CheckBox x:Name="nwc_cb" Style="{StaticResource Switch}" Content="Navisworks (.nwc)"/>
+                                <CheckBox x:Name="dwfx_cb" Style="{StaticResource Switch}" Content="DWFx (.dwfx)"/>
                                 <TextBlock Text="IFC VERSION" Style="{StaticResource Lbl}" Margin="2,6,0,4"/>
                                 <ComboBox x:Name="ifc_ver_cb" Style="{StaticResource FieldCombo}"/>
-                                <TextBlock Text="IFC / NWC ELEMENTS FROM" Style="{StaticResource Lbl}"/>
+                                <TextBlock Text="IFC / NWC / DWFX ELEMENTS FROM" Style="{StaticResource Lbl}"/>
                                 <ComboBox x:Name="scope_cb" Style="{StaticResource FieldCombo}"
                                           ToolTip="A temporary 3D view with only the ticked categories (and rooms) is much faster than the whole model. It is removed after the export."/>
                                 <CheckBox x:Name="fast_cb" Style="{StaticResource Switch}"
@@ -414,7 +415,10 @@
                                     <TextBlock Text="Fast IFC (no Revit property sets / quantities, coarse geometry)" TextWrapping="Wrap" Width="330"/>
                                 </CheckBox>
                                 <CheckBox x:Name="nwc_shared_cb" Style="{StaticResource Switch}" Content="NWC in shared coordinates"/>
-                                <TextBlock Text="IFC and NWC are saved in the .xlsx folder, with the same file name. The model is not changed."
+                                <TextBlock Text="DWFX CONTENT" Style="{StaticResource Lbl}"/>
+                                <ComboBox x:Name="dwfx_content_cb" Style="{StaticResource FieldCombo}"
+                                          ToolTip="One merged .dwfx with element properties, no textures, low image quality (fast)."/>
+                                <TextBlock Text="IFC, NWC and DWFx are saved in the .xlsx folder, with the same file name. The model is not changed."
                                            TextWrapping="Wrap" FontSize="11.5" Foreground="{StaticResource InkMuted}" Margin="2,0,8,0"/>
                             </StackPanel>
                         </Border>

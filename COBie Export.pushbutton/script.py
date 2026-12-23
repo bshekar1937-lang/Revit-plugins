@@ -26,7 +26,7 @@ __doc__ = (
 #   SB4-Project Info <- the Project Information parameters listed in the
 #                 window (name in column A, value in column B, no header)
 #
-# The same Export button can also write an IFC and a Navisworks NWC file
+# The same Export button can also write IFC, Navisworks NWC and DWFx files
 # next to the .xlsx. For speed they are exported from a temporary 3D view
 # that shows only the ticked categories (plus rooms), with the slow IFC
 # options switched off. Revit's own progress events are shown in the
@@ -473,6 +473,8 @@ class Settings(object):
     scope = 0
     fast_ifc = True
     nwc_shared = True
+    do_dwfx = False
+    dwfx_content = 0
     pi_sheet = PI_SHEET_DEFAULT
     pi_params = PI_PARAMS_DEFAULT
     elec_systems = False
@@ -488,7 +490,7 @@ TEXT_SETTINGS = ("email", "company", "phone", "given", "family", "role",
 
 
 BOOL_SETTINGS = ("elec_systems", "coords", "open_after", "do_xlsx", "do_ifc",
-                 "do_nwc", "fast_ifc", "nwc_shared")
+                 "do_nwc", "fast_ifc", "nwc_shared", "do_dwfx")
 
 
 def load_settings():
@@ -501,7 +503,8 @@ def load_settings():
             if k == "pi_params":
                 v = u"\n".join(split_names(v))
             setattr(s, k, v)
-    for k in ("space_src", "naming", "ifc_version", "scope"):
+    for k in ("space_src", "naming", "ifc_version", "scope",
+              "dwfx_content"):
         try:
             setattr(s, k, int(cfg.get_option(k, getattr(s, k))))
         except Exception:
@@ -528,7 +531,8 @@ def save_settings(s, category_names):
         if k == "pi_params":                 # one line in the config file
             v = u"|".join(split_names(v)) or u"|"
         cfg.set_option(k, v)
-    for k in ("space_src", "naming", "ifc_version", "scope"):
+    for k in ("space_src", "naming", "ifc_version", "scope",
+              "dwfx_content"):
         cfg.set_option(k, str(getattr(s, k)))
     for k in BOOL_SETTINGS:
         cfg.set_option(k, str(bool(getattr(s, k))))
@@ -1476,7 +1480,9 @@ def make_temp_view(keep_ids, phase):
                 continue
             if not view.CanCategoryBeHidden(cat.Id):
                 continue
-            view.SetCategoryHidden(cat.Id, eid_int(cat.Id) not in keep_ids)
+            if keep_ids is not None:
+                view.SetCategoryHidden(cat.Id,
+                                       eid_int(cat.Id) not in keep_ids)
         except Exception:
             pass
     links = bic_id("OST_RvtLinks")
@@ -1567,6 +1573,36 @@ def nwc_options(s, view):
     return o
 
 
+DWFX_CONTENT = ["3D view (same elements as IFC / NWC)", "All sheets",
+                "3D view + all sheets"]
+
+
+def all_sheets():
+    sheets = []
+    for v in FilteredElementCollector(doc).OfClass(DB.ViewSheet):
+        try:
+            if not v.IsTemplate and not v.IsPlaceholder and v.CanBePrinted:
+                sheets.append(v)
+        except Exception:
+            pass
+    return sorted(sheets, key=lambda v: to_text(v.SheetNumber))
+
+
+def dwfx_options():
+    o = DB.DWFXExportOptions()
+    try_set(o, "MergedViews", True)          # one .dwfx, not one per view
+    try_set(o, "ExportObjectData", True)     # element properties
+    try_set(o, "ExportingAreas", False)
+    try_set(o, "ExportTexture", False)       # faster, smaller file
+    try_set(o, "CropBoxVisible", False)
+    try_set(o, "PortraitLayout", False)
+    try:
+        o.ImageQuality = DB.DWFImageQuality.Low
+    except Exception:
+        pass
+    return o
+
+
 def nwc_available():
     try:
         return DB.OptionalFunctionalityUtils.IsNavisworksExporterAvailable()
@@ -1644,6 +1680,10 @@ class CobieWindow(forms.WPFWindow):
         self.nwc_cb.IsChecked = s.do_nwc
         self.fast_cb.IsChecked = s.fast_ifc
         self.nwc_shared_cb.IsChecked = s.nwc_shared
+        self.dwfx_cb.IsChecked = s.do_dwfx
+        self.dwfx_content_cb.ItemsSource = DWFX_CONTENT
+        self.dwfx_content_cb.SelectedIndex = s.dwfx_content \
+            if 0 <= s.dwfx_content < len(DWFX_CONTENT) else 0
         self.ifc_ver_cb.ItemsSource = [l for l, _ in IFC_VERSIONS]
         self.ifc_ver_cb.SelectedIndex = s.ifc_version \
             if 0 <= s.ifc_version < len(IFC_VERSIONS) else 0
@@ -1694,6 +1734,8 @@ class CobieWindow(forms.WPFWindow):
         s.do_nwc = bool(self.nwc_cb.IsChecked)
         s.fast_ifc = bool(self.fast_cb.IsChecked)
         s.nwc_shared = bool(self.nwc_shared_cb.IsChecked)
+        s.do_dwfx = bool(self.dwfx_cb.IsChecked)
+        s.dwfx_content = max(self.dwfx_content_cb.SelectedIndex, 0)
         s.ifc_version = max(self.ifc_ver_cb.SelectedIndex, 0)
         s.scope = max(self.scope_cb.SelectedIndex, 0)
         s.coords = bool(self.coords_cb.IsChecked)
@@ -1865,8 +1907,9 @@ class CobieWindow(forms.WPFWindow):
             path += u".xlsx"
             self.path_tb.Text = path
         s = self.read_settings()
-        if not (s.do_xlsx or s.do_ifc or s.do_nwc):
-            forms.alert(u"Tick at least one of COBie spreadsheet, IFC or NWC.")
+        if not (s.do_xlsx or s.do_ifc or s.do_nwc or s.do_dwfx):
+            forms.alert(u"Tick at least one of COBie spreadsheet, IFC, NWC "
+                        u"or DWFx.")
             return
         if s.do_nwc and not nwc_available():
             forms.alert(u"The Navisworks NWC exporter is not installed for "
@@ -1877,8 +1920,8 @@ class CobieWindow(forms.WPFWindow):
         if folder and not os.path.isdir(folder):
             os.makedirs(folder)
         base = os.path.splitext(os.path.basename(path))[0]
-        base = re.sub(r"_COBie(?=_|$)", u"", base) if (s.do_ifc or
-                                                        s.do_nwc) else base
+        models = s.do_ifc or s.do_nwc or s.do_dwfx
+        base = re.sub(r"_COBie(?=_|$)", u"", base) if models else base
         done = []
         t0 = time.time()
 
@@ -1909,7 +1952,7 @@ class CobieWindow(forms.WPFWindow):
                 self.hide_progress()
                 return
 
-        if s.do_ifc or s.do_nwc:
+        if models:
             ok, files = self.export_models(s, folder, base)
             done.extend(files)
             if not ok:
@@ -1942,7 +1985,7 @@ class CobieWindow(forms.WPFWindow):
         self.export_btn.IsEnabled = False
         handler = EventHandler[ProgressChangedEventArgs](self.on_progress)
         app.ProgressChanged += handler
-        tg = DB.TransactionGroup(doc, "COBie IFC / NWC export")
+        tg = DB.TransactionGroup(doc, "COBie IFC / NWC / DWFx export")
         tg.Start()
         try:
             # ---- view
@@ -1960,6 +2003,14 @@ class CobieWindow(forms.WPFWindow):
                 t.Commit()
             elif s.scope >= len(SCOPE_FIXED):
                 view = self.views3d[s.scope - len(SCOPE_FIXED)]
+            needs_3d = s.do_dwfx and s.dwfx_content in (0, 2)
+            dwfx_view = view
+            if needs_3d and dwfx_view is None:   # whole model: show all
+                self.step(u"Preparing a 3D view of the whole model")
+                t = DB.Transaction(doc, "COBie temporary 3D view")
+                t.Start()
+                dwfx_view = make_temp_view(None, phase)
+                t.Commit()
             count = count_view_elements(view) if view is not None else None
             info = (u"%d elements" % count) if count else u"whole model"
 
@@ -1996,6 +2047,35 @@ class CobieWindow(forms.WPFWindow):
                     return False, files
                 if not os.path.exists(out):
                     forms.alert(u"NWC export did not finish.")
+                    return False, files
+                files.append(u"%s (%s, %s)" % (os.path.basename(out),
+                                               fmt_size(out),
+                                               fmt_time(self.elapsed())))
+            # ---- DWFx
+            if s.do_dwfx:
+                vs = DB.ViewSet()
+                n_sheets = 0
+                if needs_3d:
+                    vs.Insert(dwfx_view)
+                if s.dwfx_content in (1, 2):
+                    for sh in all_sheets():
+                        vs.Insert(sh)
+                        n_sheets += 1
+                if vs.IsEmpty:
+                    forms.alert(u"DWFx: no sheets or 3D view to export.")
+                    return False, files
+                what = []
+                if needs_3d:
+                    what.append(u"3D view, " + info)
+                if n_sheets:
+                    what.append(u"%d sheets" % n_sheets)
+                self.step(u"Exporting DWFx (%s)" % u", ".join(what))
+                doc.Export(folder, base, vs, dwfx_options())
+                out = os.path.join(folder, base + u".dwfx")
+                if self.cancel_requested:
+                    return False, files
+                if not os.path.exists(out):
+                    forms.alert(u"DWFx export did not finish.")
                     return False, files
                 files.append(u"%s (%s, %s)" % (os.path.basename(out),
                                                fmt_size(out),
