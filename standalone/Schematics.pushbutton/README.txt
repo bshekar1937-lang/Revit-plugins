@@ -333,3 +333,19 @@ boards, untick it to clear them (half ticked = some of them). Or tick
 single boards in the list, e.g. one SMDB only. The drop-down shows one type
 at a time. From your Excel nothing is ticked the first time; your ticks
 are kept for next time.
+
+v39 - USMDB arrangement as the Cluster B3 drawing
+-------------------------------------------------
+A USMDB / UPS fed way now:
+  * two feeders, each in its own way place with its MCCB and MFM as any
+    way (texts right)
+  * both up to one UPS box above the dashed outline, across both feeders:
+    "UPS 50kVA" and the UPS name (UPS-B3-B02-01) inside
+  * one line from the box up to the USMDB symbol, cable left / ECC right
+  * name, TCL and MDL on top
+UPS size = the next size at or above TCL x 1.25 (14 -> 20, 33.56 -> 50,
+44.44 -> 60 kVA); "UPS 60kVA" in the remarks gives your own.
+UPS name = a UPS-... name in the remarks / type of outgoing (e.g.
+UPS-B3-B02-01), else from the board name (USMDB-B3-B01-01 ->
+UPS-B3-B01-01).
+"One feeder only" (DRAWING card): one MCCB + MFM to the UPS box.
