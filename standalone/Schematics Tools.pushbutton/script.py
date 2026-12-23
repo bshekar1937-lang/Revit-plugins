@@ -886,7 +886,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-23 v39 (USMDB: two feeders in their own ways to one UPS box - UPS 50kVA / UPS name - then one line to the USMDB; tick boards by type)"
+VERSION = u"2026-12-23 v40 (more than one Excel at a time; USMDB feeders to one UPS box; tick boards by type)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -8041,27 +8041,85 @@ XL_REVIT = u"Use the Revit panel schedules"
 XL_TEMPLATE = u"Make an Excel template"
 
 
-def pick_xl(last=u""):
-    """your Excel (xlsx / xlsm / csv) or None"""
+XL_SEP = u" | "             # between your Excel files in the path box
+
+
+def xl_files(text):
+    """the Excel files in the path box (one, or several with ' | ')"""
+    out = []
+    for part in (text or u"").split(u"|"):
+        part = part.strip().strip(u'"')
+        if part and part not in out:
+            out.append(part)
+    return out
+
+
+def xl_exists(text):
+    return any(os.path.isfile(p) for p in xl_files(text))
+
+
+def pick_xl(last=u"", add=False):
+    """your Excel files (xlsx / xlsm / csv; several: Ctrl / Shift + click)
+    -> 'a.xlsx | b.xlsx' or None. add: added to the ones you have."""
+    files = xl_files(last)
+    init = os.path.dirname(files[-1]) if files else u""
+    title = u"Your Excel(s) with the boards and their ways - Ctrl + click " \
+        u"for more than one"
     try:
-        path = forms.pick_file(
+        picked = forms.pick_file(
             files_filter=u"Excel workbook (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|"
                          u"CSV (*.csv)|*.csv",
-            init_dir=os.path.dirname(last) if last else u"",
-            title=u"Your Excel with the boards and their ways")
+            init_dir=init, multi_file=True, title=title)
     except Exception:
-        path = forms.pick_file(file_ext="xlsx")
-    return path or None
+        try:
+            picked = forms.pick_file(file_ext="xlsx", multi_file=True)
+        except Exception:
+            picked = forms.pick_file(file_ext="xlsx")
+    if not picked:
+        return None
+    if not isinstance(picked, (list, tuple)):
+        picked = [picked]
+    picked = [u"{}".format(p) for p in picked]
+    if add:
+        picked = files + [p for p in picked if p not in files]
+    return XL_SEP.join(picked)
 
 
 def load_xl(path, config):
-    """read your Excel -> {'path', 'boards', 'problems'}"""
-    try:
-        boards, problems = excel_boards(path, demand_setting(config))
-    except Exception as error:
-        boards, problems = [], [u"Could not read the Excel (close it in "
-                                u"Excel and try again): {}".format(error)]
-    return {u"path": path, u"boards": boards, u"problems": problems}
+    """read your Excel file(s) -> {'path', 'boards', 'problems', 'files'};
+    the boards of all files in one list (the same board name in two files:
+    the second one gets ' (2)')"""
+    files = xl_files(path)
+    many = len(files) > 1
+    boards, problems, names = [], [], set()
+    for one in files:
+        label = os.path.basename(one)
+        if not os.path.isfile(one):
+            problems.append(u"Excel not found: " + one)
+            continue
+        try:
+            got, found = excel_boards(one, demand_setting(config))
+        except Exception as error:
+            got, found = [], [u"Could not read the Excel (close it in "
+                              u"Excel and try again): {}".format(error)]
+        problems += [(label + u": " + t) if many else t for t in found]
+        if not got and not found:
+            problems.append(u"{}: no boards found".format(label))
+        for board in got:
+            name, n = board[u"name"], 2
+            while norm(name) in names:
+                name = u"{} ({})".format(board[u"name"], n)
+                n += 1
+            if name != board[u"name"]:
+                problems.append(u"{} is in more than one Excel - the one in "
+                                u"{} is {}".format(board[u"name"], label,
+                                                   name))
+                board[u"name"] = name
+            names.add(norm(name))
+            board[u"xl_file"] = label
+            boards.append(board)
+    return {u"path": XL_SEP.join(files), u"boards": boards,
+            u"problems": problems, u"files": files}
 
 
 def ask_jr(views, boards, config, folder, library_path, xl=None):
@@ -8103,10 +8161,19 @@ def ask_jr(views, boards, config, folder, library_path, xl=None):
     xl_path = xl[u"path"] if xl is not None else (
         config.get_option("sch_xl_path", u"") or u"")
     form.path(body, u"xl_path", u"My Excel", xl_path, pick_xl, width=70,
-              tip=u"Boards and their ways - the summary sheet layout",
+              tip=u"Boards and their ways - the summary sheet layout. More "
+                  u"than one Excel: Ctrl + click them, or 'Add another "
+                  u"Excel'",
               on_pick=lambda f, new: f.finish(u"excel"))
+
+    def add_xl(f):
+        new = pick_xl(f.value(u"xl_path"), add=True)
+        if new:
+            f.set_value(u"xl_path", new)
+            f.finish(u"excel")
     if xl is not None:
         form.buttons(body, [
+            (u"Add another Excel", add_xl),
             (u"Read it again", lambda f: f.finish(u"excel")),
             (XL_REVIT, lambda f: f.finish(u"revit")),
             (XL_TEMPLATE, lambda f: f.finish(u"template"))], light=True)
@@ -8122,8 +8189,10 @@ def ask_jr(views, boards, config, folder, library_path, xl=None):
                     u"NAME / FED FROM / INCOMER above it.")
     # 1 boards
     body = form.card(u"BOARDS", key=u"boards_note")
+    many_xl = xl is not None and len(xl.get(u"files") or []) > 1
     form.checklist(body, u"boards", [
-        (key_of(p), name_of(p), key_of(p) in ticked,
+        (key_of(p), name_of(p) + (u"   - " + p.get(u"xl_file", u"")
+                                  if many_xl else u""), key_of(p) in ticked,
          name_type(name_of(p))) for p in panels],
         height=330, groups=name_types([name_of(p) for p in panels]),
         all_label=u"All boards", type_boxes=True)
@@ -8424,7 +8493,7 @@ def run():
     xl = None
     xl_path = config.get_option("sch_xl_path", u"") or u""
     if config.get_option("sch_source", u"revit") == u"excel" and xl_path \
-            and os.path.isfile(xl_path):
+            and xl_exists(xl_path):
         xl = load_xl(xl_path, config)
     while True:
         got = None
@@ -8447,7 +8516,7 @@ def run():
         if action in (u"excel", u"pick_excel", u"need_excel"):
             xl_path = config.get_option("sch_xl_path", u"") or u""
             if action != u"excel" or not xl_path or \
-                    not os.path.isfile(xl_path):
+                    not xl_exists(xl_path):
                 xl_path = pick_xl(xl_path)
             if not xl_path and action == u"need_excel":
                 return

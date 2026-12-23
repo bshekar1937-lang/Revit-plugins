@@ -349,3 +349,13 @@ UPS name = a UPS-... name in the remarks / type of outgoing (e.g.
 UPS-B3-B02-01), else from the board name (USMDB-B3-B01-01 ->
 UPS-B3-B01-01).
 "One feeder only" (DRAWING card): one MCCB + MFM to the UPS box.
+
+v40 - more than one Excel
+-------------------------
+DRAW FROM card: the "..." button takes several Excel files at once
+(Ctrl + click / Shift + click in the file window). "Add another Excel" adds
+files from another folder. The boards of all files are in one list (the
+file name next to each board); tick the ones you want - one summary sheet
+and one all-boards DXF for them all. A board name that is in two files gets
+" (2)" for the second one. Remove a file: delete it from the My Excel box
+and press "Read it again".
