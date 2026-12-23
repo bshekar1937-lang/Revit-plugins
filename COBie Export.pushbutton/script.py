@@ -493,11 +493,28 @@ BOOL_SETTINGS = ("elec_systems", "coords", "open_after", "do_xlsx", "do_ifc",
                  "do_nwc", "fast_ifc", "nwc_shared", "do_dwfx")
 
 
+def cfg_get(cfg, name):
+    """Saved value, or None when it was never saved.
+    (pyRevit raises instead of returning a None default.)"""
+    try:
+        if cfg is not None and cfg.has_option(name):
+            return cfg.get_option(name)
+    except Exception:
+        pass
+    try:
+        return getattr(cfg, name)
+    except Exception:
+        return None
+
+
 def load_settings():
-    cfg = script.get_config()
+    try:
+        cfg = script.get_config()
+    except Exception:
+        cfg = None
     s = Settings()
     for k in TEXT_SETTINGS:
-        v = cfg.get_option(k, None)
+        v = cfg_get(cfg, k)
         if v is not None:
             v = to_text(v)
             if k == "pi_params":
@@ -505,15 +522,18 @@ def load_settings():
             setattr(s, k, v)
     for k in ("space_src", "naming", "ifc_version", "scope",
               "dwfx_content"):
+        v = cfg_get(cfg, k)
+        if v is None:
+            continue
         try:
-            setattr(s, k, int(cfg.get_option(k, getattr(s, k))))
+            setattr(s, k, int(to_text(v)))
         except Exception:
             pass
     for k in BOOL_SETTINGS:
-        v = cfg.get_option(k, None)
+        v = cfg_get(cfg, k)
         if v is not None:
             setattr(s, k, to_text(v).lower() in ("true", "1"))
-    names = cfg.get_option("category_names", None)
+    names = cfg_get(cfg, "category_names")
     s.category_names = None if names is None else \
         set(n for n in to_text(names).split("|") if n)
     if not s.site:
