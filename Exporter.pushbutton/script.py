@@ -176,6 +176,33 @@ class AcadSession(object):
             try:cc(a,'Quit')
             except:pass
 
+def hide_heavy(sheets,links,cad,errs):
+    """Hide linked models / CAD in the sheets' views. Returns the open
+    TransactionGroup; the caller MUST roll it back after the export."""
+    g=TransactionGroup(doc,'Exporter: temporary view changes');g.Start();tx=None
+    try:
+        tx=Transaction(doc,'Exporter: hide links');tx.Start();rvt=ElementId(BuiltInCategory.OST_RvtLinks);seen=set();failed=[]
+        for s in sheets:
+            for vid in s.GetAllPlacedViews():
+                if vid in seen:continue
+                seen.add(vid);v=doc.GetElement(vid)
+                try:
+                    do_links=links and v.CanCategoryBeHidden(rvt) and not v.GetCategoryHidden(rvt)
+                    do_cad=cad and v.ViewType!=ViewType.Legend and not v.AreImportCategoriesHidden
+                    if not(do_links or do_cad):continue
+                    if doc.IsWorkshared and WorksharingUtils.GetCheckoutStatus(doc,vid)==CheckoutStatus.OwnedByOtherUser:failed.append(v.Name);continue
+                    # A template would lock these settings. The view keeps its look when detached.
+                    if v.ViewTemplateId!=ElementId.InvalidElementId:v.ViewTemplateId=ElementId.InvalidElementId
+                    if do_links:v.SetCategoryHidden(rvt,True)
+                    if do_cad:v.AreImportCategoriesHidden=True
+                except Exception as e:log.debug('{}: {}'.format(vid,e));failed.append(v.Name if v else str(vid))
+        if tx.Commit()!=TransactionStatus.Committed:raise Exception('Revit rejected the temporary view changes')
+        if failed:errs.append('Links/CAD could not be left out of {} view(s): {}'.format(len(failed),', '.join(failed[:3])))
+        return g
+    except:
+        if tx and tx.HasStarted() and not tx.HasEnded():tx.RollBack()
+        g.RollBack();raise
+
 def export_dwgs(u,folder,op,errs):
     """Revit exports every sheet first, then AutoCAD handles only those with images.
 
@@ -192,8 +219,9 @@ def export_dwgs(u,folder,op,errs):
         if work:shutil.rmtree(work,ignore_errors=True)
     return r
 
-def _export_dwgs(u,folder,op,errs,r,clean,delete,overwrite,work):
-    jobs=[];total=len(u.selected);st=time.time()
+def _revit_export(u,folder,op,errs,r,clean,overwrite,work):
+    """Revit part. Returns the DWGs that need AutoCAD."""
+    jobs=[];total=len(u.selected)
     with forms.ProgressBar(title='Exporting DWG {value} of {max_value}',cancellable=True) as pb:
         for i,s in enumerate(u.selected):
             if pb.cancelled:r['cancelled']=True;break
@@ -211,6 +239,16 @@ def _export_dwgs(u,folder,op,errs,r,clean,delete,overwrite,work):
                 if work:deliver(out,folder);r['skipped']+=1
                 r['created']+=1
             except Exception as e:errs.append('{}: {}'.format(s.SheetNumber,e))
+    return jobs
+
+def _export_dwgs(u,folder,op,errs,r,clean,delete,overwrite,work):
+    st=time.time();group=None;links=bool(u.NoLinks.IsChecked);cad=bool(u.NoCad.IsChecked)
+    if links or cad:
+        try:group=hide_heavy(u.selected,links,cad,errs)
+        except Exception as e:errs.append('Links/CAD were not left out: {}'.format(e))
+    try:jobs=_revit_export(u,folder,op,errs,r,clean,overwrite,work)
+    finally:
+        if group:group.RollBack()
     r['revit']=time.time()-st
     if not jobs:return
     st=time.time();cad=AcadSession();stop=''
@@ -436,7 +474,7 @@ def run():
     both=u.PdfCheck.IsChecked and u.DwgCheck.IsChecked;base=u.FolderBox.Text;pd=os.path.join(base,'PDF') if both and u.SubfoldersRadio.IsChecked else base;dd=os.path.join(base,'DWG') if both and u.SubfoldersRadio.IsChecked else base
     for d in set([pd,dd]):
         if not os.path.isdir(d):os.makedirs(d)
-    pc=0;r=None;errs=[]
+    pc=0;r=None;errs=[];pt=time.time()
     if u.PdfCheck.IsChecked:
         try:
             o=pdf_options(u)
@@ -447,15 +485,17 @@ def run():
                 for s in u.selected:
                     ids=List[ElementId]();ids.Add(s.Id);o.Combine=True;o.FileName=filename(s,u.PatternBox.Text,clean);pc+=1 if doc.Export(pd,ids,o) else 0
         except Exception as e:errs.append('PDF: '+str(e))
+    pt=time.time()-pt
     if u.DwgCheck.IsChecked:
         try:op=DWGExportOptions.GetPredefinedOptions(doc,str(u.Setup.SelectedItem))
         except Exception as e:op=None;errs.append('DWG setup: '+str(e))
         if op:r=export_dwgs(u,dd,op,errs)
     msg='PDF files created: {}\nDWG files created: {}'.format(pc,r['created'] if r else 0)
+    if u.PdfCheck.IsChecked:msg+='\nPDF time: {:.0f} s'.format(pt)
     if r:
         msg+='\nExisting DWG files kept: {}\nDWG files without images (AutoCAD skipped): {}\nRaster images detected: {}\nRaster images converted to OLE: {}\nRaster source files deleted: {}'.format(r['existing'],r['skipped'],r['found'],r['converted'],r['deleted'])
         if r['kept']:msg+='\nRaster source files kept (used by linked view DWGs): {}'.format(r['kept'])
-        msg+='\nTime: Revit export {:.0f} s, AutoCAD {:.0f} s'.format(r['revit'],r['acad'])
+        msg+='\nDWG time: Revit export {:.0f} s, AutoCAD {:.0f} s'.format(r['revit'],r['acad'])
         if r['slow']:msg+='\nSlowest sheets in Revit: '+', '.join('{} ({:.0f} s)'.format(n,x) for x,n in sorted(r['slow'],reverse=True)[:3])
         if r['cancelled']:msg+='\nCancelled before all sheets were processed.'
     msg+='\nErrors: {}'.format(len(errs))
