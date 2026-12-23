@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 import os, re, json, time, traceback, unicodedata, clr
-clr.AddReference('System'); clr.AddReference('PresentationFramework')
+clr.AddReference('System'); clr.AddReference('PresentationFramework'); clr.AddReference('PresentationCore'); clr.AddReference('WindowsBase')
 from System import Action, Activator, Type, Array, Object
 from System.Reflection import BindingFlags
 from System.Collections.Generic import List
+from System.Windows import RoutedEventHandler, SystemParameters
+from System.Windows.Controls.Primitives import ButtonBase
 from Autodesk.Revit.DB import *
 from pyrevit import revit, script, forms
 
@@ -246,16 +248,409 @@ def save_profiles(x):
     if not os.path.isdir(d):os.makedirs(d)
     with open(STORE,'w') as f:json.dump(x,f,indent=2,sort_keys=True)
 
-def parse_pattern(p,s):return [Part(m.group(1).strip(),val(s,m.group(1).strip()) if s else '') for m in TOK.finditer(p or '')]
+def parse_pattern(p,s):
+    """Split a pattern into parts, keeping all text between the parameters."""
+    p=p or '';ms=list(TOK.finditer(p));parts=[]
+    for i,m in enumerate(ms):
+        n=m.group(1).strip();x=Part(n,val(s,n) if s else '')
+        if i==0:x.Prefix=p[:m.start()]
+        if i<len(ms)-1:x.Separator=p[m.end():ms[i+1].start()]
+        else:x.Suffix=p[m.end():]
+        parts.append(x)
+    return parts
 
-# Single-script inline WPF. The existing four-step visual structure is retained.
-XAML=r'''<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Exporter" Width="1280" Height="780" MinWidth="1120" MinHeight="700" WindowStartupLocation="CenterScreen" Background="#F4F6F8" FontFamily="Segoe UI"><Window.Resources><SolidColorBrush x:Key="Dark" Color="#24364B"/><SolidColorBrush x:Key="Blue" Color="#0078D4"/><SolidColorBrush x:Key="Line" Color="#D0D5DD"/><Style TargetType="Button"><Setter Property="Padding" Value="12,6"/><Setter Property="Margin" Value="4"/><Setter Property="MinHeight" Value="32"/></Style><Style TargetType="CheckBox"><Setter Property="Margin" Value="4"/></Style><Style TargetType="RadioButton"><Setter Property="Margin" Value="4"/></Style><Style TargetType="GroupBox"><Setter Property="Margin" Value="5"/><Setter Property="Padding" Value="9"/></Style></Window.Resources><Grid><Grid.RowDefinitions><RowDefinition Height="62"/><RowDefinition/><RowDefinition Height="68"/></Grid.RowDefinitions><Border Background="{StaticResource Dark}"><Grid Margin="16"><TextBlock Text="EXPORTER" Foreground="White" FontSize="21" FontWeight="Bold"/><TextBlock x:Name="StepText" Foreground="#B9D9F5" HorizontalAlignment="Right"/></Grid></Border><TabControl x:Name="Tabs" Grid.Row="1" Margin="7">
-<TabItem Header="Naming"><Grid Margin="14"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions><TextBlock Text="Naming Profile" FontSize="22" FontWeight="Bold"/><TextBlock Grid.Row="1" Text="Build and save reusable naming conventions. Parameters must be inside braces." Margin="0,5,0,8"/><Grid Grid.Row="2"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="160"/><ColumnDefinition Width="90"/><ColumnDefinition Width="90"/><ColumnDefinition Width="90"/><ColumnDefinition Width="90"/><ColumnDefinition Width="90"/></Grid.ColumnDefinitions><TextBox x:Name="PatternBox" Text="{}{Project Number}-{Sheet Number}-{Current Revision}" Height="31"/><ComboBox x:Name="ProfileCombo" Grid.Column="1" Margin="4"/><Button x:Name="SaveProfileButton" Grid.Column="2" Content="SAVE"/><Button x:Name="NewProfileButton" Grid.Column="3" Content="NEW"/><Button x:Name="DeleteProfileButton" Grid.Column="4" Content="DELETE"/><Button x:Name="ImportProfileButton" Grid.Column="5" Content="IMPORT"/><Button x:Name="ExportProfileButton" Grid.Column="6" Content="EXPORT"/></Grid><Grid Grid.Row="1" Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="310"/><ColumnDefinition Width="55"/><ColumnDefinition/></Grid.ColumnDefinitions><GroupBox Header="Available Parameters"><DockPanel><TextBox x:Name="ParamSearch" DockPanel.Dock="Top" Height="29" Margin="0,0,0,6"/><ListBox x:Name="ParamList"/></DockPanel></GroupBox><StackPanel Grid.Column="1" VerticalAlignment="Center"><Button x:Name="AddParamButton" Content="▶"/><Button x:Name="RemoveParamButton" Content="◀"/></StackPanel><GroupBox Grid.Column="2" Header="Naming Convention"><Grid><Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions><DataGrid x:Name="BuilderGrid" AutoGenerateColumns="False" CanUserAddRows="False"><DataGrid.Columns><DataGridTextColumn Header="Parameter Name" Width="190" Binding="{Binding Name}"/><DataGridTextColumn Header="Prefix" Width="100" Binding="{Binding Prefix}"/><DataGridTextColumn Header="Sample Value" Width="*" Binding="{Binding Sample}"/><DataGridTextColumn Header="Suffix" Width="100" Binding="{Binding Suffix}"/><DataGridTextColumn Header="Separator" Width="90" Binding="{Binding Separator}"/></DataGrid.Columns></DataGrid><StackPanel Grid.Row="1" Orientation="Horizontal"><Button x:Name="TopButton" Content="Top"/><Button x:Name="UpButton" Content="Up"/><Button x:Name="DownButton" Content="Down"/><Button x:Name="BottomButton" Content="Bottom"/><Button x:Name="RebuildButton" Content="Refresh"/><TextBlock x:Name="ProfileStatus" Margin="15,0" VerticalAlignment="Center" Foreground="#107C10"/></StackPanel></Grid></GroupBox></Grid></Grid></Grid></TabItem>
-<TabItem Header="Selection"><Grid Margin="10"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions><TextBox x:Name="SearchBox" Height="30"/><DataGrid x:Name="SheetGrid" Grid.Row="1" Margin="0,8" AutoGenerateColumns="False" CanUserAddRows="False"><DataGrid.Columns><DataGridTemplateColumn Header="Select" Width="65"><DataGridTemplateColumn.CellTemplate><DataTemplate><CheckBox IsChecked="{Binding Selected,Mode=TwoWay,UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Center"/></DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn><DataGridTextColumn Header="Sheet Number" Width="180" Binding="{Binding Number}"/><DataGridTextColumn Header="Sheet Name" Width="360" Binding="{Binding Name}"/><DataGridTextColumn Header="Output File Name" Width="*" Binding="{Binding File}"/></DataGrid.Columns></DataGrid><StackPanel Grid.Row="2" Orientation="Horizontal"><Button x:Name="SelectAllButton" Content="Select All Filtered"/><Button x:Name="ClearButton" Content="Clear All"/></StackPanel></Grid></TabItem>
-<TabItem Header="Format"><Grid Margin="12"><Grid.RowDefinitions><RowDefinition Height="75"/><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions><Border Background="White" BorderBrush="{StaticResource Line}" BorderThickness="1" Padding="10"><StackPanel Orientation="Horizontal"><RadioButton x:Name="PdfMode" GroupName="Mode" IsChecked="True" Content="PDF SETTINGS" FontSize="17" FontWeight="Bold" Margin="20,10"/><RadioButton x:Name="DwgMode" GroupName="Mode" Content="DWG SETTINGS" FontSize="17" FontWeight="Bold" Margin="20,10"/><CheckBox x:Name="PdfCheck" Content="Export PDF" IsChecked="True" VerticalAlignment="Center" Margin="30,0,10,0"/><CheckBox x:Name="DwgCheck" Content="Export DWG" IsChecked="True" VerticalAlignment="Center"/><CheckBox x:Name="UnicodeClean" Content="Remove Unicode control characters from output names" IsChecked="True" VerticalAlignment="Center" Margin="30,0,0,0" ToolTip="Common setting for PDF and DWG. Revit Sheet Number remains unchanged."/></StackPanel></Border><TextBlock Grid.Row="1" Margin="8" Foreground="#555" Text="Choose PDF SETTINGS or DWG SETTINGS to show the related controls."/>
-<Grid x:Name="PdfPanel" Grid.Row="2"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions><StackPanel><GroupBox Header="Paper Placement"><StackPanel><RadioButton x:Name="Center" GroupName="Place" Content="Center" IsChecked="True"/><RadioButton x:Name="Offset" GroupName="Place" Content="Offset from corner"/><StackPanel Orientation="Horizontal"><TextBlock Text="X" VerticalAlignment="Center"/><TextBox x:Name="XOff" Width="75" Text="0" Margin="5"/><TextBlock Text="Y" VerticalAlignment="Center"/><TextBox x:Name="YOff" Width="75" Text="0" Margin="5"/></StackPanel></StackPanel></GroupBox><GroupBox Header="Zoom"><StackPanel><RadioButton x:Name="Fit" GroupName="ZoomGroup" Content="Fit to Page" IsChecked="True"/><RadioButton x:Name="Zoom" GroupName="ZoomGroup" Content="Zoom"/><StackPanel Orientation="Horizontal"><TextBox x:Name="ZoomPct" Width="70" Text="100"/><TextBlock Text=" % Size" VerticalAlignment="Center"/></StackPanel></StackPanel></GroupBox><GroupBox Header="Printer"><ComboBox x:Name="Printer" SelectedIndex="0"><ComboBoxItem Content="Revit Native PDF"/><ComboBoxItem Content="PDF24"/><ComboBoxItem Content="Microsoft Print to PDF"/></ComboBox></GroupBox></StackPanel><StackPanel Grid.Column="1"><GroupBox Header="Hidden Line Views"><StackPanel><RadioButton x:Name="Vector" GroupName="Render" Content="Vector Processing" IsChecked="True"/><RadioButton x:Name="Raster" GroupName="Render" Content="Raster Processing"/></StackPanel></GroupBox><GroupBox Header="Appearance"><StackPanel><TextBlock Text="Raster Quality"/><ComboBox x:Name="Quality" SelectedIndex="1"><ComboBoxItem Content="Low"/><ComboBoxItem Content="Medium"/><ComboBoxItem Content="High"/></ComboBox><TextBlock Text="Colors" Margin="0,10,0,0"/><ComboBox x:Name="Colors" SelectedIndex="0"><ComboBoxItem Content="Color"/><ComboBoxItem Content="Gray Scale"/><ComboBoxItem Content="Black Line"/></ComboBox></StackPanel></GroupBox></StackPanel><StackPanel Grid.Column="2"><GroupBox Header="Options"><StackPanel><CheckBox x:Name="Blue" Content="View links in blue" IsChecked="True"/><CheckBox x:Name="Ref" Content="Hide ref./work planes" IsChecked="True"/><CheckBox x:Name="Tags" Content="Hide unreferenced view tags" IsChecked="True"/><CheckBox x:Name="Scopes" Content="Hide scope boxes" IsChecked="True"/><CheckBox x:Name="Crops" Content="Hide crop boundaries" IsChecked="True"/><CheckBox x:Name="Half" Content="Replace halftone with thin lines"/><CheckBox x:Name="Mask" Content="Region edges mask coincident lines"/></StackPanel></GroupBox><GroupBox Header="File"><StackPanel><RadioButton x:Name="Separate" GroupName="FileMode" Content="Create separate files" IsChecked="True"/><RadioButton x:Name="Combine" GroupName="FileMode" Content="Combine sheets into one PDF"/><CheckBox x:Name="KeepPaper" Content="Keep paper size and orientation" IsChecked="True"/></StackPanel></GroupBox></StackPanel></Grid>
-<Grid x:Name="DwgPanel" Grid.Row="2" Height="0" IsEnabled="False" Opacity="0"><Grid.ColumnDefinitions><ColumnDefinition Width="520"/><ColumnDefinition/></Grid.ColumnDefinitions><StackPanel><GroupBox Header="Select Export Setup"><StackPanel><TextBlock Text="Name"/><ComboBox x:Name="Setup" Height="30"/></StackPanel></GroupBox><GroupBox Header="Important Note"><TextBlock TextWrapping="Wrap" Text="Create or modify DWG export setups in Revit DWG Export. This add-in uses the selected predefined setup."/></GroupBox><CheckBox x:Name="Merged" Content="Export views on sheets and links as external references" IsEnabled="False"/><CheckBox x:Name="Overwrite" Content="Overwrite existing DWG files" IsChecked="True"/><CheckBox x:Name="OLE" Content="Bind raster images as verified OLE objects" IsChecked="True"/><CheckBox x:Name="DeleteRaster" Content="Delete source raster after verified OLE creation"/></StackPanel><Border Grid.Column="1" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="1" Margin="15" Padding="20"><StackPanel><TextBlock Text="DWG processing" FontSize="20" FontWeight="Bold"/><TextBlock TextWrapping="Wrap" Margin="0,12" Text="Raster-to-OLE conversion requires AutoCAD COM registration and the Raster2OLE command. Raster files are deleted only after verification succeeds."/></StackPanel></Border></Grid></Grid></TabItem>
-<TabItem Header="Create"><StackPanel Margin="50"><TextBlock Text="Output Folder" FontSize="18"/><TextBox x:Name="FolderBox" Height="30"/><Button x:Name="BrowseButton" Content="Browse..." Width="100" HorizontalAlignment="Left"/><RadioButton x:Name="SubfoldersRadio" GroupName="O" Content="Create PDF and DWG subfolders" IsChecked="True"/><RadioButton x:Name="SameFolderRadio" GroupName="O" Content="Use same folder"/></StackPanel></TabItem></TabControl><Border Grid.Row="2" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0"><StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center"><Button x:Name="BackButton" Content="&lt; Back" Width="90"/><Button x:Name="CancelButton" Content="Cancel" Width="90"/><Button x:Name="NextButton" Content="Next &gt;" Width="110" Background="{StaticResource Blue}" Foreground="White"/></StackPanel></Border></Grid></Window>
+def pdf_options(u):
+    o=PDFExportOptions()
+    o.AlwaysUseRaster=bool(u.Raster.IsChecked);o.ViewLinksInBlue=bool(u.Blue.IsChecked);o.HideReferencePlane=bool(u.Ref.IsChecked);o.HideUnreferencedViewTags=bool(u.Tags.IsChecked);o.HideScopeBoxes=bool(u.Scopes.IsChecked);o.HideCropBoundaries=bool(u.Crops.IsChecked);o.ReplaceHalftoneWithThinLines=bool(u.Half.IsChecked);o.MaskCoincidentLines=bool(u.Mask.IsChecked)
+    o.RasterQuality=[RasterQualityType.Low,RasterQualityType.Medium,RasterQualityType.High][u.Quality.SelectedIndex]
+    o.ColorDepth=[ColorDepthType.Color,ColorDepthType.GrayScale,ColorDepthType.BlackLine][u.Colors.SelectedIndex]
+    o.PaperFormat=ExportPaperFormat.Default;o.PaperOrientation=PageOrientationType.Auto
+    if u.Offset.IsChecked:
+        # Revit stores the offsets in feet.
+        o.PaperPlacement=PaperPlacementType.LowerLeft;o.OriginOffsetX=number(u.XOff.Text)/304.8;o.OriginOffsetY=number(u.YOff.Text)/304.8
+    else:o.PaperPlacement=PaperPlacementType.Center
+    if u.Zoom.IsChecked:o.ZoomType=ZoomType.Zoom;o.ZoomPercentage=int(number(u.ZoomPct.Text))
+    else:o.ZoomType=ZoomType.FitToPage
+    return o
+
+def number(t):
+    """Number typed in the dialog, or None."""
+    try:return float((t or '').strip().replace(',','.'))
+    except ValueError:return None
+
+# Dialog in the house style of Cable Tray Auto Route Pro.
+XAML=r'''<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Exporter 2.0" Width="1100" Height="790" MinWidth="980" MinHeight="680"
+        WindowStartupLocation="CenterScreen" ShowInTaskbar="False" Background="#F1F4F9"
+        FontFamily="Segoe UI" FontSize="12" Foreground="#1E293B" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="18,16"/>
+      <Setter Property="Margin" Value="0,0,0,14"/>
+    </Style>
+    <Style x:Key="Badge" TargetType="Border">
+      <Setter Property="Width" Value="24"/>
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="Background" Value="#DBEAFE"/>
+      <Setter Property="Margin" Value="0,0,10,0"/>
+    </Style>
+    <Style x:Key="BadgeText" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#1D4ED8"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="CardTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Label" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,0,0,5"/>
+    </Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Margin" Value="0,5,0,0"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="1" CornerRadius="6">
+              <Grid>
+                <TextBlock x:Name="prompt" Margin="11,0,0,0" Foreground="#94A3B8"
+                           VerticalAlignment="Center" Visibility="Collapsed"
+                           IsHitTestVisible="False"
+                           Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"/>
+                <ScrollViewer x:Name="PART_ContentHost"
+                              Margin="{TemplateBinding Padding}"
+                              VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="Text" Value="">
+                <Setter TargetName="prompt" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+                <Setter Property="Foreground" Value="#94A3B8"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Foreground" Value="#1E293B"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <ToggleButton Focusable="False" ClickMode="Press"
+                            IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="bd" Background="White" BorderBrush="#CBD5E1"
+                            BorderThickness="1" CornerRadius="6">
+                      <Path Data="M 0,0 L 4,4 L 8,0" Stroke="#475569" StrokeThickness="1.5"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Margin="0,0,11,0"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property="IsMouseOver" Value="True">
+                        <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
+                      </Trigger>
+                      <Trigger Property="IsChecked" Value="True">
+                        <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+                      </Trigger>
+                      <Trigger Property="IsEnabled" Value="False">
+                        <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+                      </Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter Margin="10,0,28,0" VerticalAlignment="Center"
+                                IsHitTestVisible="False"
+                                Content="{TemplateBinding SelectionBoxItem}"
+                                ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"/>
+              <Popup x:Name="PART_Popup" Placement="Bottom" AllowsTransparency="True" Focusable="False"
+                     IsOpen="{TemplateBinding IsDropDownOpen}">
+                <Border Background="White" BorderBrush="#CBD5E1" BorderThickness="1"
+                        CornerRadius="6" Padding="4" Margin="0,2,0,0"
+                        MinWidth="{TemplateBinding ActualWidth}"
+                        MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Foreground" Value="#94A3B8"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="PrimaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="#2563EB"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="20,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1D4ED8"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1E40AF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SecondaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="20,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="#CBD5E1" BorderThickness="1"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.4"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Segment" TargetType="RadioButton">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="bd" Background="White" BorderBrush="#CBD5E1"
+                    BorderThickness="1" CornerRadius="8" Padding="8,8">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#EFF6FF"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Opacity" Value="0.5"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SmallButton" TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="13,0"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+    </Style>
+    <Style x:Key="Check" TargetType="CheckBox">
+      <Setter Property="Margin" Value="0,0,0,10"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Foreground" Value="#1E293B"/>
+    </Style>
+    <Style TargetType="ListBox">
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+    </Style>
+    <Style TargetType="ListBoxItem">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBoxItem">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="6" Padding="9,6">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#DBEAFE"/>
+                <Setter Property="Foreground" Value="#1D4ED8"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="DataGrid">
+      <Setter Property="AutoGenerateColumns" Value="False"/>
+      <Setter Property="CanUserAddRows" Value="False"/>
+      <Setter Property="CanUserDeleteRows" Value="False"/>
+      <Setter Property="CanUserSortColumns" Value="False"/>
+      <Setter Property="CanUserResizeRows" Value="False"/>
+      <Setter Property="HeadersVisibility" Value="Column"/>
+      <Setter Property="SelectionMode" Value="Single"/>
+      <Setter Property="GridLinesVisibility" Value="Horizontal"/>
+      <Setter Property="HorizontalGridLinesBrush" Value="#E2E8F0"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="RowHeight" Value="32"/>
+    </Style>
+    <Style TargetType="DataGridColumnHeader">
+      <Setter Property="Background" Value="#F8FAFC"/>
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="0,0,0,1"/>
+    </Style>
+    <Style TargetType="DataGridCell">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="DataGridCell">
+            <Border x:Name="bd" Background="Transparent" Padding="6,0">
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#DBEAFE"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="TabItem">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TabItem">
+            <Border x:Name="bd" Background="White" BorderBrush="#CBD5E1"
+                    BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="5,0">
+              <StackPanel Orientation="Horizontal">
+                <Border Style="{StaticResource Badge}">
+                  <TextBlock Style="{StaticResource BadgeText}"
+                             Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"/>
+                </Border>
+                <ContentPresenter x:Name="head" ContentSource="Header"
+                                  VerticalAlignment="Center"
+                                  TextElement.FontWeight="SemiBold"
+                                  TextElement.Foreground="#334155"/>
+              </StackPanel>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#EFF6FF"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+                <Setter TargetName="head" Property="TextElement.Foreground" Value="#1D4ED8"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="TabControl">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TabControl">
+            <Grid>
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+              </Grid.RowDefinitions>
+              <UniformGrid Rows="1" IsItemsHost="True" Margin="15,14,15,14"/>
+              <Border Grid.Row="1" Margin="20,0">
+                <ContentPresenter ContentSource="SelectedContent"/>
+              </Border>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+<Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+<Border Padding="24,16"><Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#1E3A8A" Offset="0"/><GradientStop Color="#2563EB" Offset="1"/></LinearGradientBrush></Border.Background>
+<DockPanel><Border DockPanel.Dock="Left" Width="46" Height="46" CornerRadius="10" Background="#33FFFFFF" Margin="0,0,14,0"><Path Stroke="White" StrokeThickness="2.4" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" HorizontalAlignment="Center" VerticalAlignment="Center" Data="M 10,0 L 0,0 L 0,22 L 16,22 L 16,6 Z M 10,0 L 10,6 L 16,6 M 8,10 L 8,17 M 5,14.5 L 8,17.5 L 11,14.5"/></Border>
+<StackPanel VerticalAlignment="Center"><TextBlock Text="Exporter" FontSize="20" FontWeight="SemiBold" Foreground="White"/><TextBlock Text="Batch PDF and DWG export with saved naming profiles" Foreground="#DBEAFE" Margin="0,2,0,0"/></StackPanel></DockPanel></Border>
+<TabControl x:Name="Tabs" Grid.Row="1">
+<TabItem Tag="1" Header="Naming"><Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions><Border Style="{StaticResource Card}"><StackPanel><TextBlock Text="Naming profile" Style="{StaticResource CardTitle}" Margin="0,0,0,12"/><DockPanel><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button x:Name="SaveProfileButton" Content="Save" Style="{StaticResource SmallButton}"/><Button x:Name="NewProfileButton" Content="New" Style="{StaticResource SmallButton}"/><Button x:Name="DeleteProfileButton" Content="Delete" Style="{StaticResource SmallButton}"/><Button x:Name="ImportProfileButton" Content="Import" Style="{StaticResource SmallButton}"/><Button x:Name="ExportProfileButton" Content="Export" Style="{StaticResource SmallButton}"/></StackPanel><ComboBox x:Name="ProfileCombo"/></DockPanel></StackPanel></Border>
+<Grid Grid.Row="1"><Grid.ColumnDefinitions><ColumnDefinition Width="270"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Style="{StaticResource Card}"><DockPanel><TextBlock DockPanel.Dock="Top" Text="Available parameters" Style="{StaticResource CardTitle}" Margin="0,0,0,12"/><TextBox x:Name="ParamSearch" DockPanel.Dock="Top" Tag="Search parameters" Margin="0,0,0,8"/><ListBox x:Name="ParamList"/></DockPanel></Border>
+<Border Style="{StaticResource Card}" Grid.Column="2"><Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions><DockPanel Margin="0,0,0,12"><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button x:Name="AddParamButton" Content="Add" Style="{StaticResource SmallButton}"/><Button x:Name="RemoveParamButton" Content="Remove" Style="{StaticResource SmallButton}"/><Button x:Name="TopButton" Content="Top" Style="{StaticResource SmallButton}"/><Button x:Name="UpButton" Content="Up" Style="{StaticResource SmallButton}"/><Button x:Name="DownButton" Content="Down" Style="{StaticResource SmallButton}"/><Button x:Name="BottomButton" Content="Bottom" Style="{StaticResource SmallButton}"/><Button x:Name="RebuildButton" Content="Refresh" Style="{StaticResource SmallButton}"/></StackPanel><TextBlock Text="File name parts" Style="{StaticResource CardTitle}"/></DockPanel>
+<DataGrid x:Name="BuilderGrid" Grid.Row="1" MinHeight="90"><DataGrid.Columns><DataGridTextColumn Header="Parameter" Width="170" IsReadOnly="True" Binding="{Binding Name}"/><DataGridTextColumn Header="Prefix" Width="85" Binding="{Binding Prefix}"/><DataGridTextColumn Header="Sample value" Width="*" IsReadOnly="True" Binding="{Binding Sample}"/><DataGridTextColumn Header="Suffix" Width="85" Binding="{Binding Suffix}"/><DataGridTextColumn Header="Separator" Width="85" Binding="{Binding Separator}"/></DataGrid.Columns></DataGrid>
+<StackPanel Grid.Row="2" Margin="0,12,0,0"><TextBlock Text="Pattern" Style="{StaticResource Label}"/><TextBox x:Name="PatternBox" Text="{}{Project Number}-{Sheet Number}-{Current Revision}"/><Border Background="#F0FDF4" CornerRadius="6" Padding="10,8" Margin="0,10,0,0"><DockPanel><TextBlock x:Name="ProfileStatus" DockPanel.Dock="Right" Foreground="#166534" Margin="12,0,0,0"/><TextBlock x:Name="ResultText" Foreground="#166534" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/></DockPanel></Border></StackPanel></Grid></Border></Grid></Grid></TabItem>
+<TabItem Tag="2" Header="Selection"><Border Style="{StaticResource Card}"><Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions><DockPanel Margin="0,0,0,12"><TextBlock x:Name="CountText" DockPanel.Dock="Right" Foreground="#1D4ED8" FontWeight="SemiBold" VerticalAlignment="Center"/><TextBlock Text="Sheets to export" Style="{StaticResource CardTitle}"/></DockPanel><DockPanel Grid.Row="1" Margin="0,0,0,12"><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button x:Name="SelectAllButton" Content="Select all filtered" Style="{StaticResource SmallButton}"/><Button x:Name="ClearButton" Content="Clear all" Style="{StaticResource SmallButton}"/></StackPanel><TextBox x:Name="SearchBox" Tag="Search by number, name or file name"/></DockPanel>
+<DataGrid x:Name="SheetGrid" Grid.Row="2"><DataGrid.Columns><DataGridTemplateColumn Width="44"><DataGridTemplateColumn.CellTemplate><DataTemplate><CheckBox IsChecked="{Binding Selected,Mode=TwoWay,UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Center" VerticalAlignment="Center"/></DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn><DataGridTextColumn Header="Sheet number" Width="200" IsReadOnly="True" Binding="{Binding Number}"/><DataGridTextColumn Header="Sheet name" Width="*" IsReadOnly="True" Binding="{Binding Name}"/><DataGridTextColumn Header="Output file name" Width="*" IsReadOnly="True" Binding="{Binding File}"/></DataGrid.Columns></DataGrid></Grid></Border></TabItem>
+<TabItem Tag="3" Header="Format"><ScrollViewer VerticalScrollBarVisibility="Auto"><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Style="{StaticResource Card}"><StackPanel><DockPanel Margin="0,0,0,14"><CheckBox x:Name="PdfCheck" DockPanel.Dock="Right" Content="Export PDF" IsChecked="True" FontWeight="SemiBold" VerticalContentAlignment="Center"/><TextBlock Text="PDF" Style="{StaticResource CardTitle}"/></DockPanel><StackPanel x:Name="PdfPanel" IsEnabled="{Binding IsChecked, ElementName=PdfCheck}">
+<Grid Margin="0,0,0,12"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions><StackPanel Grid.Column="0"><TextBlock Text="Paper placement" Style="{StaticResource Label}"/><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="10"/><ColumnDefinition/></Grid.ColumnDefinitions><RadioButton x:Name="Center" Grid.Column="0" GroupName="Place" Style="{StaticResource Segment}" Content="Center" IsChecked="True"/><RadioButton x:Name="Offset" Grid.Column="2" GroupName="Place" Style="{StaticResource Segment}" Content="Offset"/></Grid></StackPanel><StackPanel Grid.Column="2"><TextBlock Text="Zoom" Style="{StaticResource Label}"/><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="10"/><ColumnDefinition/></Grid.ColumnDefinitions><RadioButton x:Name="Fit" Grid.Column="0" GroupName="ZoomGroup" Style="{StaticResource Segment}" Content="Fit to page" IsChecked="True"/><RadioButton x:Name="Zoom" Grid.Column="2" GroupName="ZoomGroup" Style="{StaticResource Segment}" Content="Zoom %"/></Grid></StackPanel></Grid>
+<Grid Margin="0,0,0,12"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions><StackPanel Grid.Column="0" IsEnabled="{Binding IsChecked, ElementName=Offset}"><TextBlock Text="Offset X (mm)" Style="{StaticResource Label}"/><TextBox x:Name="XOff" Text="0"/></StackPanel><StackPanel Grid.Column="2" IsEnabled="{Binding IsChecked, ElementName=Offset}"><TextBlock Text="Offset Y (mm)" Style="{StaticResource Label}"/><TextBox x:Name="YOff" Text="0"/></StackPanel><StackPanel Grid.Column="4" IsEnabled="{Binding IsChecked, ElementName=Zoom}"><TextBlock Text="Zoom (%)" Style="{StaticResource Label}"/><TextBox x:Name="ZoomPct" Text="100"/></StackPanel></Grid>
+<Grid Margin="0,0,0,12"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions><StackPanel Grid.Column="0"><TextBlock Text="Hidden line views" Style="{StaticResource Label}"/><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="10"/><ColumnDefinition/></Grid.ColumnDefinitions><RadioButton x:Name="Vector" Grid.Column="0" GroupName="Render" Style="{StaticResource Segment}" Content="Vector" IsChecked="True"/><RadioButton x:Name="Raster" Grid.Column="2" GroupName="Render" Style="{StaticResource Segment}" Content="Raster"/></Grid></StackPanel><StackPanel Grid.Column="2"><TextBlock Text="Files" Style="{StaticResource Label}"/><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="10"/><ColumnDefinition/></Grid.ColumnDefinitions><RadioButton x:Name="Separate" Grid.Column="0" GroupName="FileMode" Style="{StaticResource Segment}" Content="Separate" IsChecked="True"/><RadioButton x:Name="Combine" Grid.Column="2" GroupName="FileMode" Style="{StaticResource Segment}" Content="Combined"/></Grid></StackPanel></Grid>
+<Grid Margin="0,0,0,12"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions><StackPanel Grid.Column="0"><TextBlock Text="Raster quality" Style="{StaticResource Label}"/><ComboBox x:Name="Quality" SelectedIndex="1"><ComboBoxItem Content="Low"/><ComboBoxItem Content="Medium"/><ComboBoxItem Content="High"/></ComboBox></StackPanel><StackPanel Grid.Column="2"><TextBlock Text="Colors" Style="{StaticResource Label}"/><ComboBox x:Name="Colors" SelectedIndex="0"><ComboBoxItem Content="Color"/><ComboBoxItem Content="Gray Scale"/><ComboBoxItem Content="Black Line"/></ComboBox></StackPanel></Grid>
+<TextBlock Text="Options" Style="{StaticResource Label}" Margin="0,2,0,8"/><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><StackPanel><CheckBox x:Name="Blue" Style="{StaticResource Check}" Content="View links in blue" IsChecked="True"/><CheckBox x:Name="Ref" Style="{StaticResource Check}" Content="Hide ref./work planes" IsChecked="True"/><CheckBox x:Name="Tags" Style="{StaticResource Check}" Content="Hide unreferenced view tags" IsChecked="True"/><CheckBox x:Name="Scopes" Style="{StaticResource Check}" Content="Hide scope boxes" IsChecked="True"/></StackPanel><StackPanel Grid.Column="1"><CheckBox x:Name="Crops" Style="{StaticResource Check}" Content="Hide crop boundaries" IsChecked="True"/><CheckBox x:Name="Half" Style="{StaticResource Check}" Content="Halftone as thin lines"/><CheckBox x:Name="Mask" Style="{StaticResource Check}" Content="Mask coincident lines"/></StackPanel></Grid><TextBlock Style="{StaticResource Hint}" Margin="0,2,0,0" Text="Each PDF page uses its sheet's own size and orientation."/></StackPanel></StackPanel></Border>
+<StackPanel Grid.Column="2"><Border Style="{StaticResource Card}"><StackPanel><DockPanel Margin="0,0,0,14"><CheckBox x:Name="DwgCheck" DockPanel.Dock="Right" Content="Export DWG" IsChecked="True" FontWeight="SemiBold" VerticalContentAlignment="Center"/><TextBlock Text="DWG" Style="{StaticResource CardTitle}"/></DockPanel><StackPanel x:Name="DwgPanel" IsEnabled="{Binding IsChecked, ElementName=DwgCheck}"><TextBlock Text="Revit export setup" Style="{StaticResource Label}"/><ComboBox x:Name="Setup"/><TextBlock Style="{StaticResource Hint}" Margin="0,5,0,14" Text="Layers, lineweights and text styles come from this setup. Edit it in Revit under Export, DWG."/><CheckBox x:Name="Overwrite" Style="{StaticResource Check}" Content="Overwrite existing DWG files" IsChecked="True"/><CheckBox x:Name="Merged" Style="{StaticResource Check}" Content="Export views and links as external references (set by the setup)" IsEnabled="False" Opacity="0.6"/><CheckBox x:Name="OLE" Style="{StaticResource Check}" Content="Convert raster images to OLE objects" IsChecked="True"/><CheckBox x:Name="DeleteRaster" Style="{StaticResource Check}" Content="Delete source images after verified conversion" IsEnabled="{Binding IsChecked, ElementName=OLE}"/><Border Background="#EFF6FF" CornerRadius="6" Padding="10,8" Margin="0,4,0,0"><TextBlock TextWrapping="Wrap" Foreground="#1E3A8A" FontSize="11.5" Text="AutoCAD opens once, and only for sheets that contain images. Sheets without images skip it."/></Border></StackPanel></StackPanel></Border>
+<Border Style="{StaticResource Card}"><StackPanel><TextBlock Text="File names" Style="{StaticResource CardTitle}" Margin="0,0,0,12"/><CheckBox x:Name="UnicodeClean" Style="{StaticResource Check}" Content="Remove Unicode control characters from file names" IsChecked="True" ToolTip="Used for PDF and DWG. The Revit sheet number is not changed."/></StackPanel></Border></StackPanel></Grid></ScrollViewer></TabItem>
+<TabItem Tag="4" Header="Create"><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Style="{StaticResource Card}" VerticalAlignment="Top"><StackPanel><TextBlock Text="Output folder" Style="{StaticResource CardTitle}" Margin="0,0,0,12"/><DockPanel Margin="0,0,0,14"><Button x:Name="BrowseButton" Content="Browse" Style="{StaticResource SmallButton}" DockPanel.Dock="Right"/><TextBox x:Name="FolderBox" Tag="Choose a folder"/></DockPanel><TextBlock Text="Folder layout" Style="{StaticResource Label}"/><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="10"/><ColumnDefinition/></Grid.ColumnDefinitions><RadioButton x:Name="SubfoldersRadio" Grid.Column="0" GroupName="O" Style="{StaticResource Segment}" Content="PDF and DWG subfolders" IsChecked="True"/><RadioButton x:Name="SameFolderRadio" Grid.Column="2" GroupName="O" Style="{StaticResource Segment}" Content="Same folder"/></Grid></StackPanel></Border><Border Style="{StaticResource Card}" Grid.Column="2" VerticalAlignment="Top"><StackPanel><TextBlock Text="Ready to export" Style="{StaticResource CardTitle}" Margin="0,0,0,12"/><Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions><Grid.ColumnDefinitions><ColumnDefinition Width="110"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Grid.Row="0" Text="Sheets" Foreground="#64748B" Margin="0,7"/><TextBlock x:Name="SumSheets" Grid.Row="0" Grid.Column="1" FontWeight="SemiBold" Margin="0,7" TextTrimming="CharacterEllipsis"/><TextBlock Grid.Row="1" Text="Naming" Foreground="#64748B" Margin="0,7"/><TextBlock x:Name="SumNaming" Grid.Row="1" Grid.Column="1" FontWeight="SemiBold" Margin="0,7" TextTrimming="CharacterEllipsis"/><TextBlock Grid.Row="2" Text="PDF" Foreground="#64748B" Margin="0,7"/><TextBlock x:Name="SumPdf" Grid.Row="2" Grid.Column="1" FontWeight="SemiBold" Margin="0,7" TextTrimming="CharacterEllipsis"/><TextBlock Grid.Row="3" Text="DWG" Foreground="#64748B" Margin="0,7"/><TextBlock x:Name="SumDwg" Grid.Row="3" Grid.Column="1" FontWeight="SemiBold" Margin="0,7" TextTrimming="CharacterEllipsis"/><TextBlock Grid.Row="4" Text="Images" Foreground="#64748B" Margin="0,7"/><TextBlock x:Name="SumImages" Grid.Row="4" Grid.Column="1" FontWeight="SemiBold" Margin="0,7" TextTrimming="CharacterEllipsis"/></Grid></StackPanel></Border></Grid></TabItem>
+</TabControl>
+<Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" Padding="20,14"><DockPanel><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button x:Name="BackButton" Content="Back" Style="{StaticResource SecondaryButton}" Margin="0,0,10,0"/><Button x:Name="CancelButton" Content="Cancel" Style="{StaticResource SecondaryButton}" Margin="0,0,10,0" IsCancel="True"/><Button x:Name="NextButton" Content="Next" Style="{StaticResource PrimaryButton}"/></StackPanel><TextBlock x:Name="HintText" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="#64748B" FontSize="11" Margin="0,0,16,0"/></DockPanel></Border></Grid></Window>
 '''
 
 class W(forms.WPFWindow):
@@ -268,14 +663,15 @@ class W(forms.WPFWindow):
         self.Setup.SelectionChanged+=self.setup_changed
         self.PatternBox.TextChanged+=self.files;self.SearchBox.TextChanged+=self.search;self.ParamSearch.TextChanged+=self.filter_params
         self.UnicodeClean.Checked+=self.files;self.UnicodeClean.Unchecked+=self.files
-        self.PdfMode.Checked+=self.show_pdf;self.DwgMode.Checked+=self.show_dwg
+        self.SheetGrid.AddHandler(ButtonBase.ClickEvent,RoutedEventHandler(lambda s,e:self.show_count()))
+        self.MaxHeight=max(self.MinHeight,SystemParameters.WorkArea.Height)
         self.SelectAllButton.Click+=self.all;self.ClearButton.Click+=self.clear;self.BrowseButton.Click+=self.browse
         self.AddParamButton.Click+=self.add_part;self.RemoveParamButton.Click+=self.remove_part
         self.TopButton.Click+=lambda s,e:self.move_part('top');self.UpButton.Click+=lambda s,e:self.move_part('up');self.DownButton.Click+=lambda s,e:self.move_part('down');self.BottomButton.Click+=lambda s,e:self.move_part('bottom');self.RebuildButton.Click+=lambda s,e:self.rebuild()
         self.ProfileCombo.SelectionChanged+=self.profile_changed;self.SaveProfileButton.Click+=self.save_profile;self.NewProfileButton.Click+=self.new_profile;self.DeleteProfileButton.Click+=self.delete_profile
         self.ImportProfileButton.Click+=self.import_profile;self.ExportProfileButton.Click+=self.export_profile
         self.BackButton.Click+=lambda s,e:self.move(-1);self.NextButton.Click+=self.next;self.CancelButton.Click+=lambda s,e:self.Close();self.Tabs.SelectionChanged+=lambda s,e:self.sync()
-        self.load_params();self.reload_profile('Default');self.files();self.sync();self.show_pdf(None,None)
+        self.load_params();self.reload_profile('Default');self.files();self.setup_changed(None,None);self.sync()
     def load_params(self):
         x=set()
         for r in self.rows[:5]:
@@ -290,13 +686,11 @@ class W(forms.WPFWindow):
         try:
             op=DWGExportOptions.GetPredefinedOptions(doc,str(self.Setup.SelectedItem));self.Merged.IsChecked=not bool(op.MergedViews);self.Merged.ToolTip='Controlled by selected Revit DWG export setup.'
         except:self.Merged.IsChecked=False
-    def show_pdf(self,s,e):
-        self.PdfPanel.Height=float('nan');self.PdfPanel.IsEnabled=True;self.PdfPanel.Opacity=1.0;self.DwgPanel.Height=0.0;self.DwgPanel.IsEnabled=False;self.DwgPanel.Opacity=0.0
-    def show_dwg(self,s,e):
-        self.PdfPanel.Height=0.0;self.PdfPanel.IsEnabled=False;self.PdfPanel.Opacity=0.0;self.DwgPanel.Height=float('nan');self.DwgPanel.IsEnabled=True;self.DwgPanel.Opacity=1.0
+    def show_count(self):self.CountText.Text='{} of {} selected'.format(sum(1 for r in self.rows if r.Selected),len(self.rows))
     def files(self,s=None,e=None):
         clean=bool(self.UnicodeClean.IsChecked)
         for r in self.rows:r.File=filename(r.Sheet,self.PatternBox.Text or '{Sheet Number}',clean)
+        self.ResultText.Text='Result: '+self.rows[0].File if self.rows else ''
         try:self.SheetGrid.Items.Refresh()
         except:pass
     def filter_params(self,s,e):
@@ -363,10 +757,10 @@ class W(forms.WPFWindow):
         q=self.SearchBox.Text.lower();self.SheetGrid.ItemsSource=[r for r in self.rows if q in (r.Number+' '+r.Name+' '+r.File).lower()]
     def all(self,s,e):
         for r in list(self.SheetGrid.ItemsSource):r.Selected=True
-        self.SheetGrid.Items.Refresh()
+        self.SheetGrid.Items.Refresh();self.show_count()
     def clear(self,s,e):
         for r in self.rows:r.Selected=False
-        self.search(None,None)
+        self.search(None,None);self.show_count()
     def browse(self,s,e):
         x=forms.pick_folder()
         if x:self.FolderBox.Text=x
@@ -374,11 +768,22 @@ class W(forms.WPFWindow):
     def sync(self):
         i=self.Tabs.SelectedIndex
         if i<0:return
-        self.StepText.Text=['1 Naming','2 Selection','3 Format','4 Create'][i];self.BackButton.IsEnabled=i>0;self.NextButton.Content='Export' if i==3 else 'Next >'
+        self.BackButton.IsEnabled=i>0;self.NextButton.Content='Export' if i==3 else 'Next'
+        self.HintText.Text=['Profiles are saved on this computer and can be shared with Import and Export.','File names use the profile from step 1.','Image conversion needs AutoCAD with the Raster2OLE command.','A progress bar with Cancel is shown during the DWG export. The summary reports Revit and AutoCAD time.'][i]
+        self.show_count()
+        if i==3:
+            dwg=bool(self.DwgCheck.IsChecked)
+            self.SumSheets.Text=str(sum(1 for r in self.rows if r.Selected));self.SumNaming.Text=self.PatternBox.Text
+            self.SumPdf.Text=('Combined file' if self.Combine.IsChecked else 'Separate files')+(', raster' if self.Raster.IsChecked else ', vector') if self.PdfCheck.IsChecked else 'Off'
+            self.SumDwg.Text=str(self.Setup.SelectedItem or 'No setup found') if dwg else 'Off'
+            self.SumImages.Text=('Convert to OLE' if self.OLE.IsChecked else 'Keep as linked images') if dwg else 'Off'
     def next(self,s,e):
         i=self.Tabs.SelectedIndex
         if i==1 and not any(r.Selected for r in self.rows):return forms.alert('Select sheets.')
         if i==2 and not(self.PdfCheck.IsChecked or self.DwgCheck.IsChecked):return forms.alert('Select PDF or DWG.')
+        if i==2 and self.PdfCheck.IsChecked:
+            if self.Offset.IsChecked and (number(self.XOff.Text) is None or number(self.YOff.Text) is None):return forms.alert('Enter the paper offsets as numbers.')
+            if self.Zoom.IsChecked and not 1<=(number(self.ZoomPct.Text) or 0)<=1000:return forms.alert('Enter a zoom between 1 and 1000 %.')
         if i<3:return self.move(1)
         if not os.path.isdir(self.FolderBox.Text):return forms.alert('Select output folder.')
         self.selected=[r.Sheet for r in self.rows if r.Selected]
@@ -395,7 +800,7 @@ def run():
     pc=0;r=None;errs=[]
     if u.PdfCheck.IsChecked:
         try:
-            o=PDFExportOptions();o.AlwaysUseRaster=bool(u.Raster.IsChecked);o.ViewLinksInBlue=bool(u.Blue.IsChecked);o.HideReferencePlane=bool(u.Ref.IsChecked);o.HideUnreferencedViewTags=bool(u.Tags.IsChecked);o.HideScopeBoxes=bool(u.Scopes.IsChecked);o.HideCropBoundaries=bool(u.Crops.IsChecked);o.ReplaceHalftoneWithThinLines=bool(u.Half.IsChecked);o.MaskCoincidentLines=bool(u.Mask.IsChecked)
+            o=pdf_options(u)
             clean=bool(u.UnicodeClean.IsChecked)
             if u.Combine.IsChecked:
                 ids=List[ElementId]();[ids.Add(s.Id) for s in u.selected];o.Combine=True;o.FileName=filename(u.selected[0],u.PatternBox.Text,clean)+'_Combined';pc=1 if doc.Export(pd,ids,o) else 0
