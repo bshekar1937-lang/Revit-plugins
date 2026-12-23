@@ -317,3 +317,10 @@ give the two feeders their own MCCB ratings; one row gives both the same.
 UPS size = the next size at or above TCL x 1.1 (7 kVA -> 10kVA,
 44.44 -> 50kVA). Write "UPS 60kVA" in the remarks to give your own size.
 Your own USMDB block can be picked in the blocks window (UPS fed board).
+
+v37 - one feeder to a USMDB
+---------------------------
+DRAWING card: tick "USMDB / UPS fed boards: one feeder only" when only one
+MCCB + MFM line goes to the UPS (not ticked: two lines, as v36). The setting
+is kept for next time. Excel runner: UPS_FEEDERS = 1 in
+schematics_settings.txt.

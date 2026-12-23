@@ -148,7 +148,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-23 v36 (USMDB / UPS fed boards: two MCCB + MFM feeders, UPS box with kVA / 30 MIN BACKUP, USMDB symbol)"
+VERSION = u"2026-12-23 v37 (USMDB / UPS fed boards: two feeders, or one with the new tick box; UPS box with kVA / 30 MIN BACKUP)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -3353,6 +3353,7 @@ UPS_SIZES = (1, 2, 3, 5, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120, 160, 200,
 UPS_MARGIN = 1.1           # UPS size: the next size >= TCL x 1.1 (7 -> 10)
 UPS_BACKUP = (u"30 MIN", u"BACKUP")
 UPS_EXTRA = 0.35           # more room left and right of a UPS way (x way)
+UPS_FEEDERS = 2            # feeders to a UPS fed board: 2, or 1 (one MCCB)
 
 
 def is_ups_row(row):
@@ -3470,20 +3471,23 @@ def draw_ups_way(dxf, board, row, partner, cx, oy, by, lift, lay, H,
                  layers):
     """a UPS fed load: two feeders (MCCB, MFM - the left one mirrored), the
     UPS box above the dashed outline with its size (10kVA 30 MIN BACKUP),
-    both lines on to the board symbol (USMDB); cable left, ECC right"""
+    both lines on to the board symbol (USMDB); cable left, ECC right.
+    UPS_FEEDERS = 1: one feeder (one MCCB + MFM) only"""
     text, circuit, symbol = layers
     sym = dxf.symbols
     brk = lay[u"brk"]
 
     def step(height):
         return max(3.4, height * 1.47)
-    d = max(3.0, (brk[2] - brk[0]) / 2.0 + 1.2)
+    one = UPS_FEEDERS == 1
+    d = 0.0 if one else max(3.0, (brk[2] - brk[0]) / 2.0 + 1.2)
     xl, xr = cx - d, cx + d
+    feeders = ((1, row, cx),) if one else ((-1, row, xl), (1, partner, xr))
     ups_bottom = oy + lay[u"dash_y"] + 4.5
     ups_top = ups_bottom + lay[u"ups_h"]
     sy = oy + lay[u"symbol_y"]
     mfm_on = u"YES" in (row.get(u"mfm"), partner.get(u"mfm"))
-    for side, r, x in ((-1, row, xl), (1, partner, xr)):
+    for side, r, x in feeders:
         if lift > 0 and by + brk[1] > oy:
             dxf.line(x, oy, x, by + brk[1], circuit)
         used = dxf.insert(u"breaker", x, by, symbol, {
@@ -3510,7 +3514,7 @@ def draw_ups_way(dxf, board, row, partner, cx, oy, by, lift, lay, H,
                 mirror_insert(dxf, u"mfm", x, by + lay[u"mfm_y"], symbol)
     # the UPS box and its size left of it
     hu = H[u"brk"] * 1.25
-    half = max(d + 2.5, len(u"UPS") * hu * 0.72 / 2.0 + hu * 0.8)
+    half = max(d + 2.5 if not one else 4.0, len(u"UPS") * hu * 0.72 / 2.0 + hu * 0.8)
     for x1, y1, x2, y2 in ((cx - half, ups_bottom, cx + half, ups_bottom),
                            (cx + half, ups_bottom, cx + half, ups_top),
                            (cx + half, ups_top, cx - half, ups_top),
@@ -3537,7 +3541,7 @@ def draw_ups_way(dxf, board, row, partner, cx, oy, by, lift, lay, H,
                           symbol, {u"name": None, u"tcl": tcl}) or set()
         sym_h = b[3] - b[1]
     else:
-        w, sym_h = d + 4.5, 4.5
+        w, sym_h = max(d + 4.5, 7.5), 4.5
         l, rgt, t = cx - w, cx + w, sy + sym_h
         for x1, y1, x2, y2 in ((l, sy, rgt, sy), (rgt, sy, rgt, t),
                                (rgt, t, l, t), (l, t, l, sy)):
@@ -3549,7 +3553,11 @@ def draw_ups_way(dxf, board, row, partner, cx, oy, by, lift, lay, H,
     cable = drawing_cable(sym, board, row, u"cable")
     ecc = drawing_cable(sym, board, row, u"ecc")
     low, high = ups_top, sy
-    for value, tx in ((cable, xl - 0.9), (ecc, xr + 0.9 + H[u"cable"])):
+    if one:                                      # MCCB text is right
+        cable_x, ecc_x = cx - 0.9, cx + 0.9 + H[u"cable"]
+    else:
+        cable_x, ecc_x = xl - 0.9, xr + 0.9 + H[u"cable"]
+    for value, tx in ((cable, cable_x), (ecc, ecc_x)):
         if not value:
             continue
         length = len(value) * H[u"cable"] * 0.72
@@ -3587,8 +3595,8 @@ def draw_board(dxf, board, oy=0.0):
     xs, x = [], 0.0                              # UPS ways get more room
     for i, (row, partner) in enumerate(items):
         if i:
-            x += way + (way * UPS_EXTRA if partner is not None or
-                        items[i - 1][1] is not None else 0.0)
+            x += way + (way * UPS_EXTRA if UPS_FEEDERS != 1 and (
+                partner is not None or items[i - 1][1] is not None) else 0.0)
         xs.append(x)
     last_x = xs[-1] if xs else 0.0
     # the breakers (with the MFM, starter and ELS boxes above them, when
@@ -7211,10 +7219,15 @@ def ask_demand(config):
 LOADS_KVA = u"TCL / MDL on the drawing in kVA (off: kW)"
 
 
+UPS_ONE = u"USMDB / UPS fed boards: one feeder only (one MCCB + MFM to " \
+    u"the UPS; off: two)"
+
+
 def set_load_unit(config):
-    global DRAWING_LOAD_UNIT
+    global DRAWING_LOAD_UNIT, UPS_FEEDERS
     DRAWING_LOAD_UNIT = u"kVA" if config.get_option("sch_kva", True) \
         else u"kW"
+    UPS_FEEDERS = 1 if config.get_option("sch_ups_one", False) else 2
 
 
 DXF_EACH = u"DXF - one file per board"
@@ -7419,6 +7432,11 @@ def ask_jr(views, boards, config, folder, library_path, xl=None):
     # 3 drawing
     body = form.card(u"DRAWING", column=1)
     form.check(body, u"kva", LOADS_KVA, config.get_option("sch_kva", True))
+    form.check(body, u"ups_one", UPS_ONE,
+               config.get_option("sch_ups_one", False),
+               tip=u"Ways to USMDB / UDB / UPSDB boards: ticked - one MCCB "
+                   u"+ MFM line to the UPS; not ticked - two lines (UPS "
+                   u"input + bypass)")
     form.text(body, u"demand", DEMAND_FACTOR, demand_setting(config),
               width=110, tip=u"0.8 (or 80%) for all boards, or by the start "
                              u"of the board name: SMDB=0.6; DB=0.8; MDB=0.7")
@@ -7543,6 +7561,7 @@ def ask_jr(views, boards, config, folder, library_path, xl=None):
     config.sch_sheets = form.value(u"sheets")
     config.sch_open = form.value(u"open")
     config.sch_kva = form.value(u"kva")
+    config.sch_ups_one = form.value(u"ups_one")
     config.sch_use_library = form.value(u"use_library")
     if not bus_problem(form.value(u"bus")):
         bus = form.value(u"bus")
@@ -7587,6 +7606,7 @@ def ask_classic(views, boards, config, folder, library_path, xl=None):
             DXF_ALL: bool(config.get_option("sch_dxf_all", True)),
             DXF_SHEETS: bool(config.get_option("sch_sheets", True)),
             LOADS_KVA: bool(config.get_option("sch_kva", True)),
+            UPS_ONE: bool(config.get_option("sch_ups_one", False)),
             u"Open the folder when done":
                 bool(config.get_option("sch_open", True))}
         if has_library:
@@ -7618,6 +7638,7 @@ def ask_classic(views, boards, config, folder, library_path, xl=None):
         config.sch_sheets = bool(switches.get(DXF_SHEETS))
         config.sch_open = bool(switches.get(u"Open the folder when done"))
         config.sch_kva = bool(switches.get(LOADS_KVA))
+        config.sch_ups_one = bool(switches.get(UPS_ONE))
         set_load_unit(config)
         if has_library:
             config.sch_use_library = bool(switches.get(USE_LIBRARY))
@@ -7884,6 +7905,9 @@ BUS_WIDTH =
 # TCL / MDL on the drawing in kVA or kW
 LOAD_UNIT = kVA
 
+# Ways to USMDB / UPS fed boards: 2 feeders (UPS input + bypass) or 1
+UPS_FEEDERS = 2
+
 # Folder for the files (empty = a folder 'Schematics' next to the Excel)
 OUTPUT =
 
@@ -7972,6 +7996,8 @@ def runner_settings(script_dir):
                 values.setdefault(u"sch_use_library", True)
     if own.get(u"LOAD_UNIT"):
         values[u"sch_kva"] = u"kw" not in own[u"LOAD_UNIT"].lower()
+    if own.get(u"UPS_FEEDERS"):
+        values[u"sch_ups_one"] = own[u"UPS_FEEDERS"].strip() == u"1"
     values[u"output"] = own.get(u"OUTPUT", u"")
     values[u"sch_sheets"] = own.get(u"SHEETS", u"yes").lower() not in (
         u"no", u"n", u"0", u"false")

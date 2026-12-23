@@ -22,6 +22,9 @@ BUS_WIDTH =
 # TCL / MDL on the drawing in kVA or kW
 LOAD_UNIT = kVA
 
+# Ways to USMDB / UPS fed boards: 2 feeders (UPS input + bypass) or 1
+UPS_FEEDERS = 2
+
 # Folder for the files (empty = a folder 'Schematics' next to the Excel)
 OUTPUT =
 
@@ -110,6 +113,8 @@ def runner_settings(script_dir):
                 values.setdefault(u"sch_use_library", True)
     if own.get(u"LOAD_UNIT"):
         values[u"sch_kva"] = u"kw" not in own[u"LOAD_UNIT"].lower()
+    if own.get(u"UPS_FEEDERS"):
+        values[u"sch_ups_one"] = own[u"UPS_FEEDERS"].strip() == u"1"
     values[u"output"] = own.get(u"OUTPUT", u"")
     values[u"sch_sheets"] = own.get(u"SHEETS", u"yes").lower() not in (
         u"no", u"n", u"0", u"false")
