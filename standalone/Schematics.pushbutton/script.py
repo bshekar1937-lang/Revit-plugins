@@ -568,9 +568,11 @@ class JRForm(forms.WPFWindow):
 
     # ---- tick list -----------------------------------------------------------
     def checklist(self, body, key, rows, height=300, groups=None,
-                  search=True, all_label=u"All"):
+                  search=True, all_label=u"All", type_boxes=False):
         """rows: [(id, label, ticked, tag)]; groups: tag names for a
-        drop-down (All / SMDB / MDB ...). All / None tick what is shown."""
+        drop-down (All / SMDB / MDB ...). All / None tick what is shown.
+        type_boxes: a tick box per group too - ticks / unticks all rows
+        with that tag (half ticked when only some are)"""
         from System.Windows import Thickness
         from System.Windows.Controls import (Border, ComboBox, DockPanel,
                                              ScrollViewer, StackPanel,
@@ -604,6 +606,22 @@ class JRForm(forms.WPFWindow):
             box.TextChanged += lambda s, a: self._fill(key)
         if groups or search:
             body.Children.Add(top)
+        if groups and type_boxes:
+            from System.Windows.Controls import CheckBox, WrapPanel
+            wrap = WrapPanel()
+            wrap.Margin = Thickness(0, 0, 0, 6)
+            state[u"types"] = {}
+            for group in groups:
+                count = len([r for r in rows if r[3] == group])
+                if not count:
+                    continue
+                box = CheckBox()
+                box.Content = u"{} ({})".format(group, count)
+                box.Margin = Thickness(0, 2, 14, 2)
+                box.Click += self._type_handler(key, group)
+                wrap.Children.Add(box)
+                state[u"types"][group] = box
+            body.Children.Add(wrap)
         frame = Border()
         frame.BorderBrush = jr_brush(JR_LINE)
         frame.BorderThickness = Thickness(1)
@@ -625,6 +643,7 @@ class JRForm(forms.WPFWindow):
                             (u"Untick all shown",
                              lambda form: self._tick_shown(key, False))])
         self._fill(key)
+        self._sync_types(state)
         return panel
 
     def _button_handler(self, callback):
@@ -639,8 +658,32 @@ class JRForm(forms.WPFWindow):
     def _tick_handler(self, state, row_id):
         def clicked(sender, args):
             state[u"ticks"][row_id] = bool(sender.IsChecked)
+            self._sync_types(state)
             self.refresh()
         return clicked
+
+    def _type_handler(self, key, group):
+        """a type box: all of the type ticked -> untick them, else tick
+        all"""
+        def clicked(sender, args):
+            state = self.lists[key]
+            ids = [r[0] for r in state[u"rows"] if r[3] == group]
+            value = not all(state[u"ticks"].get(i, False) for i in ids)
+            for i in ids:
+                state[u"ticks"][i] = value
+            for row_id, box in state[u"boxes"].items():
+                box.IsChecked = state[u"ticks"].get(row_id, False)
+            self._sync_types(state)
+            self.refresh()
+        return clicked
+
+    def _sync_types(self, state):
+        """type boxes: ticked (all), empty (none) or half (some)"""
+        for group, box in state.get(u"types", {}).items():
+            ticks = [state[u"ticks"].get(r[0], False)
+                     for r in state[u"rows"] if r[3] == group]
+            box.IsChecked = True if all(ticks) else (
+                False if not any(ticks) else None)
 
     def _shown_rows(self, key):
         state = self.lists[key]
@@ -705,6 +748,7 @@ class JRForm(forms.WPFWindow):
             state[u"ticks"][row[0]] = value
         for box in state[u"boxes"].values():
             box.IsChecked = value
+        self._sync_types(state)
 
     def tick(self, key, ids, only=True):
         """tick these ids (only=True: untick the others)"""
@@ -717,6 +761,7 @@ class JRForm(forms.WPFWindow):
                 state[u"ticks"][row[0]] = False
         for row_id, box in state[u"boxes"].items():
             box.IsChecked = state[u"ticks"].get(row_id, False)
+        self._sync_types(state)
         self.refresh()
 
     # ---- preview -------------------------------------------------------------
@@ -834,7 +879,7 @@ def _corner(radius):
     return CornerRadius(radius)
 # ---- end of jrform.py ------------------------------------------------------
 
-VERSION = u"2026-12-23 v37 (USMDB / UPS fed boards: two feeders, or one with the new tick box; UPS box with kVA / 30 MIN BACKUP)"
+VERSION = u"2026-12-23 v38 (tick boards by type: ESMDB, SMDB, EMDB, MDB, MCC, DB ... or single boards; USMDB / UPS fed boards)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -7740,7 +7785,6 @@ def selected_boards(views):
     return out
 
 
-BOARD_TYPES = [u"SMDB", u"MDB", u"DB", u"Other"]
 
 
 def board_type(name):
@@ -7754,6 +7798,32 @@ def board_type(name):
             if re.match(pattern, token):
                 return kind
     return u"Other"
+
+
+KIND_ORDER = [u"MSB", u"MSWB", u"LVSB", u"MDB", u"EMDB", u"SMDB", u"ESMDB",
+              u"USMDB", u"MCC", u"EMCC", u"PCC", u"DB", u"EDB", u"LDB",
+              u"ELDB", u"PDB", u"EPDB", u"UDB"]
+
+
+def name_type(name):
+    """the board's own type from its name, for ticking by type: ESMDB,
+    SMDB, EMDB, MDB, MCC, EDB, DB ... (letters of the first name part that
+    ends in DB / MSB / MCC ...), else 'Other'"""
+    tokens = [t for t in re.split(r"[^A-Z0-9]+", (name or u"").upper()) if t]
+    for token in tokens:
+        found = re.match(r"^([A-Z]*(?:DB|MSB|MSWB|LVSB|MCC|PCC))\d*$", token)
+        if found:
+            return found.group(1)
+    return u"Other"
+
+
+def name_types(names):
+    """the types of these boards, in the order MDB ... SMDB ... DB, Other
+    last"""
+    kinds = set(name_type(n) for n in names)
+    return sorted(kinds, key=lambda k: (
+        k == u"Other", KIND_ORDER.index(k) if k in KIND_ORDER else
+        len(KIND_ORDER), k))
 
 
 def pick_boards(views, ticked=()):
@@ -7783,9 +7853,9 @@ def pick_boards(views, ticked=()):
     groups, first = {}, None
     all_name = u"All boards ({})".format(len(entries))
     groups[all_name] = [item for item, _ in entries]
-    for kind in BOARD_TYPES:
+    for kind in name_types([panel_name(p) for _, p in entries]):
         members = [item for item, panel in entries
-                   if board_type(panel_name(panel)) == kind]
+                   if name_type(panel_name(panel)) == kind]
         if members:
             name = u"{} ({})".format(kind, len(members))
             groups[name] = members
@@ -8039,8 +8109,8 @@ def ask_jr(views, boards, config, folder, library_path, xl=None):
         name_of = lambda b: b[u"name"]
         last = set(n for n in (config.get_option("sch_xl_boards", u"") or
                                u"").split(u";;") if n)
-        ticked = [key_of(b) for b in panels if b[u"name"] in last] or \
-            [key_of(b) for b in panels]
+        # as last time; the first time nothing - tick the boards you want
+        ticked = [key_of(b) for b in panels if b[u"name"] in last]
     else:
         panels = board_panels(views)
         if not panels:
@@ -8088,15 +8158,18 @@ def ask_jr(views, boards, config, folder, library_path, xl=None):
     body = form.card(u"BOARDS", key=u"boards_note")
     form.checklist(body, u"boards", [
         (key_of(p), name_of(p), key_of(p) in ticked,
-         board_type(name_of(p))) for p in panels],
-        height=330, groups=BOARD_TYPES, all_label=u"All boards")
+         name_type(name_of(p))) for p in panels],
+        height=330, groups=name_types([name_of(p) for p in panels]),
+        all_label=u"All boards", type_boxes=True)
     if xl is None:
         form.buttons(body, [(u"Selected in Revit", lambda f: f.tick(
             u"boards", [id_value(p.Id) for p in selected_boards(views)]))],
             light=True)
-    form.note(body, u"Board type from the name: SMDB, ESMDB | MDB, EMDB, "
-                    u"MSB | DB, LDB, PDB, EDB, ELDB, EPDB. Ticks are kept "
-                    u"when you switch the drop-down.")
+    form.note(body, u"Tick a type (ESMDB, SMDB, EMDB, MDB, MCC, DB ...) "
+                    u"for all its boards, or tick single boards in the "
+                    u"list - e.g. one SMDB only. The type comes from the "
+                    u"board name. Ticks are kept when you switch the "
+                    u"drop-down or filter.")
     # 2 output
     body = form.card(u"OUTPUT", column=1)
     form.check(body, u"excel", u"Excel summary sheet "

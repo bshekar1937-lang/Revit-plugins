@@ -468,9 +468,11 @@ class JRForm(forms.WPFWindow):
 
     # ---- tick list -----------------------------------------------------------
     def checklist(self, body, key, rows, height=300, groups=None,
-                  search=True, all_label=u"All"):
+                  search=True, all_label=u"All", type_boxes=False):
         """rows: [(id, label, ticked, tag)]; groups: tag names for a
-        drop-down (All / SMDB / MDB ...). All / None tick what is shown."""
+        drop-down (All / SMDB / MDB ...). All / None tick what is shown.
+        type_boxes: a tick box per group too - ticks / unticks all rows
+        with that tag (half ticked when only some are)"""
         from System.Windows import Thickness
         from System.Windows.Controls import (Border, ComboBox, DockPanel,
                                              ScrollViewer, StackPanel,
@@ -504,6 +506,22 @@ class JRForm(forms.WPFWindow):
             box.TextChanged += lambda s, a: self._fill(key)
         if groups or search:
             body.Children.Add(top)
+        if groups and type_boxes:
+            from System.Windows.Controls import CheckBox, WrapPanel
+            wrap = WrapPanel()
+            wrap.Margin = Thickness(0, 0, 0, 6)
+            state[u"types"] = {}
+            for group in groups:
+                count = len([r for r in rows if r[3] == group])
+                if not count:
+                    continue
+                box = CheckBox()
+                box.Content = u"{} ({})".format(group, count)
+                box.Margin = Thickness(0, 2, 14, 2)
+                box.Click += self._type_handler(key, group)
+                wrap.Children.Add(box)
+                state[u"types"][group] = box
+            body.Children.Add(wrap)
         frame = Border()
         frame.BorderBrush = jr_brush(JR_LINE)
         frame.BorderThickness = Thickness(1)
@@ -525,6 +543,7 @@ class JRForm(forms.WPFWindow):
                             (u"Untick all shown",
                              lambda form: self._tick_shown(key, False))])
         self._fill(key)
+        self._sync_types(state)
         return panel
 
     def _button_handler(self, callback):
@@ -539,8 +558,32 @@ class JRForm(forms.WPFWindow):
     def _tick_handler(self, state, row_id):
         def clicked(sender, args):
             state[u"ticks"][row_id] = bool(sender.IsChecked)
+            self._sync_types(state)
             self.refresh()
         return clicked
+
+    def _type_handler(self, key, group):
+        """a type box: all of the type ticked -> untick them, else tick
+        all"""
+        def clicked(sender, args):
+            state = self.lists[key]
+            ids = [r[0] for r in state[u"rows"] if r[3] == group]
+            value = not all(state[u"ticks"].get(i, False) for i in ids)
+            for i in ids:
+                state[u"ticks"][i] = value
+            for row_id, box in state[u"boxes"].items():
+                box.IsChecked = state[u"ticks"].get(row_id, False)
+            self._sync_types(state)
+            self.refresh()
+        return clicked
+
+    def _sync_types(self, state):
+        """type boxes: ticked (all), empty (none) or half (some)"""
+        for group, box in state.get(u"types", {}).items():
+            ticks = [state[u"ticks"].get(r[0], False)
+                     for r in state[u"rows"] if r[3] == group]
+            box.IsChecked = True if all(ticks) else (
+                False if not any(ticks) else None)
 
     def _shown_rows(self, key):
         state = self.lists[key]
@@ -605,6 +648,7 @@ class JRForm(forms.WPFWindow):
             state[u"ticks"][row[0]] = value
         for box in state[u"boxes"].values():
             box.IsChecked = value
+        self._sync_types(state)
 
     def tick(self, key, ids, only=True):
         """tick these ids (only=True: untick the others)"""
@@ -617,6 +661,7 @@ class JRForm(forms.WPFWindow):
                 state[u"ticks"][row[0]] = False
         for row_id, box in state[u"boxes"].items():
             box.IsChecked = state[u"ticks"].get(row_id, False)
+        self._sync_types(state)
         self.refresh()
 
     # ---- preview -------------------------------------------------------------

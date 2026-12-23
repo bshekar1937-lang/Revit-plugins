@@ -324,3 +324,12 @@ DRAWING card: tick "USMDB / UPS fed boards: one feeder only" when only one
 MCCB + MFM line goes to the UPS (not ticked: two lines, as v36). The setting
 is kept for next time. Excel runner: UPS_FEEDERS = 1 in
 schematics_settings.txt.
+
+v38 - pick boards by type
+-------------------------
+BOARDS card: a tick box per board type found in your boards - ESMDB, SMDB,
+EMDB, MDB, MCC, DB, EDB ... (from the board name). Tick a type for all its
+boards, untick it to clear them (half ticked = some of them). Or tick
+single boards in the list, e.g. one SMDB only. The drop-down shows one type
+at a time. From your Excel nothing is ticked the first time; your ticks
+are kept for next time.

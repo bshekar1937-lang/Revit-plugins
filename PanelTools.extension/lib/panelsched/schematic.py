@@ -92,7 +92,7 @@ from pyrevit import forms, revit, script
 
 from panelsched.jrform import JRForm      # JR Tools window (stand-alone: inlined)
 
-VERSION = u"2026-12-23 v37 (USMDB / UPS fed boards: two feeders, or one with the new tick box; UPS box with kVA / 30 MIN BACKUP)"
+VERSION = u"2026-12-23 v38 (tick boards by type: ESMDB, SMDB, EMDB, MDB, MCC, DB ... or single boards; USMDB / UPS fed boards)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -6998,7 +6998,6 @@ def selected_boards(views):
     return out
 
 
-BOARD_TYPES = [u"SMDB", u"MDB", u"DB", u"Other"]
 
 
 def board_type(name):
@@ -7012,6 +7011,32 @@ def board_type(name):
             if re.match(pattern, token):
                 return kind
     return u"Other"
+
+
+KIND_ORDER = [u"MSB", u"MSWB", u"LVSB", u"MDB", u"EMDB", u"SMDB", u"ESMDB",
+              u"USMDB", u"MCC", u"EMCC", u"PCC", u"DB", u"EDB", u"LDB",
+              u"ELDB", u"PDB", u"EPDB", u"UDB"]
+
+
+def name_type(name):
+    """the board's own type from its name, for ticking by type: ESMDB,
+    SMDB, EMDB, MDB, MCC, EDB, DB ... (letters of the first name part that
+    ends in DB / MSB / MCC ...), else 'Other'"""
+    tokens = [t for t in re.split(r"[^A-Z0-9]+", (name or u"").upper()) if t]
+    for token in tokens:
+        found = re.match(r"^([A-Z]*(?:DB|MSB|MSWB|LVSB|MCC|PCC))\d*$", token)
+        if found:
+            return found.group(1)
+    return u"Other"
+
+
+def name_types(names):
+    """the types of these boards, in the order MDB ... SMDB ... DB, Other
+    last"""
+    kinds = set(name_type(n) for n in names)
+    return sorted(kinds, key=lambda k: (
+        k == u"Other", KIND_ORDER.index(k) if k in KIND_ORDER else
+        len(KIND_ORDER), k))
 
 
 def pick_boards(views, ticked=()):
@@ -7041,9 +7066,9 @@ def pick_boards(views, ticked=()):
     groups, first = {}, None
     all_name = u"All boards ({})".format(len(entries))
     groups[all_name] = [item for item, _ in entries]
-    for kind in BOARD_TYPES:
+    for kind in name_types([panel_name(p) for _, p in entries]):
         members = [item for item, panel in entries
-                   if board_type(panel_name(panel)) == kind]
+                   if name_type(panel_name(panel)) == kind]
         if members:
             name = u"{} ({})".format(kind, len(members))
             groups[name] = members
@@ -7297,8 +7322,8 @@ def ask_jr(views, boards, config, folder, library_path, xl=None):
         name_of = lambda b: b[u"name"]
         last = set(n for n in (config.get_option("sch_xl_boards", u"") or
                                u"").split(u";;") if n)
-        ticked = [key_of(b) for b in panels if b[u"name"] in last] or \
-            [key_of(b) for b in panels]
+        # as last time; the first time nothing - tick the boards you want
+        ticked = [key_of(b) for b in panels if b[u"name"] in last]
     else:
         panels = board_panels(views)
         if not panels:
@@ -7346,15 +7371,18 @@ def ask_jr(views, boards, config, folder, library_path, xl=None):
     body = form.card(u"BOARDS", key=u"boards_note")
     form.checklist(body, u"boards", [
         (key_of(p), name_of(p), key_of(p) in ticked,
-         board_type(name_of(p))) for p in panels],
-        height=330, groups=BOARD_TYPES, all_label=u"All boards")
+         name_type(name_of(p))) for p in panels],
+        height=330, groups=name_types([name_of(p) for p in panels]),
+        all_label=u"All boards", type_boxes=True)
     if xl is None:
         form.buttons(body, [(u"Selected in Revit", lambda f: f.tick(
             u"boards", [id_value(p.Id) for p in selected_boards(views)]))],
             light=True)
-    form.note(body, u"Board type from the name: SMDB, ESMDB | MDB, EMDB, "
-                    u"MSB | DB, LDB, PDB, EDB, ELDB, EPDB. Ticks are kept "
-                    u"when you switch the drop-down.")
+    form.note(body, u"Tick a type (ESMDB, SMDB, EMDB, MDB, MCC, DB ...) "
+                    u"for all its boards, or tick single boards in the "
+                    u"list - e.g. one SMDB only. The type comes from the "
+                    u"board name. Ticks are kept when you switch the "
+                    u"drop-down or filter.")
     # 2 output
     body = form.card(u"OUTPUT", column=1)
     form.check(body, u"excel", u"Excel summary sheet "
