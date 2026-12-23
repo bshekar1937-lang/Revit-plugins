@@ -1432,6 +1432,33 @@ FABRIC_CATEGORIES = [
 SPACE_CATEGORIES = ["OST_Rooms", "OST_MEPSpaces", "OST_Areas"]
 
 
+_LOCAL_PATH = re.compile(r'^(?:[A-Za-z]:\\|\\\\[^\\/:*?"<>|]+\\)'
+                         r'[^:*?"<>|]*$')
+
+
+def is_local_path(path):
+    """Drive or network path - not a cloud path like 'Autodesk Docs://'."""
+    return bool(path) and bool(_LOCAL_PATH.match(to_text(path)))
+
+
+def default_folder():
+    """Model folder for local/server models, else Documents."""
+    try:
+        p = to_text(doc.PathName)
+        if is_local_path(p) and os.path.isdir(os.path.dirname(p)):
+            return os.path.dirname(p)
+    except Exception:
+        pass
+    try:
+        from System import Environment
+        d = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
+        if d and os.path.isdir(d):
+            return d
+    except Exception:
+        pass
+    return os.path.expanduser("~")
+
+
 def existing_3d_views():
     views = []
     for v in FilteredElementCollector(doc).OfClass(DB.View3D):
@@ -1729,8 +1756,7 @@ class CobieWindow(forms.WPFWindow):
         self.sheet_cb.ItemsSource = SHEETS
         self.sheet_cb.SelectedIndex = SHEETS.index("Component")
 
-        folder = os.path.dirname(doc.PathName) if doc.PathName else \
-            os.path.expanduser("~")
+        folder = default_folder()
         stamp = datetime.date.today().strftime("%Y-%m-%d")
         title = re.sub(r'[\\/:*?"<>|]', u"_", to_text(doc.Title))
         self.path_tb.Text = os.path.join(
@@ -1909,15 +1935,37 @@ class CobieWindow(forms.WPFWindow):
     # -- export --------------------------------------------------------------
     def browse_click(self, sender, args):
         cur = to_text(self.path_tb.Text)
+        init = os.path.dirname(cur)
+        if not (is_local_path(cur) and os.path.isdir(init)):
+            init = default_folder()
         path = forms.save_file(file_ext="xlsx",
-                               init_dir=os.path.dirname(cur) or "",
+                               init_dir=init,
                                default_name=os.path.basename(cur) or
                                "COBie.xlsx")
         if path:
             self.path_tb.Text = path
 
     def export_click(self, sender, args):
+        try:
+            self.do_export()
+        except Exception as ex:
+            self.hide_progress(u"Export stopped - see the message.")
+            script.get_output().print_md("```\n%s\n```"
+                                         % traceback.format_exc())
+            forms.alert(u"Export failed:\n\n%s" % to_text(ex))
+
+    def do_export(self):
         path = to_text(self.path_tb.Text).strip()
+        if path and not is_local_path(path):
+            forms.alert(u"Save to a folder on this PC or a network drive "
+                        u"(for example C:\\COBie\\model.xlsx).\n\n"
+                        u"This path cannot be used:\n%s\n\nCloud model "
+                        u"paths (BIM 360 / Autodesk Docs) are not folders. "
+                        u"Pick a folder now." % path)
+            name = re.split(r"[\\/]", path)[-1]
+            name = re.sub(r'[:*?"<>|]', u"_", name) or u"COBie.xlsx"
+            self.path_tb.Text = os.path.join(default_folder(), name)
+            path = u""
         if not path:
             self.browse_click(None, None)
             path = to_text(self.path_tb.Text).strip()
@@ -1938,7 +1986,13 @@ class CobieWindow(forms.WPFWindow):
             return
         folder = os.path.dirname(path)
         if folder and not os.path.isdir(folder):
-            os.makedirs(folder)
+            try:
+                os.makedirs(folder)
+            except Exception as ex:
+                forms.alert(u"Cannot create the folder:\n%s\n\n%s\n\n"
+                            u"Use Browse... to pick another folder."
+                            % (folder, to_text(ex)))
+                return
         base = os.path.splitext(os.path.basename(path))[0]
         models = s.do_ifc or s.do_nwc or s.do_dwfx
         base = re.sub(r"_COBie(?=_|$)", u"", base) if models else base
