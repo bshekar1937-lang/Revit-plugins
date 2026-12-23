@@ -26,6 +26,14 @@ __doc__ = (
 #   SB4-Project Info <- the Project Information parameters listed in the
 #                 window (name in column A, value in column B, no header)
 #
+# The same Export button can also write an IFC and a Navisworks NWC file
+# next to the .xlsx. For speed they are exported from a temporary 3D view
+# that shows only the ticked categories (plus rooms), with the slow IFC
+# options switched off. Revit's own progress events are shown in the
+# window while the export runs, with the elapsed time. The temporary view
+# is removed afterwards (everything is rolled back - the model is not
+# changed).
+#
 # Any COBie.<Sheet>.<Field> parameter (the Autodesk COBie Extension shared
 # parameters, e.g. COBie.Type.Manufacturer) overrides the default Revit
 # source of that field.  Empty required cells are written as "n/a".
@@ -47,8 +55,12 @@ except Exception:
 
 import os
 import re
+import time
 import datetime
 import traceback
+
+from System import Action, EventHandler
+from System.Windows.Threading import DispatcherPriority
 
 from System.Collections.Generic import List
 from System.Collections.ObjectModel import ObservableCollection
@@ -56,7 +68,10 @@ from System.Data import DataTable
 from System.IO import FileStream, FileMode, StreamWriter
 from System.IO.Compression import ZipArchive, ZipArchiveMode
 from System.Text import UTF8Encoding
-from System.Windows import WindowState
+from System.Windows import WindowState, Visibility
+
+DB_VISIBLE = Visibility.Visible
+DB_COLLAPSED = Visibility.Collapsed
 
 from Autodesk.Revit.DB import (
     BuiltInCategory, BuiltInParameter, ElementId, ElementOnPhaseStatus,
@@ -65,6 +80,8 @@ from Autodesk.Revit.DB import (
 )
 from Autodesk.Revit.DB.Electrical import ElectricalSystem
 from Autodesk.Revit.DB import MEPSystem
+import Autodesk.Revit.DB as DB
+from Autodesk.Revit.DB.Events import ProgressChangedEventArgs
 
 from pyrevit import forms, script
 from pyrevit.forms import Reactive, reactive
@@ -449,6 +466,13 @@ class Settings(object):
     zone_param = u"Department"
     zone_cat = u"Occupancy Zone"
     attr_params = u""
+    do_xlsx = True
+    do_ifc = False
+    do_nwc = False
+    ifc_version = 0
+    scope = 0
+    fast_ifc = True
+    nwc_shared = True
     pi_sheet = PI_SHEET_DEFAULT
     pi_params = PI_PARAMS_DEFAULT
     elec_systems = False
@@ -463,6 +487,10 @@ TEXT_SETTINGS = ("email", "company", "phone", "given", "family", "role",
                  "pi_params")
 
 
+BOOL_SETTINGS = ("elec_systems", "coords", "open_after", "do_xlsx", "do_ifc",
+                 "do_nwc", "fast_ifc", "nwc_shared")
+
+
 def load_settings():
     cfg = script.get_config()
     s = Settings()
@@ -473,12 +501,12 @@ def load_settings():
             if k == "pi_params":
                 v = u"\n".join(split_names(v))
             setattr(s, k, v)
-    for k in ("space_src", "naming"):
+    for k in ("space_src", "naming", "ifc_version", "scope"):
         try:
             setattr(s, k, int(cfg.get_option(k, getattr(s, k))))
         except Exception:
             pass
-    for k in ("elec_systems", "coords", "open_after"):
+    for k in BOOL_SETTINGS:
         v = cfg.get_option(k, None)
         if v is not None:
             setattr(s, k, to_text(v).lower() in ("true", "1"))
@@ -500,9 +528,9 @@ def save_settings(s, category_names):
         if k == "pi_params":                 # one line in the config file
             v = u"|".join(split_names(v)) or u"|"
         cfg.set_option(k, v)
-    for k in ("space_src", "naming"):
+    for k in ("space_src", "naming", "ifc_version", "scope"):
         cfg.set_option(k, str(getattr(s, k)))
-    for k in ("elec_systems", "coords", "open_after"):
+    for k in BOOL_SETTINGS:
         cfg.set_option(k, str(bool(getattr(s, k))))
     cfg.set_option("category_names", u"|".join(sorted(category_names)))
     script.save_config()
@@ -1353,6 +1381,198 @@ def write_xlsx(path, rows_by_sheet, sheets=None):
         fs.Dispose()
 
 
+
+# =============================================================================
+# IFC / NWC export
+# =============================================================================
+IFC_VERSIONS = [(label, getattr(DB.IFCVersion, attr))
+                for label, attr in (
+                    ("IFC 2x3 COBie 2.4 Design Deliverable", "IFC2x3FM"),
+                    ("IFC 2x3 Coordination View 2.0", "IFC2x3CV2"),
+                    ("IFC 4 Reference View", "IFC4RV"),
+                    ("IFC 4 Design Transfer View", "IFC4DTV"))
+                if hasattr(DB.IFCVersion, attr)]
+
+SCOPE_FIXED = ["Temporary 3D view - ticked categories only (fastest)",
+               "Temporary 3D view - ticked categories + building fabric",
+               "Whole model (slowest)"]
+
+# shown with "building fabric"; rooms/spaces are always kept
+FABRIC_CATEGORIES = [
+    "OST_Walls", "OST_Floors", "OST_Roofs", "OST_Ceilings", "OST_Doors",
+    "OST_Windows", "OST_Stairs", "OST_StairsRailing", "OST_Ramps",
+    "OST_Columns", "OST_StructuralColumns", "OST_StructuralFraming",
+    "OST_StructuralFoundation", "OST_CurtainWallPanels",
+    "OST_CurtainWallMullions", "OST_GenericModel",
+]
+SPACE_CATEGORIES = ["OST_Rooms", "OST_MEPSpaces", "OST_Areas"]
+
+
+def existing_3d_views():
+    views = []
+    for v in FilteredElementCollector(doc).OfClass(DB.View3D):
+        try:
+            if not v.IsTemplate:
+                views.append(v)
+        except Exception:
+            pass
+    return sorted(views, key=lambda v: to_text(v.Name).lower())
+
+
+def fmt_time(seconds):
+    seconds = int(seconds)
+    return u"%d:%02d" % (seconds // 60, seconds % 60)
+
+
+def fmt_size(path):
+    try:
+        n = os.path.getsize(path)
+    except Exception:
+        return u"?"
+    return u"%.1f MB" % (n / 1048576.0) if n > 1048576 \
+        else u"%d KB" % max(1, n // 1024)
+
+
+def try_set(obj, attr, value):
+    """Set an option that may not exist in every Revit version."""
+    try:
+        setattr(obj, attr, value)
+        return True
+    except Exception:
+        return False
+
+
+def make_temp_view(keep_ids, phase):
+    """3D view showing only keep_ids model categories, coarse detail.
+    Call inside an open transaction."""
+    vft = None
+    for t in FilteredElementCollector(doc).OfClass(DB.ViewFamilyType):
+        if t.ViewFamily == DB.ViewFamily.ThreeDimensional:
+            vft = t
+            break
+    view = DB.View3D.CreateIsometric(doc, vft.Id)
+    try:
+        view.Name = u"COBie export %s" % \
+            datetime.datetime.now().strftime("%H%M%S")
+    except Exception:
+        pass
+    try_set(view, "DetailLevel", DB.ViewDetailLevel.Coarse)
+    try:
+        view.ViewTemplateId = ElementId.InvalidElementId
+    except Exception:
+        pass
+    try:
+        view.IsSectionBoxActive = False
+    except Exception:
+        pass
+    if phase is not None:
+        try:
+            view.get_Parameter(BuiltInParameter.VIEW_PHASE).Set(phase.Id)
+        except Exception:
+            pass
+    for cat in doc.Settings.Categories:
+        try:
+            if cat.CategoryType != DB.CategoryType.Model:
+                continue
+            if not view.CanCategoryBeHidden(cat.Id):
+                continue
+            view.SetCategoryHidden(cat.Id, eid_int(cat.Id) not in keep_ids)
+        except Exception:
+            pass
+    links = bic_id("OST_RvtLinks")
+    if links is not None:
+        for cat in doc.Settings.Categories:
+            if eid_int(cat.Id) == links:
+                try:
+                    view.SetCategoryHidden(cat.Id, True)
+                except Exception:
+                    pass
+    return view
+
+
+def count_view_elements(view):
+    try:
+        return FilteredElementCollector(doc, view.Id) \
+            .WhereElementIsNotElementType().GetElementCount()
+    except Exception:
+        return None
+
+
+def ifc_options(s, view, phase):
+    o = DB.IFCExportOptions()
+    if IFC_VERSIONS:
+        idx = s.ifc_version if 0 <= s.ifc_version < len(IFC_VERSIONS) else 0
+        o.FileVersion = IFC_VERSIONS[idx][1]
+    fast = s.fast_ifc
+    if view is not None:
+        o.FilterViewId = view.Id
+        o.AddOption("VisibleElementsOfCurrentView", "true")
+        o.AddOption("ExportRoomsInView", "true")
+    try_set(o, "ExportBaseQuantities", not fast)
+    try_set(o, "SpaceBoundaryLevel", 0 if fast else 1)
+    try_set(o, "WallAndColumnSplitting", False)
+    if phase is not None:
+        o.AddOption("ActivePhase", str(eid_int(phase.Id)))
+    flags = {
+        "ExportInternalRevitPropertySets": not fast,   # biggest time saver
+        "ExportIFCCommonPropertySets": True,
+        "ExportBaseQuantities": not fast,
+        "ExportSchedulesAsPsets": False,
+        "ExportSpecificSchedules": False,
+        "ExportUserDefinedPsets": False,
+        "ExportLinkedFiles": False,
+        "ExportPartsAsBuildingElements": False,
+        "ExportSolidModelRep": False,
+        "ExportBoundingBox": False,
+        "Export2DElements": False,
+        "ExportAnnotations": False,
+        "ExportCeilingGrids": False,
+        "UseActiveViewGeometry": False,
+        "StoreIFCGUID": False,
+        "UseCoarseTessellation": fast,
+        "UseOnlyTriangulation": fast,
+        "IncludeSteelElements": False,
+    }
+    for k, v in flags.items():
+        o.AddOption(k, "true" if v else "false")
+    o.AddOption("SpaceBoundaries", "0" if fast else "1")
+    o.AddOption("TessellationLevelOfDetail", "0.25" if fast else "0.5")
+    return o
+
+
+def nwc_options(s, view):
+    o = DB.NavisworksExportOptions()
+    if view is not None:
+        o.ExportScope = DB.NavisworksExportScope.View
+        o.ViewId = view.Id
+    else:
+        o.ExportScope = DB.NavisworksExportScope.Model
+    try_set(o, "ExportLinks", False)
+    try_set(o, "ExportParts", False)
+    try_set(o, "ExportElementIds", True)
+    try_set(o, "ConvertElementProperties", True)
+    try_set(o, "ExportRoomAsAttribute", True)
+    try_set(o, "ExportRoomGeometry", False)
+    try_set(o, "ExportUrls", False)
+    try_set(o, "FindMissingMaterials", False)
+    try_set(o, "DivideFileIntoLevels", True)
+    try_set(o, "ConvertLights", False)
+    try_set(o, "ConvertLinkedCADFormats", False)
+    try_set(o, "Coordinates", DB.NavisworksCoordinates.Shared
+            if s.nwc_shared else DB.NavisworksCoordinates.Internal)
+    try:
+        o.Parameters = DB.NavisworksParameters.All
+    except Exception:
+        pass
+    return o
+
+
+def nwc_available():
+    try:
+        return DB.OptionalFunctionalityUtils.IsNavisworksExporterAvailable()
+    except Exception:
+        return True
+
 # =============================================================================
 # window
 # =============================================================================
@@ -1419,6 +1639,23 @@ class CobieWindow(forms.WPFWindow):
         self.naming_cb.SelectedIndex = s.naming \
             if 0 <= s.naming < len(NAMING_OPTIONS) else 0
         self.elec_sys_cb.IsChecked = s.elec_systems
+        self.xlsx_cb.IsChecked = s.do_xlsx
+        self.ifc_cb.IsChecked = s.do_ifc
+        self.nwc_cb.IsChecked = s.do_nwc
+        self.fast_cb.IsChecked = s.fast_ifc
+        self.nwc_shared_cb.IsChecked = s.nwc_shared
+        self.ifc_ver_cb.ItemsSource = [l for l, _ in IFC_VERSIONS]
+        self.ifc_ver_cb.SelectedIndex = s.ifc_version \
+            if 0 <= s.ifc_version < len(IFC_VERSIONS) else 0
+        self.views3d = existing_3d_views()
+        self.scope_cb.ItemsSource = SCOPE_FIXED + \
+            [u"3D view: " + to_text(v.Name) for v in self.views3d]
+        self.scope_cb.SelectedIndex = s.scope \
+            if 0 <= s.scope < len(SCOPE_FIXED) + len(self.views3d) else 0
+        self.cancel_requested = False
+        self._last_pump = 0.0
+        self._step = u""
+        self._step_start = 0.0
         self.coords_cb.IsChecked = s.coords
         self.open_after_cb.IsChecked = s.open_after
 
@@ -1452,6 +1689,13 @@ class CobieWindow(forms.WPFWindow):
         s.space_src = max(self.space_src_cb.SelectedIndex, 0)
         s.naming = max(self.naming_cb.SelectedIndex, 0)
         s.elec_systems = bool(self.elec_sys_cb.IsChecked)
+        s.do_xlsx = bool(self.xlsx_cb.IsChecked)
+        s.do_ifc = bool(self.ifc_cb.IsChecked)
+        s.do_nwc = bool(self.nwc_cb.IsChecked)
+        s.fast_ifc = bool(self.fast_cb.IsChecked)
+        s.nwc_shared = bool(self.nwc_shared_cb.IsChecked)
+        s.ifc_version = max(self.ifc_ver_cb.SelectedIndex, 0)
+        s.scope = max(self.scope_cb.SelectedIndex, 0)
         s.coords = bool(self.coords_cb.IsChecked)
         s.open_after = bool(self.open_after_cb.IsChecked)
         s.categories = set(c.cid for c in self.cats if c.checked)
@@ -1620,35 +1864,228 @@ class CobieWindow(forms.WPFWindow):
         if not path.lower().endswith(".xlsx"):
             path += u".xlsx"
             self.path_tb.Text = path
-        self.run_check()
-        r = self.result
-        if r is None:
+        s = self.read_settings()
+        if not (s.do_xlsx or s.do_ifc or s.do_nwc):
+            forms.alert(u"Tick at least one of COBie spreadsheet, IFC or NWC.")
             return
-        if r.count("Error"):
-            if not forms.alert(u"%d error(s) found (see the Issues tab).\n\n"
-                               u"Export anyway?" % r.count("Error"),
-                               yes=True, no=True):
+        if s.do_nwc and not nwc_available():
+            forms.alert(u"The Navisworks NWC exporter is not installed for "
+                        u"this Revit version.\n\nInstall 'Navisworks NWC "
+                        u"Export Utility' from Autodesk, or untick NWC.")
+            return
+        folder = os.path.dirname(path)
+        if folder and not os.path.isdir(folder):
+            os.makedirs(folder)
+        base = os.path.splitext(os.path.basename(path))[0]
+        base = re.sub(r"_COBie(?=_|$)", u"", base) if (s.do_ifc or
+                                                        s.do_nwc) else base
+        done = []
+        t0 = time.time()
+
+        if s.do_xlsx:
+            self.set_status(u"Step: COBie spreadsheet - reading the model...",
+                            indeterminate=True)
+            self.run_check()
+            r = self.result
+            if r is None:
+                self.hide_progress()
                 return
-        try:
-            folder = os.path.dirname(path)
-            if folder and not os.path.isdir(folder):
-                os.makedirs(folder)
-            write_xlsx(path, r.rows, r.sheets)
-        except Exception as ex:
-            msg = to_text(ex)
-            if "being used" in msg or "access" in msg.lower():
-                msg = u"The file is open in Excel or read-only. Close it " \
-                      u"and try again.\n\n" + msg
-            forms.alert(u"Export failed.\n\n" + msg)
-            return
-        self.status_tb.Text = u"Saved %s  (%d components, %d types, %d " \
-            u"spaces)." % (path, len(r.rows["Component"]),
-                           len(r.rows["Type"]), len(r.rows["Space"]))
+            if r.count("Error"):
+                if not forms.alert(u"%d error(s) found (see the Issues tab)."
+                                   u"\n\nExport the spreadsheet anyway?"
+                                   % r.count("Error"), yes=True, no=True):
+                    self.hide_progress()
+                    return
+            try:
+                write_xlsx(path, r.rows, r.sheets)
+                done.append(u"%s (%s)" % (os.path.basename(path),
+                                          fmt_size(path)))
+            except Exception as ex:
+                msg = to_text(ex)
+                if "being used" in msg or "access" in msg.lower():
+                    msg = u"The file is open in Excel or read-only. Close " \
+                          u"it and try again.\n\n" + msg
+                forms.alert(u"Spreadsheet export failed.\n\n" + msg)
+                self.hide_progress()
+                return
+
+        if s.do_ifc or s.do_nwc:
+            ok, files = self.export_models(s, folder, base)
+            done.extend(files)
+            if not ok:
+                self.hide_progress(u"Stopped. Written: %s"
+                                   % (u", ".join(done) or u"nothing"))
+                return
+
+        self.hide_progress(u"Done in %s. Saved in %s:  %s"
+                           % (fmt_time(time.time() - t0), folder,
+                              u",  ".join(done)))
         if self.open_after_cb.IsChecked:
             try:
-                os.startfile(path)
+                os.startfile(path if s.do_xlsx else folder)
             except Exception:
                 pass
+
+    # -- IFC / NWC -----------------------------------------------------------
+    def export_models(self, s, folder, base):
+        """Returns (ok, [written file descriptions])."""
+        phases = list(doc.Phases)
+        phase = phases[-1] if phases else None
+        for p in phases:
+            if to_text(p.Name) == s.phase_name:
+                phase = p
+        files = []
+        self.cancel_requested = False
+        self.exporting = True
+        self.cancel_btn.Visibility = DB_VISIBLE
+        self.main_grid.IsEnabled = False
+        self.export_btn.IsEnabled = False
+        handler = EventHandler[ProgressChangedEventArgs](self.on_progress)
+        app.ProgressChanged += handler
+        tg = DB.TransactionGroup(doc, "COBie IFC / NWC export")
+        tg.Start()
+        try:
+            # ---- view
+            view = None
+            if s.scope in (0, 1):
+                self.step(u"Preparing a temporary 3D view")
+                keep = set(s.categories or [])
+                names = SPACE_CATEGORIES + \
+                    (FABRIC_CATEGORIES if s.scope == 1 else [])
+                keep.update(i for i in (bic_id(n) for n in names)
+                            if i is not None)
+                t = DB.Transaction(doc, "COBie temporary 3D view")
+                t.Start()
+                view = make_temp_view(keep, phase)
+                t.Commit()
+            elif s.scope >= len(SCOPE_FIXED):
+                view = self.views3d[s.scope - len(SCOPE_FIXED)]
+            count = count_view_elements(view) if view is not None else None
+            info = (u"%d elements" % count) if count else u"whole model"
+
+            # ---- IFC
+            if s.do_ifc:
+                self.step(u"Exporting IFC (%s, %s)"
+                          % (IFC_VERSIONS[s.ifc_version][0]
+                             if IFC_VERSIONS else u"IFC", info))
+                t = DB.Transaction(doc, "COBie IFC export")
+                t.Start()
+                try:
+                    ok = doc.Export(folder, base, ifc_options(s, view, phase))
+                finally:
+                    if t.HasStarted() and not t.HasEnded():
+                        t.RollBack()
+                out = os.path.join(folder, base + u".ifc")
+                if self.cancel_requested:
+                    return False, files
+                if not ok or not os.path.exists(out):
+                    forms.alert(u"IFC export did not finish. See the "
+                                u"Revit warnings, or try 'ticked categories "
+                                u"only' with Fast IFC.")
+                    return False, files
+                files.append(u"%s (%s, %s)" % (os.path.basename(out),
+                                               fmt_size(out),
+                                               fmt_time(self.elapsed())))
+
+            # ---- NWC
+            if s.do_nwc:
+                self.step(u"Exporting NWC (%s)" % info)
+                doc.Export(folder, base, nwc_options(s, view))
+                out = os.path.join(folder, base + u".nwc")
+                if self.cancel_requested:
+                    return False, files
+                if not os.path.exists(out):
+                    forms.alert(u"NWC export did not finish.")
+                    return False, files
+                files.append(u"%s (%s, %s)" % (os.path.basename(out),
+                                               fmt_size(out),
+                                               fmt_time(self.elapsed())))
+            return True, files
+        except Exception as ex:
+            if self.cancel_requested:
+                return False, files
+            forms.alert(u"Export failed during: %s\n\n%s"
+                        % (self._step, to_text(ex)))
+            script.get_output().print_md("```\n%s\n```"
+                                         % traceback.format_exc())
+            return False, files
+        finally:
+            try:
+                app.ProgressChanged -= handler
+            except Exception:
+                pass
+            if tg.HasStarted() and not tg.HasEnded():
+                tg.RollBack()                # removes the temporary view
+            self.exporting = False
+            self.cancel_btn.Visibility = DB_COLLAPSED
+            self.main_grid.IsEnabled = True
+            self.export_btn.IsEnabled = True
+
+    def elapsed(self):
+        return time.time() - self._step_start
+
+    def step(self, text):
+        self._step = text
+        self._step_start = time.time()
+        self.set_status(u"%s...  started %s"
+                        % (text, datetime.datetime.now().strftime("%H:%M:%S")),
+                        indeterminate=True)
+
+    def on_progress(self, sender, args):
+        """Revit's progress events during export - keep the window live."""
+        try:
+            if self.cancel_requested:
+                try:
+                    args.Cancel()
+                except Exception:
+                    pass
+            now = time.time()
+            if now - self._last_pump < 0.25:
+                return
+            self._last_pump = now
+            pct = None
+            try:
+                if args.UpperRange > 0:
+                    pct = 100.0 * args.Position / args.UpperRange
+            except Exception:
+                pass
+            caption = to_text(args.Caption).strip()
+            text = u"%s  \u00b7  %s elapsed" % (self._step,
+                                               fmt_time(self.elapsed()))
+            if caption:
+                text += u"  \u00b7  " + caption
+            if pct is not None:
+                text += u"  %d%%" % pct
+            self.set_status(text, value=pct, indeterminate=pct is None)
+        except Exception:
+            pass
+
+    def cancel_click(self, sender, args):
+        self.cancel_requested = True
+        self.status_tb.Text = u"Cancelling - Revit stops at its next " \
+                              u"progress step..."
+
+    # -- status bar ----------------------------------------------------------
+    def pump(self):
+        """Let WPF redraw the window while Revit is busy."""
+        try:
+            self.Dispatcher.Invoke(Action(lambda: None),
+                                   DispatcherPriority.Background)
+        except Exception:
+            pass
+
+    def set_status(self, text, value=None, indeterminate=False):
+        self.status_tb.Text = text
+        self.progress_bar.Visibility = DB_VISIBLE
+        self.progress_bar.IsIndeterminate = bool(indeterminate)
+        if value is not None:
+            self.progress_bar.Value = max(0.0, min(100.0, value))
+        self.pump()
+
+    def hide_progress(self, text=None):
+        self.progress_bar.Visibility = DB_COLLAPSED
+        if text is not None:
+            self.status_tb.Text = text
 
     # -- chrome --------------------------------------------------------------
     def header_drag(self, sender, args):
@@ -1661,6 +2098,9 @@ class CobieWindow(forms.WPFWindow):
         self.WindowState = WindowState.Minimized
 
     def close_click(self, sender, args):
+        if getattr(self, "exporting", False):
+            self.cancel_click(None, None)
+            return
         self.Close()
 
 

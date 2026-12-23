@@ -388,7 +388,7 @@
             </Grid>
 
             <!-- ================= MAIN ================= -->
-            <Grid Grid.Row="2" Margin="22,18,22,0">
+            <Grid x:Name="main_grid" Grid.Row="2" Margin="22,18,22,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="460"/>
                     <ColumnDefinition Width="*"/>
@@ -397,6 +397,27 @@
                 <!-- settings -->
                 <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" Margin="0,0,16,0">
                     <StackPanel>
+
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBlock Text="What to export" Style="{StaticResource SectionTitle}"/>
+                                <CheckBox x:Name="xlsx_cb" Style="{StaticResource Switch}" Content="COBie spreadsheet (.xlsx)"/>
+                                <CheckBox x:Name="ifc_cb" Style="{StaticResource Switch}" Content="IFC (.ifc)"/>
+                                <CheckBox x:Name="nwc_cb" Style="{StaticResource Switch}" Content="Navisworks (.nwc)"/>
+                                <TextBlock Text="IFC VERSION" Style="{StaticResource Lbl}" Margin="2,6,0,4"/>
+                                <ComboBox x:Name="ifc_ver_cb" Style="{StaticResource FieldCombo}"/>
+                                <TextBlock Text="IFC / NWC ELEMENTS FROM" Style="{StaticResource Lbl}"/>
+                                <ComboBox x:Name="scope_cb" Style="{StaticResource FieldCombo}"
+                                          ToolTip="A temporary 3D view with only the ticked categories (and rooms) is much faster than the whole model. It is removed after the export."/>
+                                <CheckBox x:Name="fast_cb" Style="{StaticResource Switch}"
+                                          ToolTip="No Revit internal property sets, no base quantities, no space boundaries, coarse geometry. Usually several times faster.">
+                                    <TextBlock Text="Fast IFC (no Revit property sets / quantities, coarse geometry)" TextWrapping="Wrap" Width="330"/>
+                                </CheckBox>
+                                <CheckBox x:Name="nwc_shared_cb" Style="{StaticResource Switch}" Content="NWC in shared coordinates"/>
+                                <TextBlock Text="IFC and NWC are saved in the .xlsx folder, with the same file name. The model is not changed."
+                                           TextWrapping="Wrap" FontSize="11.5" Foreground="{StaticResource InkMuted}" Margin="2,0,8,0"/>
+                            </StackPanel>
+                        </Border>
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
@@ -610,8 +631,18 @@
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <StackPanel VerticalAlignment="Center">
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                         <TextBlock x:Name="status_tb" Foreground="{StaticResource InkSoft}" TextWrapping="Wrap"/>
+                        <Grid Margin="0,6,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <ProgressBar x:Name="progress_bar" Height="8" Minimum="0" Maximum="100" Visibility="Collapsed"
+                                         Foreground="#4F46E5" Background="#E0E7FF" BorderThickness="0" VerticalAlignment="Center"/>
+                            <Button x:Name="cancel_btn" Grid.Column="1" Content="Cancel" Style="{StaticResource GhostButton}"
+                                    Padding="12,4" Margin="10,0,0,0" Visibility="Collapsed" Click="cancel_click"/>
+                        </Grid>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal">
                         <Border Style="{StaticResource FieldBox}" Width="460" Margin="0,0,8,0">
@@ -620,7 +651,7 @@
                         <Button Content="Browse..." Style="{StaticResource GhostButton}" Margin="0,0,16,0" Click="browse_click"/>
                         <CheckBox x:Name="open_after_cb" Style="{StaticResource Switch}" Content="Open when done"
                                   VerticalAlignment="Center" Margin="0,0,16,0"/>
-                        <Button x:Name="export_btn" Content="Export COBie .xlsx" Style="{StaticResource PrimaryButton}" Click="export_click"/>
+                        <Button x:Name="export_btn" Content="Export" Style="{StaticResource PrimaryButton}" Click="export_click"/>
                     </StackPanel>
                 </Grid>
             </Border>
