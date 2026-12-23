@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-import os, re, json, time, traceback, unicodedata, clr
+import os, re, json, time, shutil, tempfile, traceback, unicodedata, clr
 clr.AddReference('System'); clr.AddReference('PresentationFramework'); clr.AddReference('PresentationCore'); clr.AddReference('WindowsBase')
 from System import Action, Activator, Type, Array, Object
+from System.IO import File as IOFile
 from System.Reflection import BindingFlags
 from System.Collections.Generic import List
 from System.Windows import RoutedEventHandler, SystemParameters
@@ -109,31 +110,25 @@ COUNT_LISP=(
 
 IMAGE_EXT=('.png','.jpg','.jpeg','.bmp','.tif','.tiff','.gif')
 
-def folder_state(folder):
-    """{path: (modified, size)} of the DWG and image files in a folder."""
-    x={}
-    for n in os.listdir(folder):
-        if n.lower().endswith(IMAGE_EXT+('.dwg',)):
-            p=os.path.join(folder,n)
-            try:x[p]=(os.path.getmtime(p),os.path.getsize(p))
-            except OSError:pass
-    return x
+# Export settings that only add weight to a DWG. None of them changes the
+# visible model lines, text, dimensions or hatches.
+LIGHT_OPTIONS=(('HideReferencePlane',True),('HideScopeBox',True),('HideUnreferenceViewTags',True),('ExportingAreas',False),('PreserveCoincidentLines',False))
 
-def written_since(before,folder):
-    """Files that are new or rewritten since folder_state(): (images, dwgs)."""
-    new=[p for p,v in folder_state(folder).items() if before.get(p)!=v]
-    return [p for p in new if p.lower().endswith(IMAGE_EXT)],[p for p in new if p.lower().endswith('.dwg')]
+def light_options(op):
+    for n,v in LIGHT_OPTIONS:
+        try:setattr(op,n,v)
+        except Exception as e:log.debug('Light DWG: {} not set: {}'.format(n,e))
 
-def image_view_ids():
-    """Ids of every view/sheet that owns a raster image (one model query)."""
-    try:return set(x.OwnerViewId for x in FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_RasterImages).WhereElementIsNotElementType())
-    except:return set()
-
-def sheet_has_image(s,owners):
-    if not owners:return False
-    if s.Id in owners:return True
-    try:return any(v in owners for v in s.GetAllPlacedViews())
-    except:return True
+def deliver(src,folder,skip=()):
+    """Copy one sheet's finished files from its work folder to the output folder."""
+    for n in sorted(os.listdir(src)):
+        p=os.path.join(src,n)
+        if n.lower().endswith(('.bak','.dwl','.dwl2')) or p in skip:continue
+        for k in range(5):
+            try:IOFile.Copy(p,os.path.join(folder,n),True);break
+            except Exception:
+                if k==4:raise
+                time.sleep(.3)  # AutoCAD can hold a closed file for a moment
 
 class AcadStartError(Exception):pass
 
@@ -182,52 +177,68 @@ class AcadSession(object):
             except:pass
 
 def export_dwgs(u,folder,op,errs):
-    """Revit exports every sheet first, then AutoCAD handles only those with images."""
-    r=dict(created=0,existing=0,skipped=0,found=0,converted=0,deleted=0,kept=0,revit=0.0,acad=0.0,cancelled=False)
+    """Revit exports every sheet first, then AutoCAD handles only those with images.
+
+    With image conversion on, each sheet is exported to its own local work
+    folder. The files found there show exactly whether the DWG has images, and
+    AutoCAD opens and saves on the local disk instead of a network folder.
+    """
+    r=dict(created=0,existing=0,skipped=0,found=0,converted=0,deleted=0,kept=0,revit=0.0,acad=0.0,cancelled=False,slow=[])
     clean=bool(u.UnicodeClean.IsChecked);use_ole=bool(u.OLE.IsChecked);delete=bool(u.DeleteRaster.IsChecked);overwrite=bool(u.Overwrite.IsChecked)
-    owners=image_view_ids() if use_ole else set();jobs=[];total=len(u.selected);st=time.time()
+    if u.Light.IsChecked:light_options(op)
+    work=tempfile.mkdtemp(prefix='exp') if use_ole else None
+    try:_export_dwgs(u,folder,op,errs,r,clean,delete,overwrite,work)
+    finally:
+        if work:shutil.rmtree(work,ignore_errors=True)
+    return r
+
+def _export_dwgs(u,folder,op,errs,r,clean,delete,overwrite,work):
+    jobs=[];total=len(u.selected);st=time.time()
     with forms.ProgressBar(title='Exporting DWG {value} of {max_value}',cancellable=True) as pb:
         for i,s in enumerate(u.selected):
             if pb.cancelled:r['cancelled']=True;break
             pb.update_progress(i+1,total)
             try:
-                n=filename(s,u.PatternBox.Text,clean);p=os.path.join(folder,n+'.dwg')
-                if os.path.isfile(p) and not overwrite:r['existing']+=1;continue
-                state=folder_state(folder) if use_ole else None
-                ids=List[ElementId]();ids.Add(s.Id)
-                if not doc.Export(folder,n,ids,op):errs.append('{}: Revit did not export the DWG.'.format(s.SheetNumber));continue
+                n=filename(s,u.PatternBox.Text,clean)
+                if os.path.isfile(os.path.join(folder,n+'.dwg')) and not overwrite:r['existing']+=1;continue
+                out=folder
+                if work:out=os.path.join(work,str(i));os.mkdir(out)
+                ids=List[ElementId]();ids.Add(s.Id);t0=time.time();ok=doc.Export(out,n,ids,op)
+                r['slow'].append((time.time()-t0,s.SheetNumber))
+                if not ok:errs.append('{}: Revit did not export the DWG.'.format(s.SheetNumber));continue
+                if work and any(x.lower().endswith(IMAGE_EXT) for x in os.listdir(out)):
+                    jobs.append((s.SheetNumber,out,n+'.dwg'));continue
+                if work:deliver(out,folder);r['skipped']+=1
                 r['created']+=1
-                if use_ole:
-                    images,dwgs=written_since(state,folder)
-                    if images or sheet_has_image(s,owners):
-                        # Views exported as separate DWGs may still use the images.
-                        extra=any(os.path.normcase(x)!=os.path.normcase(p) for x in dwgs)
-                        jobs.append((s.SheetNumber,p,images,extra))
-                    else:r['skipped']+=1
             except Exception as e:errs.append('{}: {}'.format(s.SheetNumber,e))
     r['revit']=time.time()-st
-    if not jobs:return r
-    if r['cancelled']:
-        errs.append('Cancelled: images were not converted in {} DWG file(s).'.format(len(jobs)));return r
-    st=time.time();cad=AcadSession()
+    if not jobs:return
+    st=time.time();cad=AcadSession();stop=''
+    if r['cancelled']:stop='Cancelled'
+    left=0
     try:
         with forms.ProgressBar(title='Converting images {value} of {max_value}',cancellable=True) as pb:
-            for i,(number,p,images,extra) in enumerate(jobs):
-                if pb.cancelled:
-                    r['cancelled']=True;errs.append('Cancelled: images were not converted in {} DWG file(s).'.format(len(jobs)-i));break
-                pb.update_progress(i+1,len(jobs))
+            for i,(number,out,name) in enumerate(jobs):
+                if not stop and pb.cancelled:r['cancelled']=True;stop='Cancelled'
+                pb.update_progress(i+1,len(jobs));done=();b=0
+                if not stop:
+                    try:
+                        a,b=cad.convert(os.path.join(out,name));r['found']+=a;r['converted']+=b
+                    except AcadStartError as e:stop=str(e)
+                    except Exception as e:errs.append('{}: {}'.format(number,e))
+                if stop:left+=1
+                # The DWG is delivered even when its images were not converted.
                 try:
-                    a,b=cad.convert(p);r['found']+=a;r['converted']+=b
-                    if delete and b and images:
-                        if extra:r['kept']+=len(images)
-                        else:
-                            for x in images:os.remove(x);r['deleted']+=1
-                except AcadStartError as e:
-                    errs.append('{}. Images were not converted in {} DWG file(s).'.format(e,len(jobs)-i));break
+                    if delete and b:
+                        files=os.listdir(out);images=[os.path.join(out,x) for x in files if x.lower().endswith(IMAGE_EXT)]
+                        # Views exported as separate DWGs may still use the images.
+                        if any(x.lower().endswith('.dwg') and x.lower()!=name.lower() for x in files):r['kept']+=len(images)
+                        else:done=images
+                    deliver(out,folder,done);r['created']+=1;r['deleted']+=len(done)
                 except Exception as e:errs.append('{}: {}'.format(number,e))
     finally:cad.quit()
+    if left:errs.append('{}: images were not converted in {} DWG file(s).'.format(stop,left))
     r['acad']=time.time()-st
-    return r
 
 class Row(object):
     def __init__(self,s): self.Sheet=s;self.Selected=False;self.Number=s.SheetNumber;self.Name=s.Name;self.File=''
@@ -445,6 +456,7 @@ def run():
         msg+='\nExisting DWG files kept: {}\nDWG files without images (AutoCAD skipped): {}\nRaster images detected: {}\nRaster images converted to OLE: {}\nRaster source files deleted: {}'.format(r['existing'],r['skipped'],r['found'],r['converted'],r['deleted'])
         if r['kept']:msg+='\nRaster source files kept (used by linked view DWGs): {}'.format(r['kept'])
         msg+='\nTime: Revit export {:.0f} s, AutoCAD {:.0f} s'.format(r['revit'],r['acad'])
+        if r['slow']:msg+='\nSlowest sheets in Revit: '+', '.join('{} ({:.0f} s)'.format(n,x) for x,n in sorted(r['slow'],reverse=True)[:3])
         if r['cancelled']:msg+='\nCancelled before all sheets were processed.'
     msg+='\nErrors: {}'.format(len(errs))
     if errs:msg+='\n\nDetails:\n'+'\n'.join('- '+x for x in errs[:10])
