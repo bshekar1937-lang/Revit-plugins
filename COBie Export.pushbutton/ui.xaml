@@ -206,7 +206,7 @@
             </Setter>
         </Style>
 
-        <Style x:Key="Card" TargetType="Border">
+        <Style x:Key="CardPanel" TargetType="Border">
             <Setter Property="Background" Value="{StaticResource Card}"/>
             <Setter Property="CornerRadius" Value="14"/>
             <Setter Property="Padding" Value="18,16"/>
@@ -398,7 +398,7 @@
                 <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" Margin="0,0,16,0">
                     <StackPanel>
 
-                        <Border Style="{StaticResource Card}">
+                        <Border Style="{StaticResource CardPanel}">
                             <StackPanel>
                                 <TextBlock Text="What to export" Style="{StaticResource SectionTitle}"/>
                                 <CheckBox x:Name="xlsx_cb" Style="{StaticResource Switch}" Content="COBie spreadsheet (.xlsx)"/>
@@ -423,7 +423,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Style="{StaticResource Card}">
+                        <Border Style="{StaticResource CardPanel}">
                             <StackPanel>
                                 <TextBlock Text="Contact (who creates the file)" Style="{StaticResource SectionTitle}"/>
                                 <TextBlock Text="EMAIL - used as CreatedBy on every row" Style="{StaticResource Lbl}"/>
@@ -451,7 +451,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Style="{StaticResource Card}">
+                        <Border Style="{StaticResource CardPanel}">
                             <StackPanel>
                                 <TextBlock Text="Facility" Style="{StaticResource SectionTitle}"/>
                                 <TextBlock Text="CATEGORY (OmniClass Table 11, e.g. 11-13 24 11: Office)" Style="{StaticResource Lbl}"/>
@@ -471,7 +471,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Style="{StaticResource Card}">
+                        <Border Style="{StaticResource CardPanel}">
                             <StackPanel>
                                 <TextBlock Text="Project info sheet" Style="{StaticResource SectionTitle}"/>
                                 <TextBlock Text="SHEET NAME" Style="{StaticResource Lbl}"/>
@@ -488,7 +488,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Style="{StaticResource Card}">
+                        <Border Style="{StaticResource CardPanel}">
                             <StackPanel>
                                 <TextBlock Text="Spaces, zones and names" Style="{StaticResource SectionTitle}"/>
                                 <TextBlock Text="SPACE SHEET FROM" Style="{StaticResource Lbl}"/>
@@ -514,7 +514,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Style="{StaticResource Card}">
+                        <Border Style="{StaticResource CardPanel}">
                             <StackPanel>
                                 <Grid>
                                     <TextBlock Text="Component categories" Style="{StaticResource SectionTitle}"/>
