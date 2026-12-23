@@ -13,17 +13,20 @@ __doc__ = (
 # -----------------------------------------------------------------------------
 # HOW TO USE - run from a schematic plan view. From a dependent (sheet) view
 # the tool switches to its parent view, where the whole CAD can be seen.
-#   1. Choose the CAD link. If its file was moved, browse to the new file, or
-#      choose a folder and let the tool find every CAD link by file name.
-#   2. Choose the scope box of ONE sheet by name. The view zooms to the CAD:
-#      click two opposite corners of the frame of that SAME sheet. This one
-#      sample gives the scale and position of all the other sheets.
-#   3. Confirm the scale factor, check the preview, press Apply.
+#   AUTOMATIC: the tool takes the scope boxes of this view, finds the sheet
+#   frames, building labels and scale in the CAD, and opens a preview panel
+#   with a map. Check it and press Apply. It only asks which CAD when the
+#   view shows more than one, and where the file is when the link is broken.
+#   MANUAL: Shift+click the button, or choose it in the preview. You choose
+#   the file, the scope boxes and what moves (boxes to the CAD, or the CAD
+#   back to the boxes) and click the frame of one sample sheet.
 #
 # HOW IT WORKS
-#   - You choose what moves: the scope boxes go to the CAD (the CAD stays), or
-#     the CAD goes back to the scope boxes (use this when notes or tags were
-#     drawn in Revit on top of the CAD, because those do not move).
+#   - Automatic scale: every rectangle size in the CAD with the proportions of
+#     a scope box is tried as the sheet frame. The size that gives the most
+#     scope boxes a frame with their building and sheet number wins.
+#   - Notes or tags drawn in Revit on top of the CAD do not move with the
+#     scope boxes. If there are many, move the CAD back (manual mode).
 #   - Revit's API can move a scope box but CANNOT RESIZE one. If the CAD was
 #     drawn smaller, the CAD is scaled back up to the scope boxes; views,
 #     crops and sheets then keep their size. The sample frame stays in place.
@@ -61,6 +64,7 @@ import tempfile
 from bisect import bisect_left
 
 TITLE = "CAD Scope Box Sync"
+AUTO_ASPECT_TOL = 0.06      # frame / scope box proportions, automatic mode
 FRAME_SIZE_TOL = 0.015      # frame side may differ this much from expected
 SAME_PLACE_TOL = 0.10       # share of the box size a frame may be off by
 SCALE_CHECK_TOL = 0.002     # scale achieved by Revit must be this accurate
@@ -95,6 +99,15 @@ def suggest_scale(measured):
             options.extend((factor, 1.0 / factor))
     best = min(options, key=lambda option: abs(option - measured) / measured)
     return best if is_close(best, measured, 0.015) else measured
+
+
+def parse_scale(text):
+    """A scale factor typed by the user, or None."""
+    try:
+        factor = float(text.replace(",", "."))
+    except ValueError:
+        return None
+    return factor if 0.0 < factor < 1e9 else None
 
 
 def segments_extents(segments):
@@ -475,6 +488,102 @@ def find_groups(segments, frame):
     return groups
 
 
+def all_rects(segments):
+    """Every rectangle in the CAD that could be a sheet frame or a building
+    box. Line ends are looked up in a grid, so large CADs stay fast."""
+    low_x, low_y, high_x, high_y = segments_extents(segments)
+    extent = max(high_x - low_x, high_y - low_y)
+    join, shortest = extent * 2e-5, extent * 0.003
+    if extent <= 0.0:
+        return []
+
+    def cell(x, y):
+        return int(x // join), int(y // join)
+
+    rows, columns = {}, {}
+    for x1, y1, x2, y2 in set(segments):
+        if abs(y1 - y2) <= join and abs(x1 - x2) >= shortest:
+            line = (min(x1, x2), y1, max(x1, x2))
+            rows.setdefault(cell(line[0], y1), []).append(line)
+        elif abs(x1 - x2) <= join and abs(y1 - y2) >= shortest:
+            line = (x1, min(y1, y2), max(y1, y2))
+            columns.setdefault(cell(x1, line[1]), []).append(line)
+
+    def starting_at(lines, x, y):
+        cx, cy = cell(x, y)
+        return [line for ix in (cx - 1, cx, cx + 1)
+                for iy in (cy - 1, cy, cy + 1)
+                for line in lines.get((ix, iy), ())]
+
+    found = {}
+    for lines in list(rows.values()):
+        for left, low, right in lines:
+            for _, _, high in starting_at(columns, left, low):
+                if (any(abs(c[2] - high) <= join
+                        for c in starting_at(columns, right, low))
+                        and any(abs(t[2] - right) <= join
+                                for t in starting_at(rows, left, high))):
+                    rect = rect_from_corners((left, low), (right, high))
+                    key = tuple(int(round(v / (2 * join))) for v in rect)
+                    found.setdefault(key, rect)
+    return list(found.values())
+
+
+def auto_match(rects, keys, boxes, texts):
+    """Find the sheet frame size without any help.
+    rects: all CAD rectangles; keys / boxes: name key and rect per scope box.
+    Returns (frames, {box index: frame index}, named, by_order) for the size
+    that names the most scope boxes, or None. On a tie the larger size wins,
+    which is the outer line of a double border."""
+    sizes = []                              # distinct (width, height), big ->
+    for rect in sorted(rects, key=lambda rect: -rect[2] * rect[3]):
+        if not any(same_size(rect, (0, 0) + size, FRAME_SIZE_TOL)
+                   for size in sizes[-30:]):
+            sizes.append(rect[2:])
+    box_sizes = []
+    for box in boxes:
+        if not any(same_size(box, other, FRAME_SIZE_TOL)
+                   for other in box_sizes):
+            box_sizes.append(box)
+
+    best, best_score, tried = None, 0, 0
+    for size in sizes:
+        for box in box_sizes:
+            ratio_x, ratio_y = size[0] / box[2], size[1] / box[3]
+            if not is_close(ratio_x, ratio_y, AUTO_ASPECT_TOL):
+                continue
+            wanted = [(0, 0, b[2] * ratio_x, b[3] * ratio_y)
+                      for b in box_sizes]
+            frames, groups = [], []
+            smallest = min(w[2] * w[3] for w in wanted)
+            for rect in rects:
+                if any(same_size(rect, w, 2 * FRAME_SIZE_TOL)
+                       for w in wanted):
+                    if not any(abs(rect[0] - f[0]) < rect[2] * 0.05
+                               and abs(rect[1] - f[1]) < rect[3] * 0.05
+                               for f in frames):
+                        frames.append(rect)
+                elif rect[2] * rect[3] > smallest * 1.06:
+                    groups.append(rect)
+            named, by_order = name_frames(frames, groups, texts)
+            matches, used = {}, set()
+            for b, key in enumerate(keys):
+                f = named.get(key)
+                if (f is not None and f not in used and same_size(
+                        frames[f], (0, 0, boxes[b][2] * ratio_x,
+                                    boxes[b][3] * ratio_y),
+                        3 * FRAME_SIZE_TOL)):
+                    matches[b] = f
+                    used.add(f)
+            if len(matches) > best_score:
+                best = (frames, matches, named, by_order)
+                best_score = len(matches)
+            tried += 1
+            if best_score == len(boxes) or tried >= 40:
+                return best
+    return best
+
+
 def distance_to_rect(x, y, rect):
     return math.hypot(max(abs(x - rect[0]) - rect[2] / 2.0, 0.0),
                       max(abs(y - rect[1]) - rect[3] / 2.0, 0.0))
@@ -543,6 +652,24 @@ from Autodesk.Revit.UI.Selection import (
     ObjectSnapTypes
 )
 from pyrevit import forms, revit, script
+
+import clr
+clr.AddReference("PresentationFramework")
+clr.AddReference("PresentationCore")
+clr.AddReference("WindowsBase")
+from System.Windows import (
+    CornerRadius, FontWeights, Point, Size, SystemParameters, TextTrimming,
+    TextWrapping, Thickness, VerticalAlignment, Visibility
+)
+from System.Windows.Controls import (
+    Border, Canvas, CheckBox, Dock, DockPanel, ListBoxItem, StackPanel,
+    TextBlock
+)
+from System.Windows.Input import Cursors
+from System.Windows.Media import (
+    ColorConverter, MatrixTransform, SolidColorBrush, StreamGeometry
+)
+from System.Windows.Shapes import Rectangle
 
 doc = revit.doc
 uidoc = revit.uidoc
@@ -913,11 +1040,8 @@ def ask_scale(box, frame):
         title=TITLE)
     if not text:
         script.exit()
-    try:
-        factor = float(text.replace(",", "."))
-    except ValueError:
-        factor = 0.0
-    if not 0.0 < factor < 1e9:
+    factor = parse_scale(text)
+    if factor is None:
         raise SyncError("'{}' is not a valid scale factor.".format(text))
     return factor
 
@@ -1039,6 +1163,692 @@ def plan_view_scales(placed, rects_by_id):
     return changes, notes
 
 
+# =============================================================================
+# PREVIEW PANEL (WPF)
+# =============================================================================
+PREVIEW_XAML = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="CAD Scope Box Sync" Width="1240" Height="820"
+        MinWidth="980" MinHeight="640"
+        ResizeMode="CanResize" WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False" Background="#F1F4F9"
+        FontFamily="Segoe UI" FontSize="12" Foreground="#1E293B"
+        UseLayoutRounding="True">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="18,16"/>
+      <Setter Property="Margin" Value="0,0,0,14"/>
+    </Style>
+    <Style x:Key="CardTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#0F172A"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Label" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,0,0,5"/>
+    </Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Margin" Value="0,5,0,0"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="1" CornerRadius="6">
+              <ScrollViewer x:Name="PART_ContentHost"
+                            Margin="{TemplateBinding Padding}"
+                            VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+                <Setter Property="Foreground" Value="#94A3B8"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="PrimaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="#2563EB"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="20,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1D4ED8"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#1E40AF"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Background" Value="#94A3B8"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SecondaryButton" TargetType="Button">
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="Padding" Value="20,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="#CBD5E1" BorderThickness="1"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Segment" TargetType="RadioButton">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="bd" Background="White" BorderBrush="#CBD5E1"
+                    BorderThickness="1" CornerRadius="8" Padding="8,8">
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#EFF6FF"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Opacity" Value="0.5"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ListBoxItem">
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Margin" Value="0,0,0,6"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBoxItem">
+            <Border x:Name="bd" Background="White" BorderBrush="#E2E8F0"
+                    BorderThickness="1" CornerRadius="8" Padding="10,8">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#EFF6FF"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <!-- ===== Header ===== -->
+    <Border Grid.Row="0" Padding="24,16">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Color="#1E3A8A" Offset="0"/>
+          <GradientStop Color="#2563EB" Offset="1"/>
+        </LinearGradientBrush>
+      </Border.Background>
+      <DockPanel>
+        <Border DockPanel.Dock="Left" Width="46" Height="46" CornerRadius="10"
+                Background="#33FFFFFF" Margin="0,0,14,0">
+          <Path Stroke="White" StrokeThickness="2.4" StrokeLineJoin="Round"
+                StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                HorizontalAlignment="Center" VerticalAlignment="Center"
+                Data="M 2,8 L 2,2 L 8,2 M 20,2 L 26,2 L 26,8 M 26,16 L 26,22 L 20,22 M 8,22 L 2,22 L 2,16 M 8,8 L 20,8 L 20,16 L 8,16 Z"/>
+        </Border>
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock Text="CAD Scope Box Sync" FontSize="20"
+                     FontWeight="SemiBold" Foreground="White"/>
+          <TextBlock x:Name="tbSubtitle" FontSize="12" Foreground="#DBEAFE"
+                     Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
+    <!-- ===== Totals ===== -->
+    <UniformGrid Grid.Row="1" Columns="4" Margin="20,16,8,14">
+        <Border Background="#DCFCE7" CornerRadius="10" Padding="16,10" Margin="0,0,12,0">
+          <StackPanel>
+            <TextBlock x:Name="tbOk" Text="0" FontSize="24" FontWeight="Bold" Foreground="#166534"/>
+            <TextBlock Text="scope boxes matched" FontSize="11.5" Foreground="#166534"/>
+          </StackPanel>
+        </Border>
+        <Border Background="#FEF3C7" CornerRadius="10" Padding="16,10" Margin="0,0,12,0">
+          <StackPanel>
+            <TextBlock x:Name="tbCheck" Text="0" FontSize="24" FontWeight="Bold" Foreground="#92400E"/>
+            <TextBlock Text="matched - please check" FontSize="11.5" Foreground="#92400E"/>
+          </StackPanel>
+        </Border>
+        <Border Background="#FEE2E2" CornerRadius="10" Padding="16,10" Margin="0,0,12,0">
+          <StackPanel>
+            <TextBlock x:Name="tbMissing" Text="0" FontSize="24" FontWeight="Bold" Foreground="#991B1B"/>
+            <TextBlock Text="not matched - stay where they are" FontSize="11.5" Foreground="#991B1B"/>
+          </StackPanel>
+        </Border>
+        <Border Background="#DBEAFE" CornerRadius="10" Padding="16,10" Margin="0,0,12,0">
+          <StackPanel>
+            <TextBlock x:Name="tbFactor" Text="0" FontSize="24" FontWeight="Bold" Foreground="#1D4ED8"/>
+            <TextBlock Text="CAD scale" FontSize="11.5" Foreground="#1D4ED8"/>
+          </StackPanel>
+        </Border>
+    </UniformGrid>
+
+    <Grid Grid.Row="2" Margin="20,0,20,0">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="14"/>
+        <ColumnDefinition Width="380"/>
+      </Grid.ColumnDefinitions>
+
+      <!-- ===== Map ===== -->
+      <Border Grid.Column="0" Style="{StaticResource Card}">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+              <Button x:Name="btnSheets" Content="All sheets"
+                      Style="{StaticResource SecondaryButton}" Height="28"
+                      Padding="12,0" Margin="0,0,8,0"/>
+              <Button x:Name="btnCad" Content="Whole CAD"
+                      Style="{StaticResource SecondaryButton}" Height="28"
+                      Padding="12,0"/>
+            </StackPanel>
+            <TextBlock x:Name="tbMapTitle" Text="Scope boxes on the CAD"
+                       Style="{StaticResource CardTitle}"
+                       TextTrimming="CharacterEllipsis"/>
+          </DockPanel>
+          <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}"
+                     Text="Coloured boxes show where each scope box will be. Click a box or a row to look at that sheet. Mouse wheel = zoom, drag = move."/>
+          <Border BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6"
+                  Background="#FBFCFE">
+            <Canvas x:Name="map" ClipToBounds="True" Background="#FBFCFE">
+              <Path x:Name="cadLines" Stroke="#94A3B8" StrokeThickness="1"/>
+              <Path x:Name="cadDetail" Stroke="#334155" StrokeThickness="1"/>
+            </Canvas>
+          </Border>
+        </DockPanel>
+      </Border>
+
+      <!-- ===== List ===== -->
+      <Border Grid.Column="2" Style="{StaticResource Card}">
+        <DockPanel>
+          <UniformGrid DockPanel.Dock="Top" Columns="3" Margin="0,0,-6,10">
+            <RadioButton x:Name="rbAll" Style="{StaticResource Segment}"
+                         Content="All" IsChecked="True" GroupName="filter"
+                         Margin="0,0,6,0"/>
+            <RadioButton x:Name="rbCheck" Style="{StaticResource Segment}"
+                         Content="Check" GroupName="filter" Margin="0,0,6,0"/>
+            <RadioButton x:Name="rbMissing" Style="{StaticResource Segment}"
+                         Content="Not matched" GroupName="filter"
+                         Margin="0,0,6,0"/>
+          </UniformGrid>
+          <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+            <TextBlock Text="What moves" Style="{StaticResource Label}"/>
+            <UniformGrid Columns="2" Margin="0,0,-6,10">
+              <RadioButton x:Name="rbBoxes" Content="Scope boxes to CAD"
+                           Style="{StaticResource Segment}" GroupName="move"
+                           Margin="0,0,6,0"
+                           ToolTip="The CAD stays where it is."/>
+              <RadioButton x:Name="rbCad" Content="CAD to scope boxes"
+                           Style="{StaticResource Segment}" GroupName="move"
+                           Margin="0,0,6,0"
+                           ToolTip="Use this when notes or tags were drawn in Revit on top of the CAD."/>
+            </UniformGrid>
+            <DockPanel>
+              <TextBox x:Name="tbScale" DockPanel.Dock="Right" Width="110"
+                       ToolTip="1 = leave the CAD size alone. Revit cannot resize scope boxes, so the CAD is scaled to fit them."/>
+              <TextBlock Text="Scale the CAD by" VerticalAlignment="Center"
+                         Foreground="#334155" FontWeight="SemiBold"/>
+            </DockPanel>
+            <CheckBox x:Name="cbViews" Margin="0,10,0,0" Foreground="#334155"/>
+            <Border x:Name="notesBox" Background="#FFFBEB" CornerRadius="6"
+                    Padding="10,8" Margin="0,10,0,0">
+              <ScrollViewer MaxHeight="70" VerticalScrollBarVisibility="Auto">
+                <TextBlock x:Name="tbNotes" TextWrapping="Wrap" FontSize="11"
+                           Foreground="#92400E"/>
+              </ScrollViewer>
+            </Border>
+          </StackPanel>
+          <ListBox x:Name="list" BorderThickness="0" Background="Transparent"
+                   ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
+        </DockPanel>
+      </Border>
+    </Grid>
+
+    <!-- ===== Footer ===== -->
+    <Border Grid.Row="3" Background="White" BorderBrush="#E2E8F0"
+            BorderThickness="0,1,0,0" Padding="20,14">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal"
+                    VerticalAlignment="Center">
+          <Button x:Name="btnCancel" Content="Cancel" IsCancel="True"
+                  Style="{StaticResource SecondaryButton}" Margin="0,0,10,0"/>
+          <Button x:Name="btnSample" Content="Not right - show a sample sheet"
+                  Style="{StaticResource SecondaryButton}" Margin="0,0,10,0"/>
+          <Button x:Name="btnApply" Style="{StaticResource PrimaryButton}"
+                  IsDefault="True"/>
+        </StackPanel>
+        <TextBlock VerticalAlignment="Center" TextWrapping="Wrap"
+                   Foreground="#64748B" FontSize="11" Margin="0,0,16,0"
+                   Text="Nothing has been changed yet. Apply makes all changes in one step, and one Undo reverses it."/>
+      </DockPanel>
+    </Border>
+  </Grid>
+</Window>
+"""
+
+STATUS = {                      # chip text, text colour, background
+    "ok": ("Matched", "#166534", "#DCFCE7"),
+    "check": ("Check", "#92400E", "#FEF3C7"),
+    "missing": ("Not matched", "#991B1B", "#FEE2E2"),
+}
+OVERVIEW_LINES = 8000           # longest CAD lines drawn on the map
+DETAIL_LINES = 20000            # most CAD lines drawn for a selected sheet
+
+
+def brush(color):
+    return SolidColorBrush(ColorConverter.ConvertFromString(color))
+
+
+def text_block(text, color, size=12.0, bold=False):
+    block = TextBlock()
+    block.Text = text
+    block.FontSize = size
+    block.Foreground = brush(color)
+    if bold:
+        block.FontWeight = FontWeights.SemiBold
+    return block
+
+
+def line_geometry(segments):
+    geometry = StreamGeometry()
+    context = geometry.Open()
+    for x1, y1, x2, y2 in segments:
+        context.BeginFigure(Point(x1, y1), False, False)
+        context.LineTo(Point(x2, y2), True, False)
+    context.Close()
+    return geometry
+
+
+class PreviewWindow(forms.WPFWindow):
+    """Shows a plan on a map of the CAD and lets the user adjust it.
+    After ShowDialog, result is "apply", "sample" or None. The map uses the
+    CAD as it is now; the scope boxes are drawn at their size on that CAD."""
+
+    def __init__(self, title, names, rects, segments, texts, plan,
+                 scale_changes, notes, allow_sample):
+        forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
+        self.plan = plan
+        self.rects = rects
+        self.segments = segments
+        self.result = None
+        self.zoom = 1.0                 # screen units per model unit
+        self.centre = (0.0, 0.0)        # model point in the map centre
+        self.drag = None
+        self.shapes = {}                # box index: (Rectangle, TextBlock)
+        self.items = {}                 # box index: (ListBoxItem, status)
+        try:
+            self.MaxHeight = SystemParameters.WorkArea.Height
+        except Exception:
+            pass
+
+        self.tbSubtitle.Text = title
+        self.rbBoxes.IsChecked = plan.boxes_to_cad
+        self.rbCad.IsChecked = not plan.boxes_to_cad
+        self.tbScale.Text = "{:.6g}".format(plan.factor)
+        self.cbViews.Content = (
+            "Also correct {} view scale(s)".format(len(scale_changes))
+            if scale_changes else "View scales suit the sheets")
+        self.cbViews.IsChecked = False
+        self.cbViews.IsEnabled = bool(scale_changes)
+        self.cbViews.ToolTip = "\n".join(
+            "{}: 1:{} -> 1:{}".format(name_of(view), view.Scale, scale)
+            for view, scale in scale_changes) or None
+        self.tbNotes.Text = "\n".join(notes)
+        if not notes:
+            self.notesBox.Visibility = Visibility.Collapsed
+        if not allow_sample:
+            self.btnSample.Visibility = Visibility.Collapsed
+
+        # Map
+        extents = segments_extents(segments)
+        self.cad_area = extents
+        placed = [frame for frame, _ in plan.frames.values()]
+        self.sheet_area = (
+            min(f[0] - f[2] for f in placed), min(f[1] - f[3] for f in placed),
+            max(f[0] + f[2] for f in placed), max(f[1] + f[3] for f in placed))
+        overview = sorted(segments, key=lambda s: -(
+            abs(s[2] - s[0]) + abs(s[3] - s[1])))[:OVERVIEW_LINES]
+        self.cadLines.Data = line_geometry(overview)
+        self.labels = []
+        found = [t for t in texts or [] if BUILDING_TEXT.match(t[0])]
+        tallest = max([t[3] for t in found] or [0.0])
+        for content, x, y, height in found:
+            if height >= LABEL_HEIGHT_SHARE * tallest:
+                block = text_block(content, "#1E3A8A", bold=True)
+                self.map.Children.Add(block)
+                self.labels.append((block, x, y, height))
+        for b, name in enumerate(names):
+            self.add_box(b, name)
+
+        self.map.SizeChanged += self.on_resize
+        self.map.MouseWheel += self.on_wheel
+        self.map.MouseLeftButtonDown += self.on_press
+        self.map.MouseMove += self.on_drag
+        self.map.MouseLeftButtonUp += self.on_release
+        self.list.SelectionChanged += self.on_select
+        self.btnSheets.Click += self.on_all_sheets
+        self.btnCad.Click += self.on_whole_cad
+        for button in (self.rbAll, self.rbCheck, self.rbMissing):
+            button.Checked += self.on_filter
+        for button in (self.rbBoxes, self.rbCad):
+            button.Checked += self.on_move_choice
+        self.tbScale.TextChanged += self.on_scale
+        self.btnApply.Click += self.on_apply
+        self.btnSample.Click += self.on_sample
+        self.area = self.sheet_area
+        self.update_totals()
+
+    # --- list and totals ---
+
+    def add_box(self, b, name):
+        method = "No sheet with this name was found in the CAD"
+        status = "missing"
+        if b in self.plan.frames:
+            method = self.plan.frames[b][1]
+            status = "check" if "CHECK" in method else "ok"
+            method = method.replace(" - CHECK", "")
+        chip_text, color, background = STATUS[status]
+
+        row = DockPanel()
+        tick = CheckBox()
+        tick.Tag = b
+        tick.IsChecked = status != "missing"
+        tick.IsEnabled = status != "missing"
+        tick.VerticalAlignment = VerticalAlignment.Center
+        tick.Margin = Thickness(0, 0, 10, 0)
+        tick.ToolTip = "Untick to leave this scope box where it is"
+        tick.Click += self.on_tick
+        row.Children.Add(tick)
+        chip = Border()
+        chip.Background = brush(background)
+        chip.CornerRadius = CornerRadius(9)
+        chip.Padding = Thickness(9, 2, 9, 2)
+        chip.VerticalAlignment = VerticalAlignment.Center
+        chip.Child = text_block(chip_text, color, 10.5, True)
+        DockPanel.SetDock(chip, Dock.Right)
+        row.Children.Add(chip)
+        words = StackPanel()
+        words.Children.Add(text_block(name, "#0F172A", 12.5, True))
+        detail = text_block(method, "#64748B", 11)
+        detail.TextWrapping = TextWrapping.Wrap
+        detail.Margin = Thickness(0, 1, 8, 0)
+        words.Children.Add(detail)
+        row.Children.Add(words)
+        item = ListBoxItem()
+        item.Content = row
+        item.Tag = b
+        self.list.Items.Add(item)
+        self.items[b] = (item, status)
+
+        if status != "missing":
+            shape = Rectangle()
+            shape.Tag = b
+            shape.StrokeThickness = 2
+            shape.Stroke = brush(color)
+            shape.Fill = brush(background)
+            shape.Fill.Opacity = 0.35
+            shape.ToolTip = name
+            shape.Cursor = Cursors.Hand
+            label = text_block(name, color, 11, True)
+            label.IsHitTestVisible = False
+            label.TextTrimming = TextTrimming.CharacterEllipsis
+            self.map.Children.Add(shape)
+            self.map.Children.Add(label)
+            self.shapes[b] = (shape, label)
+
+    def update_totals(self):
+        statuses = [status for _, status in self.items.values()]
+        self.tbOk.Text = str(statuses.count("ok"))
+        self.tbCheck.Text = str(statuses.count("check"))
+        self.tbMissing.Text = str(statuses.count("missing"))
+        factor = self.scale_value()
+        self.tbFactor.Text = "?" if factor is None else (
+            "No change" if factor == 1.0 else "x {:.6g}".format(factor))
+        count = len(self.plan.targets)
+        self.btnApply.Content = "Apply to {} scope box{}".format(
+            count, "" if count == 1 else "es")
+        self.btnApply.IsEnabled = count > 0 and factor is not None
+
+    def scale_value(self):
+        return parse_scale(self.tbScale.Text)
+
+    def on_tick(self, sender, args):
+        b = int(sender.Tag)
+        if sender.IsChecked:
+            self.plan.skipped.discard(b)
+        else:
+            self.plan.skipped.add(b)
+        for part in self.shapes[b]:
+            part.Opacity = 1.0 if sender.IsChecked else 0.25
+        self.update_totals()
+
+    def on_filter(self, sender, args):
+        wanted = ("check" if self.rbCheck.IsChecked else
+                  "missing" if self.rbMissing.IsChecked else None)
+        for item, status in self.items.values():
+            item.Visibility = (
+                Visibility.Visible if wanted in (None, status)
+                else Visibility.Collapsed)
+
+    def on_move_choice(self, sender, args):
+        self.plan.boxes_to_cad = bool(self.rbBoxes.IsChecked)
+
+    def on_scale(self, sender, args):
+        factor = self.scale_value()
+        if factor is not None:
+            self.plan.factor = factor
+        self.update_totals()
+        self.draw()
+
+    def on_apply(self, sender, args):
+        self.result = "apply"
+        self.Close()
+
+    def on_sample(self, sender, args):
+        self.result = "sample"
+        self.Close()
+
+    # --- map ---
+
+    def show_area(self, area):
+        """Fit (min x, min y, max x, max y) in the map."""
+        self.area = area
+        width, height = self.map.ActualWidth, self.map.ActualHeight
+        if width <= 0 or height <= 0:
+            return
+        self.zoom = 0.94 * min(width / max(area[2] - area[0], 1e-9),
+                               height / max(area[3] - area[1], 1e-9))
+        self.centre = ((area[0] + area[2]) / 2.0, (area[1] + area[3]) / 2.0)
+        self.draw()
+
+    def to_screen(self, x, y):
+        return (self.map.ActualWidth / 2.0 + (x - self.centre[0]) * self.zoom,
+                self.map.ActualHeight / 2.0 - (y - self.centre[1]) * self.zoom)
+
+    def draw(self):
+        zero_x, zero_y = self.to_screen(0.0, 0.0)
+        for path in (self.cadLines, self.cadDetail):
+            if path.Data is not None:
+                path.Data.Transform = MatrixTransform(
+                    self.zoom, 0.0, 0.0, -self.zoom, zero_x, zero_y)
+        for block, x, y, height in self.labels:
+            block.FontSize = min(max(height * self.zoom, 9.0), 60.0)
+            block.Measure(Size(1e4, 1e4))
+            left, top = self.to_screen(x, y)
+            Canvas.SetLeft(block, left - block.DesiredSize.Width / 2.0)
+            Canvas.SetTop(block, top - block.DesiredSize.Height / 2.0)
+        for b, (shape, label) in self.shapes.items():
+            frame = self.plan.frames[b][0]
+            width = self.rects[b][2] / self.plan.factor * self.zoom
+            height = self.rects[b][3] / self.plan.factor * self.zoom
+            left, top = self.to_screen(frame[0], frame[1])
+            left -= width / 2.0
+            top -= height / 2.0
+            shape.Width, shape.Height = width, height
+            Canvas.SetLeft(shape, left)
+            Canvas.SetTop(shape, top)
+            label.MaxWidth = max(width, 0.0)
+            label.Visibility = (Visibility.Visible if width > 45
+                                else Visibility.Collapsed)
+            Canvas.SetLeft(label, left + 1)
+            Canvas.SetTop(label, top - 17)
+
+    def on_resize(self, sender, args):
+        self.show_area(self.area)
+
+    def on_wheel(self, sender, args):
+        factor = 1.25 if args.Delta > 0 else 0.8
+        point = args.GetPosition(self.map)
+        offset_x = (point.X - self.map.ActualWidth / 2.0) / self.zoom
+        offset_y = (self.map.ActualHeight / 2.0 - point.Y) / self.zoom
+        self.zoom *= factor
+        self.centre = (self.centre[0] + offset_x * (1.0 - 1.0 / factor),
+                       self.centre[1] + offset_y * (1.0 - 1.0 / factor))
+        self.draw()
+
+    def on_press(self, sender, args):
+        point = args.GetPosition(self.map)
+        self.drag = (point.X, point.Y, self.centre, args.OriginalSource)
+        self.map.CaptureMouse()
+
+    def on_drag(self, sender, args):
+        if self.drag is None:
+            return
+        point = args.GetPosition(self.map)
+        start_x, start_y, centre, _ = self.drag
+        self.centre = (centre[0] - (point.X - start_x) / self.zoom,
+                       centre[1] + (point.Y - start_y) / self.zoom)
+        self.draw()
+
+    def on_release(self, sender, args):
+        self.map.ReleaseMouseCapture()
+        if self.drag is None:
+            return
+        start_x, start_y, _, source = self.drag
+        self.drag = None
+        point = args.GetPosition(self.map)
+        moved = abs(point.X - start_x) + abs(point.Y - start_y)
+        if moved < 4 and isinstance(source, Rectangle):
+            item = self.items[int(source.Tag)][0]
+            if self.list.SelectedItem == item:
+                self.on_select(None, None)
+            else:
+                self.list.SelectedItem = item
+                self.list.ScrollIntoView(item)
+
+    def on_select(self, sender, args):
+        item = self.list.SelectedItem
+        if item is None:
+            return
+        b = int(item.Tag)
+        if b not in self.plan.frames:
+            return
+        x, y, width, height = self.plan.frames[b][0]
+        area = (x - width * 0.65, y - height * 0.65,
+                x + width * 0.65, y + height * 0.65)
+        inside = []
+        for s in self.segments:
+            if (min(s[0], s[2]) <= area[2] and max(s[0], s[2]) >= area[0]
+                    and min(s[1], s[3]) <= area[3]
+                    and max(s[1], s[3]) >= area[1]):
+                inside.append(s)
+                if len(inside) >= DETAIL_LINES:
+                    break
+        self.cadDetail.Data = line_geometry(inside)
+        self.tbMapTitle.Text = self.shapes[b][0].ToolTip
+        self.show_area(area)
+
+    def on_all_sheets(self, sender, args):
+        self.overview(self.sheet_area)
+
+    def on_whole_cad(self, sender, args):
+        self.overview(self.cad_area)
+
+    def overview(self, area):
+        self.list.SelectedItem = None
+        self.cadDetail.Data = None
+        self.tbMapTitle.Text = "Scope boxes on the CAD"
+        self.show_area(area)
+
+
 # --- main --------------------------------------------------------------------
 
 def match_by_name(boxes, frames, texts, groups, sample, sample_frame,
@@ -1142,18 +1952,41 @@ def match_leftovers(boxes, expected, frames, place, sample):
     return result
 
 
-def main():
-    view = schematic_view()
-    cad = choose_cad(view)
-    cad_id = cad.Id
-    if cad.IsLinked:
-        update_cad_file(doc.GetElement(cad.GetTypeId()))
-        cad = doc.GetElement(cad_id)
-        if cad is None:
-            raise SyncError("The CAD link was replaced while reloading. Run "
-                            "the tool again.")
+class Plan(object):
+    """One synchronisation: which CAD frame belongs to which scope box, the
+    CAD scale and what moves. The preview panel may change it."""
 
-    # Scope boxes
+    def __init__(self, source, home, factor, frames, boxes_to_cad=True):
+        self.source = source            # sample frame in the CAD now
+        self.home = home                # scope box of that sample now
+        self.factor = factor            # CAD scale multiplier
+        self.frames = frames            # {box index: (CAD rect now, method)}
+        self.boxes_to_cad = boxes_to_cad
+        self.skipped = set()            # boxes the user unticked
+
+    @property
+    def anchor(self):
+        """Where the sample frame has to end up."""
+        if self.boxes_to_cad:
+            return self.source[:2] + self.home[2:]
+        return self.home
+
+    @property
+    def targets(self):
+        """{box index: final frame rect}"""
+        return dict(
+            (b, transform_rect(frame, self.source, self.anchor, self.factor))
+            for b, (frame, _) in self.frames.items()
+            if b not in self.skipped)
+
+    @property
+    def change_cad(self):
+        return not self.boxes_to_cad or self.factor != 1.0
+
+
+def collect_scope_boxes(view, ask):
+    """(boxes, rects, skipped names) of the series this view uses. The user
+    is asked in manual mode, or when the view uses no scope box."""
     boxes, rects, skipped = [], [], []
     for box in DB.FilteredElementCollector(doc).OfCategory(
             DB.BuiltInCategory.OST_VolumeOfInterest
@@ -1167,23 +2000,51 @@ def main():
     if not boxes:
         raise SyncError("No usable scope boxes were found in this model.")
     names = dict((name_of(box), i) for i, box in enumerate(boxes))
-    # Tick the boxes this view uses, and the rest of the same series.
+    # The boxes this view uses, and the rest of the same series.
     used = view_scope_box_ids(view)
     series = set(name_pattern(name) for name, i in names.items()
                  if id_value(boxes[i].Id) in used)
-    chosen = forms.SelectFromList.show(
-        [forms.TemplateListItem(
-            name, checked=name_pattern(name) in series)
-         for name in sorted(names)],
-        title="Scope boxes that belong to this CAD file",
-        button_name="Continue", multiselect=True)
+    chosen = [name for name in names if name_pattern(name) in series]
+    if ask or not chosen:
+        chosen = forms.SelectFromList.show(
+            [forms.TemplateListItem(name, checked=name in chosen)
+             for name in sorted(names)],
+            title="Scope boxes that belong to this CAD file",
+            button_name="Continue", multiselect=True)
     if not chosen:
         script.exit()
-    indices = [names[str(name)] for name in chosen]
-    boxes = [boxes[i] for i in indices]
-    rects = [rects[i] for i in indices]
-    ids = [id_value(box.Id) for box in boxes]
+    indices = [names[str(name)] for name in sorted(chosen)]
+    return [boxes[i] for i in indices], [rects[i] for i in indices], skipped
 
+
+def automatic_plan(boxes, rects, segments, texts):
+    """Plan made from the CAD labels alone, or None. The CAD stays; when it
+    needs scaling, the first matched frame keeps its place."""
+    keys = [box_key(name_of(box)) for box in boxes]
+    match = auto_match(all_rects(segments), keys, rects, texts)
+    if match is None:
+        return None
+    frames, matches, named, by_order = match
+    first = min(matches)
+    source, box = frames[matches[first]], rects[first]
+    factor = suggest_scale(min(box[2] / source[2], box[3] / source[3]))
+    placed = {}
+    for b, f in matches.items():
+        building, sheet = keys[b]
+        method = "{} sheet {}".format(building, sheet)
+        if building in by_order:
+            method += " (by order)"
+            in_cad = len([key for key in named if key[0] == building])
+            in_revit = len([key for key in keys if key[0] == building])
+            if in_cad != in_revit:
+                method += " - CHECK: {} frames, {} boxes".format(
+                    in_cad, in_revit)
+        placed[b] = (frames[f], method)
+    return Plan(source, box, factor, placed)
+
+
+def manual_plan(view, boxes, rects, segments, texts):
+    """Plan made from one sample sheet that the user clicks."""
     # What moves
     boxes_to_cad = "Move the SCOPE BOXES to the CAD (CAD stays)"
     cad_to_boxes = "Move the CAD back to the scope boxes"
@@ -1204,7 +2065,6 @@ def main():
         script.exit()
     sample = box_names.index(sample_name)
     sample_box = rects[sample]
-    segments = cad_segments(cad, view)
     zoom_to(view, segments_extents(segments))
     forms.alert(
         "The view now shows the whole CAD.\n\nFind the drawing that belongs "
@@ -1250,7 +2110,6 @@ def main():
     frames = [place(frame) for frame in raw_frames]
     expected = [(r[0] + shift_x, r[1] + shift_y, r[2] * ratio_x * factor,
                  r[3] * ratio_y * factor) for r in rects]
-    texts = read_cad_text(cad, segments)
     targets = None
     if texts is not None:
         smallest = min(sizes, key=lambda size: size[2] * size[3])
@@ -1260,60 +2119,40 @@ def main():
     if targets is None:
         targets = match_leftovers(boxes, expected, frames, place, sample)
     targets[sample] = (anchor, "sample")
+    # Targets are where frames end up; the plan keeps where they are now.
+    back = 1.0 / factor
+    return Plan(source, sample_box, factor, dict(
+        (b, (transform_rect(rect, anchor, source, back), method))
+        for b, (rect, method) in targets.items()),
+        move_choice == boxes_to_cad)
 
-    # Preview
+
+def check_views(cad, boxes, rects, skipped):
+    """(viewports, view scale changes, notes) for the preview."""
+    ids = [id_value(box.Id) for box in boxes]
     placed = scope_box_viewports(set(ids))
     scale_changes, notes = plan_view_scales(placed, dict(zip(ids, rects)))
-    output = script.get_output()
-    output.print_md("# {} - preview".format(TITLE))
-    output.print_md("CAD scale: **x {:.6g}** - sheet frames found: **{}** "
-                    "- scope boxes: **{}**".format(
-                        factor, len(frames), len(boxes)))
-    table = []
-    for b, box in enumerate(boxes):
-        if b in targets:
-            target, method = targets[b]
-            table.append([name_of(box), method,
-                          mm(target[0] - rects[b][0]),
-                          mm(target[1] - rects[b][1])])
-        else:
-            table.append([name_of(box), "NOT MATCHED - stays", "-", "-"])
-    output.print_table(table, columns=[
-        "Scope box", "Matched by", "Move X (mm)", "Move Y (mm)"])
-    if scale_changes:
-        output.print_table(
-            [[name_of(v), "1:{}".format(v.Scale), "1:{}".format(new)]
-             for v, new in scale_changes],
-            columns=["View does not suit its sheet", "Now", "Suggested"])
     if skipped:
         notes.append("Rotated or unreadable scope boxes ignored: "
                      + ", ".join(skipped))
     type_id = id_value(cad.GetTypeId())
     copies = len([c for c in DB.FilteredElementCollector(doc).OfClass(
         DB.ImportInstance) if id_value(c.GetTypeId()) == type_id])
-    if copies > 1 and factor != 1.0:
-        notes.append("This CAD is placed {} times. The scale changes on all "
+    if copies > 1:
+        notes.append("This CAD is placed {} times. A new scale changes all "
                      "of them; only the selected one is moved.".format(
                          copies))
-    for note in notes:
-        output.print_md("- " + note)
+    return placed, scale_changes, notes
 
-    apply_all = "Apply, including the view scales"
-    apply_boxes = "Apply CAD and scope boxes only"
-    choice = forms.alert(
-        "The preview is in the output window.\n\n{} of {} scope boxes "
-        "matched, {} view scale(s) to correct, {} note(s).".format(
-            len(targets), len(boxes), len(scale_changes), len(notes)),
-        title=TITLE,
-        options=([apply_all] if scale_changes else []) + [apply_boxes])
-    if not choice:
-        script.exit()
 
-    change_cad = move_choice == cad_to_boxes or factor != 1.0
+def apply_plan(cad, view, boxes, rects, plan, placed, scale_changes,
+               with_scales):
+    targets = plan.targets
+    targets = plan.targets
     to_change = [boxes[b] for b in targets] + [item[0] for item in placed]
-    if change_cad:
+    if plan.change_cad:
         to_change += [cad, doc.GetElement(cad.GetTypeId())]
-    if choice == apply_all:
+    if with_scales:
         to_change += [item[0] for item in scale_changes]
     check_not_owned_by_others(to_change)
 
@@ -1321,14 +2160,15 @@ def main():
     transaction = DB.Transaction(doc, TITLE)
     transaction.Start()
     try:
-        if change_cad:
-            align_cad(cad, view, source, anchor, factor)
+        if plan.change_cad:
+            align_cad(cad, view, plan.source, plan.anchor,
+                      plan.factor)
         centres = [(viewport, viewport.GetBoxCenter())
                    for viewport, _, _ in placed]
-        for b, (target, _) in targets.items():
+        for b, target in targets.items():
             move_element(boxes[b], target[0] - rects[b][0],
                          target[1] - rects[b][1])
-        if choice == apply_all:
+        if with_scales:
             for changed_view, new_scale in scale_changes:
                 changed_view.Scale = new_scale
         doc.Regenerate()
@@ -1346,8 +2186,54 @@ def main():
         "Done. {} scope box(es) aligned with the CAD.{}\n\nCheck a few "
         "sheets before printing. One Undo reverses this step.".format(
             len(targets),
-            "\n\nNOT matched, still at the old place: "
+            "\n\nNot moved: "
             + ", ".join(unmatched) if unmatched else ""), title=TITLE)
+
+
+def main():
+    manual = bool(globals().get("__shiftclick__"))
+    view = schematic_view()
+    cad = choose_cad(view)
+    cad_id = cad.Id
+    if cad.IsLinked:
+        cad_type = doc.GetElement(cad.GetTypeId())
+        path = link_path(cad_type)
+        if manual or (path and not os.path.isfile(path)):
+            update_cad_file(cad_type)
+            cad = doc.GetElement(cad_id)
+            if cad is None:
+                raise SyncError("The CAD link was replaced while reloading. "
+                                "Run the tool again.")
+
+    boxes, rects, skipped = collect_scope_boxes(view, manual)
+    segments = cad_segments(cad, view)
+    texts = read_cad_text(cad, segments)
+    plan = None
+    if not manual and texts is not None:
+        plan = automatic_plan(boxes, rects, segments, texts)
+    if plan is None:
+        if not manual:
+            forms.alert(
+                "The sheets could not be recognised automatically. Please "
+                "show the tool one sample sheet.", title=TITLE)
+        plan = manual_plan(view, boxes, rects, segments, texts)
+        manual = True
+
+    placed, scale_changes, notes = check_views(cad, boxes, rects, skipped)
+    title = "{}  -  {}".format(
+        name_of(view), name_of(doc.GetElement(cad.GetTypeId())))
+    while True:
+        window = PreviewWindow(
+            title, [name_of(box) for box in boxes], rects, segments, texts,
+            plan, scale_changes, notes, not manual)
+        window.ShowDialog()
+        if window.result != "sample":
+            break
+        plan = manual_plan(view, boxes, rects, segments, texts)
+        manual = True
+    if window.result == "apply":
+        apply_plan(cad, view, boxes, rects, plan, placed, scale_changes,
+                   bool(window.cbViews.IsChecked))
 
 
 if __name__ == "__main__":
