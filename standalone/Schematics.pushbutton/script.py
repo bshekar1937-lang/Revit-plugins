@@ -834,7 +834,7 @@ def _corner(radius):
     return CornerRadius(radius)
 # ---- end of jrform.py ------------------------------------------------------
 
-VERSION = u"2026-12-17 v35 (all boards file in frames with your table; long fire rated cable texts clear of the symbols; MCCB / isolator ratings always as text; Draw from my Excel)"
+VERSION = u"2026-12-23 v36 (USMDB / UPS fed boards: two MCCB + MFM feeders, UPS box with kVA / 30 MIN BACKUP, USMDB symbol)"
 TITLE = u"Schematics"
 
 doc = revit.doc
@@ -4004,8 +4004,10 @@ def layout(drawing, board=None):
             longest = max(longest, len(value or u"") * heights[u"cable"] *
                           0.72)
     below = -min(0.0, sym.box(u"isolator")[1], sym.box(u"db")[1])
+    out[u"ups_h"] = hb * 2.2 * 1.3
+    ups = out[u"ups_h"] + 4.5 if any(is_ups_row(r) for r in ways) else 0.0
     out[u"symbol_y"] = max(SYMBOL_Y, out[u"dash_y"] + 52.0,
-                           out[u"dash_y"] + longest + 16.0 + below)
+                           out[u"dash_y"] + longest + 16.0 + below) + ups
     out[u"sym_top"] = max(sym.top(u"isolator"), sym.top(u"db"))
     out[u"top_space"] = TOP_SPACE + (out[u"symbol_y"] - SYMBOL_Y) + \
         (out[u"sym_top"] - 6.0)
@@ -4031,6 +4033,228 @@ def kilo_amps(value):
     return (fmt(value) + u"kA") if value is not None else u""
 
 
+# ---- UPS fed boards (USMDB ...): two MCCB + MFM feeders -> UPS -> board ----
+UPS_SIZES = (1, 2, 3, 5, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120, 160, 200,
+             250, 300, 400, 500, 600, 800)               # kVA
+UPS_MARGIN = 1.1           # UPS size: the next size >= TCL x 1.1 (7 -> 10)
+UPS_BACKUP = (u"30 MIN", u"BACKUP")
+UPS_EXTRA = 0.35           # more room left and right of a UPS way (x way)
+
+
+def is_ups_row(row):
+    """a load fed through a UPS: USMDB / UDB / UPSDB ... in its name, or
+    UPS in the name / type of outgoing / remarks"""
+    if row.get(u"kind") != u"load":
+        return False
+    tokens = [t for t in re.split(r"[^A-Z0-9]+",
+                                  (row.get(u"name") or u"").upper()) if t]
+    if u"UPS" in tokens or any(
+            re.match(r"^U(SMDB|SDB|MDB|DB|PSDB|PDB|LDB)\d*$", t)
+            for t in tokens):
+        return True
+    other = u" ".join((row.get(u"fed") or u"", row.get(u"remarks") or u""))
+    return bool(re.search(r"\bUPS\b", other.upper()))
+
+
+def ups_kva(rows):
+    """the UPS size: 'UPS 50kVA' in the remarks, else the next size above
+    TCL x UPS_MARGIN"""
+    for r in rows:
+        remarks = (r.get(u"remarks") or u"").upper()
+        found = re.search(r"(\d+(?:\.\d+)?)\s*KVA", remarks)
+        if found and u"UPS" in remarks:
+            return float(found.group(1))
+    need = max([r.get(u"kva") or 0.0 for r in rows] + [0.0]) * UPS_MARGIN
+    for size in UPS_SIZES:
+        if size >= need - 1e-6:
+            return float(size)
+    return float(math.ceil(need / 100.0) * 100)
+
+
+def ups_items(rows):
+    """[(row, partner)]: partner None for an ordinary way; a UPS load is
+    one way with two feeders (two rows of the same name one after the
+    other: UPS input + bypass; one row: both feeders get its MCCB)"""
+    out, i = [], 0
+    while i < len(rows):
+        row = rows[i]
+        partner = None
+        if is_ups_row(row):
+            partner = row
+            if i + 1 < len(rows) and is_ups_row(rows[i + 1]) and \
+                    norm(rows[i + 1][u"name"]) == norm(row[u"name"]):
+                partner = rows[i + 1]
+                i += 1
+        out.append((row, partner))
+        i += 1
+    return out
+
+
+class _Mirrored(object):
+    """drawing calls in a block's own coordinates -> the drawing, mirrored
+    left / right about the insertion point; texts stay readable"""
+    SWAP = {u"left": u"right", u"right": u"left", u"center": u"center"}
+
+    def __init__(self, drawing, x, y, layer, f=1.0, ax=0.0, ay=0.0):
+        self.d, self.x, self.y, self.layer = drawing, x, y, layer
+        self.f, self.ax, self.ay = f, ax, ay
+
+    def at(self, px, py):
+        return (self.x - (px - self.ax) * self.f,
+                self.y + (py - self.ay) * self.f)
+
+    def line(self, x1, y1, x2, y2, layer, ltype=None, target=None):
+        a, b = self.at(x1, y1), self.at(x2, y2)
+        self.d.line(a[0], a[1], b[0], b[1], self.layer)
+
+    def circle(self, x, y, r, layer, target=None):
+        c = self.at(x, y)
+        self.d.circle(c[0], c[1], r * self.f, self.layer)
+
+    def arc(self, x, y, r, start, end, layer, target=None):
+        c = self.at(x, y)
+        self.d.arc(c[0], c[1], r * self.f, 180.0 - end, 180.0 - start,
+                   self.layer)
+
+    def solid(self, points, layer, target=None):
+        self.d.solid([self.at(px, py) for px, py in points], self.layer)
+
+    def text(self, x, y, height, value, layer, align=u"left", rotation=0.0,
+             target=None):
+        tx, ty = self.at(x, y)
+        self.d.text(tx, ty, height * self.f, value, self.layer,
+                    align=self.SWAP.get(align, align), rotation=rotation)
+
+
+def mirror_insert(dxf, role, x, y, layer):
+    """a symbol mirrored left / right (e.g. the MFM left of the line): your
+    block's lines and texts (texts readable), else the built-in one"""
+    sym = dxf.symbols
+    if not sym.mapped(role):
+        dict(SYMBOLS)[role](_Mirrored(dxf, x, y, layer), None)
+        return
+    prims, _, _ = sym.parts[role]
+    ax, ay = sym.anchor[role]
+    m = _Mirrored(dxf, x, y, layer, sym.k[role] / sym.scale, ax, ay)
+    for p in prims:
+        if p[0] == u"p":
+            pts = [m.at(px, py) for px, py in p[1]]
+            if len(pts) < 2:
+                continue
+            if p[3] and len(pts) <= 4:
+                dxf.solid(pts, layer)
+            elif len(pts) == 2:
+                dxf.line(pts[0][0], pts[0][1], pts[1][0], pts[1][1], layer)
+            else:
+                dxf.pline(pts, p[4] * m.f, layer, closed=bool(p[2]))
+        else:
+            m.text(p[1], p[2], p[3], p[4], layer, align=p[5],
+                   rotation=p[6])
+
+
+def draw_ups_way(dxf, board, row, partner, cx, oy, by, lift, lay, H,
+                 layers):
+    """a UPS fed load: two feeders (MCCB, MFM - the left one mirrored), the
+    UPS box above the dashed outline with its size (10kVA 30 MIN BACKUP),
+    both lines on to the board symbol (USMDB); cable left, ECC right"""
+    text, circuit, symbol = layers
+    sym = dxf.symbols
+    brk = lay[u"brk"]
+
+    def step(height):
+        return max(3.4, height * 1.47)
+    d = max(3.0, (brk[2] - brk[0]) / 2.0 + 1.2)
+    xl, xr = cx - d, cx + d
+    ups_bottom = oy + lay[u"dash_y"] + 4.5
+    ups_top = ups_bottom + lay[u"ups_h"]
+    sy = oy + lay[u"symbol_y"]
+    mfm_on = u"YES" in (row.get(u"mfm"), partner.get(u"mfm"))
+    for side, r, x in ((-1, row, xl), (1, partner, xr)):
+        if lift > 0 and by + brk[1] > oy:
+            dxf.line(x, oy, x, by + brk[1], circuit)
+        used = dxf.insert(u"breaker", x, by, symbol, {
+            u"type": r[u"breaker"], u"rating": None, u"poles": r[u"pole"],
+            u"ka": kilo_amps(r.get(u"fault"))})
+        texts = [v for f, v in ((u"type", r[u"breaker"]),
+                                (u"rating", amps(r[u"rating"])),
+                                (u"poles", r[u"pole"]))
+                 if f not in used and v]
+        y = free_text_y(sym, u"breaker", by, by + brk[3] + 0.6, used)
+        for k, value in enumerate(texts):
+            if side > 0:
+                dxf.text(x + brk[2] + 0.8, y - k * step(H[u"brk"]),
+                         H[u"brk"], value, text)
+            else:
+                dxf.text(x + brk[0] - 0.8, y - k * step(H[u"brk"]),
+                         H[u"brk"], value, text, align=u"right")
+        dxf.line(x, by + brk[3], x, ups_bottom, circuit)
+        dxf.line(x, ups_top, x, sy, circuit)
+        if mfm_on:
+            if side > 0:
+                dxf.insert(u"mfm", x, by + lay[u"mfm_y"], symbol, {})
+            else:
+                mirror_insert(dxf, u"mfm", x, by + lay[u"mfm_y"], symbol)
+    # the UPS box and its size left of it
+    hu = H[u"brk"] * 1.25
+    half = max(d + 2.5, len(u"UPS") * hu * 0.72 / 2.0 + hu * 0.8)
+    for x1, y1, x2, y2 in ((cx - half, ups_bottom, cx + half, ups_bottom),
+                           (cx + half, ups_bottom, cx + half, ups_top),
+                           (cx + half, ups_top, cx - half, ups_top),
+                           (cx - half, ups_top, cx - half, ups_bottom)):
+        dxf.line(x1, y1, x2, y2, symbol)
+    dxf.text(cx, ups_bottom + (ups_top - ups_bottom - hu) / 2.0, hu, u"UPS",
+             symbol, align=u"center")
+    hl = H[u"brk"]
+    lines = [u"{}kVA".format(fmt(ups_kva([row, partner])))] + \
+        list(UPS_BACKUP)
+    total = hl + (len(lines) - 1) * step(hl)
+    top_line = (ups_bottom + ups_top) / 2.0 + total / 2.0 - hl
+    for k, value in enumerate(lines):
+        dxf.text(cx - half - 1.2, top_line - k * step(hl), hl, value, text,
+                 align=u"right")
+    # the board symbol (your USMDB block, else a box with a bow tie)
+    kva = row[u"kva"] or partner[u"kva"]
+    kw = row[u"kw"] or partner[u"kw"]
+    tcl = load_text(kw, kva)
+    used = set()
+    if sym.mapped(u"usmdb"):
+        b = sym.box(u"usmdb")
+        used = dxf.insert(u"usmdb", cx - (b[0] + b[2]) / 2.0, sy - b[1],
+                          symbol, {u"name": None, u"tcl": tcl}) or set()
+        sym_h = b[3] - b[1]
+    else:
+        w, sym_h = d + 4.5, 4.5
+        l, rgt, t = cx - w, cx + w, sy + sym_h
+        for x1, y1, x2, y2 in ((l, sy, rgt, sy), (rgt, sy, rgt, t),
+                               (rgt, t, l, t), (l, t, l, sy)):
+            dxf.line(x1, y1, x2, y2, symbol)
+        mid = sy + sym_h / 2.0
+        dxf.solid([(l, t), (rgt, t), (cx, mid)], symbol)
+        dxf.solid([(l, sy), (rgt, sy), (cx, mid)], symbol)
+    # cable (left of the left line) and ECC (right of the right line)
+    cable = drawing_cable(sym, board, row, u"cable")
+    ecc = drawing_cable(sym, board, row, u"ecc")
+    low, high = ups_top, sy
+    for value, tx in ((cable, xl - 0.9), (ecc, xr + 0.9 + H[u"cable"])):
+        if not value:
+            continue
+        length = len(value) * H[u"cable"] * 0.72
+        if length + 8.0 <= high - low:
+            dxf.text(tx, (low + high) / 2.0, H[u"cable"], value, text,
+                     align=u"center", rotation=90.0)
+        else:
+            dxf.text(tx, low + 3.0, H[u"cable"], value, text,
+                     rotation=90.0)
+    label_y = sy + max(sym_h, lay[u"sym_top"]) + 3.5
+    if u"tcl" not in used:
+        dxf.text(cx, label_y, H[u"load"], u"TCL : " + tcl, text,
+                 align=u"center")
+        label_y += H[u"load"] * 3.9 / 2.3
+    for line_text in reversed(wrap(row[u"name"].upper())):
+        dxf.text(cx, label_y, H[u"name"], line_text, text, align=u"center")
+        label_y += H[u"name"] * 1.48
+
+
 def draw_board(dxf, board, oy=0.0):
     """One board with its busbar at y = oy. -> lowest y used."""
     text, circuit, symbol = u"JR-SCH-TEXT", u"JR-SCH-CIRCUIT", \
@@ -4044,17 +4268,27 @@ def draw_board(dxf, board, oy=0.0):
     def step(height):                            # line to line
         return max(3.4, height * 1.47)
     way, brk = lay[u"way"], lay[u"brk"]
-    ways = board[u"rows"]
-    count = max(1, len(ways))
-    last_x = (count - 1) * way
+    items = ups_items(board[u"rows"])
+    count = max(1, len(items))
+    xs, x = [], 0.0                              # UPS ways get more room
+    for i, (row, partner) in enumerate(items):
+        if i:
+            x += way + (way * UPS_EXTRA if partner is not None or
+                        items[i - 1][1] is not None else 0.0)
+        xs.append(x)
+    last_x = xs[-1] if xs else 0.0
     # the breakers (with the MFM, starter and ELS boxes above them, when
     # the board has any) in the middle between the busbar and the dashed
     # outline - all at one height
     stack_top = lay[u"stack_top"]
     lift = max(0.0, (lay[u"dash_y"] - brk[1] - stack_top) / 2.0)
     by = oy + lift                               # breaker insertion point
-    for i, row in enumerate(ways):
-        x = i * way
+    for i, (row, partner) in enumerate(items):
+        x = xs[i]
+        if partner is not None:
+            draw_ups_way(dxf, board, row, partner, x, oy, by, lift, lay, H,
+                         (text, circuit, symbol))
+            continue
         kind = row[u"kind"]
         rating = amps(row[u"rating"])
         if lift > 0 and by + brk[1] > oy:        # busbar up to the breaker
@@ -4184,7 +4418,8 @@ def draw_board(dxf, board, oy=0.0):
     # the board box and the busbar text
     bus_text = max(len(board[u"busbar"] or u""), len(BUSBAR_MATERIAL)) * \
         H[u"bus"] * 0.68
-    middle = last_x / 2.0 + (way / 2.0 if count % 2 else 0.0)
+    m = (count - 1) // 2                         # between the middle ways
+    middle = (xs[m] + xs[min(m + 1, len(xs) - 1)]) / 2.0 if xs else 0.0
     xi = max(-17.0 + box_w + 14.0, -12.0 + bus_text + 6.0, middle)
     values = ((u"type", board[u"breaker"]), (u"rating", amps(board[u"rating"])),
               (u"poles", incomer_poles(board)))   # no kA at the incomer
@@ -4458,6 +4693,13 @@ class Shifted(object):
     def solid(self, points, layer, target=None):
         return self._drawing.solid([(x + self._dx, y) for x, y in points],
                                    layer, target=target)
+
+    def circle(self, x, y, r, layer, target=None):
+        return self._drawing.circle(x + self._dx, y, r, layer, target=target)
+
+    def arc(self, x, y, r, start, end, layer, target=None):
+        return self._drawing.arc(x + self._dx, y, r, start, end, layer,
+                                 target=target)
 
     def pline(self, points, width, layer, closed=False, ltype=None):
         return self._drawing.pline([(x + self._dx, y) for x, y in points],
@@ -4754,12 +4996,14 @@ ROLE_LABELS = {u"breaker": u"MCCB / breaker",
                u"earth": u"Earth bar",
                u"incomer": u"Incomer group (MFM + MCCB + lamps)",
                u"frame": u"Sheet frame (all boards file)",
-               u"table": u"Table in each frame (top right)"}
+               u"table": u"Table in each frame (top right)",
+               u"usmdb": u"UPS fed board (USMDB, load end)"}
 # the all-boards DXF: boards in rows inside your frame, a new frame when one
 # is full, your table in the top right corner of every frame
-SHEET_ROLES = [u"frame", u"table"]
+SHEET_ROLES = [u"frame", u"table", u"usmdb"]
 SHEET_EMPTY = {u"frame": u"(drawn frame - A1 size)",
-               u"table": u"(no table)"}
+               u"table": u"(no table)",
+               u"usmdb": u"(built-in symbol - box with a bow tie)"}
 BUILTIN = u"(built-in symbol)"
 NO_GROUP = u"(none - MFM, MCCB, lamps drawn one by one)"
 ARROW_BLOCKS = set(u"_" + n.upper() for n in (
@@ -4788,6 +5032,8 @@ ROLE_WORDS = [
     (u"table", (u"TABLE", u"TBL", u"LEGEND", u"NOTES", u"NOTE", u"KEY",
                 u"ABBREVIATIONS"), (u"TABLE", u"LEGEND", u"NOTE", u"ABBREV",
                                     u"SCHEDULE")),
+    (u"usmdb", (u"USMDB", u"UDB", u"UPSDB", u"USDB", u"UPS"), (u"USMDB",
+                                                             u"UPSDB")),
 ]
 # texts next to a block in your drawing -> what the block is
 USAGE_TESTS = [
@@ -4802,7 +5048,8 @@ USAGE_TESTS = [
 USAGE_OF_ROLE = {u"breaker": u"breaker", u"isolator": u"load", u"db": u"load",
                  u"mfm": u"mfm", u"spd": u"spd", u"lamps": u"lamps",
                  u"earth": u"earth", u"incomer": u"incomer",
-                 u"frame": u"frame", u"table": u"table"}
+                 u"frame": u"frame", u"table": u"table",
+                 u"usmdb": u"load"}
 # attribute tag (letters / digits, lower case) -> the value we put in it
 FIELD_TESTS = [
     (u"ecc", lambda t: u"ecc" in t),

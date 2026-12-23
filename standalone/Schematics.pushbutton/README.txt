@@ -301,3 +301,19 @@ The circuit line stops at the starter / ELS boxes (VFD, ELS1 ...) and goes
 on above them - it no longer runs through the box and its text.
 Text conventions (Cu/XLPE/LSZH, Cu/LSZH ECC, MCCB, Type 2) are
 settings at the top of script.py.
+
+v36 - USMDB / UPS fed boards
+---------------------------
+A way feeding a UPS fed board (USMDB, UDB, UPSDB ... in its name, or UPS in
+the type of outgoing / remarks) is drawn like your ESMDB drawings:
+  * two feeders side by side, each with its MCCB and MFM - the left MFM and
+    MCCB text on the left, the right ones on the right
+  * a UPS box just above the dashed outline, with its size to the left:
+    10kVA / 30 MIN / BACKUP
+  * both lines up to the USMDB symbol (box with a bow tie), cable left,
+    ECC right, TCL and name on top
+Two rows with the same USMDB name one after the other (UPS input + bypass)
+give the two feeders their own MCCB ratings; one row gives both the same.
+UPS size = the next size at or above TCL x 1.1 (7 kVA -> 10kVA,
+44.44 -> 50kVA). Write "UPS 60kVA" in the remarks to give your own size.
+Your own USMDB block can be picked in the blocks window (UPS fed board).
