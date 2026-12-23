@@ -27,7 +27,15 @@ __doc__ = (
 #   - Revit's API can move a scope box but CANNOT RESIZE one. If the CAD was
 #     drawn smaller, the CAD is scaled back up to the scope boxes; views,
 #     crops and sheets then keep their size. The sample frame stays in place.
-#   - Each scope box is matched to its frame:
+#   - Each scope box is matched to its frame BY NAME: scope box
+#     "C2 LC SHEET 1" goes to sheet 1 of the building labelled "C2" in the
+#     CAD. A label belongs to the nearest big box, and the sheets are the
+#     frames inside that box. Sheets are numbered by a "SHEET n" text inside
+#     each frame, otherwise left to right, top to bottom.
+#     Revit's API cannot read CAD text, so AutoCAD on this PC converts a COPY
+#     of the DWG to DXF in the background. Without AutoCAD, choose a DXF that
+#     was saved from the same DWG.
+#   - Without the text, sheets are matched by position instead:
 #       "same place"    frame found where the old layout expects it
 #       "sheet order"   matched left to right, top to bottom - CHECK THESE
 #       "clicked"       you clicked the frame
@@ -39,20 +47,25 @@ __doc__ = (
 # the tool on a detached copy first.
 #
 # LIMITS: frames must be horizontal/vertical rectangles; scope boxes must not
-# be rotated. CAD text is not readable through the Revit API, so frames cannot
-# be matched by sheet number.
+# be rotated. Labels inside xrefs of the DWG are not read.
 #
 # Revit 2023 - 2027, pyRevit (IronPython engine). Lengths are decimal feet.
 # =============================================================================
 
+import io
 import math
 import os
+import re
+import shutil
+import tempfile
 from bisect import bisect_left
 
 TITLE = "CAD Scope Box Sync"
 FRAME_SIZE_TOL = 0.015      # frame side may differ this much from expected
 SAME_PLACE_TOL = 0.10       # share of the box size a frame may be off by
 SCALE_CHECK_TOL = 0.002     # scale achieved by Revit must be this accurate
+LABEL_HEIGHT_SHARE = 0.4    # building labels vs. the tallest such text
+DXF_TIMEOUT_MS = 300000     # longest wait for AutoCAD to write the DXF
 CAD_EXTENSIONS = (".dwg", ".dxf", ".dgn")
 
 
@@ -223,6 +236,302 @@ def needed_view_scale(box_size, sheet_size, scale, only_view):
 
 
 # =============================================================================
+# CAD TEXT - building labels and sheet numbers, read from a DXF file.
+# A text is (content, x, y, height).
+# =============================================================================
+
+PREFIXES = r"(?:(?:HOTEL|BUILDING|BLDG|BLOCK|CLUSTER|PLOT|TYPE)[\s\-_:]*)*"
+BUILDING_TEXT = re.compile(PREFIXES + r"([A-Z])[\s\-]?(\d{0,2})$")
+BUILDING_NAME = re.compile(PREFIXES + r"([A-Z]\d{0,2})(?![A-Z0-9])")
+SHEET_NUMBER = re.compile(r"\bSHEET[\s\-_:]*(?:NO\b\.?)?[\s\-_:]*0*(\d+)")
+
+
+def box_key(name):
+    """(building, sheet number) from a scope box name; parts may be None."""
+    name = name.strip().upper()
+    building = BUILDING_NAME.match(name)
+    sheet = SHEET_NUMBER.search(name)
+    return (building.group(1) if building else None,
+            int(sheet.group(1)) if sheet else None)
+
+
+def name_pattern(name):
+    """'C2 LC SHEET 1' -> 'LC SHEET': the same for all sheets of a series."""
+    name = BUILDING_NAME.sub("", name.strip().upper(), count=1)
+    return " ".join(re.sub(r"\d+", " ", name).split())
+
+
+def plain_text(content):
+    """DXF text without its formatting codes, upper case."""
+    content = re.sub(r"\\[ACFHQTWcfp][^;\\]*;", "", content)
+    content = re.sub(r"\\[PN~]", " ", content)
+    content = re.sub(r"\\[LlOoKk]|[{}]|%%[UuOoKk]", "", content)
+    return " ".join(content.upper().split())
+
+
+def dxf_entities(path):
+    """Yield (block name or None, entity type, [(code, value)]).
+    Paper space is skipped. The file is streamed: DXF files can be huge."""
+    with open(path, "rb") as stream:
+        head = stream.read(4096)
+    if head.startswith(b"AutoCAD Binary DXF"):
+        raise ValueError("binary DXF files are not supported")
+    # R2007 and later are UTF-8.
+    version = re.search(br"\$ACADVER\s+1\s+AC(\d+)", head)
+    modern = version is None or int(version.group(1)) >= 1021
+    section, block, kind, data = None, None, None, []
+    with io.open(path, "r", encoding="utf-8" if modern else "cp1252",
+                 errors="replace") as lines:
+        while True:
+            code_line, value = lines.readline(), lines.readline()
+            if not code_line or not value:
+                return
+            code, value = int(code_line), value.rstrip("\r\n")
+            if code != 0:
+                data.append((code, value))
+                continue
+            fields = dict(reversed(data))       # first value of each code
+            if kind == "SECTION":
+                section = fields.get(2)
+            elif kind == "BLOCK":
+                block = fields.get(2)
+                yield block, "BLOCK", data
+            elif kind == "ENDBLK":
+                block = None
+            elif (kind and fields.get(67, "0").strip() != "1"
+                  and (section == "ENTITIES" or block is not None)):
+                yield block, kind, data
+            kind, data = value.strip(), []
+
+
+def read_dxf(path):
+    """(texts, segments) of model space, blocks included. Only texts that can
+    be a label and the longest lines of each block are kept."""
+    blocks = {}
+
+    def content(name):
+        return blocks.setdefault(
+            name, {"base": (0.0, 0.0), "texts": [], "lines": [],
+                   "inserts": []})
+
+    for name, kind, data in dxf_entities(path):
+        target = content(name)
+        fields = dict(reversed(data))
+
+        def number(code, default=0.0):
+            return float(fields.get(code, default))
+
+        if kind == "BLOCK":
+            target["base"] = (number(10), number(20))
+        elif kind in ("TEXT", "ATTRIB", "MTEXT"):
+            text = plain_text("".join(
+                value for code, value in data
+                if code == 1 or (code == 3 and kind == "MTEXT")))
+            if BUILDING_TEXT.match(text) or SHEET_NUMBER.search(text):
+                aligned = kind != "MTEXT" and 11 in fields and (
+                    number(72) or number(73) or number(74))
+                x = number(11 if aligned else 10)
+                y, height = number(21 if aligned else 20), number(40)
+                # Use the middle of left-aligned text: its start point can
+                # be nearer to the neighbouring building.
+                if kind == "MTEXT":
+                    left = int(number(71, 1)) in (1, 4, 7)
+                else:
+                    left = not number(72)
+                if left:
+                    x += 0.4 * height * len(text)
+                target["texts"].append((text, x, y, height))
+        elif kind == "LINE":
+            target["lines"].append(
+                (number(10), number(20), number(11), number(21)))
+        elif kind == "LWPOLYLINE":
+            xs = [float(value) for code, value in data if code == 10]
+            ys = [float(value) for code, value in data if code == 20]
+            points = list(zip(xs, ys))
+            if int(number(70)) & 1:
+                points.append(points[0])
+            target["lines"].extend(
+                a + b for a, b in zip(points, points[1:]))
+        elif kind == "INSERT":
+            target["inserts"].append(
+                (fields.get(2), number(10), number(20), number(41, 1.0),
+                 number(42, 1.0), math.radians(number(50))))
+
+    flat = {}
+
+    def flatten(name, parents):
+        if name in flat:
+            return flat[name]
+        if name not in blocks or name in parents:
+            return [], []
+        block = blocks[name]
+        texts, lines = list(block["texts"]), list(block["lines"])
+        for child, x, y, scale_x, scale_y, angle in block["inserts"]:
+            child_texts, child_lines = flatten(child, parents + (name,))
+            if not child_texts and not child_lines:
+                continue
+            base = blocks[child]["base"]
+            cos, sin = math.cos(angle), math.sin(angle)
+
+            def move(px, py):
+                px = (px - base[0]) * scale_x
+                py = (py - base[1]) * scale_y
+                return (x + px * cos - py * sin, y + px * sin + py * cos)
+
+            texts.extend((t[0],) + move(t[1], t[2]) + (t[3] * abs(scale_y),)
+                         for t in child_texts)
+            lines.extend(move(l[0], l[1]) + move(l[2], l[3])
+                         for l in child_lines)
+        flat[name] = texts, longest_axis_lines(lines, 300)
+        return flat[name]
+
+    return flatten(None, ())
+
+
+def longest_axis_lines(segments, count):
+    """The longest horizontal and vertical lines, each kept once, drawn from
+    left to right or bottom to top."""
+    unique = set()
+    for x1, y1, x2, y2 in segments:
+        across, up = abs(x1 - x2), abs(y1 - y2)
+        if max(across, up) > 0 and min(across, up) < 1e-4 * max(across, up):
+            unique.add((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)))
+    return sorted(unique, key=lambda s: (
+        -max(s[2] - s[0], s[3] - s[1]), s))[:count]
+
+
+def align_dxf(dxf_lines, cad_lines):
+    """(scale, dx, dy) that takes DXF coordinates to where the same linework
+    is in Revit, or None. Every pairing of long lines is tried and the one
+    that makes most of the lines coincide wins."""
+    moving = longest_axis_lines(dxf_lines, 60)
+    fixed = longest_axis_lines(cad_lines, 3000)
+    if len(moving) < 4 or len(fixed) < 4:
+        return None
+
+    def is_flat(line):
+        return line[2] - line[0] > line[3] - line[1]
+
+    def length(line):
+        return max(line[2] - line[0], line[3] - line[1])
+
+    tolerance = 0.002 * length(fixed[0])
+    cells = {}
+    for line in fixed:
+        cells.setdefault((int(line[0] // tolerance),
+                          int(line[1] // tolerance)), []).append(line)
+
+    def hit(line):
+        cx, cy = int(line[0] // tolerance), int(line[1] // tolerance)
+        for ix in (cx - 1, cx, cx + 1):
+            for iy in (cy - 1, cy, cy + 1):
+                for other in cells.get((ix, iy), ()):
+                    if (abs(line[2] - other[2]) <= tolerance
+                            and abs(line[3] - other[3]) <= tolerance):
+                        return True
+        return False
+
+    best, best_score = None, 0
+    for source in moving:
+        for target in fixed[:60]:
+            if is_flat(source) != is_flat(target):
+                continue
+            scale = length(target) / length(source)
+            dx = target[0] - scale * source[0]
+            dy = target[1] - scale * source[1]
+            score = 0
+            for index, line in enumerate(moving):
+                if hit((scale * line[0] + dx, scale * line[1] + dy,
+                        scale * line[2] + dx, scale * line[3] + dy)):
+                    score += 1
+                if score + len(moving) - index - 1 <= best_score:
+                    break
+            if score > best_score:
+                best, best_score = (scale, dx, dy), score
+        if best_score >= 0.95 * len(moving):
+            break
+    return best if best_score >= 0.6 * len(moving) else None
+
+
+def find_groups(segments, frame):
+    """Rectangles larger than a sheet frame: the boxes round a building."""
+    join = min(frame[2], frame[3]) * 0.01
+    rows, columns = [], []
+    for x1, y1, x2, y2 in set(segments):
+        if abs(y1 - y2) <= join and abs(x1 - x2) > frame[2] * 1.03:
+            rows.append((y1, min(x1, x2), max(x1, x2)))
+        elif abs(x1 - x2) <= join and abs(y1 - y2) > frame[3] * 1.03:
+            columns.append((x1, min(y1, y2), max(y1, y2)))
+    rows.sort()
+    groups = []
+    for index, (low, left, right) in enumerate(rows):
+        for high, other_left, other_right in rows[index + 1:]:
+            if (abs(left - other_left) <= join
+                    and abs(right - other_right) <= join and all(
+                        any(abs(c[0] - x) <= join and abs(c[1] - low) <= join
+                            and abs(c[2] - high) <= join for c in columns)
+                        for x in (left, right))):
+                groups.append(rect_from_corners((left, low), (right, high)))
+    return groups
+
+
+def distance_to_rect(x, y, rect):
+    return math.hypot(max(abs(x - rect[0]) - rect[2] / 2.0, 0.0),
+                      max(abs(y - rect[1]) - rect[3] / 2.0, 0.0))
+
+
+def name_frames(frames, groups, texts):
+    """({(building, sheet): frame index}, set of buildings numbered by order)
+    from the CAD labels. Rects and texts share the same coordinates."""
+    labels = []
+    for content, x, y, height in texts:
+        found = BUILDING_TEXT.match(content)
+        if found:
+            labels.append((found.group(1) + found.group(2), x, y, height))
+    if not labels:
+        return {}, set()
+    # Device tags such as "C1" inside the schematic are much smaller.
+    tallest = max(label[3] for label in labels)
+    labels = [label for label in labels
+              if label[3] >= LABEL_HEIGHT_SHARE * tallest]
+
+    owners = {}                             # rect -> (distance, building)
+    rects = groups + frames
+    for building, x, y, _ in labels:
+        distance, _, rect = min(
+            (distance_to_rect(x, y, rect), -rect[2] * rect[3], rect)
+            for rect in rects)
+        if rect not in owners or distance < owners[rect][0]:
+            owners[rect] = (distance, building)
+
+    members = {}
+    for index, frame in enumerate(frames):
+        around = [rect for rect in owners
+                  if distance_to_rect(frame[0], frame[1], rect) == 0.0]
+        if around:
+            smallest = min(around, key=lambda rect: rect[2] * rect[3])
+            members.setdefault(owners[smallest][1], []).append(index)
+
+    named, by_order = {}, set()
+    for building, indices in members.items():
+        numbers = {}
+        for index in indices:
+            inside = set(
+                int(SHEET_NUMBER.search(content).group(1))
+                for content, x, y, _ in texts if SHEET_NUMBER.search(content)
+                and distance_to_rect(x, y, frames[index]) == 0.0)
+            if len(inside) == 1:
+                numbers[inside.pop()] = index
+        if len(numbers) != len(indices):
+            by_order.add(building)
+            numbers = dict((n + 1, index) for n, index in enumerate(
+                reading_order(indices, frames)))
+        for number, index in numbers.items():
+            named[(building, number)] = index
+    return named, by_order
+
+
+# =============================================================================
 # REVIT
 # =============================================================================
 
@@ -359,6 +668,86 @@ def update_cad_file(cad_type):
             t for t in DB.FilteredElementCollector(doc).OfClass(
                 DB.CADLinkType)
             if t.IsExternalFileReference()])
+
+
+# --- CAD text ----------------------------------------------------------------
+
+def convert_to_dxf(dwg_path, folder):
+    """DXF written by AutoCAD's own console from a copy of the DWG, or None
+    when AutoCAD is missing or fails."""
+    root = os.path.join(os.environ.get("ProgramFiles", "C:\\Program Files"),
+                        "Autodesk")
+    consoles = []
+    if os.path.isdir(root):
+        for name in sorted(os.listdir(root), reverse=True):
+            console = os.path.join(root, name, "accoreconsole.exe")
+            if name.startswith("AutoCAD 20") and os.path.isfile(console):
+                consoles.append(console)
+    if not consoles:
+        return None
+    from System.Diagnostics import Process, ProcessStartInfo
+    copy = os.path.join(folder, "source.dwg")
+    result = os.path.join(folder, "result.dxf")
+    commands = os.path.join(folder, "export.scr")
+    shutil.copyfile(dwg_path, copy)
+    with open(commands, "w") as stream:
+        stream.write('FILEDIA\n0\n_.DXFOUT\n"{}"\n16\n'.format(result))
+    start = ProcessStartInfo(
+        consoles[0], '/i "{}" /s "{}"'.format(copy, commands))
+    start.UseShellExecute = False
+    start.CreateNoWindow = True
+    process = Process.Start(start)
+    if not process.WaitForExit(DXF_TIMEOUT_MS):
+        process.Kill()
+        return None
+    return result if os.path.isfile(result) else None
+
+
+def read_cad_text(cad, segments):
+    """Label texts at their place in the Revit model, or None to go on
+    without them."""
+    path = link_path(doc.GetElement(cad.GetTypeId()))
+    folder = tempfile.mkdtemp()
+    problem = "AutoCAD could not read the text of this CAD automatically."
+    try:
+        dxf = None
+        if path and os.path.isfile(path):
+            if path.lower().endswith(".dxf"):
+                dxf = path
+            elif path.lower().endswith(".dwg"):
+                try:
+                    dxf = convert_to_dxf(path, folder)
+                except Exception as error:
+                    problem += "\n({})".format(error)
+        while True:
+            if dxf:
+                try:
+                    texts, lines = read_dxf(dxf)
+                    fit = align_dxf(lines, segments)
+                    if fit:
+                        scale, dx, dy = fit
+                        return [(t[0], scale * t[1] + dx, scale * t[2] + dy,
+                                 scale * t[3]) for t in texts]
+                    problem = ("The linework of the DXF does not match the "
+                               "CAD that is loaded in Revit. Reload the CAD, "
+                               "or save the DXF again from the same file.")
+                except (ValueError, IndexError, IOError) as error:
+                    problem = "The DXF could not be read: {}".format(error)
+            choose = "Choose a DXF file"
+            without = "Continue without text (match by position)"
+            choice = forms.alert(
+                problem + "\n\nThe building names (C1, C2, A1 ...) are needed "
+                "to match the sheets by name. In AutoCAD, open the same DWG, "
+                "use SAVEAS > AutoCAD DXF, then choose that file here.",
+                title=TITLE, options=[choose, without])
+            if not choice:
+                script.exit()
+            if choice == without:
+                return None
+            dxf = forms.pick_file(files_filter="DXF files (*.dxf)|*.dxf")
+            problem = "No DXF file was chosen."
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 # --- reading the model -------------------------------------------------------
@@ -652,6 +1041,62 @@ def plan_view_scales(placed, rects_by_id):
 
 # --- main --------------------------------------------------------------------
 
+def match_by_name(boxes, frames, texts, groups, sample, sample_frame,
+                  place):
+    """{box index: (target rect, method)} from the CAD labels, or None when
+    they cannot be used. Boxes without a frame can be clicked."""
+    named, by_order = name_frames(frames, groups, texts)
+    if not named:
+        forms.alert("No building label (C1, C2, A1 ...) was found next to "
+                    "the sheet frames, so sheets are matched by position.",
+                    title=TITLE)
+        return None
+    keys = [box_key(name_of(box)) for box in boxes]
+    read_as = [key for key, f in named.items() if f == sample_frame]
+    if read_as != [keys[sample]]:
+        if not forms.alert(
+                "Please check: the frame you clicked reads as {}, but the "
+                "scope box is '{}'.\n\nContinue anyway?".format(
+                    "{} sheet {}".format(*read_as[0]) if read_as
+                    else "no known sheet", name_of(boxes[sample])),
+                title=TITLE, yes=True, no=True):
+            script.exit()
+    result = {}
+    used = set([sample_frame])
+    for b, key in enumerate(keys):
+        frame = named.get(key)
+        if b != sample and frame is not None and frame not in used:
+            used.add(frame)
+            result[b] = (place(frames[frame]), "{} sheet {}{}".format(
+                key[0], key[1], " (by order)" if key[0] in by_order else ""))
+    missing = [b for b in range(len(boxes))
+               if b not in result and b != sample]
+    if missing:
+        by_click = "I will click each frame"
+        choice = forms.alert(
+            "No frame with the same building and sheet number was found "
+            "for:\n\n{}\n\nFound in the CAD:\n{}".format(
+                ", ".join(name_of(boxes[b]) for b in missing),
+                ", ".join("{} sheet {}".format(*key)
+                          for key in sorted(named))),
+            title=TITLE,
+            options=[by_click, "Leave these scope boxes where they are"])
+        if not choice:
+            script.exit()
+        if choice == by_click:
+            click_frames(boxes, missing, place, result)
+    return result
+
+
+def click_frames(boxes, missing, place, result):
+    for b in missing:
+        try:
+            rect = pick_frame(name_of(boxes[b]) + " (Esc = skip)")
+        except OperationCanceledException:
+            continue
+        result[b] = (place(rect), "clicked")
+
+
 def match_leftovers(boxes, expected, frames, place, sample):
     """Ask how to match boxes whose frame is not where it should be.
     Returns {box index: (target rect, method)}."""
@@ -693,12 +1138,7 @@ def match_leftovers(boxes, expected, frames, place, sample):
         for b, f in ordered.items():
             result[b] = (frames[f], "sheet order - CHECK")
     elif choice == by_click:
-        for b in missing:
-            try:
-                rect = pick_frame(name_of(boxes[b]) + " (Esc = skip)")
-            except OperationCanceledException:
-                continue
-            result[b] = (place(rect), "clicked")
+        click_frames(boxes, missing, place, result)
     return result
 
 
@@ -727,10 +1167,13 @@ def main():
     if not boxes:
         raise SyncError("No usable scope boxes were found in this model.")
     names = dict((name_of(box), i) for i, box in enumerate(boxes))
+    # Tick the boxes this view uses, and the rest of the same series.
     used = view_scope_box_ids(view)
+    series = set(name_pattern(name) for name, i in names.items()
+                 if id_value(boxes[i].Id) in used)
     chosen = forms.SelectFromList.show(
         [forms.TemplateListItem(
-            name, checked=id_value(boxes[names[name]].Id) in used)
+            name, checked=name_pattern(name) in series)
          for name in sorted(names)],
         title="Scope boxes that belong to this CAD file",
         button_name="Continue", multiselect=True)
@@ -784,10 +1227,12 @@ def main():
             if not any(math.hypot(frame[0] - other[0], frame[1] - other[1])
                        < 1e-6 for other in raw_frames):
                 raw_frames.append(frame)
-    for frame in raw_frames:            # use exact corners when available
+    sample_frame = None
+    for index, frame in enumerate(raw_frames):  # exact corners if available
         if (abs(frame[0] - source[0]) < source[2] * 0.02
                 and abs(frame[1] - source[1]) < source[3] * 0.02):
-            source = frame
+            source, sample_frame = frame, index
+            break
 
     factor = ask_scale(sample_box, source)
 
@@ -805,7 +1250,15 @@ def main():
     frames = [place(frame) for frame in raw_frames]
     expected = [(r[0] + shift_x, r[1] + shift_y, r[2] * ratio_x * factor,
                  r[3] * ratio_y * factor) for r in rects]
-    targets = match_leftovers(boxes, expected, frames, place, sample)
+    texts = read_cad_text(cad, segments)
+    targets = None
+    if texts is not None:
+        smallest = min(sizes, key=lambda size: size[2] * size[3])
+        targets = match_by_name(
+            boxes, raw_frames, texts, find_groups(segments, smallest),
+            sample, sample_frame, place)
+    if targets is None:
+        targets = match_leftovers(boxes, expected, frames, place, sample)
     targets[sample] = (anchor, "sample")
 
     # Preview
