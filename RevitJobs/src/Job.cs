@@ -66,6 +66,10 @@ namespace RevitJobs
         [DataMember(Name = "time")] public string Time = "20:00";
         [DataMember(Name = "days")] public List<string> Days = new List<string>();
 
+        /// <summary>Shown in the list of jobs.</summary>
+        public override string ToString() =>
+            Mode == Off ? Name : Name + "  (" + Time + ")";
+
         /// <summary>What must be fixed before the job can be saved.</summary>
         public List<string> Problems(string year)
         {

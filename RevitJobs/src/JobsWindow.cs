@@ -16,7 +16,7 @@ namespace RevitJobs
         private readonly string _year, _revitExe;
         private readonly TabControl _tabs = new TabControl { Dock = DockStyle.Fill };
         private readonly ListBox _jobs = new ListBox
-            { Dock = DockStyle.Fill, IntegralHeight = false, DisplayMember = "Name" };
+            { Dock = DockStyle.Fill, IntegralHeight = false };
         private readonly TextBox _name = Wide(new TextBox());
         private readonly ListBox _models = new ListBox
         {

@@ -169,6 +169,8 @@ static class Tests
                 Field<List<CheckBox>>(window, "_tasks").ForEach(t => t.Checked = true);
                 Field<TextBox>(window, "_name").Text = "Nightly exports";
                 Same(true, Call(window, "SaveJob"));
+                var list = Field<ListBox>(window, "_jobs");
+                Same("Nightly exports", list.GetItemText(list.Items[0]));
                 Picture(window, pictures, "jobs");
                 var job = Store.Jobs().Single();
                 Same("M-1", job.Models.Single().Id);
