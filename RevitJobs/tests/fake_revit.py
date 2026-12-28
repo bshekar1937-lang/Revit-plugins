@@ -14,6 +14,11 @@ if mode == "silent":
     sys.exit(0)
 if mode == "hang":
     time.sleep(60)
+if "REVIT_JOBS_PICK" in os.environ:
+    Path(os.environ["REVIT_JOBS_PICK"]).write_text(json.dumps([{
+        "name": "Autodesk Docs://Tower/MEP.rvt", "path": "", "region": "US",
+        "project": "p-1", "model": "m-1"}]), "utf-8")
+    sys.exit(0)
 job = json.loads(Path(os.environ["REVIT_JOBS_FILE"]).read_text("utf-8"))
 result = {"finished": False, "error": "", "current": "", "models": []}
 
@@ -23,8 +28,9 @@ def save(current):
     Path(job["result_file"]).write_text(json.dumps(result), "utf-8")
 
 
-for path in job["models"]:
-    name = Path(path).name
+for entry in job["models"]:
+    path = entry["path"] or entry["name"]
+    name = entry["name"]
     model = {"path": path, "error": "", "output": "", "steps": [], "notes": []}
     result["models"].append(model)
     save("opening " + name)

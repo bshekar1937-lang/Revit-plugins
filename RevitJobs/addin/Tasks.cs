@@ -110,10 +110,11 @@ namespace RevitJobs
             var placed = new HashSet<ElementId>(
                 All<Viewport>(doc).Select(v => v.ViewId));
             var imports = All<ImportInstance>(doc);
-            var megabytes = new FileInfo(model.Path).Length / 1048576.0;
+            var size = model.Model.IsCloud ? "not available for cloud models"
+                : (new FileInfo(model.Path).Length / 1048576.0).ToString("0.0");
             var checks = new List<KeyValuePair<string, object>>
             {
-                Row("File size (MB)", megabytes.ToString("0.0")),
+                Row("File size (MB)", size),
                 Row("Sheets", All<ViewSheet>(doc).Count),
                 Row("Views", views.Count),
                 Row("Views not on a sheet", views.Count(v => !placed.Contains(v.Id))),
@@ -128,7 +129,7 @@ namespace RevitJobs
                 .OrderByDescending(g => g.Count()).ThenBy(g => g.Key)
                 .Select(g => Row(g.Key, g.Count()));
 
-            var name = WebUtility.HtmlEncode(Path.GetFileName(model.Path));
+            var name = WebUtility.HtmlEncode(model.Model.Title);
             var html = "<!DOCTYPE html><meta charset='utf-8'><title>" + name
                 + "</title><style>body{font:15px Segoe UI,sans-serif;max-width:900px;"
                 + "margin:40px auto;padding:0 20px;color:#222}"

@@ -21,6 +21,7 @@ REVIT_YEARS = ["2023", "2024", "2025", "2026", "2027"]
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
         "Sunday"]
 JOB_ENV = "REVIT_JOBS_FILE"         # tells the add-in which job to do
+PICK_ENV = "REVIT_JOBS_PICK"        # tells it to note opened ACC models
 ADDIN_ID = "6f0f0c52-6c0e-4b0e-9d55-0c8f3a7f5b21"
 # (id, name, description); each id is implemented in addin/Tasks.cs
 TASKS = [
@@ -154,13 +155,29 @@ def new_job():
             "schedule": {"mode": "off", "time": "20:00", "days": []}}
 
 
+def file_model(path):
+    return {"name": re.split(r"[\\/]", path)[-1], "path": path}
+
+
+def model_label(model):
+    return model["path"] or model["name"]
+
+
+def read_job(path):
+    job = read_json(path)
+    if job:                 # the first version stored files as plain text
+        job["models"] = [file_model(m) if isinstance(m, str) else m
+                         for m in job["models"]]
+    return job
+
+
 def list_jobs():
-    jobs = [read_json(p) for p in (data_dir() / "jobs").glob("*.json")]
+    jobs = [read_job(p) for p in (data_dir() / "jobs").glob("*.json")]
     return sorted((j for j in jobs if j), key=lambda j: j["name"].lower())
 
 
 def load_job(job_id):
-    job = read_json(data_dir() / "jobs" / (job_id + ".json"))
+    job = read_job(data_dir() / "jobs" / (job_id + ".json"))
     if not job:
         raise JobError('There is no saved job "%s".' % job_id)
     return job
@@ -173,6 +190,11 @@ def check_job(job):
         problems.append("Give the job a name.")
     if not job["models"]:
         problems.append("Add at least one Revit model.")
+    # Revit only opens cloud models saved in its own version.
+    problems += ["%s was added with Revit %s, but the job uses Revit %s."
+                 % (model["name"], model["year"], job["revit"])
+                 for model in job["models"]
+                 if not model["path"] and model["year"] != job["revit"]]
     if not job["tasks"]:
         problems.append("Tick at least one task.")
     if not re.fullmatch(r"20\d\d", job["revit"]):
@@ -454,6 +476,40 @@ def run_in_revit(job, folder, alive):
         finally:
             stop_process(process)
     return judge(read_json(result_file))
+
+
+class AccPicker:
+    """Starts Revit for the user to open ACC models in, and collects them."""
+
+    def __init__(self, year):
+        revit = find_revit(year)
+        if not revit:
+            raise JobError("Revit %s was not found on this PC." % year)
+        self.year = year
+        self.file = data_dir() / ("picked-%s.json" % uuid.uuid4().hex[:6])
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        self.registration = addin_registered(year)
+        self.registration.__enter__()
+        try:
+            self.process = subprocess.Popen(
+                [revit], cwd=str(Path(revit).parent),
+                env=dict(os.environ, **{PICK_ENV: str(self.file)}))
+        except OSError:
+            self.close()
+            raise
+
+    def models(self):
+        return [dict(model, path="", year=self.year)
+                for model in read_json(self.file, [])]
+
+    def running(self):
+        return self.process.poll() is None
+
+    def close(self):
+        """Stop collecting. Revit stays open: the user may be working in it."""
+        self.registration.__exit__(None, None, None)
+        with contextlib.suppress(OSError):
+            self.file.unlink()
 
 
 def start_job(job_id):

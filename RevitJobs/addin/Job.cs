@@ -9,10 +9,26 @@ using System.Runtime.Serialization.Json;
 
 namespace RevitJobs
 {
+    /// <summary>A file (Path) or an ACC cloud model (the three ids).</summary>
+    [DataContract]
+    public class Model
+    {
+        [DataMember(Name = "name")] public string Name;
+        [DataMember(Name = "path")] public string Path = "";
+        [DataMember(Name = "region")] public string Region = "";
+        [DataMember(Name = "project")] public string Project = "";
+        [DataMember(Name = "model")] public string Id = "";
+
+        public bool IsCloud => !string.IsNullOrEmpty(Id);
+        public string Label => IsCloud ? Name : Path;
+        public string Title => System.IO.Path.GetFileNameWithoutExtension(
+            Label.Substring(Label.LastIndexOfAny(new[] { '/', '\\' }) + 1));
+    }
+
     [DataContract]
     public class Job
     {
-        [DataMember(Name = "models")] public List<string> Models;
+        [DataMember(Name = "models")] public List<Model> Models;
         [DataMember(Name = "tasks")] public List<string> Tasks;
         [DataMember(Name = "output")] public string Output;
         [DataMember(Name = "stamp")] public string Stamp;
@@ -26,9 +42,9 @@ namespace RevitJobs
         }
 
         /// <summary>New folder per model and run: nothing is overwritten.</summary>
-        public string CreateOutputFolder(string modelPath)
+        public string CreateOutputFolder(Model model)
         {
-            var name = Names.Safe(Path.GetFileNameWithoutExtension(modelPath));
+            var name = Names.Safe(model.Title);
             var start = Path.Combine(Output, name, Stamp);
             var folder = start;
             for (var number = 2; Directory.Exists(folder); number++)
@@ -47,7 +63,12 @@ namespace RevitJobs
         [DataMember(Name = "models")]
         public List<ModelResult> Models = new List<ModelResult>();
 
-        public void Save(string path)
+        public void Save(string path) => JsonFile.Save(path, this);
+    }
+
+    public static class JsonFile
+    {
+        public static void Save<T>(string path, T value)
         {
             // Written beside the old file and swapped in, so the app never
             // reads half a file. It may be reading: then try again shortly.
@@ -56,8 +77,8 @@ namespace RevitJobs
                 try
                 {
                     using (var stream = File.Create(path + ".tmp"))
-                        new DataContractJsonSerializer(typeof(Result))
-                            .WriteObject(stream, this);
+                        new DataContractJsonSerializer(typeof(T))
+                            .WriteObject(stream, value);
                     if (File.Exists(path)) File.Replace(path + ".tmp", path, null);
                     else File.Move(path + ".tmp", path);
                     return;
@@ -73,6 +94,7 @@ namespace RevitJobs
     [DataContract]
     public class ModelResult
     {
+        public Model Model;         // not written to the file
         [DataMember(Name = "path")] public string Path;
         [DataMember(Name = "error")] public string Error = "";
         [DataMember(Name = "output")] public string Output = "";

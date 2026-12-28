@@ -41,7 +41,7 @@ def make_job(tmp_path, monkeypatch):
         for name in names:
             (tmp_path / name).write_bytes(b"x" * 2048)
         job = dict(core.new_job(), name="Nightly", revit="2024",
-                   models=[str(tmp_path / n) for n in names],
+                   models=[core.file_model(str(tmp_path / n)) for n in names],
                    tasks=ALL_TASKS, output=str(tmp_path / "out"), **changes)
         return core.save_job(job)["id"]
     return make
@@ -66,6 +66,31 @@ def test_one_bad_model_does_not_hide_the_others(make_job):
     text = core.describe_run(run)
     assert "FAILED  Cannot open." in text
     assert "PROBLEMS  Export schedules to CSV: done\n      - Bad row" in text
+
+
+def test_acc_model_is_picked_saved_and_run(make_job, tmp_path):
+    picker = core.AccPicker("2024")
+    picker.process.wait(20)
+    models = picker.models()
+    picker.close()
+    assert not manifest(tmp_path).exists() and not picker.file.exists()
+    assert models == [{"name": "Autodesk Docs://Tower/MEP.rvt", "path": "",
+                       "region": "US", "project": "p-1", "model": "m-1",
+                       "year": "2024"}]
+    job = dict(core.load_job(make_job("good.rvt")), models=models)
+    run = core.run_job(core.save_job(job)["id"])
+    assert run["status"] == "success"
+    assert "Autodesk Docs://Tower/MEP.rvt" in core.describe_run(run)
+    with pytest.raises(core.JobError, match="was added with Revit 2024"):
+        core.check_job(dict(job, revit="2025"))
+
+
+def test_jobs_from_the_first_version_still_load(make_job):
+    job = core.load_job(make_job("good.rvt"))
+    path = job["models"][0]["path"]
+    core.write_json(core.data_dir() / "jobs" / (job["id"] + ".json"),
+                    dict(job, models=[path]))
+    assert core.load_job(job["id"]) == job
 
 
 def test_nothing_worked_is_a_failure(make_job):

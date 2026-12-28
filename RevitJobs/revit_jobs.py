@@ -26,6 +26,59 @@ def open_path(path):
         subprocess.Popen(["xdg-open", str(path)])
 
 
+class AccDialog(tk.Toplevel):
+    """Shows the ACC models the user opens in Revit. Result in .chosen."""
+
+    def __init__(self, parent, picker):
+        super().__init__(parent)
+        self.title("Add models from ACC")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.picker = picker
+        self.models, self.chosen = [], []
+        box = ttk.Frame(self, padding=16)
+        box.pack()
+        ttk.Label(box, justify="left", text=(
+            "Revit %s is starting.\n\n"
+            "1. Sign in if asked. If Revit asks about the add-in "
+            '"Revit Jobs", choose Always Load.\n'
+            "2. Open each ACC model you want in that Revit window, as you "
+            "normally do.\n"
+            "3. When a model has opened, it appears below."
+            % picker.year)).pack(anchor="w")
+        self.list = tk.Listbox(box, height=6, width=80, activestyle="none")
+        self.list.pack(fill="x", pady=12)
+        self.status = ttk.Label(box, foreground=MUTED)
+        self.status.pack(side="left")
+        ttk.Button(box, text="Cancel", command=self.finish).pack(side="right")
+        self.add = ttk.Button(box, text="Add these models",
+                              command=self.accept)
+        self.add.pack(side="right", padx=8)
+        self.protocol("WM_DELETE_WINDOW", self.finish)
+        self.grab_set()
+        self.poll()
+
+    def poll(self):
+        models = self.picker.models()
+        if len(models) > len(self.models):
+            self.models = models
+            self.list.delete(0, "end")
+            self.list.insert("end", *[model["name"] for model in models])
+        self.add.state(["!disabled" if self.models else "disabled"])
+        self.status.config(text="Waiting for models..."
+                           if self.picker.running() else "Revit was closed.")
+        self.timer = self.after(1000, self.poll)
+
+    def accept(self):
+        self.chosen = self.models
+        self.finish()
+
+    def finish(self):
+        self.after_cancel(self.timer)
+        self.picker.close()
+        self.destroy()
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -85,9 +138,12 @@ class App(tk.Tk):
         box = cell(1)
         buttons = ttk.Frame(box)
         buttons.pack(side="right", fill="y", padx=(8, 0))
-        ttk.Button(buttons, text="Add...", command=self.add_models).pack()
+        ttk.Button(buttons, text="Add files...",
+                   command=self.add_models).pack(fill="x")
+        ttk.Button(buttons, text="Add from ACC...",
+                   command=self.add_from_acc).pack(fill="x", pady=4)
         ttk.Button(buttons, text="Remove", command=self.remove_models).pack(
-            pady=4)
+            fill="x")
         bar = ttk.Scrollbar(box)
         bar.pack(side="right", fill="y")
         self.models = tk.Listbox(box, height=4, selectmode="extended",
@@ -172,8 +228,7 @@ class App(tk.Tk):
     def show_job(self, job):
         self.job = copy.deepcopy(job)
         self.name.set(job["name"])
-        self.models.delete(0, "end")
-        self.models.insert("end", *job["models"])
+        self.set_models(job["models"])
         self.revit.set(job["revit"])
         for task_id, tick in self.task_ticks.items():
             tick.set(task_id in job["tasks"])
@@ -192,7 +247,7 @@ class App(tk.Tk):
         timeout = self.timeout.get().strip()
         return {
             "id": self.job["id"], "name": self.name.get().strip(),
-            "models": list(self.models.get(0, "end")),
+            "models": list(self.entries),
             "revit": self.revit.get(),
             "tasks": [t for t, tick in self.task_ticks.items() if tick.get()],
             "output": self.output.get().strip(),
@@ -290,15 +345,35 @@ class App(tk.Tk):
     def add_models(self):
         chosen = filedialog.askopenfilenames(
             title="Add Revit models", filetypes=[("Revit models", "*.rvt")])
-        present = self.models.get(0, "end")
-        for path in chosen:
-            path = os.path.normpath(path)
-            if path not in present:
-                self.models.insert("end", path)
+        self.set_models(self.entries + [
+            core.file_model(os.path.normpath(path)) for path in chosen])
+
+    def add_from_acc(self):
+        try:
+            picker = core.AccPicker(self.revit.get())
+        except (core.JobError, OSError) as error:
+            messagebox.showerror("Revit Jobs", str(error))
+            return
+        dialog = AccDialog(self, picker)
+        self.wait_window(dialog)
+        self.set_models(self.entries + dialog.chosen)
+
+    def set_models(self, models):
+        """Show these models, leaving out any listed twice."""
+        self.entries = []
+        self.models.delete(0, "end")
+        seen = set()
+        for model in models:
+            key = model["path"].lower() or model["model"]
+            if key not in seen:
+                seen.add(key)
+                self.entries.append(model)
+                self.models.insert("end", core.model_label(model))
 
     def remove_models(self):
-        for index in reversed(self.models.curselection()):
-            self.models.delete(index)
+        gone = self.models.curselection()
+        self.set_models([model for index, model in enumerate(self.entries)
+                         if index not in gone])
 
     def choose_output(self):
         folder = filedialog.askdirectory(title="Output folder")
