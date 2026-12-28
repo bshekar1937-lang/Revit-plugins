@@ -84,6 +84,12 @@ YES_NO_PARAMETERS = ["COBie"]              # the rest are created as text
 NEW_SHARED_FILE = "SB4 Shared Parameters.txt"   # only if creation is ticked
 NEW_SHARED_GROUP = "SB4 COBie"
 
+# Not equipment: never reported as "category missing from the CSV"
+IGNORE_CATEGORIES = ["OST_Materials", "OST_ProjectInformation", "OST_Sheets",
+                     "OST_RvtLinks", "OST_Rooms", "OST_Areas", "OST_MEPSpaces",
+                     "OST_HVAC_Zones", "OST_Lines", "OST_PipingSystem",
+                     "OST_DuctSystem", "OST_ElectricalCircuit"]
+
 FILES = {
     "project_info": "SB4-Project Info.csv",
     "categories": "SB4 Categories.csv",
@@ -411,7 +417,7 @@ try:
         FamilySymbol, RevitLinkInstance, SpatialElementBoundaryOptions,
         Transform, XYZ, IFailuresPreprocessor, FailureProcessingResult,
         FailureSeverity, TypeBinding, SharedParameterElement,
-        ExternalDefinitionCreationOptions)
+        ExternalDefinitionCreationOptions, CategoryType)
     REVIT = True
 except Exception:  # running outside Revit (tests)
     REVIT = False
@@ -591,6 +597,7 @@ class Runner(object):
         self.step_results = {}  # step -> summary text
         self.cur = ""
         self._level_cache = {}
+        self.missing_categories = []    # (category, elements, what to do)
 
     # ------------------------------------------------------------- logging
     def log(self, msg, kind=""):
@@ -631,6 +638,42 @@ class Runner(object):
         self.all = self.maint + self.nonmaint
         levels = [l for l in FilteredElementCollector(self.doc).OfClass(Level)]
         self.levels = sorted(levels, key=lambda l: l.ProjectElevation)
+        self.find_missing_categories()
+
+    def find_missing_categories(self):
+        """Categories with elements in the model that the CSV files leave out."""
+        ignore = set()
+        for name in IGNORE_CATEGORIES:
+            bic = getattr(BuiltInCategory, name, None)
+            if bic is not None:
+                ignore.add(eid_int(ElementId(bic)))
+        main = set(c["name"].lower() for c in self.data.categories)
+        listed = set(n.lower() for n in self.data.all_category_names())
+        counts = {}
+        for el in FilteredElementCollector(self.doc).WhereElementIsNotElementType():
+            try:
+                c = el.Category
+                if (c is None or c.Parent is not None or el.ViewSpecific
+                        or c.CategoryType != CategoryType.Model
+                        or not c.AllowsBoundParameters
+                        or c.Name.lower() in main or eid_int(c.Id) in ignore):
+                    continue
+                counts[c.Name] = counts.get(c.Name, 0) + 1
+            except Exception:
+                continue
+        self.missing_categories = []
+        for name in sorted(counts):
+            if name.lower() in listed:
+                note = ("Only in %s: most values are not filled. Add it to %s"
+                        % (FILES["cat_params"], FILES["categories"]))
+            else:
+                note = "Not processed. Add it to %s if needed" % FILES["categories"]
+            self.missing_categories.append((name, counts[name], note))
+        if self.missing_categories:
+            self.warnings += len(self.missing_categories)
+            self.log("%d categories have elements but are missing from %s: %s" % (
+                len(counts), FILES["categories"],
+                ", ".join("%s (%d)" % m[:2] for m in self.missing_categories)), "warn")
 
     def etype(self, el):
         try:
@@ -1509,6 +1552,9 @@ class Runner(object):
         for key, title, _d in STEPS:
             if key in self.step_results:
                 rows.append([key, title, self.step_results[key]])
+        rows += [[], ["Categories missing from " + FILES["categories"],
+                      "Elements in model", "Note"]]
+        rows += [list(m) for m in self.missing_categories] or [["None"]]
         rows += [[], ["Step", "Issue", "Parameter / item", "Category / detail", "Count"]]
         for (step, kind, param, detail), cnt in sorted(self.issues.items()):
             rows.append([step, kind, param, detail, cnt])
