@@ -52,11 +52,17 @@ COBIE_SPACE_PARAM = "COBie.Component.Space"          # = RUA_Room Name
 
 # Level code -> COBie.Floor.Description. Exact codes are checked first, then
 # the letters in front of the number (B02 -> "Basement" + " 2").
-FLOOR_DESC_EXACT = {"G01": "Ground Floor"}
+FLOOR_DESC_EXACT = {"G01": "Ground Floor", "BM1": "Basement Mezzanine",
+                    "RFU": "Roof Upper", "RUF": "Roof Upper"}
 FLOOR_DESC_PREFIX = {"B": "Basement", "G": "Ground", "GF": "Ground Floor",
                      "P": "Podium", "M": "Mezzanine", "L": "Level",
-                     "R": "Roof", "RF": "Roof", "RUF": "Roof Upper"}
+                     "R": "Roof", "RF": "Roof"}
 FLOOR_DESC_TWO_DIGITS = ["L"]         # L01 -> "Level 01"; others: "Basement 2"
+
+# RUA_Parent when the element's panel name is empty: the most common panel name
+# (same level first) with its last number replaced, e.g. FACP-B02-03 -> FACP-B02-XX01
+PANEL_NAME_FIELDS = ["panel name", "panel"]
+PANEL_PLACEHOLDER = "XX01"
 
 # Step P: every one of these is bound to all categories in the CSV files.
 # (Category and Family and Type are built into Revit.)
@@ -381,6 +387,19 @@ def floor_description(code):
     return fmt % (word, int(m.group(2)))
 
 
+def panel_placeholder(names):
+    """FACP-01, FACP-02, LP-1 -> FACP-XX01. None when there are no names."""
+    counts = {}
+    for name in names:
+        stem = re.sub(r"\d+$", "", name.strip())
+        if stem == name.strip():
+            stem += "-"
+        counts[stem] = counts.get(stem, 0) + 1
+    if not counts:
+        return None
+    return sorted(counts, key=lambda k: (-counts[k], k))[0] + PANEL_PLACEHOLDER
+
+
 def component_name(type_name, t0, t3, level_name, number):
     i = TYPE_NAME_INSERT_INDEX
     return (type_name[:i] + t0 + "-" + t3 + "-" + level_name + "-" +
@@ -597,6 +616,9 @@ class Runner(object):
         self.step_results = {}  # step -> summary text
         self.cur = ""
         self._level_cache = {}
+        self._below_lowest = set()
+        self._panel_names = {}
+        self.check_elements = []        # rows for "Elements to check"
         self.missing_categories = []    # (category, elements, what to do)
 
     # ------------------------------------------------------------- logging
@@ -608,6 +630,14 @@ class Runner(object):
         if key not in self.issues:
             self.warnings += 1
         self.issues[key] = self.issues.get(key, 0) + 1
+
+    def check(self, kind, param, el):
+        """An issue that also lists the element ID in the report."""
+        self.issue(kind, param, self.cat_name(el))
+        lvl = self.nearest_level(el)
+        self.check_elements.append([
+            self.cur, kind, self.cat_name(el), self.family_name(self.etype(el)),
+            eid_int(el.Id), lvl.Name if lvl is not None else ""])
 
     def tick(self, done, total):
         if done % 25 == 0 or done == total:
@@ -846,6 +876,15 @@ class Runner(object):
                     best = l
                 else:
                     break
+            if best is None and self.levels:
+                best = self.levels[0]           # below the lowest level
+                self._below_lowest.add(key)
+        else:
+            try:                                # no geometry: its own level
+                lvl = self.doc.GetElement(el.LevelId)
+                best = lvl if isinstance(lvl, Level) else None
+            except Exception:
+                best = None
         self._level_cache[key] = best
         return best
 
@@ -1191,8 +1230,10 @@ class Runner(object):
             target = self.nearest_level(el)
             if target is None:
                 skipped += 1
-                self.issue("no level below element", "level", self.cat_name(el))
+                self.check("no geometry and no level", "level", el)
                 continue
+            if eid_int(el.Id) in self._below_lowest:
+                self.check("below the lowest level - lowest level used", "level", el)
             try:
                 if el.GroupId != ElementId.InvalidElementId:
                     skipped += 1
@@ -1292,7 +1333,7 @@ class Runner(object):
             return {"el": el, "z": z, "lp": lp, "op": op, "old": old,
                     "old_off": old_off, "mep": False}
         # nothing editable: hosted fittings, face-hosted items etc.
-        self.issue("level fixed by host / fitting", "level", self.cat_name(el))
+        self.check("level fixed by host / fitting", "level", el)
         return None
 
     def _revert_level(self, rec):
@@ -1416,6 +1457,8 @@ class Runner(object):
                     v = self.get_str(el, parent)
                     if v:
                         self.set(el, "RUA_Parent", v)
+                    elif parent.lower() in PANEL_NAME_FIELDS:
+                        self._placeholder_parent(el, parent, c["name"])
                     else:
                         self.issue("%s empty" % parent, "RUA_Parent", c["name"])
                 if use_csv_function:
@@ -1429,6 +1472,31 @@ class Runner(object):
                         self.set(el, "RUA_Function", sc)
                     else:
                         self.issue("no System Classification", "RUA_Function", c["name"])
+
+    def _placeholder_parent(self, el, field, category):
+        now = (self.get_str(el, "RUA_Parent") or "").strip()
+        if now and now.upper() not in ("N/A", "NA") \
+                and not now.endswith(PANEL_PLACEHOLDER):
+            return                              # keep a parent typed by hand
+        key = (field, category)
+        if key not in self._panel_names:
+            found = self._panel_names[key] = {None: []}     # None = whole model
+            for other in self.cat_elems.get(category, []):
+                v = (self.get_str(other, field) or "").strip()
+                if v:
+                    lvl = self.nearest_level(other)
+                    found[None].append(v)
+                    if lvl is not None:
+                        found.setdefault(eid_int(lvl.Id), []).append(v)
+        names = self._panel_names[key]
+        lvl = self.nearest_level(el)
+        value = panel_placeholder(
+            names.get(eid_int(lvl.Id) if lvl is not None else None) or names[None])
+        if value is None:
+            self.check("%s empty, no other panel name to follow" % field, "RUA_Parent", el)
+            return
+        self.set(el, "RUA_Parent", value)
+        self.check("%s empty - placeholder %s used" % (field, value), "RUA_Parent", el)
 
     # ------------------------------------------------------- 07
     def step_07(self):
@@ -1558,6 +1626,10 @@ class Runner(object):
         rows += [[], ["Step", "Issue", "Parameter / item", "Category / detail", "Count"]]
         for (step, kind, param, detail), cnt in sorted(self.issues.items()):
             rows.append([step, kind, param, detail, cnt])
+        if self.check_elements:
+            rows += [[], ["Elements to check (Manage > Select by ID)"],
+                     ["Step", "Issue", "Category", "Family", "Element ID", "Level"]]
+            rows += self.check_elements
         if not os.path.isdir(folder):
             os.makedirs(folder)
         with io.open(path, "w", encoding="utf-8-sig", newline="") as f:
