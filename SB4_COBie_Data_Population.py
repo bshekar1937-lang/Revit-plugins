@@ -640,13 +640,13 @@ class Runner(object):
             self.warnings += 1
         self.issues[key] = self.issues.get(key, 0) + 1
 
-    def check(self, kind, param, el):
+    def check(self, kind, param, el, note=""):
         """An issue that also lists the element ID in the report."""
         self.issue(kind, param, self.cat_name(el))
         lvl = self.nearest_level(el)
         self.check_elements.append([
             self.cur, kind, self.cat_name(el), self.family_name(self.etype(el)),
-            eid_int(el.Id), lvl.Name if lvl is not None else ""])
+            eid_int(el.Id), lvl.Name if lvl is not None else "", note])
 
     def tick(self, done, total):
         if done % 25 == 0 or done == total:
@@ -1241,8 +1241,6 @@ class Runner(object):
                 skipped += 1
                 self.check("no geometry and no level", "level", el)
                 continue
-            if eid_int(el.Id) in self._below_lowest:
-                self.check("below the lowest level - lowest level used", "level", el)
             try:
                 if el.GroupId != ElementId.InvalidElementId:
                     skipped += 1
@@ -1257,8 +1255,10 @@ class Runner(object):
                 skipped += 1
             else:
                 changed.append(rec)
+        low = sum(1 for el in self.all if eid_int(el.Id) in self._below_lowest)
+        low = ", %d below the lowest level (lowest level used)" % low if low else ""
         if not changed:
-            return "%d already on nearest level, %d skipped" % (same, skipped)
+            return "%d already on nearest level, %d skipped%s" % (same, skipped, low)
         doc.Regenerate()
         reverted = []
         for rec in changed:
@@ -1273,7 +1273,8 @@ class Runner(object):
         moved = len(changed) - len(reverted)
         self.values += moved
         return ("%d moved to nearest level (height unchanged), %d already OK, "
-                "%d kept (would move), %d skipped" % (moved, same, len(reverted), skipped))
+                "%d kept (would move), %d skipped%s" % (
+                    moved, same, len(reverted), skipped, low))
 
     def _move_to_level(self, el, target, lvl_elev):
         tid = target.Id
@@ -1341,9 +1342,43 @@ class Runner(object):
                 return None
             return {"el": el, "z": z, "lp": lp, "op": op, "old": old,
                     "old_off": old_off, "mep": False}
-        # nothing editable: hosted fittings, face-hosted items etc.
-        self.check("level fixed by host / fitting", "level", el)
+        # Nothing editable: nested, hosted or fitting. It is only a problem when
+        # the level Revit holds differs from the nearest one.
+        current = self._locked_level(el)
+        if current is not None and current.Id == tid:
+            return "same"
+        self.check("level locked by Revit - nearest level used in RUA / COBie values",
+                   "level", el, self._lock_reason(el, current))
         return None
+
+    def _locked_level(self, el):
+        """The level Revit holds for an element whose level can't be edited."""
+        ids = []
+        for bip in (BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM,
+                    BuiltInParameter.FAMILY_LEVEL_PARAM,
+                    BuiltInParameter.INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM):
+            q = el.get_Parameter(bip)
+            if q is not None and q.StorageType == StorageType.ElementId:
+                ids.append(q.AsElementId())
+        ids.append(el.LevelId)
+        for i in ids:
+            lvl = self.doc.GetElement(i)
+            if isinstance(lvl, Level):
+                return lvl
+        return None
+
+    def _lock_reason(self, el, current):
+        note = "Revit level: %s" % (current.Name if current is not None else "none")
+        try:
+            if el.SuperComponent is not None:
+                return note + "; nested in element %d - change the level there" % (
+                    eid_int(el.SuperComponent.Id))
+            if el.Host is not None:
+                return note + "; hosted on %s %d" % (
+                    self.cat_name(el.Host), eid_int(el.Host.Id))
+        except Exception:
+            pass
+        return note
 
     def _revert_level(self, rec):
         try:
@@ -1685,7 +1720,8 @@ class Runner(object):
             rows.append([step, kind, param, detail, cnt])
         if self.check_elements:
             rows += [[], ["Elements to check (Manage > Select by ID)"],
-                     ["Step", "Issue", "Category", "Family", "Element ID", "Level"]]
+                     ["Step", "Issue", "Category", "Family", "Element ID",
+                      "Nearest level", "Note"]]
             rows += self.check_elements
         if not os.path.isdir(folder):
             os.makedirs(folder)
