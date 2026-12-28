@@ -122,7 +122,7 @@ STEPS = [
     ("01", "COBie flag", "Maintainable = Yes; Dummy / POINT_2D = No"),
     ("02", "N/A parameters", "Instance & type parameters from the N/A lists"),
     ("L", "Nearest level", "Re-host to level below, elevation unchanged"),
-    ("03", "RUA Level & Zones", "Revit level, or nearest if none; COBie floor, zone"),
+    ("03", "RUA Level & Zones", "RUA_Level, COBie floor name & description, zone"),
     ("R", "Room name, number & COBie Space", "From architecture link, floor-to-soffit fallback"),
     ("04", "Classification", "Uniclass code & description"),
     ("05", "System & Sub System", "From the system dictionaries"),
@@ -916,8 +916,9 @@ class Runner(object):
         return None
 
     def element_level(self, el):
-        """Revit's own level first; the nearest level when it has none."""
-        return self.own_level(el) or self.nearest_level(el)
+        """Revit's level when it matches the element's position, otherwise the
+        nearest level, so the floor always agrees with the room."""
+        return self.nearest_level(el) or self.own_level(el)
 
     def test_points(self, el):
         pts = []
@@ -1280,7 +1281,7 @@ class Runner(object):
         low = sum(1 for el in self.all if eid_int(el.Id) in self._below_lowest)
         low = ", %d below the lowest level" % low if low else ""
         if self._locked:
-            low += ", %d locked by Revit (own level kept)" % self._locked
+            low += ", %d locked by Revit on another level (nearest used in values)" % self._locked
         if self._no_level:
             low += ", %d without a Revit level (nearest used)" % self._no_level
         if not changed:
@@ -1368,8 +1369,8 @@ class Runner(object):
                 return None
             return {"el": el, "z": z, "lp": lp, "op": op, "old": old,
                     "old_off": old_off, "mep": False}
-        # Nothing editable (nested, hosted, fitting): step 03 uses the level
-        # Revit holds, or the nearest one when there is none.
+        # Nothing editable (nested, hosted, fitting): Revit keeps its level and
+        # step 03 writes the nearest one.
         current = self.own_level(el)
         if current is None:
             self._no_level += 1
@@ -1399,11 +1400,10 @@ class Runner(object):
         n = len(self.all)
         for i, el in enumerate(self.all):
             self.tick(i + 1, n)
-            lvl, near = self.own_level(el), self.nearest_level(el)
-            if lvl is None:
-                lvl = near
+            own, lvl = self.own_level(el), self.element_level(el)
+            if own is None:
                 by_nearest += 1
-            elif near is not None and near.Id != lvl.Id:
+            elif own.Id != lvl.Id:
                 differs += 1
             name = format_level_name(lvl.Name if lvl is not None else None)
             if lvl is None or name != lvl.Name.strip():
@@ -1421,8 +1421,8 @@ class Runner(object):
                     self.set(el, z, self.tk.zone_value(name))
                 else:
                     self.set(el, z, "N/A")
-        return ("%d elements, %s = %s  (%s fallback: %d, no Revit level so "
-                "nearest used: %d, Revit level is not the nearest: %d)" % (
+        return ("%d elements, %s = %s  (%s fallback: %d, nearest level used "
+                "for %d without a Revit level and %d on a different Revit level)" % (
             n, zp or "no zone", self.tk.zone_value("<Level>"),
             DEFAULT_LEVEL_NAME, fallback, by_nearest, differs))
 
