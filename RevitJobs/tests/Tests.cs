@@ -18,14 +18,24 @@ static class Tests
     static readonly Model Cloud = new Model { Name = "Autodesk Docs://Töwer/MEP v1.2.rvt",
         Region = "US", Project = "p", Id = "M-1", Year = "2024" };
 
+    static string _pictures;
+
     [STAThread]
     static int Main(string[] args)
     {
+        var job = Environment.GetEnvironmentVariable(Schedule.Variable);
+        if (job != null)                // started by TestCommandLine
+        {
+            File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                "seen.txt"), job + " " + string.Join(" ", args));
+            return 0;
+        }
         Store.Folder = Path.Combine(Temp, "data");
         var tests = new List<Action> { TestNames, TestStore, TestProblems, TestStatus };
         if (Path.DirectorySeparatorChar == '\\')
             tests.AddRange(new Action[] { TestSchedule, TestCommandLine,
-                () => WindowTest.Run(args.FirstOrDefault()) });
+                TestWindow });
+        _pictures = args.FirstOrDefault();
         var failed = 0;
         foreach (var test in tests)
         {
@@ -41,6 +51,7 @@ static class Tests
             }
         }
         Directory.Delete(Temp, true);
+        Console.WriteLine(failed == 0 ? "All passed" : failed + " failed");
         return failed;
     }
 
@@ -124,18 +135,22 @@ static class Tests
 
     static void TestCommandLine()
     {
-        // What Windows will run, with a script in the place of Revit.exe.
-        Directory.CreateDirectory(Temp);
-        var fake = Path.Combine(Temp, "Revit.cmd");
-        File.WriteAllText(fake, "@echo %" + Schedule.Variable + "% %1>\"%~dp0seen.txt\"\r\n@exit");
-        Process.Start(new ProcessStartInfo("cmd.exe", Schedule.Arguments("my-job-1", fake))
+        // What Windows will run, with a copy of this program in place of Revit
+        // (see the start of Main), in a folder with a difficult name.
+        var folder = Directory.CreateDirectory(Path.Combine(Temp, "Revit 2024")).FullName;
+        foreach (var file in Directory.GetFiles(AppDomain.CurrentDomain.BaseDirectory))
+            File.Copy(file, Path.Combine(folder, Path.GetFileName(file)));
+        Process.Start(new ProcessStartInfo("cmd.exe",
+            Schedule.Arguments("my-job-1", Path.Combine(folder, "Tests.exe")))
             { UseShellExecute = false }).WaitForExit();
-        var seen = Path.Combine(Temp, "seen.txt");
-        for (var i = 0; i < 100 && !(File.Exists(seen) && new FileInfo(seen).Length > 0); i++)
+        var seen = Path.Combine(folder, "seen.txt");
+        for (var i = 0; i < 150 && !File.Exists(seen); i++)
             System.Threading.Thread.Sleep(100);
-        System.Threading.Thread.Sleep(300);
-        Same("my-job-1 /nosplash", File.ReadAllText(seen).Trim());
+        System.Threading.Thread.Sleep(1000);            // let the copy end
+        Same("my-job-1 /nosplash", File.ReadAllText(seen));
     }
+
+    static void TestWindow() => WindowTest.Run(_pictures);
 
     static class WindowTest
     {
