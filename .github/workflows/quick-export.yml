@@ -1,0 +1,50 @@
+name: Quick Export (paste)
+
+on:
+  push:
+    paths: ["RevitJobs/paste/**", ".github/workflows/quick-export.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Put the Revit API where Revit would have it
+        shell: pwsh
+        run: |
+          foreach ($year in 2023..2027) {
+            $revit = "$env:ProgramFiles\Autodesk\Revit $year"
+            New-Item -ItemType Directory -Force $revit | Out-Null
+            foreach ($name in "RevitAPI", "RevitAPIUI") {
+              $id = "nice3point.revit.api.$($name.ToLower())"
+              $version = (Invoke-RestMethod "https://api.nuget.org/v3-flatcontainer/$id/index.json").versions | Where-Object { $_ -like "$year.*" } | Select-Object -Last 1
+              Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg" -OutFile p.zip
+              Expand-Archive p.zip p -Force
+              Copy-Item (Get-ChildItem p -Recurse -Filter "$name.dll" | Select-Object -First 1).FullName $revit
+              Remove-Item p, p.zip -Recurse
+            }
+          }
+      - name: Paste into Windows PowerShell
+        shell: cmd
+        run: powershell -NoProfile -Command - < RevitJobs\paste\QuickExport.ps1
+      - name: Check every version was built and its code runs
+        shell: pwsh
+        run: |
+          foreach ($year in 2023..2027) {
+            $dll = "$env:APPDATA\Autodesk\Revit\Addins\$year\QuickExport\QuickExport.dll"
+            if (-not (Test-Path "$env:APPDATA\Autodesk\Revit\Addins\$year\QuickExport.addin")) { throw "no manifest $year" }
+            $test = "`$a=[Reflection.Assembly]::LoadFrom('$dll'); `$u=New-Object 'System.Collections.Generic.HashSet[string]'; `$m=`$a.GetType('QuickExport.Names').GetMethod('Unique'); `$m.Invoke(`$null,@('A: 1/2',`$u)); `$m.Invoke(`$null,@('a* 1/2',`$u)); (`$a.GetReferencedAssemblies() | % { `$_.Name + ' ' + `$_.Version }) -join ', '"
+            $shell = if ($year -lt 2025) { "powershell" } else { "pwsh" }
+            $out = & $shell -NoProfile -Command $test
+            "$year $shell $($PSVersionTable.PSVersion): $($out -join ' | ')"
+            if ($out[0] -ne "A_ 1_2" -or $out[1] -ne "a_ 1_2 (2)") { throw "wrong result for $year" }
+          }
