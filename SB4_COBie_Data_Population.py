@@ -55,7 +55,7 @@ COBIE_SPACE_PARAM = "COBie.Component.Space"          # = RUA_Room Name
 FLOOR_DESC_EXACT = {"G01": "Ground Floor"}
 FLOOR_DESC_PREFIX = {"B": "Basement", "G": "Ground", "GF": "Ground Floor",
                      "P": "Podium", "M": "Mezzanine", "L": "Level",
-                     "R": "Roof", "RF": "Roof"}
+                     "R": "Roof", "RF": "Roof", "RUF": "Roof Upper"}
 
 # Step P: every one of these is bound to all categories in the CSV files.
 # (Category and Family and Type are built into Revit.)
