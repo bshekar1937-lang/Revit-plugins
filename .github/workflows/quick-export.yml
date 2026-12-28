@@ -35,7 +35,7 @@ jobs:
           }
       - name: Paste into Windows PowerShell
         shell: cmd
-        run: powershell -NoProfile -Command - < RevitJobs\paste\QuickExport.ps1
+        run: powershell -NoProfile -Command "Invoke-Expression (Get-Content -Raw RevitJobs\paste\QuickExport.ps1)"
       - name: Check every version was built and its code runs
         shell: pwsh
         run: |
