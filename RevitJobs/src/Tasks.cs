@@ -1,5 +1,5 @@
 // The tasks a job can run. To add one: write a method, add it to Run(), and
-// add the same id to TASKS in core.py so it appears in the app.
+// add it to TaskInfo.All in Job.cs so it appears in the window.
 using System;
 using System.Collections.Generic;
 using System.IO;

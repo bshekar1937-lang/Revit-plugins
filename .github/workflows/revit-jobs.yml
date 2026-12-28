@@ -15,34 +15,48 @@ jobs:
     defaults:
       run:
         working-directory: RevitJobs
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - run: python -m pip install pytest
-      - run: python -m pytest tests -v
-      - run: .\build.bat
-        shell: cmd
-      - name: Check the packaged app starts and records a run
-        shell: pwsh
+      - name: Test on .NET 8 (Revit 2025 and later)
+        run: dotnet run --project tests -f net8.0-windows -- "$env:RUNNER_TEMP\pictures"
+      - name: Test on .NET Framework 4.8 (Revit 2023 and 2024)
+        run: dotnet run --project tests -f net48
+      - name: Build
         run: |
-          $env:REVIT_JOBS_DATA = "$env:RUNNER_TEMP\data"
-          $app = Start-Process dist\RevitJobs\RevitJobs.exe -ArgumentList "--run-job","none" -Wait -PassThru
-          if ($app.ExitCode -ne 0) { throw "exit code $($app.ExitCode)" }
-          $run = Get-ChildItem "$env:REVIT_JOBS_DATA\runs\*\run.json" | Get-Content -Raw
-          if ($run -notmatch "no saved job") { throw "unexpected: $run" }
-          $window = Start-Process dist\RevitJobs\RevitJobs.exe -PassThru
-          Start-Sleep 8
-          if ($window.HasExited) { throw "the window closed by itself" }
-          $window.Refresh()
-          if ($window.MainWindowTitle -ne "Revit Jobs") { throw "wrong window: $($window.MainWindowTitle)" }
-          Stop-Process -Id $window.Id
+          dotnet build src -c Release -p:RevitYear=2023 -o dist/files/net48
+          if ($LASTEXITCODE) { exit 1 }
+          dotnet build src -c Release -p:RevitYear=2025 -o dist/files/net8
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item src/RevitJobs.addin dist/files
+          Copy-Item Install.bat, Uninstall.bat, README.md dist
+          Get-ChildItem dist -Recurse -File | ForEach-Object { "{0,8}  {1}" -f $_.Length, $_.FullName }
+      - name: Check install and uninstall
+        run: |
+          $addins = "$env:APPDATA\Autodesk\Revit\Addins"
+          $dll = "dist\files\net48\RevitJobs.Addin.dll"
+          Set-Content $dll -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
+          cmd /c "dist\Install.bat /quiet"
+          if ($LASTEXITCODE) { throw "install failed" }
+          foreach ($year in 2023..2027) {
+            [xml]$manifest = Get-Content "$addins\$year\RevitJobs.addin"
+            $target = Join-Path "$addins\$year" $manifest.RevitAddIns.AddIn.Assembly
+            if (-not (Test-Path $target)) { throw "missing $target" }
+            if (Get-Item $target -Stream Zone.Identifier -ErrorAction Ignore) { throw "still blocked: $target" }
+          }
+          cmd /c "dist\Uninstall.bat /quiet"
+          if (Get-ChildItem $addins -Recurse -File) { throw "files left behind" }
+          Unblock-File $dll
+          exit 0
+      - name: Pictures of the window (base64, to view from the log)
+        run: |
+          Get-ChildItem "$env:RUNNER_TEMP\pictures\*.png" | ForEach-Object {
+            "PICTURE $($_.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($_)) }
       - uses: actions/upload-artifact@v4
         with:
           name: RevitJobs
-          path: RevitJobs/dist/RevitJobs
+          path: RevitJobs/dist
           if-no-files-found: error

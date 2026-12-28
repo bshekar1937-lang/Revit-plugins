@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RevitAddIns>
+  <AddIn Type="Application">
+    <Name>Revit Jobs</Name>
+    <Assembly>RevitJobs\RevitJobs.Addin.dll</Assembly>
+    <AddInId>6f0f0c52-6c0e-4b0e-9d55-0c8f3a7f5b21</AddInId>
+    <FullClassName>RevitJobs.App</FullClassName>
+    <VendorId>RVTJ</VendorId>
+    <VendorDescription>Revit Jobs</VendorDescription>
+  </AddIn>
+</RevitAddIns>
