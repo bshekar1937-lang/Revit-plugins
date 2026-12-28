@@ -122,7 +122,7 @@ STEPS = [
     ("01", "COBie flag", "Maintainable = Yes; Dummy / POINT_2D = No"),
     ("02", "N/A parameters", "Instance & type parameters from the N/A lists"),
     ("L", "Nearest level", "Re-host to level below, elevation unchanged"),
-    ("03", "RUA Level & Zones", "RUA_Level, COBie floor name & description, zone"),
+    ("03", "RUA Level & Zones", "Revit level, or nearest if none; COBie floor, zone"),
     ("R", "Room name, number & COBie Space", "From architecture link, floor-to-soffit fallback"),
     ("04", "Classification", "Uniclass code & description"),
     ("05", "System & Sub System", "From the system dictionaries"),
@@ -627,6 +627,7 @@ class Runner(object):
         self._level_cache = {}
         self._below_lowest = set()
         self._panel_names = {}
+        self._locked = self._no_level = 0
         self.check_elements = []        # rows for "Elements to check"
         self.missing_categories = []    # (category, elements, what to do)
 
@@ -640,13 +641,13 @@ class Runner(object):
             self.warnings += 1
         self.issues[key] = self.issues.get(key, 0) + 1
 
-    def check(self, kind, param, el, note=""):
+    def check(self, kind, param, el):
         """An issue that also lists the element ID in the report."""
         self.issue(kind, param, self.cat_name(el))
-        lvl = self.nearest_level(el)
+        lvl = self.element_level(el)
         self.check_elements.append([
             self.cur, kind, self.cat_name(el), self.family_name(self.etype(el)),
-            eid_int(el.Id), lvl.Name if lvl is not None else "", note])
+            eid_int(el.Id), lvl.Name if lvl is not None else ""])
 
     def tick(self, done, total):
         if done % 25 == 0 or done == total:
@@ -896,6 +897,27 @@ class Runner(object):
                 best = None
         self._level_cache[key] = best
         return best
+
+    def own_level(self, el):
+        """The level Revit holds for the element, or None."""
+        ids = []
+        for bip in (BuiltInParameter.RBS_START_LEVEL_PARAM,
+                    BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM,
+                    BuiltInParameter.FAMILY_LEVEL_PARAM,
+                    BuiltInParameter.INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM):
+            q = el.get_Parameter(bip)
+            if q is not None and q.StorageType == StorageType.ElementId:
+                ids.append(q.AsElementId())
+        ids.append(el.LevelId)
+        for i in ids:
+            lvl = self.doc.GetElement(i)
+            if isinstance(lvl, Level):
+                return lvl
+        return None
+
+    def element_level(self, el):
+        """Revit's own level first; the nearest level when it has none."""
+        return self.own_level(el) or self.nearest_level(el)
 
     def test_points(self, el):
         pts = []
@@ -1256,7 +1278,11 @@ class Runner(object):
             else:
                 changed.append(rec)
         low = sum(1 for el in self.all if eid_int(el.Id) in self._below_lowest)
-        low = ", %d below the lowest level (lowest level used)" % low if low else ""
+        low = ", %d below the lowest level" % low if low else ""
+        if self._locked:
+            low += ", %d locked by Revit (own level kept)" % self._locked
+        if self._no_level:
+            low += ", %d without a Revit level (nearest used)" % self._no_level
         if not changed:
             return "%d already on nearest level, %d skipped%s" % (same, skipped, low)
         doc.Regenerate()
@@ -1342,43 +1368,16 @@ class Runner(object):
                 return None
             return {"el": el, "z": z, "lp": lp, "op": op, "old": old,
                     "old_off": old_off, "mep": False}
-        # Nothing editable: nested, hosted or fitting. It is only a problem when
-        # the level Revit holds differs from the nearest one.
-        current = self._locked_level(el)
-        if current is not None and current.Id == tid:
-            return "same"
-        self.check("level locked by Revit - nearest level used in RUA / COBie values",
-                   "level", el, self._lock_reason(el, current))
-        return None
-
-    def _locked_level(self, el):
-        """The level Revit holds for an element whose level can't be edited."""
-        ids = []
-        for bip in (BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM,
-                    BuiltInParameter.FAMILY_LEVEL_PARAM,
-                    BuiltInParameter.INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM):
-            q = el.get_Parameter(bip)
-            if q is not None and q.StorageType == StorageType.ElementId:
-                ids.append(q.AsElementId())
-        ids.append(el.LevelId)
-        for i in ids:
-            lvl = self.doc.GetElement(i)
-            if isinstance(lvl, Level):
-                return lvl
-        return None
-
-    def _lock_reason(self, el, current):
-        note = "Revit level: %s" % (current.Name if current is not None else "none")
-        try:
-            if el.SuperComponent is not None:
-                return note + "; nested in element %d - change the level there" % (
-                    eid_int(el.SuperComponent.Id))
-            if el.Host is not None:
-                return note + "; hosted on %s %d" % (
-                    self.cat_name(el.Host), eid_int(el.Host.Id))
-        except Exception:
-            pass
-        return note
+        # Nothing editable (nested, hosted, fitting): step 03 uses the level
+        # Revit holds, or the nearest one when there is none.
+        current = self.own_level(el)
+        if current is None:
+            self._no_level += 1
+            return None
+        if current.Id != tid:
+            self._locked += 1
+            return None
+        return "same"
 
     def _revert_level(self, rec):
         try:
@@ -1396,11 +1395,16 @@ class Runner(object):
         zp = self.tk.zone_parameter()
         if zp is None:
             self.issue("discipline not in zone CSV", "zone", self.tk.discipline)
-        fallback = 0
+        fallback = by_nearest = differs = 0
         n = len(self.all)
         for i, el in enumerate(self.all):
             self.tick(i + 1, n)
-            lvl = self.nearest_level(el)
+            lvl, near = self.own_level(el), self.nearest_level(el)
+            if lvl is None:
+                lvl = near
+                by_nearest += 1
+            elif near is not None and near.Id != lvl.Id:
+                differs += 1
             name = format_level_name(lvl.Name if lvl is not None else None)
             if lvl is None or name != lvl.Name.strip():
                 fallback += 1
@@ -1417,9 +1421,10 @@ class Runner(object):
                     self.set(el, z, self.tk.zone_value(name))
                 else:
                     self.set(el, z, "N/A")
-        return "%d elements, %s = %s  (%s fallback: %d)" % (
+        return ("%d elements, %s = %s  (%s fallback: %d, no Revit level so "
+                "nearest used: %d, Revit level is not the nearest: %d)" % (
             n, zp or "no zone", self.tk.zone_value("<Level>"),
-            DEFAULT_LEVEL_NAME, fallback)
+            DEFAULT_LEVEL_NAME, fallback, by_nearest, differs))
 
     # ------------------------------------------------------- R: rooms
     def step_R(self):
@@ -1528,12 +1533,12 @@ class Runner(object):
             for other in self.cat_elems.get(category, []):
                 v = (self.get_str(other, field) or "").strip()
                 if v:
-                    lvl = self.nearest_level(other)
+                    lvl = self.element_level(other)
                     found[None].append(v)
                     if lvl is not None:
                         found.setdefault(eid_int(lvl.Id), []).append(v)
         names = self._panel_names[key]
-        lvl = self.nearest_level(el)
+        lvl = self.element_level(el)
         value = panel_placeholder(
             names.get(eid_int(lvl.Id) if lvl is not None else None) or names[None])
         if value is None:
@@ -1720,8 +1725,7 @@ class Runner(object):
             rows.append([step, kind, param, detail, cnt])
         if self.check_elements:
             rows += [[], ["Elements to check (Manage > Select by ID)"],
-                     ["Step", "Issue", "Category", "Family", "Element ID",
-                      "Nearest level", "Note"]]
+                     ["Step", "Issue", "Category", "Family", "Element ID", "Level"]]
             rows += self.check_elements
         if not os.path.isdir(folder):
             os.makedirs(folder)
