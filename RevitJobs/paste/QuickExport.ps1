@@ -39,7 +39,6 @@ namespace QuickExport
     // The exports. They never change, save or sync the model.
     public class Exporter
     {
-        public static readonly string[] Kinds = { "Schedules", "Sheets", "Health" };
         public string Folder;
         public List<string> Problems = new List<string>();
         Document doc;
@@ -177,6 +176,7 @@ namespace QuickExport
     public class Job
     {
         public const string Variable = "QUICK_EXPORT_JOB";
+        public static readonly string[] AllKinds = { "Schedules", "Sheets", "Health" };
         public static readonly string[] AllDays = { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" };
         public string Name = "", Region = "", Project = "", Model = "", Time = "20:00";
         public List<string> Kinds = new List<string> { "Schedules" };
@@ -286,7 +286,7 @@ namespace QuickExport
             bool on = job.IsOn;
             page.Controls.Add(Label("Model:  " + job.Name));
             page.Controls.Add(Label(on ? "Automatic export is ON." : "Automatic export is off."));
-            List<WF.CheckBox> kinds = Boxes(page, Exporter.Kinds, new[] { "Schedules to CSV", "Sheets to PDF", "Health report" }, job.Kinds);
+            List<WF.CheckBox> kinds = Boxes(page, Job.AllKinds, new[] { "Schedules to CSV", "Sheets to PDF", "Health report" }, job.Kinds);
             List<WF.CheckBox> days = Boxes(page, Job.AllDays, Job.AllDays.Select(d => d.Substring(0, 3)).ToArray(), job.Days);
             WF.DateTimePicker time = new WF.DateTimePicker();
             time.Format = WF.DateTimePickerFormat.Custom;
