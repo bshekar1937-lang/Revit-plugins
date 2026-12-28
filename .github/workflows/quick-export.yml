@@ -42,9 +42,9 @@ jobs:
           foreach ($year in 2023..2027) {
             $dll = "$env:APPDATA\Autodesk\Revit\Addins\$year\QuickExport\QuickExport.dll"
             if (-not (Test-Path "$env:APPDATA\Autodesk\Revit\Addins\$year\QuickExport.addin")) { throw "no manifest $year" }
-            $test = "`$a=[Reflection.Assembly]::LoadFrom('$dll'); `$u=New-Object 'System.Collections.Generic.HashSet[string]'; [QuickExport.Names]::Unique('A: 1/2',`$u); [QuickExport.Names]::Unique('a* 1/2',`$u); (`$a.GetReferencedAssemblies() | % { `$_.Name + ' ' + `$_.Version }) -join ', '"
             $shell = if ($year -lt 2025) { "powershell" } else { "pwsh" }
-            $out = & $shell -NoProfile -Command $test
-            "$year $shell $($PSVersionTable.PSVersion): $($out -join ' | ')"
-            if ($out[0] -ne "A_ 1_2" -or $out[1] -ne "a_ 1_2 (2)") { throw "wrong result for $year" }
+            $out = & $shell -NoProfile -ExecutionPolicy Bypass -File RevitJobs\paste\check.ps1 $dll "r$year" 2>&1
+            $out | ForEach-Object { "$_" }
+            if ("$out" -notmatch "ALLGOOD r$year") { throw "check failed for $year" }
           }
+          Get-Content "$([Environment]::GetFolderPath('MyDocuments'))\Revit Exports\Schedule log.txt"
