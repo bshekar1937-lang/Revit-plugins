@@ -87,6 +87,13 @@ REQUIRED_PARAMETERS = [
 ]
 TYPE_PARAMETER_PREFIX = "COBie.Type."      # these are type, the rest instance
 YES_NO_PARAMETERS = ["COBie"]              # the rest are created as text
+
+# Step S: multi-category schedule with every parameter, in this column order
+SCHEDULE_NAME = "COBie All Parameters List"
+SCHEDULE_FIELDS = (["Category", "COBie", "Family and Type"] +
+                   [p for p in REQUIRED_PARAMETERS if p != "COBie"])
+SCHEDULE_SORT = ["Category", "Family and Type"]
+
 NEW_SHARED_FILE = "SB4 Shared Parameters.txt"   # only if creation is ticked
 NEW_SHARED_GROUP = "SB4 COBie"
 
@@ -125,6 +132,7 @@ STEPS = [
     ("09", "Circuit, Frequency, Efficiency", "Electrical values or N/A"),
     ("10", "COBie Type Name", "EQ Ref + letter, e.g. MDB-A"),
     ("11", "COBie Component Name", "Type name + zone + level + number"),
+    ("S", "Parameter schedule", "Schedule '%s' with all parameters" % SCHEDULE_NAME),
 ]
 
 
@@ -436,7 +444,8 @@ try:
         FamilySymbol, RevitLinkInstance, SpatialElementBoundaryOptions,
         Transform, XYZ, IFailuresPreprocessor, FailureProcessingResult,
         FailureSeverity, TypeBinding, SharedParameterElement,
-        ExternalDefinitionCreationOptions, CategoryType)
+        ExternalDefinitionCreationOptions, CategoryType, ViewSchedule,
+        ScheduleSortGroupField)
     REVIT = True
 except Exception:  # running outside Revit (tests)
     REVIT = False
@@ -1597,6 +1606,54 @@ class Runner(object):
                 self.set(el, "COBie.Component.Name",
                          component_name(tn, self.tk.t(0), self.tk.t(3), lvl, k + 1))
         return "%d components named" % n
+
+    # ------------------------------------------------------- S: schedule
+    def step_S(self):
+        """Create the schedule, or add missing columns to the existing one."""
+        view = None
+        for v in FilteredElementCollector(self.doc).OfClass(ViewSchedule):
+            if not v.IsTemplate and v.Name == SCHEDULE_NAME:
+                view = v
+                break
+        is_new = view is None
+        if is_new:
+            view = ViewSchedule.CreateSchedule(self.doc, ElementId.InvalidElementId)
+            view.Name = SCHEDULE_NAME
+        sd = view.Definition
+        fields = {}                             # parameter id -> field
+        for i in range(sd.GetFieldCount()):
+            f = sd.GetField(i)
+            fields[eid_int(f.ParameterId)] = f
+        available = {}
+        for sf in sd.GetSchedulableFields():
+            available.setdefault(sf.GetName(self.doc), []).append(sf)
+        # of two parameters with one name, take the project parameter
+        bound = set()
+        for entries in self._bound_parameters().values():
+            for d, _b in entries:
+                bound.add(eid_int(d.Id))
+        added = present = 0
+        by_name = {}
+        for name in SCHEDULE_FIELDS:
+            options = sorted(available.get(name, []),
+                             key=lambda o: eid_int(o.ParameterId) not in bound)
+            if not options:
+                self.issue("not available in schedule (must be a shared parameter)", name)
+                continue
+            have = [o for o in options if eid_int(o.ParameterId) in fields]
+            if have:
+                by_name[name] = fields[eid_int(have[0].ParameterId)]
+                present += 1
+                continue
+            by_name[name] = sd.AddField(options[0])
+            added += 1
+        if is_new:
+            for name in SCHEDULE_SORT:
+                if name in by_name:
+                    sd.AddSortGroupField(ScheduleSortGroupField(by_name[name].FieldId))
+        return "'%s' %s: %d columns added, %d already there, %d not available" % (
+            SCHEDULE_NAME, "created" if is_new else "updated", added, present,
+            len(SCHEDULE_FIELDS) - added - present)
 
     # ================================================================ report
     def write_report(self, folder=None):
