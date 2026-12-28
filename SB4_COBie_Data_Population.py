@@ -56,6 +56,7 @@ FLOOR_DESC_EXACT = {"G01": "Ground Floor"}
 FLOOR_DESC_PREFIX = {"B": "Basement", "G": "Ground", "GF": "Ground Floor",
                      "P": "Podium", "M": "Mezzanine", "L": "Level",
                      "R": "Roof", "RF": "Roof", "RUF": "Roof Upper"}
+FLOOR_DESC_TWO_DIGITS = ["L"]         # L01 -> "Level 01"; others: "Basement 2"
 
 # Step P: every one of these is bound to all categories in the CSV files.
 # (Category and Family and Type are built into Revit.)
@@ -368,7 +369,10 @@ def floor_description(code):
     word = FLOOR_DESC_PREFIX.get(m.group(1)) if m else None
     if word is None:
         return None
-    return "%s %d" % (word, int(m.group(2))) if m.group(2) else word
+    if not m.group(2):
+        return word
+    fmt = "%s %02d" if m.group(1) in FLOOR_DESC_TWO_DIGITS else "%s %d"
+    return fmt % (word, int(m.group(2)))
 
 
 def component_name(type_name, t0, t3, level_name, number):
