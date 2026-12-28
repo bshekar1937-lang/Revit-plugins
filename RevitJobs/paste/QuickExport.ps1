@@ -162,7 +162,7 @@ foreach ($year in 2023..2027) {
     $revit = "$env:ProgramFiles\Autodesk\Revit $year"
     if (-not (Test-Path "$revit\RevitAPI.dll")) { continue }
     $found = $true
-    $lines = @('/nologo', '/noconfig', '/target:library', '/platform:x64', '/nowarn:1701,1702')
+    $lines = @('/nologo', '/target:library', '/platform:x64', '/nowarn:1701,1702')
     if ($year -lt 2025) {
         $refs = 'System.dll', 'System.Core.dll', 'WPF\PresentationCore.dll', 'WPF\WindowsBase.dll' | ForEach-Object { "$net\$_" }
     } else {
